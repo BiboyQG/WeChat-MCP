@@ -3,181 +3,564 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from ApplicationServices import (
-    AXUIElementSetAttributeValue,
-    kAXButtonRole,
-    kAXCheckBoxRole,
-    kAXChildrenAttribute,
-    kAXPositionAttribute,
-    kAXRoleAttribute,
-    kAXStaticTextRole,
-    kAXTextAreaRole,
-    kAXTextFieldRole,
-    kAXValueAttribute,
-)
+from PIL import Image
+import Quartz
 
 from .logging_config import logger
 from .wechat_accessibility import (
-    _wait_for_window,
     _collect_search_entries,
-    ax_get,
-    axvalue_to_point,
+    activate_wechat,
     click_element_center,
-    dfs,
+    click_screen_point,
+    dismiss_search_popup_if_open,
     focus_and_type_search,
     get_search_list,
+    get_upward_scroll_sign,
     get_wechat_ax_app,
+    paste_text,
+    post_scroll,
+    press_escape,
+    send_key_with_modifiers,
+)
+from .wechat_vision import (
+    OCRTextBox,
+    Rect,
+    WindowSnapshot,
+    capture_window,
+    find_main_wechat_window,
+    find_search_popup_window,
+    find_wechat_window_by_title,
+    ocr_region,
+)
+
+_SEARCH_ID_PREFIXES = ("search weixin id", "search wechat id")
+_NOT_FOUND_PHRASES = (
+    "user not found",
+    "unable to find",
+    "does not exist",
+    "account exception",
 )
 
 
-def _click_more_card_by_title(ax_app: Any, label: str) -> bool:
+def _close_window_if_open(pid: int, title: str) -> None:
+    """Focus and close a specific titled WeChat auxiliary window if open."""
+    win = find_wechat_window_by_title(pid, title)
+    if win is None:
+        return
+
+    bounds: Rect = win["bounds"]
+    click_screen_point(bounds.center[0], bounds.y + 14.0)
+    time.sleep(0.08)
+    send_key_with_modifiers(13, Quartz.kCGEventFlagMaskCommand)
+    time.sleep(0.25)
+
+    win = find_wechat_window_by_title(pid, title)
+    if win is not None:
+        press_escape()
+        time.sleep(0.2)
+
+    win = find_wechat_window_by_title(pid, title)
+    if win is not None:
+        b2: Rect = win["bounds"]
+        click_screen_point(b2.x + 14.0, b2.y + 14.0)
+        time.sleep(0.25)
+
+
+def _cleanup_friend_dialogs(pid: int) -> None:
+    """Ensure no stale Send Friend Request or Add Contacts dialog remains open."""
+    _close_window_if_open(pid, "Send Friend Request")
+    _close_window_if_open(pid, "Add Contacts")
+
+
+def _wait_for_titled_window(
+    pid: int, title: str, timeout: float = 5.0
+) -> dict[str, Any] | None:
+    end = time.time() + timeout
+    while time.time() < end:
+        win = find_wechat_window_by_title(pid, title)
+        if win is not None:
+            return win
+        time.sleep(0.2)
+    return None
+
+
+def _matches_search_id_entry(text: str, label: str) -> bool:
+    norm = text.strip().lower()
+    if not norm:
+        return False
+    target = label.strip().lower()
+    prefixes = (
+        _SEARCH_ID_PREFIXES
+        if target in _SEARCH_ID_PREFIXES
+        else (target,)
+    )
+    return any(
+        norm == p or norm.startswith(f"{p}:") or norm.startswith(f"{p} ")
+        for p in prefixes
+    )
+
+
+def _click_more_card_by_title(ax_app: Any, label: str = "Search WeChat ID") -> bool:
     """
-    Click a card with the given label in the global search results list.
-
-    This reuses the same search-entry collection logic as
-    _select_contact_from_search_results but targets entries by their
-    visible text only (e.g. a card labeled "Search WeChat ID").
+    Click the 'Search Weixin ID:<id>' / 'Search WeChat ID:<id>' card in the global
+    search popup, scrolling downwards if prefix-matching contacts push it below fold.
     """
-    search_list = get_search_list(ax_app)
-    entries = _collect_search_entries(search_list)
+    last_sig: tuple[tuple[str, float], ...] | None = None
+    stable = 0
 
-    target = label.strip()
-    for entry in entries:
-        text = entry.text
-        if not text:
-            continue
-        if text == target or text.startswith(f"{target}:"):
-            logger.info("Clicking %r entry in search results", text)
-            click_element_center(entry.element)
-            time.sleep(0.4)
-            return True
+    try:
+        search_list = get_search_list(ax_app)
+    except RuntimeError:
+        dismiss_search_popup_if_open()
+        logger.warning("Search results popup did not appear while looking for %r", label)
+        return False
 
-    logger.warning("Did not find %r entry in search results", target)
+    max_attempts = 22
+    for attempt in range(max_attempts):
+        entries = _collect_search_entries(search_list)
+
+        for entry in entries:
+            if _matches_search_id_entry(entry.text, label):
+                logger.info("Clicking %r entry in search results", entry.text)
+                click_element_center(entry.element)
+                time.sleep(0.45)
+                return True
+
+        if not entries or attempt == max_attempts - 1:
+            break
+
+        sig = tuple((e.text, round(e.y, 0)) for e in entries[-4:])
+        if sig == last_sig:
+            stable += 1
+            if stable >= 2:
+                break
+        else:
+            last_sig = sig
+            stable = 0
+
+        try:
+            pid = activate_wechat()
+            main_bounds = find_main_wechat_window(pid)["bounds"]
+            refreshed = find_search_popup_window(pid, main_bounds)
+            if refreshed is not None:
+                search_list = refreshed
+        except Exception:  # noqa: BLE001
+            pass
+
+        bounds: Rect = search_list["bounds"]
+        downward_sign = -get_upward_scroll_sign(
+            window_info=search_list,
+            scroll_area=Rect(0.0, 0.0, bounds.width, bounds.height),
+        )
+        post_scroll(bounds.center, downward_sign * 16)
+        time.sleep(0.24)
+
+    dismiss_search_popup_if_open()
+    logger.warning("Did not find %r entry in search results", label)
     return False
 
 
-def _click_add_to_contacts_button(add_contacts_window) -> None:
-    """
-    Click the 'Add to Contacts' button inside the Add Contacts window.
-    """
+def _find_label_box(
+    boxes: list[OCRTextBox],
+    candidates: tuple[str, ...],
+    min_y: float = 0.0,
+    max_y: float | None = None,
+    allow_prefix: bool = False,
+) -> OCRTextBox | None:
+    lowered = tuple(c.lower() for c in candidates)
+    in_band = [
+        b
+        for b in boxes
+        if b.rect.y >= min_y and (max_y is None or b.rect.y <= max_y)
+    ]
+    for box in in_band:
+        norm = box.text.strip().lower()
+        if norm in lowered:
+            return box
+    if allow_prefix:
+        for box in in_band:
+            norm = box.text.strip().lower()
+            if any(norm.startswith(c) for c in lowered):
+                return box
+    return None
 
-    def is_add_button(el, role, title, identifier):
-        if role != kAXButtonRole:
-            return False
-        if identifier == "add_friend_button":
-            return True
-        if isinstance(title, str) and title == "Add to Contacts":
-            return True
-        return False
 
-    button = dfs(add_contacts_window, is_add_button)
-    if button is None:
-        raise RuntimeError(
-            "Could not find 'Add to Contacts' button in Add Contacts window"
+def _click_add_to_contacts_button(pid: int, timeout: float = 5.0) -> None:
+    """
+    Wait for network lookup inside the 'Add Contacts' window and click
+    the 'Add to Contacts' button once rendered, failing fast if WeChat
+    reports that the user does not exist or is already a contact.
+    """
+    start = time.time()
+    end = start + timeout
+    while time.time() < end:
+        win = find_wechat_window_by_title(pid, "Add Contacts")
+        if win is None:
+            time.sleep(0.2)
+            continue
+
+        snap = capture_window(win)
+        boxes = ocr_region(snap)
+
+        add_btn = _find_label_box(
+            boxes, ("add to contacts",), min_y=100.0, allow_prefix=True
         )
+        if add_btn is not None:
+            logger.info("Clicking 'Add to Contacts' button at %s", add_btn.rect)
+            click_screen_point(*snap.rect_to_screen_center(add_btn.rect))
+            time.sleep(0.45)
+            return
 
-    logger.info("Clicking 'Add to Contacts' button")
-    click_element_center(button)
-    time.sleep(0.4)
+        for box in boxes:
+            low = box.text.strip().lower()
+            if any(phrase in low for phrase in _NOT_FOUND_PHRASES):
+                _close_window_if_open(pid, "Add Contacts")
+                raise RuntimeError(
+                    f"WeChat could not find user ID ({box.text.strip()})"
+                )
+
+        if time.time() - start >= 1.2:
+            msg_btn = _find_label_box(
+                boxes, ("messages", "send message"), min_y=180.0
+            )
+            if msg_btn is not None:
+                _close_window_if_open(pid, "Add Contacts")
+                raise RuntimeError(
+                    "Contact is already in WeChat contacts ('Messages' shown instead of 'Add to Contacts')"
+                )
+
+        time.sleep(0.35)
+
+    _close_window_if_open(pid, "Add Contacts")
+    raise RuntimeError(
+        "Could not find 'Add to Contacts' button in Add Contacts window"
+    )
 
 
-def _set_checkbox_state(checkbox, desired: bool) -> None:
-    current = ax_get(checkbox, kAXValueAttribute)
-    current_bool = bool(current)
-    if current_bool == desired:
-        return
-
-    click_element_center(checkbox)
-    time.sleep(0.2)
-
-
-def _set_checkbox_by_title(window, title: str, desired: bool) -> None:
+def inspect_row_control_state(
+    image_1x: Image.Image, label_rect: Rect
+) -> tuple[tuple[float, float], bool]:
     """
-    Set an AXCheckBox with the given title to the desired checked state.
-    """
+    Locate the interactive control (left checkbox/radio OR right toggle switch/checkmark)
+    on the same horizontal row as `label_rect`, and determine whether it is currently
+    checked/active via WeChat green fill dominance (`G - R >= 35` and `G - B >= 20`).
 
-    def is_checkbox(el, role, checkbox_title, identifier):
+    Returns `(window_local_click_point, is_checked)`.
+    """
+    rgb = image_1x.convert("RGB")
+    w, h = rgb.size
+    raw = rgb.tobytes()
+    stride = w * 3
+
+    cy = label_rect.center[1]
+    y0 = max(0, int(round(cy)) - 11)
+    y1 = min(h, int(round(cy)) + 12)
+    if y1 <= y0:
+        return (label_rect.center, False)
+
+    # Estimate the row's own container/card background immediately above and below
+    # label_rect so inset rounded cards (e.g. #2C2C2E on #191919 or #FFFFFF on #EDEDED)
+    # are not mistaken for foreground controls.
+    bg_rs: list[int] = []
+    bg_gs: list[int] = []
+    bg_bs: list[int] = []
+    sample_ys = [
+        y
+        for y in (
+            int(label_rect.y) - 4,
+            int(label_rect.y) - 2,
+            int(label_rect.bottom) + 2,
+            int(label_rect.bottom) + 4,
+        )
+        if 0 <= y < h
+    ]
+    sx0 = max(0, min(w - 1, int(label_rect.x) + 2))
+    sx1 = max(sx0 + 1, min(w, int(label_rect.right) - 2))
+    for y in sample_ys:
+        roff = y * stride
+        for x in range(sx0, sx1, max(1, (sx1 - sx0) // 12)):
+            off = roff + x * 3
+            bg_rs.append(raw[off])
+            bg_gs.append(raw[off + 1])
+            bg_bs.append(raw[off + 2])
+
+    if not bg_rs:
+        for y in range(y0, y1, 2):
+            roff = y * stride
+            for x in range(min(4, w - 1), min(12, w), 2):
+                off = roff + x * 3
+                bg_rs.append(raw[off])
+                bg_gs.append(raw[off + 1])
+                bg_bs.append(raw[off + 2])
+
+    if bg_rs:
+        bg_rs.sort()
+        bg_gs.sort()
+        bg_bs.sort()
+        mid = len(bg_rs) // 2
+        bg_r, bg_g, bg_b = bg_rs[mid], bg_gs[mid], bg_bs[mid]
+    else:
+        bg_r, bg_g, bg_b = (38, 38, 40)
+
+    # Bound left/right scan zones inside the horizontal extent of this row's card container
+    # by scanning inward from the window edges so tall switches/checkboxes are never clipped.
+    probe_ys = list(
+        dict.fromkeys(
+            py
+            for py in (
+                int(round(cy)) - 2,
+                int(round(cy)),
+                int(round(cy)) + 2,
+                *sample_ys,
+            )
+            if 0 <= py < h
+        )
+    )
+
+    def _is_card_bg(px: int, py: int) -> bool:
+        off = py * stride + px * 3
         return (
-            role == kAXCheckBoxRole
-            and isinstance(checkbox_title, str)
-            and checkbox_title == title
+            max(
+                abs(raw[off] - bg_r),
+                abs(raw[off + 1] - bg_g),
+                abs(raw[off + 2] - bg_b),
+            )
+            < 12
         )
 
-    checkbox = dfs(window, is_checkbox)
-    if checkbox is None:
-        logger.warning("Could not find checkbox with title %r", title)
+    left_edges: list[int] = []
+    right_edges: list[int] = []
+    for py in probe_ys:
+        for lx in range(4, max(5, sx0)):
+            if all(_is_card_bg(min(w - 1, lx + d), py) for d in range(3)):
+                left_edges.append(lx)
+                break
+        for rx in range(w - 4, min(w - 5, sx1), -1):
+            if all(_is_card_bg(max(0, rx - 1 - d), py) for d in range(3)):
+                right_edges.append(rx)
+                break
+
+    card_x0 = min(left_edges) if left_edges else 4
+    card_x1 = max(right_edges) if right_edges else (w - 4)
+
+    def _scan_zone(zx0: int, zx1: int) -> tuple[int, int, float, float, float]:
+        zx0 = max(0, min(w, zx0))
+        zx1 = max(zx0, min(w, zx1))
+        if zx1 - zx0 < 6:
+            mid_x = float((zx0 + zx1) / 2.0)
+            return (0, 0, 0.0, mid_x, mid_x)
+        fg_hits = 0
+        green_hits = 0
+        total = 0
+        sum_x = 0.0
+        green_sum_x = 0.0
+        for y in range(y0, y1):
+            roff = y * stride
+            for x in range(zx0, zx1):
+                off = roff + x * 3
+                r, g, b = raw[off], raw[off + 1], raw[off + 2]
+                total += 1
+                if g - r >= 35 and g - b >= 20:
+                    green_hits += 1
+                    green_sum_x += x
+                if max(abs(r - bg_r), abs(g - bg_g), abs(b - bg_b)) >= 14:
+                    fg_hits += 1
+                    sum_x += x
+        density = (fg_hits / total) if total > 0 else 0.0
+        mid_x = float((zx0 + zx1) / 2.0)
+        cx_mean = (sum_x / fg_hits) if fg_hits > 0 else mid_x
+        green_cx = (green_sum_x / green_hits) if green_hits > 0 else cx_mean
+        return (fg_hits, green_hits, density, cx_mean, green_cx)
+
+    left_fg, left_green, left_den, left_cx, left_gcx = _scan_zone(
+        max(12, card_x0 + 4), max(12, int(label_rect.x) - 4)
+    )
+    right_fg, right_green, right_den, right_cx, right_gcx = _scan_zone(
+        max(int(label_rect.right) + 6, card_x1 - 76), max(int(label_rect.right) + 6, card_x1 - 4)
+    )
+
+    is_checked = (left_green + right_green) >= 8
+    if right_green >= 8 and right_green > left_green:
+        return ((right_gcx, cy), is_checked)
+    if left_green >= 8 and left_green >= right_green:
+        return ((left_gcx, cy), is_checked)
+    if right_den >= 0.06 and right_fg > left_fg * 1.3:
+        return ((right_cx, cy), is_checked)
+    if left_den >= 0.04 and left_fg >= 6:
+        return ((left_cx, cy), is_checked)
+    return (label_rect.center, is_checked)
+
+
+def _set_checkbox_by_title(
+    pid: int, title_candidates: tuple[str, ...], desired: bool
+) -> None:
+    win = find_wechat_window_by_title(pid, "Send Friend Request")
+    if win is None:
+        logger.warning("Send Friend Request window missing before setting %r", title_candidates[0])
+        return
+    snap = capture_window(win)
+    boxes = ocr_region(snap)
+    label_box = _find_label_box(
+        boxes, title_candidates, min_y=80.0, allow_prefix=True
+    )
+    if label_box is None:
+        logger.warning("Could not find checkbox label matching %r", title_candidates)
         return
 
-    _set_checkbox_state(checkbox, desired)
+    click_pt, current_checked = inspect_row_control_state(snap.image_1x, label_box.rect)
+    if current_checked == desired:
+        logger.info(
+            "Option %r already in desired state (%s)",
+            label_box.text,
+            desired,
+        )
+        return
+
+    logger.info(
+        "Toggling option %r from %s -> %s at %s",
+        label_box.text,
+        current_checked,
+        desired,
+        click_pt,
+    )
+    click_screen_point(*snap.to_screen_point(*click_pt))
+    time.sleep(0.22)
 
 
-def _click_privacy_option(window, label: str) -> None:
+def _click_privacy_option(
+    pid: int, label_candidates: tuple[str, ...]
+) -> None:
+    win = find_wechat_window_by_title(pid, "Send Friend Request")
+    if win is None:
+        logger.warning("Send Friend Request window missing before privacy selection")
+        return
+    snap = capture_window(win)
+    boxes = ocr_region(snap)
+    label_box = _find_label_box(
+        boxes, label_candidates, min_y=80.0, allow_prefix=True
+    )
+    if label_box is None:
+        logger.warning("Could not find privacy option matching %r", label_candidates)
+        return
+
+    click_pt, is_selected = inspect_row_control_state(snap.image_1x, label_box.rect)
+    if is_selected:
+        logger.info("Privacy option %r already selected", label_box.text)
+        return
+
+    logger.info("Selecting privacy option %r at %s", label_box.text, click_pt)
+    click_screen_point(*snap.to_screen_point(*click_pt))
+    time.sleep(0.25)
+
+
+def compute_friend_request_field_points(
+    bounds: Rect, boxes: list[OCRTextBox]
+) -> tuple[tuple[float, float], tuple[float, float] | None]:
     """
-    Click the radio/button control associated with the given privacy
-    label ("Chats, Moments, WeRun, etc." or "Chats Only").
+    Compute window-local click targets `(msg_point, remark_point)` for the friending
+    message input and Alias/Remark input inside the 'Send Friend Request' window.
     """
+    win_w = bounds.width
+    win_h = bounds.height
 
-    def is_label(el, role, title, identifier):
-        if role != kAXStaticTextRole:
-            return False
-        value = ax_get(el, kAXValueAttribute)
-        return isinstance(value, str) and value == label
+    alias_label = _find_label_box(
+        boxes, ("alias", "set alias", "add alias", "remark"), min_y=36.0
+    )
+    lower_sec_min_y = (
+        (alias_label.rect.bottom + 36.0) if alias_label is not None else 90.0
+    )
+    lower_sec_prefixes = (
+        "tags",
+        "add tags",
+        "tag",
+        "privacy",
+        "set privacy",
+        "chats, moments",
+        "chats only",
+    )
+    lower_sec_candidates = [
+        b
+        for b in boxes
+        if b.rect.y >= lower_sec_min_y
+        and any(
+            b.text.strip().lower() == p
+            or b.text.strip().lower().startswith((f"{p} ", f"{p}:", f"{p}("))
+            for p in lower_sec_prefixes
+        )
+    ]
+    tags_or_privacy = (
+        min(lower_sec_candidates, key=lambda b: b.rect.y)
+        if lower_sec_candidates
+        else None
+    )
 
-    label_el = dfs(window, is_label)
-    if label_el is None:
-        logger.warning("Could not find privacy label %r", label)
-        return
+    msg_section_bottom = (
+        alias_label.rect.y
+        if alias_label is not None
+        else (
+            tags_or_privacy.rect.y
+            if tags_or_privacy is not None
+            else win_h * 0.42
+        )
+    )
 
-    pos_ref = ax_get(label_el, kAXPositionAttribute)
-    point = axvalue_to_point(pos_ref)
-    if point is None:
-        logger.warning("Could not get position for privacy label %r", label)
-        return
+    msg_header = _find_label_box(
+        boxes,
+        ("send friend request", "attach a message"),
+        min_y=34.0,
+        max_y=msg_section_bottom - 18.0,
+    )
+    prefilled_greeting = next(
+        (
+            b
+            for b in boxes
+            if 38.0 <= b.rect.y < msg_section_bottom - 6.0
+            and (msg_header is None or b.rect.y > msg_header.rect.bottom + 2.0)
+            and b.text.strip().lower()
+            not in ("send friend request", "attach a message")
+        ),
+        None,
+    )
+    if prefilled_greeting is not None:
+        msg_pt = prefilled_greeting.rect.center
+    elif msg_header is not None:
+        msg_pt = (
+            win_w * 0.42,
+            min(msg_section_bottom - 14.0, msg_header.rect.bottom + 22.0),
+        )
+    else:
+        msg_pt = (win_w * 0.42, min(msg_section_bottom - 16.0, 82.0))
 
-    label_x, label_y = point
+    remark_pt: tuple[float, float] | None = None
+    if alias_label is not None:
+        remark_bottom = (
+            tags_or_privacy.rect.y
+            if tags_or_privacy is not None
+            else min(win_h - 60.0, alias_label.rect.bottom + 56.0)
+        )
+        alias_text_max_y = min(remark_bottom - 6.0, alias_label.rect.bottom + 42.0)
+        prefilled_alias = next(
+            (
+                b
+                for b in boxes
+                if alias_label.rect.bottom + 2.0 <= b.rect.y < alias_text_max_y
+            ),
+            None,
+        )
+        if prefilled_alias is not None:
+            remark_pt = prefilled_alias.rect.center
+        else:
+            remark_pt = (
+                win_w * 0.42,
+                min(remark_bottom - 14.0, alias_label.rect.bottom + 22.0),
+            )
 
-    # Find the small button to the left of the label on the same row.
-    best_button = None
-    best_dx = None
-
-    def consider_button(el):
-        nonlocal best_button, best_dx
-        role = ax_get(el, kAXRoleAttribute)
-        if role != kAXButtonRole:
-            return
-        pos_ref_btn = ax_get(el, kAXPositionAttribute)
-        point_btn = axvalue_to_point(pos_ref_btn)
-        if point_btn is None:
-            return
-        btn_x, btn_y = point_btn
-        if abs(btn_y - label_y) > 6.0:
-            return
-        if btn_x >= label_x:
-            return
-        dx = label_x - btn_x
-        if best_dx is None or dx < best_dx:
-            best_dx = dx
-            best_button = el
-
-    def walk(el):
-        consider_button(el)
-        children = ax_get(el, kAXChildrenAttribute) or []
-        for child in children:
-            walk(child)
-
-    walk(window)
-
-    if best_button is None:
-        logger.warning("Could not find button for privacy label %r", label)
-        return
-
-    logger.info("Clicking privacy option %r", label)
-    click_element_center(best_button)
-    time.sleep(0.2)
+    return msg_pt, remark_pt
 
 
 def _configure_friend_request_window(
-    window,
+    pid: int,
+    snap: WindowSnapshot,
     friending_msg: str | None,
     remark: str | None,
     tags: str | None,
@@ -186,69 +569,49 @@ def _configure_friend_request_window(
     hide_their_posts: bool,
 ) -> str:
     """
-    Configure the 'Send Friend Request' window before sending.
+    Configure the 'Send Friend Request' window via Vision OCR + clipboard paste.
 
-    Returns the normalized privacy mode that was applied.
+    Returns the normalized privacy mode applied ('all' or 'chats_only').
     """
-    # Friending message
+    boxes = ocr_region(snap)
+    msg_pt, remark_pt = compute_friend_request_field_points(snap.bounds, boxes)
+
     if friending_msg is not None:
+        click_screen_point(*snap.to_screen_point(*msg_pt))
+        time.sleep(0.15)
+        paste_text(friending_msg, select_all=True)
+        time.sleep(0.2)
+        logger.info("Updated friending message text")
 
-        def is_message_area(el, role, title, identifier):
-            return (
-                role == kAXTextAreaRole
-                and isinstance(title, str)
-                and title == "Send Friend Request"
-            )
-
-        msg_area = dfs(window, is_message_area)
-        if msg_area is None:
-            logger.warning("Could not find friending message text area")
-        else:
-            err = AXUIElementSetAttributeValue(
-                msg_area, kAXValueAttribute, friending_msg
-            )
-            if err != 0:
-                logger.warning("Failed to set friending message text, AX error %s", err)
-            else:
-                logger.info("Updated friending message text")
-
-    # Remark
     if remark is not None:
-
-        def is_remark_field(el, role, title, identifier):
-            return (
-                role == kAXTextFieldRole
-                and isinstance(title, str)
-                and title == "ModifyRemark"
-            )
-
-        remark_field = dfs(window, is_remark_field)
-        if remark_field is None:
-            logger.warning("Could not find remark text field")
+        if remark_pt is None:
+            logger.warning("Could not locate Alias/Remark section in Send Friend Request window")
         else:
-            err = AXUIElementSetAttributeValue(remark_field, kAXValueAttribute, remark)
-            if err != 0:
-                logger.warning("Failed to set remark text, AX error %s", err)
-            else:
-                logger.info("Updated remark text")
+            click_screen_point(*snap.to_screen_point(*remark_pt))
+            time.sleep(0.15)
+            paste_text(remark, select_all=True)
+            time.sleep(0.2)
+            logger.info("Updated remark/alias text")
 
     if tags is not None:
-        # Placeholder for future tag editing support.
         logger.info("Tags argument provided but tag editing is not implemented yet")
 
-    # Privacy + posts visibility
     privacy_mode = (privacy or "all").strip().lower()
     if privacy_mode in ("chats_only", "chats-only", "chats only"):
-        _click_privacy_option(window, "Chats Only")
+        privacy_mode = "chats_only"
+        _click_privacy_option(pid, ("chats only",))
         logger.info("Privacy set to Chats Only")
     else:
         privacy_mode = "all"
-        _click_privacy_option(window, "Chats, Moments, WeRun, etc.")
+        _click_privacy_option(
+            pid, ("chats, moments, werun, etc.", "chats, moments")
+        )
         logger.info("Privacy set to Chats, Moments, WeRun, etc.")
 
-        # Only apply hide flags when allowing Moments/Status visibility.
-        _set_checkbox_by_title(window, "Hide My Posts", hide_my_posts)
-        _set_checkbox_by_title(window, "Hide Their Posts", hide_their_posts)
+        _set_checkbox_by_title(pid, ("hide my posts",), hide_my_posts)
+        _set_checkbox_by_title(
+            pid, ("hide their posts", "hide their moments"), hide_their_posts
+        )
 
     return privacy_mode
 
@@ -264,39 +627,35 @@ def add_contact_by_wechat_id(
 ) -> dict[str, Any]:
     """
     Add a contact by WeChat ID using WeChat's global search and the
-    "Add Contacts" / "Send Friend Request" windows.
-
-    High-level flow:
-    - Use the global search box to search for the given wechat_id.
-    - In the search results, click the "Search WeChat ID" card.
-    - In the "Add Contacts" window, click the "Add to Contacts" button.
-    - In the "Send Friend Request" window, optionally customize the
-      friending message, remark and privacy options, then click "OK".
-
-    The privacy argument controls which option is selected in the
-    "Privacy" section:
-    - "all" (default) selects "Chats, Moments, WeRun, etc." and applies
-      the hide_my_posts / hide_their_posts flags.
-    - "chats_only" selects "Chats Only" and ignores the hide flags.
+    'Add Contacts' / 'Send Friend Request' windows via Vision OCR.
     """
-    logger.info("Starting add_contact_by_wechat_id for ID=%s", wechat_id)
+    clean_id = wechat_id.strip() if isinstance(wechat_id, str) else ""
+    if not clean_id:
+        return {
+            "error": "wechat_id must be a non-empty string",
+            "wechat_id": wechat_id,
+            "stage": "validate_input",
+        }
+
+    logger.info("Starting add_contact_by_wechat_id for ID=%s", clean_id)
+    pid: int | None = None
     try:
+        pid = activate_wechat()
+        _cleanup_friend_dialogs(pid)
         ax_app = get_wechat_ax_app()
 
-        # Step 1: global search
         logger.info("Typing WeChat ID into global search")
-        focus_and_type_search(ax_app, wechat_id)
-        time.sleep(0.4)
+        focus_and_type_search(ax_app, clean_id)
+        time.sleep(0.45)
 
-        # Step 2: click "Search WeChat ID" card in More section
         if not _click_more_card_by_title(ax_app, "Search WeChat ID"):
             error_msg = (
-                "Could not find a 'Search WeChat ID' entry in the "
-                "More section of WeChat's global search results."
+                "Could not find a 'Search Weixin ID' / 'Search WeChat ID' entry "
+                "in WeChat's global search results."
             )
             logger.warning(
                 "add_contact_by_wechat_id(%s) failed at Search WeChat ID step",
-                wechat_id,
+                clean_id,
             )
             return {
                 "error": error_msg,
@@ -304,12 +663,11 @@ def add_contact_by_wechat_id(
                 "stage": "search_wechat_id",
             }
 
-        # Step 3a: Add Contacts window
-        add_window = _wait_for_window(ax_app, "Add Contacts", timeout=5.0)
+        add_window = _wait_for_titled_window(pid, "Add Contacts", timeout=5.0)
         if add_window is None:
             error_msg = (
                 "The 'Add Contacts' window did not appear after selecting "
-                "Search WeChat ID."
+                "Search Weixin/WeChat ID."
             )
             return {
                 "error": error_msg,
@@ -317,22 +675,47 @@ def add_contact_by_wechat_id(
                 "stage": "add_contacts_window",
             }
 
-        # Wait a moment for the button to appear
-        time.sleep(2)
-
-        # Step 3b: Click "Add to Contacts" button
         try:
-            _click_add_to_contacts_button(add_window)
-        except RuntimeError as e:
+            _click_add_to_contacts_button(pid, timeout=5.0)
+        except RuntimeError as exc:
+            _cleanup_friend_dialogs(pid)
             return {
-                "error": str(e),
+                "error": str(exc),
                 "wechat_id": wechat_id,
                 "stage": "click_add_to_contacts_button",
             }
 
-        # Step 4: Send Friend Request window
-        request_window = _wait_for_window(ax_app, "Send Friend Request", timeout=5.0)
+        request_window = _wait_for_titled_window(
+            pid, "Send Friend Request", timeout=5.0
+        )
         if request_window is None:
+            # Check whether the target account auto-accepted without verification
+            add_win_after = find_wechat_window_by_title(pid, "Add Contacts")
+            if add_win_after is not None:
+                after_boxes = ocr_region(capture_window(add_win_after))
+                if _find_label_box(
+                    after_boxes, ("messages", "send message"), min_y=180.0
+                ) is not None:
+                    _close_window_if_open(pid, "Add Contacts")
+                    applied_privacy = (
+                        "chats_only"
+                        if (privacy or "all").strip().lower()
+                        in ("chats_only", "chats-only", "chats only")
+                        else "all"
+                    )
+                    result: dict[str, Any] = {
+                        "wechat_id": wechat_id,
+                        "friending_msg": friending_msg,
+                        "remark": remark,
+                        "tags": tags,
+                        "privacy": applied_privacy,
+                    }
+                    if applied_privacy == "all":
+                        result["hide_my_posts"] = hide_my_posts
+                        result["hide_their_posts"] = hide_their_posts
+                    return result
+                _close_window_if_open(pid, "Add Contacts")
+
             error_msg = (
                 "The 'Send Friend Request' window did not appear after "
                 "clicking 'Add to Contacts'."
@@ -343,8 +726,10 @@ def add_contact_by_wechat_id(
                 "stage": "send_friend_request_window",
             }
 
+        req_snap = capture_window(request_window)
         applied_privacy = _configure_friend_request_window(
-            request_window,
+            pid,
+            req_snap,
             friending_msg=friending_msg,
             remark=remark,
             tags=tags,
@@ -353,13 +738,18 @@ def add_contact_by_wechat_id(
             hide_their_posts=hide_their_posts,
         )
 
-        # Final step: click OK
-
-        def is_ok_button(el, role, title, identifier):
-            return role == kAXButtonRole and isinstance(title, str) and title == "OK"
-
-        ok_button = dfs(request_window, is_ok_button)
-        if ok_button is None:
+        # Re-capture before locating OK in case privacy toggle expanded window height
+        final_win = find_wechat_window_by_title(pid, "Send Friend Request") or request_window
+        final_snap = capture_window(final_win)
+        final_boxes = ocr_region(final_snap)
+        ok_candidates = [
+            b
+            for b in final_boxes
+            if b.text.strip().lower() == "ok"
+            and b.rect.y >= final_snap.bounds.height * 0.55
+        ]
+        if not ok_candidates:
+            _cleanup_friend_dialogs(pid)
             error_msg = "Could not find 'OK' button in Send Friend Request window."
             logger.warning(error_msg)
             return {
@@ -368,18 +758,27 @@ def add_contact_by_wechat_id(
                 "stage": "confirm_request",
             }
 
-        logger.info("Clicking 'OK' to send friend request")
-        try:
-            click_element_center(ok_button)
-            time.sleep(0.4)
-        except RuntimeError as e:
+        ok_box = max(ok_candidates, key=lambda b: b.rect.y)
+        logger.info("Clicking 'OK' to send friend request at %s", ok_box.rect)
+        click_screen_point(*final_snap.rect_to_screen_center(ok_box.rect))
+
+        dismiss_deadline = time.time() + 3.0
+        while time.time() < dismiss_deadline:
+            if find_wechat_window_by_title(pid, "Send Friend Request") is None:
+                break
+            time.sleep(0.15)
+
+        if find_wechat_window_by_title(pid, "Send Friend Request") is not None:
+            _cleanup_friend_dialogs(pid)
             return {
-                "error": f"Failed to click OK button: {e}",
+                "error": "'Send Friend Request' window remained open after clicking 'OK'.",
                 "wechat_id": wechat_id,
-                "stage": "click_ok_button",
+                "stage": "confirm_request",
             }
 
-        result: dict[str, Any] = {
+        _close_window_if_open(pid, "Add Contacts")
+
+        result = {
             "wechat_id": wechat_id,
             "friending_msg": friending_msg,
             "remark": remark,
@@ -390,9 +789,14 @@ def add_contact_by_wechat_id(
             result["hide_my_posts"] = hide_my_posts
             result["hide_their_posts"] = hide_their_posts
 
-        logger.info("Friend request flow completed for ID=%s", wechat_id)
+        logger.info("Friend request flow completed for ID=%s", clean_id)
         return result
     except Exception as exc:  # noqa: BLE001
+        if pid is not None:
+            try:
+                _cleanup_friend_dialogs(pid)
+            except Exception:  # noqa: BLE001
+                pass
         logger.exception(
             "Error while adding contact by WeChat ID %s: %s", wechat_id, exc
         )
