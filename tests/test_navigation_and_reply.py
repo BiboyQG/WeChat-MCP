@@ -1,0 +1,416 @@
+from __future__ import annotations
+
+import pytest
+from PIL import Image, ImageDraw
+
+import wechat_mcp.wechat_accessibility as wx_ax
+from wechat_mcp.reply_to_messages_by_chat_utils import compute_composer_input_point
+from wechat_mcp.wechat_vision import OCRTextBox, Rect, WindowSnapshot
+
+
+def _paint_text_box(
+    img: Image.Image, rect: Rect, color: tuple[int, int, int]
+) -> None:
+    draw = ImageDraw.Draw(img)
+    draw.rectangle(
+        (int(rect.x), int(rect.y), int(rect.right), int(rect.bottom)),
+        fill=color,
+    )
+
+
+def test_normalize_chat_title() -> None:
+    assert wx_ax._normalize_chat_title("Research Group (23)") == "Research Group"
+    assert wx_ax._normalize_chat_title("家庭群（8）") == "家庭群"
+    assert wx_ax._normalize_chat_title("  Alice  ") == "Alice"
+
+
+def test_extract_chat_title_from_header_ignores_right_icons(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    img = Image.new("RGB", (1080, 720), (30, 30, 31))
+    header = Rect(300.0, 0.0, 780.0, 52.0)
+
+    title_part1 = Rect(316.0, 19.0, 70.0, 16.0)
+    title_count = Rect(392.0, 19.0, 36.0, 16.0)
+    right_dots = Rect(1030.0, 20.0, 22.0, 12.0)
+    _paint_text_box(img, title_part1, (228, 228, 230))
+    _paint_text_box(img, title_count, (228, 228, 230))
+    _paint_text_box(img, right_dots, (180, 180, 180))
+
+    snap = WindowSnapshot(
+        window_id=1,
+        title="Weixin",
+        bounds=Rect(1920.0, -367.0, 1080.0, 720.0),
+        cg_image=None,
+        image_1x=img,
+    )
+
+    monkeypatch.setattr(
+        wx_ax,
+        "ocr_region",
+        lambda _snap, _region: [
+            OCRTextBox("AI Lab", title_part1, 0.95),
+            OCRTextBox("(42)", title_count, 0.95),
+            OCRTextBox("...", right_dots, 0.50),
+        ],
+    )
+    assert wx_ax.extract_chat_title_from_header(snap, header) == "AI Lab"
+
+
+def test_extract_sidebar_chat_targets_skips_previews_and_timestamps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    img = Image.new("RGB", (1080, 900), (47, 47, 48))
+    sidebar = Rect(60.0, 52.0, 240.0, 848.0)
+
+    r_alice_title = Rect(116.0, 68.0, 50.0, 14.0)
+    r_alice_time = Rect(258.0, 70.0, 32.0, 11.0)
+    # Even if preview contains bright yellow emoji, dy = 22pt < 38pt skips it!
+    r_alice_preview = Rect(116.0, 90.0, 150.0, 14.0)
+
+    r_bob_title = Rect(116.0, 134.0, 60.0, 14.0)
+    r_bob_preview = Rect(116.0, 155.0, 140.0, 14.0)
+
+    _paint_text_box(img, r_alice_title, (228, 228, 230))
+    _paint_text_box(img, r_alice_time, (124, 124, 127))
+    _paint_text_box(img, r_alice_preview, (245, 221, 86))
+    _paint_text_box(img, r_bob_title, (228, 228, 230))
+    _paint_text_box(img, r_bob_preview, (124, 124, 127))
+
+    snap = WindowSnapshot(
+        window_id=1,
+        title="Weixin",
+        bounds=Rect(1920.0, -367.0, 1080.0, 900.0),
+        cg_image=None,
+        image_1x=img,
+    )
+    monkeypatch.setattr(
+        wx_ax,
+        "ocr_region",
+        lambda _snap, _region: [
+            OCRTextBox("Alice", r_alice_title, 0.9),
+            OCRTextBox("14:20", r_alice_time, 0.8),
+            OCRTextBox("Bob", r_alice_preview, 0.9),
+            OCRTextBox("Project Team", r_bob_title, 0.95),
+            OCRTextBox("See you tomorrow", r_bob_preview, 0.8),
+        ],
+    )
+
+    targets = wx_ax.extract_sidebar_chat_targets(snap, sidebar)
+    assert list(targets.keys()) == ["Alice", "Project Team"]
+    assert targets["Alice"].screen_x == pytest.approx(1920.0 + 116.0 + 25.0)
+    assert targets["Alice"].screen_y == pytest.approx(-367.0 + 68.0 + 7.0)
+
+
+def test_search_popup_parsing_and_exact_matching(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    popup_img = Image.new("RGB", (368, 900), (42, 42, 44))
+
+    hdr_contacts = Rect(36.0, 20.0, 52.0, 11.0)
+    row_c1 = Rect(79.0, 66.0, 82.0, 14.0)
+    view_all_c = Rect(34.0, 120.0, 72.0, 12.0)
+
+    hdr_groups = Rect(35.0, 160.0, 74.0, 14.0)
+    row_g1 = Rect(79.0, 205.0, 90.0, 15.0)
+    row_g1_sub = Rect(79.0, 228.0, 210.0, 12.0)
+
+    hdr_features = Rect(34.0, 280.0, 54.0, 14.0)
+    row_ft = Rect(78.0, 325.0, 86.0, 14.0)
+    # Feature item named 'Official Accounts' at x=79 bright white must NOT overwrite header!
+    row_oa_item = Rect(79.0, 390.0, 113.0, 14.0)
+
+    for r in (hdr_contacts, hdr_groups, hdr_features):
+        _paint_text_box(popup_img, r, (118, 118, 122))
+    _paint_text_box(popup_img, view_all_c, (122, 135, 159))
+    for r in (row_c1, row_g1, row_ft, row_oa_item):
+        _paint_text_box(popup_img, r, (224, 224, 228))
+    _paint_text_box(popup_img, row_g1_sub, (28, 141, 88))
+
+    popup_snap = WindowSnapshot(
+        window_id=99,
+        title="",
+        bounds=Rect(1968.0, -332.0, 368.0, 900.0),
+        cg_image=None,
+        image_1x=popup_img,
+    )
+    monkeypatch.setattr(
+        wx_ax,
+        "ocr_region",
+        lambda _snap: [
+            OCRTextBox("Contacts", hdr_contacts, 1.0),
+            OCRTextBox("Alice Wang", row_c1, 0.9),
+            OCRTextBox("View AII（18）", view_all_c, 0.9),
+            OCRTextBox("Group Chats", hdr_groups, 1.0),
+            OCRTextBox("Lab Sync", row_g1, 0.9),
+            OCRTextBox("Include:Alice", row_g1_sub, 0.9),
+            OCRTextBox("Features", hdr_features, 1.0),
+            OCRTextBox("File Transfer", row_ft, 1.0),
+            OCRTextBox("Official Accounts", row_oa_item, 1.0),
+        ],
+    )
+
+    entries = wx_ax.extract_search_entries_from_popup(popup_snap)
+    candidates = wx_ax._summarize_search_candidates(entries)
+    assert candidates == {
+        "contacts": ["Alice Wang"],
+        "group_chats": ["Lab Sync"],
+    }
+    assert wx_ax.is_view_all_text("View AII（18）")
+    assert wx_ax.is_view_all_text("View AlI(204)")
+
+    assert wx_ax._find_exact_match_in_entries(entries, "Alice Wang") is not None
+    assert wx_ax._find_exact_match_in_entries(entries, "Lab Sync") is not None
+    assert wx_ax._find_exact_match_in_entries(entries, "File Transfer") is not None
+    assert wx_ax._find_exact_match_in_entries(entries, "Official Accounts") is None
+
+
+@pytest.mark.parametrize(
+    "composer_rect",
+    [
+        Rect(300.0, 1680.0, 780.0, 199.0),  # Tall portrait composer
+        Rect(250.0, 465.0, 470.0, 95.0),    # Compact laptop composer
+        Rect(420.0, 900.0, 1500.0, 300.0),  # Ultrawide expanded composer
+    ],
+)
+def test_compute_composer_input_point_avoids_bottom_toolbar(
+    composer_rect: Rect,
+) -> None:
+    lx, ly = compute_composer_input_point(composer_rect)
+    assert composer_rect.x + 20.0 <= lx <= composer_rect.right - 20.0
+    # Must stay strictly above the bottom 44pt icon toolbar strip!
+    assert composer_rect.y + 12.0 <= ly <= composer_rect.bottom - 48.0
+
+
+def test_sidebar_filters_unread_badges_avatars_and_merges_jittered_words(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    img = Image.new("RGB", (1080, 900), (47, 47, 48))
+    sidebar = Rect(60.0, 52.0, 240.0, 848.0)
+
+    # Unread red-dot numeric badge at x=98 (inside avatar column < 60+48=108) + avatar text at x=76
+    badge_rect = Rect(98.0, 61.0, 14.0, 12.0)
+    avatar_txt = Rect(76.0, 64.0, 18.0, 12.0)
+    alice_rect = Rect(116.0, 68.0, 44.0, 14.0)
+    compound_time = Rect(200.0, 70.0, 88.0, 11.0)
+
+    # Multi-word title where 2nd word 'Group' has slightly smaller y (134 vs 136)
+    word_my = Rect(116.0, 136.0, 24.0, 13.0)
+    word_group = Rect(145.0, 134.0, 46.0, 15.0)
+    weekday_time = Rect(248.0, 136.0, 42.0, 11.0)
+
+    for r in (badge_rect, avatar_txt, alice_rect, word_my, word_group):
+        _paint_text_box(img, r, (235, 235, 235))
+    for r in (compound_time, weekday_time):
+        _paint_text_box(img, r, (124, 124, 127))
+
+    snap = WindowSnapshot(
+        window_id=1,
+        title="Weixin",
+        bounds=Rect(0.0, 0.0, 1080.0, 900.0),
+        cg_image=None,
+        image_1x=img,
+    )
+    monkeypatch.setattr(
+        wx_ax,
+        "ocr_region",
+        lambda _snap, _region: [
+            OCRTextBox("12", badge_rect, 1.0),
+            OCRTextBox("AI", avatar_txt, 1.0),
+            OCRTextBox("Alice", alice_rect, 1.0),
+            OCRTextBox("Yesterday 19:39", compound_time, 0.9),
+            OCRTextBox("Group", word_group, 1.0),
+            OCRTextBox("my", word_my, 1.0),
+            OCRTextBox("Sunday", weekday_time, 0.9),
+        ],
+    )
+
+    targets = wx_ax.extract_sidebar_chat_targets(snap, sidebar)
+    assert list(targets.keys()) == ["Alice", "my Group"]
+
+
+def test_sidebar_preserves_sun_and_monday_names_in_title_column(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    img = Image.new("RGB", (1080, 900), (47, 47, 48))
+    sidebar = Rect(60.0, 52.0, 240.0, 848.0)
+
+    r_sun = Rect(116.0, 68.0, 28.0, 14.0)
+    r_wei = Rect(149.0, 68.0, 28.0, 14.0)
+    r_time = Rect(248.0, 70.0, 42.0, 11.0)
+    r_alice = Rect(116.0, 134.0, 36.0, 14.0)
+    r_alice_sun = Rect(156.0, 134.0, 26.0, 14.0)
+
+    for r in (r_sun, r_wei, r_alice, r_alice_sun):
+        _paint_text_box(img, r, (235, 235, 235))
+    _paint_text_box(img, r_time, (124, 124, 127))
+
+    snap = WindowSnapshot(
+        window_id=1,
+        title="Weixin",
+        bounds=Rect(0.0, 0.0, 1080.0, 900.0),
+        cg_image=None,
+        image_1x=img,
+    )
+    monkeypatch.setattr(
+        wx_ax,
+        "ocr_region",
+        lambda _snap, _region: [
+            OCRTextBox("Sun", r_sun, 1.0),
+            OCRTextBox("Wei", r_wei, 1.0),
+            OCRTextBox("Sunday", r_time, 0.9),
+            OCRTextBox("Alice", r_alice, 1.0),
+            OCRTextBox("Sun", r_alice_sun, 1.0),
+        ],
+    )
+
+    targets = wx_ax.extract_sidebar_chat_targets(snap, sidebar)
+    assert list(targets.keys()) == ["Sun Wei", "Alice Sun"]
+
+
+def test_search_popup_cross_x65_split_header_and_jittered_words(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    popup_img = Image.new("RGB", (368, 400), (42, 42, 44))
+    # Split 'Group' (x=35) and 'Chats' (x=76) across x=65
+    hdr_part1 = Rect(35.0, 20.0, 36.0, 13.0)
+    hdr_part2 = Rect(75.0, 19.5, 36.0, 13.0)
+    # Split 'alice' (y=68) and 'Wang' (y=66)
+    name_part1 = Rect(79.0, 68.0, 32.0, 13.0)
+    name_part2 = Rect(116.0, 66.0, 40.0, 15.0)
+    # Split 'View' (x=34) and 'All(18)' (x=66)
+    va_part1 = Rect(34.0, 120.0, 28.0, 12.0)
+    va_part2 = Rect(66.0, 120.0, 44.0, 12.0)
+
+    for r in (hdr_part1, hdr_part2):
+        _paint_text_box(popup_img, r, (118, 118, 122))
+    for r in (name_part1, name_part2):
+        _paint_text_box(popup_img, r, (224, 224, 228))
+    for r in (va_part1, va_part2):
+        _paint_text_box(popup_img, r, (122, 135, 159))
+
+    popup_snap = WindowSnapshot(
+        window_id=99,
+        title="",
+        bounds=Rect(100.0, 100.0, 368.0, 400.0),
+        cg_image=None,
+        image_1x=popup_img,
+    )
+    monkeypatch.setattr(
+        wx_ax,
+        "ocr_region",
+        lambda _snap: [
+            OCRTextBox("Group", hdr_part1, 1.0),
+            OCRTextBox("Chats", hdr_part2, 1.0),
+            OCRTextBox("Wang", name_part2, 1.0),
+            OCRTextBox("alice", name_part1, 1.0),
+            OCRTextBox("View", va_part1, 1.0),
+            OCRTextBox("All(18)", va_part2, 1.0),
+        ],
+    )
+
+    entries = wx_ax.extract_search_entries_from_popup(popup_snap)
+    assert entries[0].is_header and entries[0].text == "Group Chats"
+    assert entries[1].text == "alice Wang"
+    assert entries[2].is_view_all
+
+
+def test_search_scrolling_retains_scrolled_off_sections_and_expands_delayed_groups(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def entry(text: str, y: float, header: bool = False, view_all: bool = False) -> wx_ax.SearchEntry:
+        target = wx_ax.ScreenTarget(100.0, y, Rect(79.0, y, 80.0, 14.0), text)
+        return wx_ax.SearchEntry(target, text, y, is_header=header, is_view_all=view_all)
+
+    # Frame sequence:
+    # 0 (initial compact): Contacts header + C1 + View All (Group Chats pushed below or after expand)
+    # 1 (expand Contacts check): clicks Contacts View All
+    # 2 (expand Group Chats check before scroll): Group Chats not visible yet!
+    # 3 (scroll iter 0): Contacts header scrolled off top! C10, C11 visible above Group Chats header + G1 + Group Chats View All!
+    # 4 (after clicking Group Chats View All): C11 + Group Chats header + G1, G2
+    # 5 (scroll iter 1): Group Chats header scrolled off top! Target Group + Chat History header + More item named 'More' (not header)
+    frames = [
+        [entry("Contacts", 20.0, header=True), entry("C1", 65.0), entry("View All(15)", 115.0, view_all=True)],
+        [entry("Contacts", 20.0, header=True), entry("C1", 65.0), entry("View All(15)", 115.0, view_all=True)],
+        [entry("Contacts", 20.0, header=True), entry("C1", 65.0), entry("C2", 130.0)],
+        [
+            entry("C10", 40.0),
+            entry("C11", 95.0),
+            entry("Group Chats", 150.0, header=True),
+            entry("G1", 195.0),
+            entry("View All(20)", 245.0, view_all=True),
+        ],
+        [
+            entry("C11", 40.0),
+            entry("Group Chats", 95.0, header=True),
+            entry("G1", 145.0),
+            entry("G2", 205.0),
+        ],
+        [
+            entry("G2", 35.0),
+            entry("More", 85.0, header=False),  # Group literally named 'More', NOT a header!
+            entry("Target Group", 135.0),
+            entry("Chat History", 195.0, header=True),
+            entry("Target Group", 240.0),
+        ],
+    ]
+    frame_idx = {"i": 0}
+    clicked: list[str] = []
+
+    monkeypatch.setattr(
+        wx_ax,
+        "get_search_list",
+        lambda _ax=None, timeout=2.5: {"window_id": 99, "bounds": Rect(0, 0, 368, 300)},
+    )
+
+    def fake_collect(_sl: object) -> list[wx_ax.SearchEntry]:
+        idx = min(frame_idx["i"], len(frames) - 1)
+        frame_idx["i"] += 1
+        return frames[idx]
+
+    monkeypatch.setattr(wx_ax, "_collect_search_entries", fake_collect)
+    monkeypatch.setattr(wx_ax, "click_element_center", lambda el: clicked.append(el.text))
+    monkeypatch.setattr(wx_ax, "post_scroll", lambda _c, _d: None)
+    monkeypatch.setattr(wx_ax, "dismiss_search_popup_if_open", lambda: None)
+    monkeypatch.setattr(wx_ax.time, "sleep", lambda _s: None)
+
+    found, candidates = wx_ax._select_contact_from_search_results(None, "Target Group")
+    assert found is True
+    assert clicked == ["View All(15)", "View All(20)", "Target Group"]
+    assert "C10" in candidates["contacts"]
+    assert "C11" in candidates["contacts"]
+    assert "More" in candidates["group_chats"]
+    assert "Target Group" in candidates["group_chats"]
+
+
+def test_pasteboard_snapshot_and_restore_preserves_empty_and_binary() -> None:
+    import AppKit
+
+    pb = AppKit.NSPasteboard.pasteboardWithUniqueName()
+    try:
+        # 1. Empty pasteboard must remain empty after restore
+        pb.clearContents()
+        saved_empty = wx_ax._snapshot_pasteboard(pb)
+        pb.setString_forType_("temporary secret", AppKit.NSPasteboardTypeString)
+        wx_ax._restore_pasteboard(pb, saved_empty)
+        assert pb.stringForType_(AppKit.NSPasteboardTypeString) is None
+        assert len(pb.pasteboardItems() or []) == 0
+
+        # 2. Binary PNG item must survive intact without leaking pasted text
+        pb.clearContents()
+        png_bytes = b"\x89PNG\r\n\x1a\nfake_image_payload"
+        ns_data = AppKit.NSData.dataWithBytes_length_(png_bytes, len(png_bytes))
+        pb.setData_forType_(ns_data, AppKit.NSPasteboardTypePNG)
+        saved_png = wx_ax._snapshot_pasteboard(pb)
+
+        pb.clearContents()
+        pb.setString_forType_("temporary reply", AppKit.NSPasteboardTypeString)
+        wx_ax._restore_pasteboard(pb, saved_png)
+
+        assert pb.stringForType_(AppKit.NSPasteboardTypeString) is None
+        restored_data = pb.dataForType_(AppKit.NSPasteboardTypePNG)
+        assert restored_data is not None
+        assert bytes(restored_data) == png_bytes
+    finally:
+        pb.releaseGlobally()
+

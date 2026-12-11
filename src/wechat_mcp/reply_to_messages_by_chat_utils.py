@@ -1,15 +1,7 @@
 from __future__ import annotations
 
 import time
-from typing import Any
 
-from ApplicationServices import (
-    AXUIElementPerformAction,
-    AXUIElementSetAttributeValue,
-    kAXRaiseAction,
-    kAXTextAreaRole,
-    kAXValueAttribute,
-)
 from Quartz import (
     CGEventCreateKeyboardEvent,
     CGEventPost,
@@ -18,13 +10,17 @@ from Quartz import (
 )
 
 from .logging_config import logger
-from .wechat_accessibility import dfs, get_wechat_ax_app
+from .wechat_accessibility import activate_wechat, click_screen_point, paste_text
+from .wechat_vision import (
+    Rect,
+    capture_window,
+    detect_main_window_layout,
+    find_main_wechat_window,
+)
 
 
 def press_return() -> None:
-    """
-    Synthesize a Return key press.
-    """
+    """Synthesize a Return key press."""
     keycode_return = 36
     event_down = CGEventCreateKeyboardEvent(None, keycode_return, True)
     CGEventSetFlags(event_down, 0)
@@ -34,37 +30,49 @@ def press_return() -> None:
     CGEventPost(kCGHIDEventTap, event_up)
 
 
-def find_input_field(ax_app: Any):
+def compute_composer_input_point(composer_area: Rect) -> tuple[float, float]:
     """
-    Locate the chat input text area in the current WeChat window.
+    Compute a safe local click coordinate inside the composer text entry box.
+
+    In WeChat 4.x, action icons (Emoji, Send File, Screenshot, Voice/Video Call)
+    sit in a ~44pt strip along the bottom of composer_area while the text editor
+    occupies the upper region right below the message divider.
     """
+    local_x = composer_area.x + min(120.0, max(24.0, composer_area.width * 0.25))
+    usable_text_height = max(20.0, composer_area.height - 48.0)
+    local_y = composer_area.y + min(32.0, max(16.0, usable_text_height * 0.35))
+    return (local_x, local_y)
 
-    def is_input(el, role, title, identifier):
-        return role == kAXTextAreaRole and identifier == "chat_input_field"
 
-    input_field = dfs(ax_app, is_input)
-    if input_field is None:
+def find_input_field(ax_app: object = None) -> tuple[float, float]:
+    """
+    Locate the global screen coordinates of the chat composer input field
+    across arbitrary window sizes and display positions.
+    """
+    pid = activate_wechat()
+    main_win = find_main_wechat_window(pid)
+    snapshot = capture_window(main_win)
+    layout = detect_main_window_layout(snapshot.image_1x)
+    if layout.composer_area is None:
         raise RuntimeError(
-            "Could not find WeChat chat input field via Accessibility API"
+            "Could not detect an open WeChat chat composer area on screen"
         )
-    return input_field
+
+    local_x, local_y = compute_composer_input_point(layout.composer_area)
+    return snapshot.to_screen_point(local_x, local_y)
 
 
 def send_message(text: str) -> None:
     """
-    Send a message in the currently open chat by focusing the input
-    field, setting its value, and pressing Return.
+    Send a message in the currently open chat by clicking the dynamically
+    detected composer text region, pasting via NSPasteboard, and pressing Return.
     """
     logger.info("Sending message of length %d characters", len(text))
-    ax_app = get_wechat_ax_app()
-    input_field = find_input_field(ax_app)
-
-    AXUIElementPerformAction(input_field, kAXRaiseAction)
-
-    err = AXUIElementSetAttributeValue(input_field, kAXValueAttribute, text)
-    if err != 0:
-        raise RuntimeError(f"Failed to set input text, AX error {err}")
-
+    screen_x, screen_y = find_input_field()
+    click_screen_point(screen_x, screen_y)
     time.sleep(0.1)
+
+    paste_text(text, select_all=False)
+    time.sleep(0.08)
     press_return()
     logger.info("Message sent")

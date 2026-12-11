@@ -7,23 +7,16 @@ from typing import Any, Callable
 
 import AppKit
 from ApplicationServices import (
-    AXUIElementCreateApplication,
     AXUIElementCopyAttributeValue,
-    AXUIElementPerformAction,
-    AXUIElementSetAttributeValue,
+    AXUIElementCreateApplication,
     AXValueGetType,
     AXValueGetValue,
     kAXChildrenAttribute,
     kAXIdentifierAttribute,
-    kAXListRole,
     kAXPositionAttribute,
-    kAXRaiseAction,
     kAXRoleAttribute,
     kAXSizeAttribute,
-    kAXStaticTextRole,
-    kAXTextAreaRole,
     kAXTitleAttribute,
-    kAXValueAttribute,
     kAXValueCGPointType,
     kAXValueCGSizeType,
     kAXWindowRole,
@@ -34,26 +27,88 @@ from Quartz import (
     CGEventCreateScrollWheelEvent,
     CGEventPost,
     CGEventSetFlags,
+    CGEventSetIntegerValueField,
     CGEventSetLocation,
     CGPoint,
     kCGEventFlagMaskCommand,
     kCGEventLeftMouseDown,
     kCGEventLeftMouseUp,
     kCGHIDEventTap,
+    kCGMouseEventClickState,
     kCGScrollEventUnitLine,
 )
 
 from .logging_config import logger
+from .wechat_vision import (
+    OCRTextBox,
+    Rect,
+    WindowSnapshot,
+    capture_window,
+    detect_main_window_layout,
+    find_main_wechat_window,
+    find_search_popup_window,
+    find_wechat_window_by_title,
+    max_region_brightness,
+    ocr_region,
+)
+
+WECHAT_BUNDLE_ID = "com.tencent.xinWeChat"
+
+KNOWN_SEARCH_SECTIONS = frozenset(
+    {
+        "Contacts",
+        "Group Chats",
+        "Chat History",
+        "Official Accounts",
+        "Service Accounts",
+        "Features",
+        "Mini Programs",
+        "Internet search results",
+        "Search Network",
+        "More",
+    }
+)
+
+SEARCH_SUBTITLE_PREFIXES = (
+    "Include:",
+    "Weixin ID:",
+    "WeChat ID:",
+    "[Chat History]",
+    "［Chat History］",
+    "Nickname:",
+)
+
+_VIEW_ALL_RE = re.compile(r"^View\s+A[lI1]{2}(?:\b|\s*[（(])", re.IGNORECASE)
+_TIME_LIKE_RE = re.compile(
+    r"^(?:"
+    r"\d{1,2}:\d{2}(?:\s?[AP]M)?"
+    r"|(?:Yesterday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday"
+    r"|Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:\s+\d{1,2}:\d{2}(?:\s?[AP]M)?)?"
+    r"|\d{1,2}/\d{1,2}(?:/\d{2,4})?"
+    r"|\d{4}-\d{1,2}-\d{1,2}"
+    r")$",
+    re.IGNORECASE,
+)
 
 
-def ax_get(element, attribute):
+@dataclass(frozen=True)
+class ScreenTarget:
+    """Clickable visual target with global macOS screen center coordinates."""
+
+    screen_x: float
+    screen_y: float
+    local_rect: Rect
+    text: str = ""
+
+
+def ax_get(element: Any, attribute: str) -> Any:
     err, value = AXUIElementCopyAttributeValue(element, attribute, None)
     if err != 0:
         return None
     return value
 
 
-def dfs(element, predicate: Callable[[Any, Any, Any, Any], bool]):
+def dfs(element: Any, predicate: Callable[[Any, Any, Any, Any], bool]) -> Any:
     if element is None:
         return None
 
@@ -72,46 +127,60 @@ def dfs(element, predicate: Callable[[Any, Any, Any, Any], bool]):
     return None
 
 
-def get_wechat_ax_app() -> Any:
-    """
-    Get the AX UI element representing the WeChat application and bring
-    it to the foreground.
-    """
-    bundle_id = "com.tencent.xinWeChat"
+def activate_wechat() -> int:
+    """Bring WeChat to the foreground and return its process identifier (PID)."""
     apps = AppKit.NSRunningApplication.runningApplicationsWithBundleIdentifier_(
-        bundle_id
+        WECHAT_BUNDLE_ID
     )
     if not apps:
         raise RuntimeError("WeChat is not running")
 
     app = apps[0]
     app.activateWithOptions_(AppKit.NSApplicationActivateIgnoringOtherApps)
-    logger.info(
-        "Activated WeChat (bundle_id=%s, pid=%s)", bundle_id, app.processIdentifier()
+    pid = int(app.processIdentifier())
+    logger.info("Activated WeChat (bundle_id=%s, pid=%s)", WECHAT_BUNDLE_ID, pid)
+    return pid
+
+
+def get_wechat_ax_app() -> Any:
+    """
+    Activate WeChat and return its top-level AXUIElement application handle.
+    """
+    pid = activate_wechat()
+    return AXUIElementCreateApplication(pid)
+
+
+def _find_window_by_title(ax_app: Any, title: str) -> dict[str, Any] | Any | None:
+    """
+    Locate a top-level WeChat window with the given title via CGWindowList
+    (falling back to AXWindow traversal if needed).
+    """
+    apps = AppKit.NSRunningApplication.runningApplicationsWithBundleIdentifier_(
+        WECHAT_BUNDLE_ID
     )
-    return AXUIElementCreateApplication(app.processIdentifier())
+    if apps:
+        pid = int(apps[0].processIdentifier())
+        win_info = find_wechat_window_by_title(pid, title)
+        if win_info is not None:
+            return win_info
+
+    if ax_app is not None:
+
+        def is_window(el: Any, role: Any, current_title: Any, identifier: Any) -> bool:
+            return (
+                role == kAXWindowRole
+                and isinstance(current_title, str)
+                and current_title == title
+            )
+
+        return dfs(ax_app, is_window)
+    return None
 
 
-def _find_window_by_title(ax_app: Any, title: str):
-    """
-    Locate a top-level WeChat window with the given title.
-    """
-
-    def is_window(el, role, current_title, identifier):
-        return (
-            role == kAXWindowRole
-            and isinstance(current_title, str)
-            and current_title == title
-        )
-
-    return dfs(ax_app, is_window)
-
-
-def _wait_for_window(ax_app: Any, title: str, timeout: float = 5.0):
-    """
-    Wait for a window with the given title to appear, returning the AX
-    element or None if the timeout expires.
-    """
+def _wait_for_window(
+    ax_app: Any, title: str, timeout: float = 5.0
+) -> dict[str, Any] | Any | None:
+    """Wait for a top-level WeChat window with the given title to appear."""
     end = time.time() + timeout
     while time.time() < end:
         window = _find_window_by_title(ax_app, title)
@@ -125,84 +194,241 @@ def _wait_for_window(ax_app: Any, title: str, timeout: float = 5.0):
 
 def _normalize_chat_title(name: str) -> str:
     """
-    Normalize a WeChat chat title.
-
-    In particular, strip a trailing "(<digits>)" suffix that WeChat
-    appends for group chats to indicate member count, e.g.:
-    "My Group(23)" -> "My Group".
+    Normalize a WeChat chat title by stripping trailing group member counts
+    such as "My Group (23)", "My Group(23)", or fullwidth "My Group（23）".
     """
     name = name.strip()
-    # Remove trailing "(number)" if present.
-    name = re.sub(r"\(\d+\)$", "", name).strip()
+    name = re.sub(r"\s*[（(]\d+[)）]$", "", name).strip()
     return name
 
 
-def get_current_chat_name() -> str | None:
-    """
-    Return the display name of the currently open chat, if available.
-    """
-    ax_app = get_wechat_ax_app()
+def _join_adjacent_text(left_text: str, right_text: str, gap_pt: float) -> str:
+    if not left_text:
+        return right_text
+    if not right_text:
+        return left_text
+    if (
+        gap_pt >= 3.0
+        and left_text[-1].isascii()
+        and left_text[-1].isalnum()
+        and right_text[0].isascii()
+        and right_text[0].isalnum()
+    ):
+        return f"{left_text} {right_text}"
+    return f"{left_text}{right_text}"
 
-    def is_chat_title(el, role, title, identifier):
-        return role == kAXStaticTextRole and identifier == "big_title_line_h_view"
 
-    title_el = dfs(ax_app, is_chat_title)
-    if title_el is None:
-        logger.warning("Could not locate current chat title element via AX")
+def extract_chat_title_from_header(
+    snapshot: WindowSnapshot, chat_header: Rect
+) -> str | None:
+    """
+    Extract the active chat title from the chat header region while excluding
+    right-aligned header action icons ('...', add member, voice/video buttons).
+    """
+    right_cutoff = max(chat_header.x + 80.0, chat_header.right - 135.0)
+    title_region = Rect(
+        x=chat_header.x + 6.0,
+        y=chat_header.y + 2.0,
+        width=right_cutoff - (chat_header.x + 6.0),
+        height=max(10.0, chat_header.height - 4.0),
+    )
+    boxes = ocr_region(snapshot, title_region)
+    bright_boxes = [
+        b
+        for b in boxes
+        if max_region_brightness(snapshot.image_1x, b.rect) >= 170
+        and b.rect.x < right_cutoff
+    ]
+    if not bright_boxes:
         return None
 
-    value = ax_get(title_el, kAXValueAttribute)
-    if isinstance(value, str) and value.strip():
-        return _normalize_chat_title(value)
+    bright_boxes.sort(key=lambda b: b.rect.x)
+    first = bright_boxes[0]
+    base_cy = first.rect.center[1]
+    combined_text = first.text
+    prev_right = first.rect.right
 
-    title = ax_get(title_el, kAXTitleAttribute)
-    if isinstance(title, str) and title.strip():
-        return _normalize_chat_title(title)
+    for box in bright_boxes[1:]:
+        cy = box.rect.center[1]
+        gap = box.rect.x - prev_right
+        if abs(cy - base_cy) > 12.0 or gap > 36.0:
+            break
+        combined_text = _join_adjacent_text(combined_text, box.text, gap)
+        prev_right = max(prev_right, box.rect.right)
 
-    return None
+    normalized = _normalize_chat_title(combined_text)
+    return normalized or None
 
 
-def collect_chat_elements(ax_app) -> dict[str, Any]:
+def get_current_chat_name() -> str | None:
+    """Return the display name of the currently open chat via header OCR."""
+    pid = activate_wechat()
+    time.sleep(0.1)
+    main_win = find_main_wechat_window(pid)
+    snapshot = capture_window(main_win)
+    layout = detect_main_window_layout(snapshot.image_1x)
+    if layout.chat_header is None:
+        logger.info("No chat header detected in WeChat main window")
+        return None
+
+    title = extract_chat_title_from_header(snapshot, layout.chat_header)
+    if title is None:
+        logger.warning("Could not locate current chat title via header OCR")
+    return title
+
+
+def _cluster_and_merge_lines(
+    boxes: list[OCRTextBox],
+    cy_tolerance: float = 8.0,
+    max_gap: float = 18.0,
+    can_merge: Callable[[OCRTextBox, OCRTextBox, float], bool] | None = None,
+) -> list[OCRTextBox]:
     """
-    Collect chat elements from the left session list keyed by display name.
+    Cluster OCR boxes into horizontal visual lines by vertical center tolerance,
+    then sort each cluster strictly left-to-right by rect.x before merging
+    adjacent fragments so 1-2pt vertical jitter never scrambles word order.
     """
-    results: dict[str, Any] = {}
+    if not boxes:
+        return []
 
-    def walk(element):
-        role = ax_get(element, kAXRoleAttribute)
-        identifier = ax_get(element, kAXIdentifierAttribute)
-        if isinstance(role, str) and role == kAXStaticTextRole:
-            if isinstance(identifier, str) and identifier.startswith("session_item_"):
-                chat_name = identifier[len("session_item_") :]
-                if chat_name:
-                    results[chat_name] = element
+    by_cy = sorted(boxes, key=lambda b: b.rect.center[1])
+    row_clusters: list[list[OCRTextBox]] = []
+    cluster_cys: list[float] = []
 
-        children = ax_get(element, kAXChildrenAttribute) or []
-        for child in children:
-            walk(child)
+    for box in by_cy:
+        cy = box.rect.center[1]
+        best_idx: int | None = None
+        best_dist = cy_tolerance + 1.0
+        for idx, mean_cy in enumerate(cluster_cys):
+            dist = abs(cy - mean_cy)
+            if dist <= cy_tolerance and dist < best_dist:
+                best_dist = dist
+                best_idx = idx
+        if best_idx is None:
+            row_clusters.append([box])
+            cluster_cys.append(cy)
+        else:
+            cluster = row_clusters[best_idx]
+            cluster.append(box)
+            cluster_cys[best_idx] = sum(b.rect.center[1] for b in cluster) / len(
+                cluster
+            )
 
-    walk(ax_app)
-    logger.info("Collected %d chat elements from session list", len(results))
+    merged_lines: list[OCRTextBox] = []
+    for cluster in row_clusters:
+        cluster.sort(key=lambda b: b.rect.x)
+        line_acc: list[OCRTextBox] = [cluster[0]]
+        for box in cluster[1:]:
+            prev = line_acc[-1]
+            gap = box.rect.x - prev.rect.right
+            allow = -4.0 <= gap <= max_gap and (
+                can_merge(prev, box, gap) if can_merge is not None else True
+            )
+            if allow:
+                rect = Rect(
+                    x=prev.rect.x,
+                    y=min(prev.rect.y, box.rect.y),
+                    width=max(prev.rect.right, box.rect.right) - prev.rect.x,
+                    height=max(prev.rect.bottom, box.rect.bottom)
+                    - min(prev.rect.y, box.rect.y),
+                )
+                line_acc[-1] = OCRTextBox(
+                    text=_join_adjacent_text(prev.text, box.text, gap),
+                    rect=rect,
+                    confidence=min(prev.confidence, box.confidence),
+                )
+            else:
+                line_acc.append(box)
+        merged_lines.extend(line_acc)
+
+    merged_lines.sort(key=lambda b: (b.rect.y, b.rect.x))
+    return merged_lines
+
+
+def extract_sidebar_chat_targets(
+    snapshot: WindowSnapshot, sidebar_list: Rect
+) -> dict[str, ScreenTarget]:
+    """
+    Extract visible chat rows from the left session list sidebar, separating
+    bright row titles from avatar/unread badges, right-aligned timestamps, and
+    dimmer second-line message previews.
+    """
+    boxes = ocr_region(snapshot, sidebar_list)
+    if not boxes:
+        return {}
+
+    # Avatar + unread numeric badge occupy [sidebar_list.x, sidebar_list.x + 48].
+    avatar_right_cutoff = sidebar_list.x + 48.0
+    title_max_start_x = sidebar_list.x + min(98.0, sidebar_list.width * 0.44)
+    time_min_start_x = sidebar_list.x + sidebar_list.width * 0.56
+
+    filtered: list[OCRTextBox] = []
+    for box in boxes:
+        if box.rect.x < avatar_right_cutoff:
+            continue
+        in_right_edge = box.rect.right >= sidebar_list.right - 36.0
+        if (box.rect.x >= time_min_start_x and in_right_edge) or (
+            box.rect.x > sidebar_list.x + 64.0
+            and (in_right_edge or box.rect.x >= time_min_start_x)
+            and _TIME_LIKE_RE.match(box.text)
+        ):
+            continue
+        filtered.append(box)
+
+    lines = _cluster_and_merge_lines(filtered, cy_tolerance=8.0, max_gap=18.0)
+
+    results: dict[str, ScreenTarget] = {}
+    last_title_y: float | None = None
+
+    for line in lines:
+        if line.rect.x > title_max_start_x:
+            continue
+        # Any line 12..38pt below an accepted row title is that row's message preview.
+        if last_title_y is not None and (line.rect.y - last_title_y) < 38.0:
+            continue
+
+        brightness = max_region_brightness(snapshot.image_1x, line.rect)
+        if brightness < 175:
+            continue
+
+        chat_name = line.text.strip()
+        if not chat_name:
+            continue
+
+        last_title_y = line.rect.y
+        if chat_name not in results:
+            sx, sy = snapshot.rect_to_screen_center(line.rect)
+            results[chat_name] = ScreenTarget(
+                screen_x=sx,
+                screen_y=sy,
+                local_rect=line.rect,
+                text=chat_name,
+            )
+
+    logger.info("Collected %d chat targets from sidebar via OCR", len(results))
     return results
 
 
-def find_chat_element_by_name(ax_app, chat_name: str):
-    """
-    Find a chat element whose name matches the given chat name exactly
-    (case-sensitive and case-insensitive match are both attempted).
-    """
+def collect_chat_elements(ax_app: Any = None) -> dict[str, ScreenTarget]:
+    """Collect visible chat targets from the left session list keyed by display name."""
+    pid = activate_wechat()
+    main_win = find_main_wechat_window(pid)
+    snapshot = capture_window(main_win)
+    layout = detect_main_window_layout(snapshot.image_1x)
+    return extract_sidebar_chat_targets(snapshot, layout.sidebar_list)
+
+
+def find_chat_element_by_name(ax_app: Any, chat_name: str) -> ScreenTarget | None:
+    """Find a visible sidebar chat target matching chat_name (exact or case-insensitive)."""
     chat_elements = collect_chat_elements(ax_app)
     if chat_name in chat_elements:
         return chat_elements[chat_name]
 
     lowered = {name.lower(): el for name, el in chat_elements.items()}
-    match = lowered.get(chat_name.lower())
-    if match is not None:
-        return match
-    return None
+    return lowered.get(chat_name.lower())
 
 
-def send_key_with_modifiers(keycode: int, flags: int):
+def send_key_with_modifiers(keycode: int, flags: int) -> None:
     event_down = CGEventCreateKeyboardEvent(None, keycode, True)
     CGEventSetFlags(event_down, flags)
     event_up = CGEventCreateKeyboardEvent(None, keycode, False)
@@ -211,193 +437,164 @@ def send_key_with_modifiers(keycode: int, flags: int):
     CGEventPost(kCGHIDEventTap, event_up)
 
 
-def click_element_center(element) -> None:
-    """
-    Synthesize a left mouse click at the visual center of the element.
-    """
-    pos_ref = ax_get(element, kAXPositionAttribute)
-    size_ref = ax_get(element, kAXSizeAttribute)
-    point = axvalue_to_point(pos_ref)
-    size = axvalue_to_size(size_ref)
-    if point is None or size is None:
-        raise RuntimeError("Failed to get bounds for element to click")
+def _snapshot_pasteboard(pb: Any) -> list[list[tuple[str, Any]]]:
+    """Deep-copy all items and representations currently on an NSPasteboard."""
+    saved: list[list[tuple[str, Any]]] = []
+    for item in pb.pasteboardItems() or []:
+        reps: list[tuple[str, Any]] = []
+        for ptype in item.types() or []:
+            data = item.dataForType_(ptype)
+            if data is not None:
+                reps.append((str(ptype), AppKit.NSData.dataWithData_(data)))
+        if reps:
+            saved.append(reps)
+    return saved
 
-    x, y = point
-    w, h = size
-    cx = x + w / 2.0
-    cy = y + h / 2.0
 
-    event_down = CGEventCreateMouseEvent(
-        None, kCGEventLeftMouseDown, CGPoint(cx, cy), 0
+def _restore_pasteboard(pb: Any, saved: list[list[tuple[str, Any]]]) -> None:
+    """Restore previously snapshotted NSPasteboard items (or leave empty if originally empty)."""
+    pb.clearContents()
+    if not saved:
+        return
+    restored_items: list[Any] = []
+    for reps in saved:
+        new_item = AppKit.NSPasteboardItem.alloc().init()
+        for ptype, data in reps:
+            new_item.setData_forType_(data, ptype)
+        restored_items.append(new_item)
+    if restored_items:
+        pb.writeObjects_(restored_items)
+
+
+def paste_text(text: str, select_all: bool = False) -> None:
+    """
+    Paste text into the currently focused WeChat input via NSPasteboard + Cmd+V,
+    restoring all original pasteboard items (or clearing if originally empty).
+    """
+    pb = AppKit.NSPasteboard.generalPasteboard()
+    saved_items = _snapshot_pasteboard(pb)
+    try:
+        pb.clearContents()
+        pb.setString_forType_(text, AppKit.NSPasteboardTypeString)
+        time.sleep(0.06)
+        if select_all:
+            send_key_with_modifiers(0, kCGEventFlagMaskCommand)  # Cmd+A
+            time.sleep(0.05)
+        send_key_with_modifiers(9, kCGEventFlagMaskCommand)  # Cmd+V
+        time.sleep(0.12)
+    finally:
+        _restore_pasteboard(pb, saved_items)
+
+
+def press_escape() -> None:
+    """Synthesize an Escape key press (keycode 53)."""
+    send_key_with_modifiers(53, 0)
+
+
+def dismiss_search_popup_if_open() -> None:
+    """Press Escape only if WeChat's floating search popover is currently open."""
+    apps = AppKit.NSRunningApplication.runningApplicationsWithBundleIdentifier_(
+        WECHAT_BUNDLE_ID
     )
-    event_up = CGEventCreateMouseEvent(None, kCGEventLeftMouseUp, CGPoint(cx, cy), 0)
+    if not apps:
+        return
+    pid = int(apps[0].processIdentifier())
+    try:
+        main_win = find_main_wechat_window(pid)
+    except RuntimeError:
+        return
+    if find_search_popup_window(pid, main_win["bounds"]) is not None:
+        press_escape()
+        time.sleep(0.15)
+
+
+def click_screen_point(cx: float, cy: float) -> None:
+    """Synthesize a single left mouse click at global macOS screen coordinates (cx, cy)."""
+    pt = CGPoint(float(cx), float(cy))
+    event_down = CGEventCreateMouseEvent(None, kCGEventLeftMouseDown, pt, 0)
+    CGEventSetIntegerValueField(event_down, kCGMouseEventClickState, 1)
+    event_up = CGEventCreateMouseEvent(None, kCGEventLeftMouseUp, pt, 0)
+    CGEventSetIntegerValueField(event_up, kCGMouseEventClickState, 1)
     CGEventPost(kCGHIDEventTap, event_down)
     CGEventPost(kCGHIDEventTap, event_up)
 
 
-def long_press_element_center(element, hold_seconds: float = 2.2) -> None:
-    """
-    Synthesize a long left mouse press at the visual center of the
-    given element.
-    """
+def long_press_screen_point(
+    cx: float, cy: float, hold_seconds: float = 2.2
+) -> None:
+    """Synthesize a long left mouse press at global macOS screen coordinates (cx, cy)."""
+    pt = CGPoint(float(cx), float(cy))
+    event_down = CGEventCreateMouseEvent(None, kCGEventLeftMouseDown, pt, 0)
+    CGEventSetIntegerValueField(event_down, kCGMouseEventClickState, 1)
+    CGEventPost(kCGHIDEventTap, event_down)
+    try:
+        time.sleep(max(0.0, hold_seconds))
+    finally:
+        event_up = CGEventCreateMouseEvent(None, kCGEventLeftMouseUp, pt, 0)
+        CGEventSetIntegerValueField(event_up, kCGMouseEventClickState, 1)
+        CGEventPost(kCGHIDEventTap, event_up)
+
+
+def _resolve_target_point(element: Any) -> tuple[float, float]:
+    if isinstance(element, ScreenTarget):
+        return (element.screen_x, element.screen_y)
+    if (
+        isinstance(element, tuple)
+        and len(element) == 2
+        and isinstance(element[0], (int, float))
+        and isinstance(element[1], (int, float))
+    ):
+        return (float(element[0]), float(element[1]))
+
     pos_ref = ax_get(element, kAXPositionAttribute)
     size_ref = ax_get(element, kAXSizeAttribute)
     point = axvalue_to_point(pos_ref)
     size = axvalue_to_size(size_ref)
     if point is None or size is None:
-        raise RuntimeError("Failed to get bounds for element to long-press")
-
-    x, y = point
-    w, h = size
-    cx = x + w / 2.0
-    cy = y + h / 2.0
-
-    event_down = CGEventCreateMouseEvent(
-        None, kCGEventLeftMouseDown, CGPoint(cx, cy), 0
-    )
-    CGEventPost(kCGHIDEventTap, event_down)
-    try:
-        time.sleep(max(0.0, hold_seconds))
-    finally:
-        event_up = CGEventCreateMouseEvent(
-            None, kCGEventLeftMouseUp, CGPoint(cx, cy), 0
-        )
-        CGEventPost(kCGHIDEventTap, event_up)
+        raise RuntimeError("Failed to get bounds for element")
+    return (point[0] + size[0] / 2.0, point[1] + size[1] / 2.0)
 
 
-def find_search_field(ax_app):
-    def is_search(el, role, title, identifier):
-        return role == kAXTextAreaRole and title == "Search"
-
-    search = dfs(ax_app, is_search)
-    if search is None:
-        raise RuntimeError(
-            "Could not find WeChat search text field via Accessibility API"
-        )
-    return search
+def click_element_center(element: Any) -> None:
+    """Synthesize a left mouse click at the visual center of a ScreenTarget or AX element."""
+    cx, cy = _resolve_target_point(element)
+    click_screen_point(cx, cy)
 
 
-def focus_and_type_search(ax_app, text: str):
+def long_press_element_center(element: Any, hold_seconds: float = 2.2) -> None:
+    """Synthesize a long left mouse press at the center of a ScreenTarget or AX element."""
+    cx, cy = _resolve_target_point(element)
+    long_press_screen_point(cx, cy, hold_seconds=hold_seconds)
+
+
+def focus_and_type_search(ax_app: Any, text: str) -> None:
     """
-    Focus the WeChat sidebar search field and type the given text using
-    Command+A and Command+V
+    Focus WeChat's global search input via Command+F (with click fallback on the
+    detected search bar pill) and paste the query text.
     """
-    search = find_search_field(ax_app)
-
-    AXUIElementPerformAction(search, kAXRaiseAction)
-
-    # Clear any existing value via AX (best effort).
-    err = AXUIElementSetAttributeValue(search, kAXValueAttribute, "")
-    if err != 0:
-        logger.debug("Failed to clear search field via AX (err=%s)", err)
-
-    pb = AppKit.NSPasteboard.generalPasteboard()
-    pb.clearContents()
-    pb.setString_forType_(text, AppKit.NSPasteboardTypeString)
-
+    pid = activate_wechat()
     time.sleep(0.1)
 
-    keycode_a = 0  # US keyboard 'A'
-    keycode_v = 9  # US keyboard 'V'
-    send_key_with_modifiers(keycode_a, kCGEventFlagMaskCommand)
-    time.sleep(0.05)
-    send_key_with_modifiers(keycode_v, kCGEventFlagMaskCommand)
+    # Command+F focuses the global search field across all WeChat window sizes.
+    send_key_with_modifiers(3, kCGEventFlagMaskCommand)
+    time.sleep(0.18)
+    paste_text(text, select_all=True)
+    time.sleep(0.35)
 
-
-def open_chat_for_contact(chat_name: str) -> dict[str, Any] | None:
-    """
-    Open a chat for a given name (contact or group).
-
-    First, search in the left sidebar session list. If found, click it.
-    If not, type the name into the global search field and inspect the
-    search results:
-    - Prefer an exact match under the "Contacts" section.
-    - Otherwise, prefer an exact match under the "Group Chats" section.
-    - If no exact match is visible, expand "View All" for Contacts and
-      Group Chats (if present) and scroll through results, looking for
-      an exact match while explicitly ignoring the "Chat History", "Official Accounts", "Internet search results", and "More" sections.
-
-    If no exact match can be found, this function does **not** fall back
-    to the top search result. Instead, it returns a dict of the form:
-
-    {
-        "error": "<LLM-friendly message>",
-        "chat_name": "<original chat_name>",
-        "candidates": {
-            "contacts": [... up to 15 names ...],
-            "group_chats": [... up to 15 names ...],
-        },
-    }
-
-    Callers can use this to ask the LLM to choose a more specific target.
-    """
-    logger.info("Opening chat for name: %s", chat_name)
-    ax_app = get_wechat_ax_app()
-
-    element = find_chat_element_by_name(ax_app, chat_name)
-    if element is not None:
-        logger.info("Found chat in session list, clicking center")
-        click_element_center(element)
-        time.sleep(0.3)
-        return
-
-    logger.info("Chat not in session list, using global search")
-    focus_and_type_search(ax_app, chat_name)
-    time.sleep(0.4)
-
-    try:
-        found, candidates = _select_contact_from_search_results(ax_app, chat_name)
-        if found:
-            logger.info("Opened chat for %s via search results", chat_name)
-            time.sleep(0.4)
-            return None
-
-        logger.info(
-            "Exact match for %s not found in Contacts/Group Chats search "
-            "results; returning candidate names",
-            chat_name,
-        )
-        error_msg = (
-            "Could not find an exact match for the requested chat name in "
-            "WeChat's Contacts or Group Chats search results. Returning "
-            "related contact and group names so the LLM can choose a more "
-            "specific chat to open."
-        )
-        logger.warning(
-            "open_chat_for_contact(%s) returning candidates instead of "
-            "opening a chat: %s",
-            chat_name,
-            error_msg,
-        )
-        return {
-            "error": error_msg,
-            "chat_name": chat_name,
-            "candidates": candidates,
-        }
-    except Exception as exc:
-        logger.exception(
-            "Error while selecting chat %s from search results: %s",
-            chat_name,
-            exc,
-        )
-        raise
-
-
-def get_search_list(ax_app):
-    """
-    Return the AX list that contains global search results in the
-    left sidebar (identifier: 'search_list').
-    """
-
-    def is_search_list(el, role, title, identifier):
-        return role == kAXListRole and identifier == "search_list"
-
-    search_list = dfs(ax_app, is_search_list)
-    if search_list is None:
-        raise RuntimeError(
-            "Could not find WeChat search results list via Accessibility API"
-        )
-    return search_list
+    # Fallback: if the floating search popup did not appear, click the search bar pill directly.
+    main_win = find_main_wechat_window(pid)
+    if find_search_popup_window(pid, main_win["bounds"]) is None:
+        logger.debug("Search popup not detected after Cmd+F; clicking search bar region")
+        snap = capture_window(main_win)
+        layout = detect_main_window_layout(snap.image_1x)
+        sb = layout.sidebar_search_bar
+        pill_x = sb.x + sb.width * 0.42
+        pill_y = sb.y + sb.height * 0.54
+        sx, sy = snap.to_screen_point(pill_x, pill_y)
+        click_screen_point(sx, sy)
+        time.sleep(0.18)
+        paste_text(text, select_all=True)
+        time.sleep(0.35)
 
 
 @dataclass
@@ -405,68 +602,179 @@ class SearchEntry:
     element: Any
     text: str
     y: float
+    is_header: bool = False
+    is_view_all: bool = False
 
 
-def _collect_search_entries(search_list) -> list[SearchEntry]:
+def is_view_all_text(text: str) -> bool:
+    """Match 'View All(...)' including Apple Vision sans-serif variants like 'View AII(18)'."""
+    return bool(_VIEW_ALL_RE.match(text.strip()))
+
+
+def _is_section_or_view_all_prefix(candidate: str) -> bool:
+    stripped = candidate.strip()
+    if is_view_all_text(stripped):
+        return True
+    lower = stripped.lower()
+    return any(
+        sec.lower() == lower or sec.lower().startswith(f"{lower} ")
+        for sec in KNOWN_SEARCH_SECTIONS
+    )
+
+
+def extract_search_entries_from_popup(popup_snap: WindowSnapshot) -> list[SearchEntry]:
     """
-    Collect visible static-text entries from the search results list,
-    including section headers, result cards and "View All"/"Collapse"
-    rows. Entries are sorted by vertical (Y) position.
+    Parse OCR observations inside WeChat 4.x's floating search popover into
+    section headers, 'View All' controls, and primary result cards while
+    filtering avatar logos, timestamps, and secondary subtitles ('Include:...').
     """
+    boxes = ocr_region(popup_snap)
+    if not boxes:
+        return []
+
+    popup_w = popup_snap.bounds.width
+
+    def can_merge_popup_boxes(prev: OCRTextBox, box: OCRTextBox, gap: float) -> bool:
+        if prev.rect.x >= 65.0 and box.rect.x >= 65.0:
+            return True
+        if prev.rect.x < 65.0 and box.rect.x < 65.0:
+            return True
+        if prev.rect.x < 65.0 <= box.rect.x:
+            combined = _join_adjacent_text(prev.text, box.text, gap)
+            return _is_section_or_view_all_prefix(combined)
+        return False
+
+    merged = _cluster_and_merge_lines(
+        boxes,
+        cy_tolerance=7.0,
+        max_gap=16.0,
+        can_merge=can_merge_popup_boxes,
+    )
+
     entries: list[SearchEntry] = []
+    last_card_y: float | None = None
 
-    def walk(el):
-        role = ax_get(el, kAXRoleAttribute)
-        if role == kAXStaticTextRole:
-            title = ax_get(el, kAXTitleAttribute)
-            value = ax_get(el, kAXValueAttribute)
-            text_obj = title if isinstance(title, str) and title else value
-            if isinstance(text_obj, str):
-                pos_ref = ax_get(el, kAXPositionAttribute)
-                point = axvalue_to_point(pos_ref)
-                y = point[1] if point is not None else 0.0
+    for box in merged:
+        txt = box.text.strip()
+        if not txt:
+            continue
+
+        # Left margin column (x < 65): section headers, View All links, or avatar logos.
+        if box.rect.x < 65.0:
+            if is_view_all_text(txt):
+                sx, sy = popup_snap.rect_to_screen_center(box.rect)
                 entries.append(
                     SearchEntry(
-                        element=el,
-                        text=text_obj.strip(),
-                        y=float(y),
+                        element=ScreenTarget(sx, sy, box.rect, txt),
+                        text=txt,
+                        y=float(box.rect.y),
+                        is_view_all=True,
                     )
                 )
+                last_card_y = None
+                continue
 
-        children = ax_get(el, kAXChildrenAttribute) or []
-        for child in children:
-            walk(child)
+            br = max_region_brightness(popup_snap.image_1x, box.rect)
+            if txt in KNOWN_SEARCH_SECTIONS and br < 175:
+                sx, sy = popup_snap.rect_to_screen_center(box.rect)
+                entries.append(
+                    SearchEntry(
+                        element=ScreenTarget(sx, sy, box.rect, txt),
+                        text=txt,
+                        y=float(box.rect.y),
+                        is_header=True,
+                    )
+                )
+                last_card_y = None
+            # Otherwise it is text inside a square avatar icon; skip it.
+            continue
 
-    walk(search_list)
+        # Right-aligned timestamp in Chat History rows.
+        if box.rect.x > popup_w - 95.0 and box.rect.width < 85.0:
+            continue
+
+        # Explicit secondary subtitle line ("Include:...", "[Chat History]...", etc.).
+        if txt.startswith(SEARCH_SUBTITLE_PREFIXES):
+            continue
+
+        # Geometric secondary subtitle check: card stride is ~58-65pt, whereas a
+        # second line inside the same card sits 14..33pt below the primary title.
+        if last_card_y is not None and 12.0 <= (box.rect.y - last_card_y) <= 33.0:
+            continue
+
+        sx, sy = popup_snap.rect_to_screen_center(box.rect)
+        entries.append(
+            SearchEntry(
+                element=ScreenTarget(sx, sy, box.rect, txt),
+                text=txt,
+                y=float(box.rect.y),
+            )
+        )
+        last_card_y = box.rect.y
+
     entries.sort(key=lambda e: e.y)
     return entries
 
 
+def get_search_list(ax_app: Any = None, timeout: float = 2.5) -> dict[str, Any]:
+    """
+    Wait for and return the CGWindow metadata dict for WeChat's global search popover.
+    """
+    apps = AppKit.NSRunningApplication.runningApplicationsWithBundleIdentifier_(
+        WECHAT_BUNDLE_ID
+    )
+    if not apps:
+        raise RuntimeError("WeChat is not running")
+    pid = int(apps[0].processIdentifier())
+    main_win = find_main_wechat_window(pid)
+
+    end = time.time() + timeout
+    while time.time() < end:
+        popup = find_search_popup_window(pid, main_win["bounds"])
+        if popup is not None:
+            return popup
+        time.sleep(0.1)
+
+    raise RuntimeError("Could not find WeChat global search results popup window")
+
+
+def _collect_search_entries(search_list: dict[str, Any] | WindowSnapshot) -> list[SearchEntry]:
+    """Capture the global search popup window and collect structured SearchEntry rows."""
+    if isinstance(search_list, WindowSnapshot):
+        popup_snap = search_list
+    else:
+        apps = AppKit.NSRunningApplication.runningApplicationsWithBundleIdentifier_(
+            WECHAT_BUNDLE_ID
+        )
+        if apps:
+            pid = int(apps[0].processIdentifier())
+            main_win = find_main_wechat_window(pid)
+            refreshed = find_search_popup_window(pid, main_win["bounds"])
+            if refreshed is not None:
+                search_list = refreshed
+        popup_snap = capture_window(search_list)
+    return extract_search_entries_from_popup(popup_snap)
+
+
 def _build_section_headers(entries: list[SearchEntry]) -> dict[str, float]:
-    """
-    Map known section titles ("Contacts", "Group Chats", "Chat History", "Official Accounts", "Internet search results", "More")
-    to their vertical Y coordinate within the search list.
-    """
+    """Map verified section header titles to their vertical Y coordinate within the search popup."""
     headers: dict[str, float] = {}
     for entry in entries:
-        if entry.text in (
-            "Contacts",
-            "Group Chats",
-            "Chat History",
-            "Official Accounts",
-            "Internet search results",
-            "More",
-        ):
+        if entry.is_header and entry.text in KNOWN_SEARCH_SECTIONS:
             headers[entry.text] = entry.y
     return headers
 
 
-def _classify_section(entry: SearchEntry, headers: dict[str, float]) -> str | None:
+def _classify_section(
+    entry: SearchEntry,
+    headers: dict[str, float],
+    default_section: str | None = None,
+) -> str | None:
     """
-    Given an entry and the Y positions of section headers, determine which
-    section this entry belongs to by picking the last header above it.
+    Determine which section an entry belongs to by picking the closest header above it,
+    falling back to default_section when the active header has scrolled above the viewport.
     """
-    section: str | None = None
+    section: str | None = default_section
     best_y = float("-inf")
     for title, header_y in headers.items():
         if header_y <= entry.y and header_y > best_y:
@@ -475,67 +783,79 @@ def _classify_section(entry: SearchEntry, headers: dict[str, float]) -> str | No
     return section
 
 
-def _find_exact_match_in_entries(entries: list[SearchEntry], contact_name: str):
+def _find_exact_match_in_entries(
+    entries: list[SearchEntry],
+    contact_name: str,
+    default_section: str | None = None,
+) -> Any | None:
     """
-    Look for an exact match in the current snapshot of search results.
+    Look for an exact match (case-sensitive first, then case-insensitive) in the
+    current snapshot of search results.
 
     Preference order:
-    - Exact match under "Contacts"
-    - Exact match under "Group Chats"
+    1. Exact match under "Contacts"
+    2. Exact match under "Group Chats"
+    3. Built-in "File Transfer" under "Features" when explicitly requested
 
-    Entries classified as "Chat History", "Official Accounts", "Internet search results", or "More" are ignored.
+    Entries under "Chat History", "Official Accounts", "Service Accounts",
+    "Internet search results", or "More" are ignored.
     """
     target = contact_name.strip()
+    target_lower = target.lower()
     headers = _build_section_headers(entries)
 
-    contact_element = None
-    group_element = None
+    contact_exact = None
+    contact_ci = None
+    group_exact = None
+    group_ci = None
+    feature_match = None
 
     for entry in entries:
-        if entry.text != target:
+        if entry.is_header or entry.is_view_all:
             continue
-        section = _classify_section(entry, headers)
-        if section == "Contacts" and contact_element is None:
-            contact_element = entry.element
-        elif section == "Group Chats" and group_element is None:
-            group_element = entry.element
+        section = _classify_section(entry, headers, default_section=default_section)
+        is_exact = entry.text == target
+        is_ci = entry.text.lower() == target_lower
+        if not is_ci:
+            continue
 
-    if contact_element is not None:
-        return contact_element
-    if group_element is not None:
-        return group_element
-    return None
+        if section == "Contacts":
+            if is_exact and contact_exact is None:
+                contact_exact = entry.element
+            elif contact_ci is None:
+                contact_ci = entry.element
+        elif section == "Group Chats":
+            if is_exact and group_exact is None:
+                group_exact = entry.element
+            elif group_ci is None:
+                group_ci = entry.element
+        elif section == "Features" and target_lower == "file transfer":
+            if feature_match is None:
+                feature_match = entry.element
+
+    return (
+        contact_exact
+        or contact_ci
+        or group_exact
+        or group_ci
+        or feature_match
+    )
 
 
 def _summarize_search_candidates(
     entries: list[SearchEntry],
+    default_section: str | None = None,
 ) -> dict[str, list[str]]:
-    """
-    Summarize candidate names from search entries, grouped by section.
-
-    Returns up to 15 unique names from each of:
-    - "Contacts"
-    - "Group Chats"
-
-    Entries belonging to "Chat History", "Official Accounts", "Internet search results", or "More" are ignored.
-    """
+    """Summarize up to 15 candidate names from each of 'Contacts' and 'Group Chats'."""
     headers = _build_section_headers(entries)
     contacts: list[str] = []
     group_chats: list[str] = []
 
     for entry in entries:
-        # Skip section headers themselves.
-        if entry.text in (
-            "Contacts",
-            "Group Chats",
-            "Chat History",
-            "Official Accounts",
-            "Internet search results",
-            "More",
-        ):
+        if entry.is_header or entry.is_view_all:
             continue
 
-        section = _classify_section(entry, headers)
+        section = _classify_section(entry, headers, default_section=default_section)
         if section == "Contacts":
             if entry.text not in contacts:
                 contacts.append(entry.text)
@@ -549,73 +869,156 @@ def _summarize_search_candidates(
     }
 
 
-def _expand_section_if_needed(search_list, section_title: str) -> None:
-    """
-    If a "View All(...)" row exists for the given section title
-    ("Contacts" or "Group Chats"), click its center to expand that section.
-    """
-    entries = _collect_search_entries(search_list)
+def _expand_section_in_entries(
+    entries: list[SearchEntry],
+    section_title: str,
+    default_section: str | None = None,
+) -> bool:
+    """Click 'View All(...)' under section_title if visible in entries; return True if clicked."""
     headers = _build_section_headers(entries)
-    if section_title not in headers:
-        return
-
     for entry in entries:
-        if not entry.text.startswith("View All"):
+        if not entry.is_view_all:
             continue
-        section = _classify_section(entry, headers)
+        section = _classify_section(entry, headers, default_section=default_section)
         if section == section_title:
             logger.info("Expanding %s section via %r", section_title, entry.text)
             click_element_center(entry.element)
-            time.sleep(0.3)
-            return
+            time.sleep(0.35)
+            return True
+    return False
+
+
+def _expand_section_if_needed(
+    search_list: dict[str, Any],
+    section_title: str,
+    default_section: str | None = None,
+) -> bool:
+    """If a 'View All(...)' row exists under section_title, click it to expand."""
+    entries = _collect_search_entries(search_list)
+    return _expand_section_in_entries(
+        entries, section_title, default_section=default_section
+    )
+
+
+def _resolve_frame_sections(
+    entries: list[SearchEntry],
+    seen_sections: list[str],
+    prev_bottom_section: str | None,
+) -> tuple[str | None, str | None]:
+    """
+    Resolve (top_default_section, current_bottom_section) across downward scroll
+    frames even after upper section headers scroll above y=0.
+    """
+    headers_map = _build_section_headers(entries)
+    ordered_headers = [
+        t for t, _ in sorted(headers_map.items(), key=lambda kv: kv[1])
+    ]
+
+    if ordered_headers:
+        first_hdr = ordered_headers[0]
+        if first_hdr in seen_sections:
+            idx = seen_sections.index(first_hdr)
+            top_section = seen_sections[idx - 1] if idx > 0 else None
+        else:
+            top_section = prev_bottom_section
+    else:
+        top_section = prev_bottom_section
+
+    for hdr in ordered_headers:
+        if hdr not in seen_sections:
+            seen_sections.append(hdr)
+
+    bottom_section = ordered_headers[-1] if ordered_headers else top_section
+    return top_section, bottom_section
 
 
 def _select_contact_from_search_results(
-    ax_app, contact_name: str
+    ax_app: Any, contact_name: str
 ) -> tuple[bool, dict[str, list[str]]]:
     """
-    Try to open a chat by selecting an exact match from the global
-    search results list, preferring Contacts over Group Chats and
-    ignoring the Chat History, Official Accounts, "Internet search results", and More sections.
+    Select an exact match from WeChat's global search popover, preferring Contacts
+    over Group Chats and preserving section context while scrolling expanded results.
     """
     search_list = get_search_list(ax_app)
 
-    aggregated_contacts: set[str] = set()
-    aggregated_groups: set[str] = set()
+    aggregated_contacts: list[str] = []
+    aggregated_groups: list[str] = []
+    expanded_sections: set[str] = set()
+    seen_sections: list[str] = []
+    prev_bottom_section: str | None = None
 
-    def update_candidates(entries: list[SearchEntry]) -> None:
-        partial = _summarize_search_candidates(entries)
-        aggregated_contacts.update(partial["contacts"])
-        aggregated_groups.update(partial["group_chats"])
+    def update_candidates(
+        entries: list[SearchEntry], default_sec: str | None
+    ) -> None:
+        partial = _summarize_search_candidates(entries, default_section=default_sec)
+        for name in partial["contacts"]:
+            if name not in aggregated_contacts:
+                aggregated_contacts.append(name)
+        for name in partial["group_chats"]:
+            if name not in aggregated_groups:
+                aggregated_groups.append(name)
 
-    # First, inspect the initial compact search popover without scrolling.
     entries = _collect_search_entries(search_list)
-    update_candidates(entries)
-    element = _find_exact_match_in_entries(entries, contact_name)
+    top_sec, _ = _resolve_frame_sections(entries, seen_sections, None)
+    update_candidates(entries, top_sec)
+    element = _find_exact_match_in_entries(
+        entries, contact_name, default_section=top_sec
+    )
     if element is not None:
         logger.info("Found exact match for %s in initial search results", contact_name)
         click_element_center(element)
         return True, {
-            "contacts": list(aggregated_contacts)[:15],
-            "group_chats": list(aggregated_groups)[:15],
+            "contacts": aggregated_contacts[:15],
+            "group_chats": aggregated_groups[:15],
         }
 
-    # No exact match visible yet; expand Contacts and Group Chats if possible.
-    _expand_section_if_needed(search_list, "Contacts")
-    _expand_section_if_needed(search_list, "Group Chats")
+    for sec in ("Contacts", "Group Chats"):
+        if _expand_section_if_needed(search_list, sec, default_section=None):
+            expanded_sections.add(sec)
 
+    # Anchor top-of-scroll default to the topmost known section in case expanding clipped y=0.
+    prev_bottom_section = seen_sections[0] if seen_sections else None
+    search_list = get_search_list(ax_app)
     center = get_list_center(search_list)
-    last_bottom_text = None
+    last_signature: tuple[tuple[str, float], ...] | None = None
     stable = 0
 
-    # Scroll through the expanded search list, looking for an
-    # exact match under Contacts/Group Chats, while aggregating
-    # candidate names from Contacts and Group Chats.
     for _ in range(80):
         entries = _collect_search_entries(search_list)
-        update_candidates(entries)
+        if not entries:
+            break
 
-        element = _find_exact_match_in_entries(entries, contact_name)
+        top_sec, bottom_sec = _resolve_frame_sections(
+            entries, seen_sections, prev_bottom_section
+        )
+        update_candidates(entries, top_sec)
+
+        # If Group Chats (or Contacts) View All scrolled into view later, expand and refresh immediately.
+        expanded_now = False
+        for sec in ("Contacts", "Group Chats"):
+            if sec not in expanded_sections and _expand_section_in_entries(
+                entries, sec, default_section=top_sec
+            ):
+                expanded_sections.add(sec)
+                expanded_now = True
+                search_list = get_search_list(ax_app)
+                center = get_list_center(search_list)
+                entries = _collect_search_entries(search_list)
+                if not entries:
+                    break
+                top_sec, bottom_sec = _resolve_frame_sections(
+                    entries, seen_sections, prev_bottom_section
+                )
+                update_candidates(entries, top_sec)
+        if not entries:
+            break
+        if expanded_now:
+            last_signature = None
+            stable = 0
+
+        element = _find_exact_match_in_entries(
+            entries, contact_name, default_section=top_sec
+        )
         if element is not None:
             logger.info(
                 "Found exact match for %s while scrolling search results",
@@ -623,40 +1026,85 @@ def _select_contact_from_search_results(
             )
             click_element_center(element)
             return True, {
-                "contacts": list(aggregated_contacts)[:15],
-                "group_chats": list(aggregated_groups)[:15],
+                "contacts": aggregated_contacts[:15],
+                "group_chats": aggregated_groups[:15],
             }
 
-        children = ax_get(search_list, kAXChildrenAttribute) or []
-        texts: list[str] = []
-        for child in children:
-            txt = ax_get(child, kAXValueAttribute) or ax_get(child, kAXTitleAttribute)
-            if isinstance(txt, str) and txt.strip():
-                texts.append(txt)
-
-        if not texts:
-            break
-
-        new_last = texts[-1]
-        if new_last == last_bottom_text:
+        sig = tuple((e.text, round(e.y, 0)) for e in entries[-4:])
+        if sig == last_signature:
             stable += 1
             if stable >= 3:
                 break
         else:
-            last_bottom_text = new_last
+            last_signature = sig
             stable = 0
 
-        # Negative delta scrolls downwards through the search results list.
-        post_scroll(center, -80)
-        time.sleep(0.1)
+        prev_bottom_section = bottom_sec
+        post_scroll(center, -16)
+        time.sleep(0.14)
 
+    # Dismiss the search popover only if still open so active chat stays selected.
+    dismiss_search_popup_if_open()
     return False, {
-        "contacts": list(aggregated_contacts)[:15],
-        "group_chats": list(aggregated_groups)[:15],
+        "contacts": aggregated_contacts[:15],
+        "group_chats": aggregated_groups[:15],
     }
 
 
-def axvalue_to_point(ax_value):
+def open_chat_for_contact(chat_name: str) -> dict[str, Any] | None:
+    """
+    Open a chat for a given name (contact or group).
+
+    First checks the visible left session list sidebar via OCR; if not found,
+    opens global search (Cmd+F) and searches Contacts / Group Chats for an
+    exact match, returning structured candidates when no exact match exists.
+    """
+    logger.info("Opening chat for name: %s", chat_name)
+    ax_app = get_wechat_ax_app()
+
+    element = find_chat_element_by_name(ax_app, chat_name)
+    if element is not None:
+        logger.info("Found chat %r in sidebar, clicking center", chat_name)
+        click_element_center(element)
+        time.sleep(0.35)
+        return None
+
+    logger.info("Chat %r not visible in sidebar, using global search", chat_name)
+    focus_and_type_search(ax_app, chat_name)
+
+    try:
+        found, candidates = _select_contact_from_search_results(ax_app, chat_name)
+        if found:
+            logger.info("Opened chat for %s via search results", chat_name)
+            time.sleep(0.4)
+            return None
+
+        error_msg = (
+            "Could not find an exact match for the requested chat name in "
+            "WeChat's Contacts or Group Chats search results. Returning "
+            "related contact and group names so the LLM can choose a more "
+            "specific chat to open."
+        )
+        logger.warning(
+            "open_chat_for_contact(%s) returning candidates instead of opening a chat",
+            chat_name,
+        )
+        return {
+            "error": error_msg,
+            "chat_name": chat_name,
+            "candidates": candidates,
+        }
+    except Exception as exc:
+        dismiss_search_popup_if_open()
+        logger.exception(
+            "Error while selecting chat %s from search results: %s",
+            chat_name,
+            exc,
+        )
+        raise
+
+
+def axvalue_to_point(ax_value: Any) -> tuple[float, float] | None:
     if ax_value is None or AXValueGetType(ax_value) != kAXValueCGPointType:
         return None
     ok, cg_point = AXValueGetValue(ax_value, kAXValueCGPointType, None)
@@ -665,7 +1113,7 @@ def axvalue_to_point(ax_value):
     return float(cg_point.x), float(cg_point.y)
 
 
-def axvalue_to_size(ax_value):
+def axvalue_to_size(ax_value: Any) -> tuple[float, float] | None:
     if ax_value is None or AXValueGetType(ax_value) != kAXValueCGSizeType:
         return None
     ok, cg_size = AXValueGetValue(ax_value, kAXValueCGSizeType, None)
@@ -674,32 +1122,28 @@ def axvalue_to_size(ax_value):
     return float(cg_size.width), float(cg_size.height)
 
 
-def get_list_center(msg_list):
+def get_list_center(target: Any) -> tuple[float, float]:
     """
-    Compute the on-screen center point of the messages (or search) list,
-    used as the target for scroll-wheel events.
+    Compute the global on-screen center point of a Rect/window dict/AX element
+    for scroll-wheel dispatch.
     """
-    pos_ref = ax_get(msg_list, kAXPositionAttribute)
-    size_ref = ax_get(msg_list, kAXSizeAttribute)
-    origin = axvalue_to_point(pos_ref)
-    size = axvalue_to_size(size_ref)
-    if origin is None or size is None:
-        raise RuntimeError("Failed to get bounds for list element")
-
-    x, y = origin
-    w, h = size
-    return x + w / 2.0, y + h / 2.0
+    if isinstance(target, dict) and isinstance(target.get("bounds"), Rect):
+        return target["bounds"].center
+    if isinstance(target, Rect):
+        return target.center
+    return _resolve_target_point(target)
 
 
-def post_scroll(center, delta_lines: int) -> None:
+def post_scroll(center: tuple[float, float], delta_lines: int) -> None:
     """
-    Post a scroll-wheel event at the given screen position.
+    Post a scroll-wheel event at the given global screen position.
 
-    On a standard macOS configuration:
-    - Positive delta_lines scrolls towards older content (upwards in history).
-    - Negative delta_lines scrolls towards newer content (downwards in history).
+    - Positive delta_lines scrolls upwards towards older content.
+    - Negative delta_lines scrolls downwards towards newer content.
     """
     cx, cy = center
-    event = CGEventCreateScrollWheelEvent(None, kCGScrollEventUnitLine, 1, delta_lines)
-    CGEventSetLocation(event, CGPoint(cx, cy))
+    event = CGEventCreateScrollWheelEvent(
+        None, kCGScrollEventUnitLine, 1, int(delta_lines)
+    )
+    CGEventSetLocation(event, CGPoint(float(cx), float(cy)))
     CGEventPost(kCGHIDEventTap, event)
