@@ -44,7 +44,9 @@ from .wechat_vision import (
     Rect,
     WindowSnapshot,
     capture_window,
+    compute_row_profile,
     detect_main_window_layout,
+    estimate_vertical_shift,
     find_main_wechat_window,
     find_search_popup_window,
     find_wechat_window_by_title,
@@ -315,7 +317,9 @@ def _cluster_and_merge_lines(
             )
 
     merged_lines: list[OCRTextBox] = []
-    for cluster in row_clusters:
+    for _, cluster in sorted(
+        zip(cluster_cys, row_clusters), key=lambda pair: pair[0]
+    ):
         cluster.sort(key=lambda b: b.rect.x)
         line_acc: list[OCRTextBox] = [cluster[0]]
         for box in cluster[1:]:
@@ -341,7 +345,6 @@ def _cluster_and_merge_lines(
                 line_acc.append(box)
         merged_lines.extend(line_acc)
 
-    merged_lines.sort(key=lambda b: (b.rect.y, b.rect.x))
     return merged_lines
 
 
@@ -1040,8 +1043,12 @@ def _select_contact_from_search_results(
             stable = 0
 
         prev_bottom_section = bottom_sec
-        post_scroll(center, -16)
-        time.sleep(0.14)
+        downward_sign = -get_upward_scroll_sign(
+            window_info=search_list,
+            scroll_area=Rect(0.0, 0.0, search_list["bounds"].width, search_list["bounds"].height),
+        )
+        post_scroll(center, downward_sign * 16)
+        time.sleep(0.24)
 
     # Dismiss the search popover only if still open so active chat stays selected.
     dismiss_search_popup_if_open()
@@ -1132,6 +1139,72 @@ def get_list_center(target: Any) -> tuple[float, float]:
     if isinstance(target, Rect):
         return target.center
     return _resolve_target_point(target)
+
+
+_CACHED_UPWARD_SCROLL_SIGN: int | None = None
+
+
+def get_upward_scroll_sign(
+    window_info: dict[str, Any],
+    scroll_area: Rect,
+) -> int:
+    """
+    Determine whether +delta (+1) or -delta (-1) scrolls a WeChat viewport UPWARDS
+    (towards older content / top of list), automatically adapting to Natural Scrolling
+    settings and third-party wheel reversers such as Mos or LinearMouse.
+
+    Returns +1 or -1 (defaults to +1 when the region is shorter than one screen and
+    cannot scroll in either direction).
+    """
+    global _CACHED_UPWARD_SCROLL_SIGN
+    if _CACHED_UPWARD_SCROLL_SIGN is not None:
+        return _CACHED_UPWARD_SCROLL_SIGN
+
+    snap0 = capture_window(window_info)
+    center = snap0.rect_to_screen_center(scroll_area)
+    prof0 = compute_row_profile(snap0.image_1x, scroll_area)
+    if len(prof0) < 60:
+        return 1
+
+    # Small adaptive probe stays well inside max_shift even on compact windows/popups
+    # and restores the viewport immediately after calibration.
+    probe = max(4, min(7, len(prof0) // 70))
+
+    post_scroll(center, probe)
+    time.sleep(0.24)
+    snap1 = capture_window(window_info)
+    prof1 = compute_row_profile(snap1.image_1x, scroll_area)
+    dy_pos = estimate_vertical_shift(prof0, prof1)
+    if dy_pos != 0:
+        post_scroll(center, -probe)
+        time.sleep(0.18)
+        _CACHED_UPWARD_SCROLL_SIGN = 1 if dy_pos > 0 else -1
+        logger.info(
+            "Calibrated upward scroll sign: %+d (probe=%+d, dy=%d)",
+            _CACHED_UPWARD_SCROLL_SIGN,
+            probe,
+            dy_pos,
+        )
+        return _CACHED_UPWARD_SCROLL_SIGN
+
+    post_scroll(center, -probe)
+    time.sleep(0.24)
+    snap2 = capture_window(window_info)
+    prof2 = compute_row_profile(snap2.image_1x, scroll_area)
+    dy_neg = estimate_vertical_shift(prof1, prof2)
+    if dy_neg != 0:
+        post_scroll(center, probe)
+        time.sleep(0.18)
+        _CACHED_UPWARD_SCROLL_SIGN = -1 if dy_neg > 0 else 1
+        logger.info(
+            "Calibrated upward scroll sign: %+d (probe=%+d, dy=%d)",
+            _CACHED_UPWARD_SCROLL_SIGN,
+            -probe,
+            dy_neg,
+        )
+        return _CACHED_UPWARD_SCROLL_SIGN
+
+    return 1
 
 
 def post_scroll(center: tuple[float, float], delta_lines: int) -> None:

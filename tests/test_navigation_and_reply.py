@@ -370,6 +370,7 @@ def test_search_scrolling_retains_scrolled_off_sections_and_expands_delayed_grou
 
     monkeypatch.setattr(wx_ax, "_collect_search_entries", fake_collect)
     monkeypatch.setattr(wx_ax, "click_element_center", lambda el: clicked.append(el.text))
+    monkeypatch.setattr(wx_ax, "get_upward_scroll_sign", lambda **_kw: 1)
     monkeypatch.setattr(wx_ax, "post_scroll", lambda _c, _d: None)
     monkeypatch.setattr(wx_ax, "dismiss_search_popup_if_open", lambda: None)
     monkeypatch.setattr(wx_ax.time, "sleep", lambda _s: None)

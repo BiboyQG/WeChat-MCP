@@ -223,6 +223,105 @@ def max_region_brightness(image_1x: Image.Image, rect: Rect) -> int:
     return best
 
 
+def compute_row_profile(image_1x: Image.Image, area: Rect) -> list[float]:
+    """Compute a 1D horizontal luminance profile for vertical scroll-shift estimation."""
+    clamped = area.clamp(float(image_1x.width), float(image_1x.height))
+    x0 = max(0, int(clamped.x) + 16)
+    y0 = max(0, int(clamped.y) + 8)
+    x1 = max(x0 + 8, min(image_1x.width, int(clamped.right) - 24))
+    y1 = max(y0 + 8, min(image_1x.height, int(clamped.bottom) - 8))
+    if x1 <= x0 or y1 <= y0:
+        return []
+
+    rgb = image_1x.convert("RGB")
+    raw = rgb.tobytes()
+    stride = rgb.width * 3
+    xs = range(x0, x1, 4)
+    n_x = len(xs)
+    if n_x == 0:
+        return []
+
+    profile: list[float] = []
+    for y in range(y0, y1):
+        roff = y * stride
+        total = 0
+        for x in xs:
+            off = roff + x * 3
+            total += raw[off] + raw[off + 1] * 2 + raw[off + 2]
+        profile.append(total / n_x)
+    return profile
+
+
+def estimate_vertical_shift(
+    profile_before: list[float], profile_after: list[float]
+) -> int:
+    """
+    Estimate vertical pixel displacement dy such that profile_after[y + dy] ~= profile_before[y]
+    using mean-centered normalized cross-correlation (Pearson r).
+
+    - dy > 0: content shifted DOWN on screen (viewport scrolled UP towards older items).
+    - dy < 0: content shifted UP on screen (viewport scrolled DOWN towards newer items).
+    - dy == 0: viewport did not move (at scroll boundary, blank region, or unrecoverable jump).
+    """
+    n = min(len(profile_before), len(profile_after))
+    if n < 60:
+        return 0
+
+    zero_mae = sum(abs(profile_after[i] - profile_before[i]) for i in range(n)) / n
+    if zero_mae < 0.75:
+        return 0
+
+    pref_a = [0.0] * (n + 1)
+    pref_sq_a = [0.0] * (n + 1)
+    pref_b = [0.0] * (n + 1)
+    pref_sq_b = [0.0] * (n + 1)
+    for i in range(n):
+        va = profile_before[i]
+        vb = profile_after[i]
+        pref_a[i + 1] = pref_a[i] + va
+        pref_sq_a[i + 1] = pref_sq_a[i] + va * va
+        pref_b[i + 1] = pref_b[i] + vb
+        pref_sq_b[i + 1] = pref_sq_b[i] + vb * vb
+
+    def _corr_at(dy: int) -> float:
+        if dy >= 0:
+            a0, b0, count = 0, dy, n - dy
+        else:
+            a0, b0, count = -dy, 0, n + dy
+        mean_a = (pref_a[a0 + count] - pref_a[a0]) / count
+        mean_b = (pref_b[b0 + count] - pref_b[b0]) / count
+        var_a = (pref_sq_a[a0 + count] - pref_sq_a[a0]) - count * mean_a * mean_a
+        var_b = (pref_sq_b[b0 + count] - pref_sq_b[b0]) - count * mean_b * mean_b
+        # Require non-trivial structure in both slices so blank background cannot match noise.
+        if var_a < count * 1.5 or var_b < count * 1.5:
+            return -1.0
+        dot = sum(
+            x * y
+            for x, y in zip(
+                profile_before[a0 : a0 + count],
+                profile_after[b0 : b0 + count],
+            )
+        )
+        cov = dot - count * mean_a * mean_b
+        return cov / ((var_a * var_b) ** 0.5)
+
+    r0 = _corr_at(0)
+    if r0 >= 0.985 and zero_mae < 2.0:
+        return 0
+
+    max_shift = min(900, n // 2)
+    best_dy = 0
+    best_r = max(0.72, r0 + 0.03)
+    for mag in range(1, max_shift + 1):
+        for dy in (mag, -mag):
+            r = _corr_at(dy)
+            if r > best_r + 1e-4:
+                best_r = r
+                best_dy = dy
+
+    return best_dy
+
+
 def find_main_wechat_window(pid: int) -> dict[str, Any]:
     """
     Locate the main WeChat window across arbitrary displays and window managers.
@@ -374,21 +473,30 @@ def _observations_to_boxes(
     return boxes
 
 
+_CJK_FULLWIDTH_PUNCT = frozenset("［］（）｛｝：；，。！？、～—…‘’“”《》【】")
+
+
+def _is_ascii_or_fullwidth_punct(text: str) -> bool:
+    """Return True if text contains only ASCII characters or CJK fullwidth punctuation."""
+    return all(ch.isascii() or ch in _CJK_FULLWIDTH_PUNCT for ch in text)
+
+
 def refine_ascii_boxes_with_english(
     primary_boxes: list[OCRTextBox],
     english_boxes: list[OCRTextBox],
 ) -> list[OCRTextBox]:
     """
-    Replace pure-ASCII text decoded by Apple's CJK recognizer (which occasionally
-    confuses Latin glyphs like 'f'/'t') with the dedicated en-US recognizer output
-    when bounding boxes align, while leaving all CJK/mixed boxes untouched.
+    Replace Latin text decoded by Apple's CJK recognizer (which occasionally
+    confuses Latin glyphs like 'f'/'t' or substitutes fullwidth brackets '［］')
+    with the dedicated en-US recognizer output when bounding boxes align, while
+    leaving all CJK/mixed boxes untouched.
     """
     if not english_boxes:
         return primary_boxes
 
     refined: list[OCRTextBox] = []
     for box in primary_boxes:
-        if not box.text.isascii():
+        if not _is_ascii_or_fullwidth_punct(box.text):
             refined.append(box)
             continue
 
