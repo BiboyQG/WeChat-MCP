@@ -8,10 +8,12 @@ from mcp.server.fastmcp import FastMCP
 
 from .logging_config import logger
 from .add_contact_by_wechat_id_utils import (
-    add_contact_by_wechat_id as ax_add_contact_by_wechat_id,
+    add_contact_by_wechat_id as _add_contact_by_wechat_id,
 )
 from .fetch_messages_by_chat_utils import ChatMessage, fetch_recent_messages
-from .publish_moment_utils import publish_moment_without_media as ax_publish_moment
+from .publish_moment_utils import (
+    publish_moment_without_media as _publish_moment_without_media,
+)
 from .reply_to_messages_by_chat_utils import send_message
 from .wechat_accessibility import get_current_chat_name, open_chat_for_contact
 
@@ -164,7 +166,7 @@ def add_contact_by_wechat_id(
 
     This tool automates the WeChat flow:
     - Type the given WeChat ID into the global search box.
-    - Click the "Search WeChat ID" card under the "More" section.
+    - Click the "Search Weixin ID" card in the search results popup.
     - In the "Add Contacts" window, click "Add to Contacts".
     - In the "Send Friend Request" window, optionally customize the
       friending message, remark, and privacy options, then confirm.
@@ -183,7 +185,7 @@ def add_contact_by_wechat_id(
         hide_their_posts,
     )
     try:
-        result = ax_add_contact_by_wechat_id(
+        result = _add_contact_by_wechat_id(
             wechat_id=wechat_id,
             friending_msg=friending_msg,
             remark=remark,
@@ -228,7 +230,7 @@ def publish_moment_without_media(
         publish,
     )
     try:
-        result = ax_publish_moment(content=content, publish=publish)
+        result = _publish_moment_without_media(content=content, publish=publish)
         return result
     except Exception as exc:
         logger.exception("Error in publish_moment_without_media: %s", exc)

@@ -16,7 +16,6 @@ from .wechat_accessibility import (
     focus_and_type_search,
     get_search_list,
     get_upward_scroll_sign,
-    get_wechat_ax_app,
     paste_text,
     post_scroll,
     press_escape,
@@ -33,7 +32,7 @@ from .wechat_vision import (
     ocr_region,
 )
 
-_SEARCH_ID_PREFIXES = ("search weixin id", "search wechat id")
+_SEARCH_ID_PREFIX = "search weixin id"
 _NOT_FOUND_PHRASES = (
     "user not found",
     "unable to find",
@@ -84,35 +83,30 @@ def _wait_for_titled_window(
     return None
 
 
-def _matches_search_id_entry(text: str, label: str) -> bool:
+def _matches_search_id_entry(text: str) -> bool:
     norm = text.strip().lower()
     if not norm:
         return False
-    target = label.strip().lower()
-    prefixes = (
-        _SEARCH_ID_PREFIXES
-        if target in _SEARCH_ID_PREFIXES
-        else (target,)
-    )
-    return any(
-        norm == p or norm.startswith(f"{p}:") or norm.startswith(f"{p} ")
-        for p in prefixes
+    return (
+        norm == _SEARCH_ID_PREFIX
+        or norm.startswith(f"{_SEARCH_ID_PREFIX}:")
+        or norm.startswith(f"{_SEARCH_ID_PREFIX} ")
     )
 
 
-def _click_more_card_by_title(ax_app: Any, label: str = "Search WeChat ID") -> bool:
+def _click_search_weixin_id_card() -> bool:
     """
-    Click the 'Search Weixin ID:<id>' / 'Search WeChat ID:<id>' card in the global
-    search popup, scrolling downwards if prefix-matching contacts push it below fold.
+    Click the 'Search Weixin ID:<id>' card in WeChat 4.x's global search popup,
+    scrolling downwards if prefix-matching contacts push it below the fold.
     """
     last_sig: tuple[tuple[str, float], ...] | None = None
     stable = 0
 
     try:
-        search_list = get_search_list(ax_app)
+        search_list = get_search_list()
     except RuntimeError:
         dismiss_search_popup_if_open()
-        logger.warning("Search results popup did not appear while looking for %r", label)
+        logger.warning("Search results popup did not appear while looking for 'Search Weixin ID'")
         return False
 
     max_attempts = 22
@@ -120,7 +114,7 @@ def _click_more_card_by_title(ax_app: Any, label: str = "Search WeChat ID") -> b
         entries = _collect_search_entries(search_list)
 
         for entry in entries:
-            if _matches_search_id_entry(entry.text, label):
+            if _matches_search_id_entry(entry.text):
                 logger.info("Clicking %r entry in search results", entry.text)
                 click_element_center(entry.element)
                 time.sleep(0.45)
@@ -156,7 +150,7 @@ def _click_more_card_by_title(ax_app: Any, label: str = "Search WeChat ID") -> b
         time.sleep(0.24)
 
     dismiss_search_popup_if_open()
-    logger.warning("Did not find %r entry in search results", label)
+    logger.warning("Did not find 'Search Weixin ID' entry in search results")
     return False
 
 
@@ -464,7 +458,7 @@ def compute_friend_request_field_points(
     win_h = bounds.height
 
     alias_label = _find_label_box(
-        boxes, ("alias", "set alias", "add alias", "remark"), min_y=36.0
+        boxes, ("alias", "set alias", "add alias"), min_y=36.0
     )
     lower_sec_min_y = (
         (alias_label.rect.bottom + 36.0) if alias_label is not None else 90.0
@@ -642,19 +636,18 @@ def add_contact_by_wechat_id(
     try:
         pid = activate_wechat()
         _cleanup_friend_dialogs(pid)
-        ax_app = get_wechat_ax_app()
 
         logger.info("Typing WeChat ID into global search")
-        focus_and_type_search(ax_app, clean_id)
+        focus_and_type_search(clean_id)
         time.sleep(0.45)
 
-        if not _click_more_card_by_title(ax_app, "Search WeChat ID"):
+        if not _click_search_weixin_id_card():
             error_msg = (
-                "Could not find a 'Search Weixin ID' / 'Search WeChat ID' entry "
+                "Could not find a 'Search Weixin ID' entry "
                 "in WeChat's global search results."
             )
             logger.warning(
-                "add_contact_by_wechat_id(%s) failed at Search WeChat ID step",
+                "add_contact_by_wechat_id(%s) failed at Search Weixin ID step",
                 clean_id,
             )
             return {
@@ -667,7 +660,7 @@ def add_contact_by_wechat_id(
         if add_window is None:
             error_msg = (
                 "The 'Add Contacts' window did not appear after selecting "
-                "Search Weixin/WeChat ID."
+                "Search Weixin ID."
             )
             return {
                 "error": error_msg,

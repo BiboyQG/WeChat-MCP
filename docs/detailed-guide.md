@@ -51,7 +51,7 @@ Internally, `fetch_messages_by_chat` auto-calibrates scroll-wheel polarity using
 Adds a new contact using a WeChat ID by driving WeChat’s built‑in “Add Contacts” and “Send Friend Request” flows via Vision OCR and visual control-state detection. It:
 
 - Types the given `wechat_id` into the global search box via `focus_and_type_search`.
-- In the floating search results popup, finds the **“Search Weixin ID:<id>”** / **“Search WeChat ID:<id>”** card (scrolling if needed) and clicks it.
+- In the floating search results popup, finds the **“Search Weixin ID:<id>”** card (scrolling if needed) and clicks it.
 - Waits for the **“Add Contacts”** window and clicks **“Add to Contacts”** (failing fast and closing the dialog if WeChat reports `"User not found"` or `"Messages"`).
 - Waits for the **“Send Friend Request”** window and optionally customizes:
   - The **friending message** input field.
@@ -101,99 +101,51 @@ Provides the native macOS visual perception layer replacing broken internal AX w
 
 #### `src/wechat_mcp/wechat_accessibility.py`
 
-Holds the shared, low-level Accessibility helpers and WeChat UI navigation that are reused by all three tools:
+Holds the shared `CGEvent` input synthesis, clipboard management, OS-level window activation, and Vision-backed chat navigation / search helpers:
 
-**Low-level Accessibility API helpers:**
+**Input synthesis, clipboard & scroll calibration:**
 
-- `ax_get(element, attribute)` - Get accessibility element attributes
-- `dfs(element, predicate)` - Depth-first search in accessibility tree
-- `click_element_center(element)` - Synthesize mouse click
-- `send_key_with_modifiers(keycode, flags)` - Keyboard input simulation
-- `axvalue_to_point(ax_value)` / `axvalue_to_size(ax_value)` - Convert AXValue wrappers into Python tuples
-- `get_list_center(msg_list)` / `post_scroll(center, delta_lines)` - Compute list center and send scroll-wheel events
-
-**WeChat app interaction:**
-
-- `get_wechat_ax_app()` - Get/activate WeChat application
-- `get_current_chat_name()` - Get title of currently open chat
-- `_normalize_chat_title(name)` - Strip group member count suffix like "(23)"
+- `click_screen_point(cx, cy)` / `long_press_screen_point(cx, cy, hold_seconds)` / `click_element_center(target)` - Synthesize mouse clicks and long-presses
+- `send_key_with_modifiers(keycode, flags)` / `press_escape()` - Keyboard input simulation
+- `paste_text(text, select_all)` - Lossless `NSPasteboard` snapshot, paste, and restore
+- `get_upward_scroll_sign(window_info, scroll_area)` / `post_scroll(center, delta_lines)` - Auto-calibrate scroll polarity (adapting to Natural Scrolling and tools such as Mos) and restore viewport position
+- `activate_wechat()` / `get_wechat_ax_app()` / `ax_get()` / `axvalue_to_point()` / `axvalue_to_size()` - Foreground WeChat and inspect OS-level `AXWindow` / `AXMenuBar` attributes
 
 **Chat navigation & global search:**
 
-- `collect_chat_elements(ax_app)` / `find_chat_element_by_name(ax_app, chat_name)` - Enumerate and resolve chats in the left session list
-- `open_chat_for_contact(chat_name)` - Open chat with smart fallback behavior:
-  1. First tries sidebar session list
-  2. If not found, uses global search with preference for exact matches
-  3. Prioritizes "Contacts" over "Group Chats"
-  4. Ignores "Chat History", "Official Accounts", "Internet search results"
-  5. Returns error + candidates list if no exact match found
-- `find_search_field(ax_app)` / `focus_and_type_search(ax_app, text)` - Locate WeChat search input and type into it via clipboard + keyboard
-- `get_search_list(ax_app)` - Find search results list
-- `SearchEntry` + `_collect_search_entries(search_list)` - Collect visible rows (section headers, cards, “View All”) with Y positions
-- `_build_section_headers(entries)` / `_classify_section(entry, headers)` - Map entries into "Contacts", "Group Chats", etc.
-- `_find_exact_match_in_entries(entries, contact_name)` - Prefer exact contact/group matches
-- `_summarize_search_candidates(entries)` - Extract up to 15 contact + group names
-- `_expand_section_if_needed(search_list, section_title)` - Click "View All"
-- `_select_contact_from_search_results(ax_app, contact_name)` - Smart search with scrolling that ignores non‑contact sections
-- `_find_window_by_title(ax_app, title)` / `_wait_for_window(ax_app, title)` - Locate and wait for top‑level WeChat windows such as `"Add Contacts"`, `"Send Friend Request"`, or `"Moments"`
-- `click_element_center(element)` / `long_press_element_center(element, hold_seconds)` - Click or long‑press the visual center of an AX element
+- `get_current_chat_name()` / `extract_chat_title_from_header()` / `_normalize_chat_title()` - Read active chat header title via OCR
+- `collect_chat_elements()` / `find_chat_element_by_name(chat_name)` / `extract_sidebar_chat_targets()` - Enumerate visible left-sidebar chats while filtering unread badges, avatars, previews, and timestamps
+- `open_chat_for_contact(chat_name)` - Open chat via sidebar first, then global search (`Contacts` → `Group Chats`, returning up to 15 candidates per category when no exact match exists)
+- `focus_and_type_search(text)` / `get_search_list()` / `dismiss_search_popup_if_open()` - Drive `Cmd+F` search bar and locate the `layer=3` floating search popup
+- `extract_search_entries_from_popup()` / `_select_contact_from_search_results(contact_name)` - Parse and scroll search popup sections while expanding `"View All"`
 
 #### `src/wechat_mcp/add_contact_by_wechat_id_utils.py`
 
-Implements the Accessibility flow for adding contacts by WeChat ID:
+Implements the Vision-backed flow for adding contacts by WeChat ID:
 
-- `add_contact_by_wechat_id(wechat_id, friending_msg, remark, tags, privacy, hide_my_posts, hide_their_posts)` - Drive the full "Search WeChat ID" → "Add Contacts" → "Send Friend Request" flow.
-- Helper functions:
-  - `_click_more_card_by_title(ax_app, label)` - Click a search result card by its visible label (e.g. `"Search WeChat ID"`)
-  - `_click_add_to_contacts_button(add_contacts_window)` - Press `"Add to Contacts"` in the "Add Contacts" window
-  - `_set_checkbox_state(checkbox, desired)` / `_set_checkbox_by_title(window, title, desired)` - Toggle post‑visibility checkboxes
-  - `_click_privacy_option(window, label)` - Select `"Chats, Moments, WeRun, etc."` vs `"Chats Only"`
-  - `_configure_friend_request_window(...)` - Apply friending message, remark, privacy, and post‑visibility settings in the `"Send Friend Request"` window
+- `add_contact_by_wechat_id(...)` - Drive the `"Search Weixin ID"` → `"Add Contacts"` → `"Send Friend Request"` flow with dialog cleanup on entry and exit.
+- `_click_search_weixin_id_card()` / `_click_add_to_contacts_button(pid)` - Scroll and click the search ID card and `"Add to Contacts"` button.
+- `compute_friend_request_field_points(bounds, boxes)` / `inspect_row_control_state(image_1x, label_rect)` - Anchor text inputs on `"Send Friend Request"` and `"Alias"` headers and visually detect/toggle left checkboxes, right switches, and green checkmarks inside rounded group cards.
 
 #### `src/wechat_mcp/publish_moment_utils.py`
 
-Implements the Accessibility flow for publishing a Moments post without media:
+Implements the Vision-backed flow for publishing a Moments post without media:
 
-- `publish_moment_without_media(content, publish=True)` - Drive the full `"WeChat" main window` → `"Moments"` window → long‑press `"Post"` → composer sheet → `"Post"` flow for text‑only Moments. When `publish=False`, the composer is filled but the final `"Post"` button is not clicked, leaving the sheet open.
-- Helper functions:
-  - `_open_moments_window(ax_app, timeout)` - Click the `"Moments"` button and wait for the `"Moments"` window
-  - `_open_moment_composer(moments_window)` - Long‑press the `"Post"` button to reveal the composer sheet
-  - `_find_editor_root(moments_window, timeout)` - Prefer the AXSheet composer root, fallback to the `"Moments"` window
-  - `_find_moment_text_area(root)` - Locate the text entry area inside the composer
-  - `_find_post_button_in_editor(root)` - Find the `"Post"` button inside the composer editor root
+- `publish_moment_without_media(content, publish=True)` - Support both WeChat 4.2's embedded `Discover → Moments` view (`Cmd+4`) and standalone `"Moments"` windows, long-pressing the top-right camera button to open the text-only composer dialog.
+- `locate_moments_camera_button(image_1x, is_standalone)` / `is_moments_composer_boxes(bounds, boxes)` / `_is_post_button_enabled(...)` - Locate the camera icon across light/dark cover photos, distinguish the `360x400` composer dialog from standalone timeline windows, and verify green `"Post"` button activation.
 
 #### `src/wechat_mcp/fetch_messages_by_chat_utils.py`
 
-Holds the message-list specific logic used by `fetch_messages_by_chat`:
+Implements multi-screen chat history extraction:
 
-**Message fetching:**
-
-- `get_messages_list(ax_app)` - Find the "Messages" list in the current chat UI
-- `fetch_recent_messages(last_n=100, max_scrolls=None)` - Core algorithm:
-  1. Scrolls to bottom (newest messages)
-  2. Repeatedly scrolls up in small steps
-  3. Captures screenshot of message area at each position
-  4. Collects visible messages and their positions/sizes
-  5. Classifies sender as `"ME"`/`"OTHER"`/`"UNKNOWN"` using pixel analysis
-  6. Merges newly revealed older messages by aligning on anchor text
-  7. Continues until `last_n` messages collected or history exhausted
-- `capture_message_area(msg_list)` - Take screenshot of message area
-- `scroll_to_bottom(msg_list, center)` / `scroll_up_small(center)` - Scroll through message history
-
-**Sender classification:**
-
-- `SenderLabel = Literal["ME", "OTHER", "UNKNOWN"]` - Sender type
-- `ChatMessage` - Dataclass wrapping `sender` + `text` with `.to_dict()`
-- `count_colored_pixels(image, left, top, right, bottom)` - Image processing helper
-- `classify_sender_for_message(image, list_origin, message_pos, message_size)` - Pixel-based heuristic used by `fetch_recent_messages`
+- `estimate_canvas_background(image_1x, message_area)` / `detect_message_bubbles(image_1x, message_area)` - Segment 2D message bubbles and cards while excluding bare timestamps and group sender headers, classifying `ME` / `OTHER` / `UNKNOWN` via green fill, left/right avatar occupancy, and horizontal margins.
+- `fuse_bubbles_and_ocr(...)` / `merge_older_messages(older_visible, accumulated)` / `fetch_recent_messages(last_n, max_scrolls)` - Group multiline bubble OCR and stitch upward scroll frames via semi-global suffix-to-prefix DP alignment.
 
 #### `src/wechat_mcp/reply_to_messages_by_chat_utils.py`
 
-Contains the helpers used by `reply_to_messages_by_chat` for sending messages:
+Contains the helpers used by `reply_to_messages_by_chat`:
 
-- `send_message(text)` - Send a message via Accessibility API
-- `find_input_field(ax_app)` - Locate chat input field
-- `press_return()` - Synthesize Return key press
+- `compute_composer_input_point(composer_area)` / `find_input_field()` / `send_message(text)` - Focus the upper text zone above WeChat 4.2's bottom toolbar icons, paste via `NSPasteboard`, and synthesize `Return`.
 
 #### `src/wechat_mcp/logging_config.py`
 
@@ -225,9 +177,9 @@ Because WeChat 4.x hides its internal Accessibility tree, this project combines 
 
 The helper scripts and MCP tools rely on:
 
-- Accessibility tree inspection to find chat lists, search fields, and message lists
-- Screen capture to classify message senders (`ME` vs `OTHER` vs `UNKNOWN`)
-- Synthetic keyboard events to search, focus inputs, and send messages
+- Single-window `CGWindowListCreateImage` screenshots and dynamic 2D layout/bubble segmentation
+- Native Apple `Vision` (`VNRecognizeTextRequest`) OCR to read chats, search popups, dialogs, and messages
+- Synthetic mouse, scroll-wheel, and keyboard `CGEvent`s to search, focus inputs, toggle controls, and send messages
 
 ## Dependencies
 

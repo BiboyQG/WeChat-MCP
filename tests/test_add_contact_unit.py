@@ -11,12 +11,11 @@ from wechat_mcp.add_contact_by_wechat_id_utils import (
 from wechat_mcp.wechat_vision import OCRTextBox, Rect, WindowSnapshot
 
 
-def test_matches_search_id_entry_supports_weixin_and_wechat_variants() -> None:
-    assert _matches_search_id_entry("Search Weixin ID:wew123", "Search WeChat ID")
-    assert _matches_search_id_entry("Search Weixin ID:zzznonexistent98...", "Search WeChat ID")
-    assert _matches_search_id_entry("Search WeChat ID:alice_01", "Search WeChat ID")
-    assert not _matches_search_id_entry("Internet search results", "Search WeChat ID")
-    assert not _matches_search_id_entry("Weixin Official Account", "Search WeChat ID")
+def test_matches_search_id_entry_matches_weixin_id_card() -> None:
+    assert _matches_search_id_entry("Search Weixin ID:wew123")
+    assert _matches_search_id_entry("Search Weixin ID:zzznonexistent98...")
+    assert not _matches_search_id_entry("Internet search results")
+    assert not _matches_search_id_entry("Weixin Official Account")
 
 
 def test_inspect_row_control_state_detects_left_checkbox_and_right_toggle() -> None:
@@ -88,14 +87,13 @@ def test_add_contact_full_mocked_flow_configures_fields_toggles_and_clicks_ok(
     req_bounds = Rect(520.0, 210.0, 360.0, 560.0)
 
     monkeypatch.setattr(mod, "activate_wechat", lambda: 2399)
-    monkeypatch.setattr(mod, "get_wechat_ax_app", lambda: object())
     monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
 
-    def fake_search(_ax, _q):
+    def fake_search(_q):
         nonlocal stale_cleaned_before_search
         stale_cleaned_before_search = not add_open and not req_open
 
-    def fake_click_more(_ax, _lbl):
+    def fake_click_more():
         nonlocal add_open
         add_open = True
         return True
@@ -175,7 +173,7 @@ def test_add_contact_full_mocked_flow_configures_fields_toggles_and_clicks_ok(
             req_open = False
 
     monkeypatch.setattr(mod, "focus_and_type_search", fake_search)
-    monkeypatch.setattr(mod, "_click_more_card_by_title", fake_click_more)
+    monkeypatch.setattr(mod, "_click_search_weixin_id_card", fake_click_more)
     monkeypatch.setattr(mod, "find_wechat_window_by_title", fake_find_win)
     monkeypatch.setattr(mod, "send_key_with_modifiers", fake_send_key)
     monkeypatch.setattr(mod, "capture_window", fake_capture)

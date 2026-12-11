@@ -44,7 +44,7 @@ def compute_composer_input_point(composer_area: Rect) -> tuple[float, float]:
     return (local_x, local_y)
 
 
-def find_input_field(ax_app: object = None) -> tuple[float, float]:
+def find_input_field() -> tuple[float, float]:
     """
     Locate the global screen coordinates of the chat composer input field
     across arbitrary window sizes and display positions.

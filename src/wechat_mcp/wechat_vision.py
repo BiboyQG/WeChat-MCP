@@ -9,7 +9,7 @@ from PIL import Image
 
 from .logging_config import logger
 
-MAIN_WINDOW_TITLES = frozenset({"Weixin", "WeChat", "微信"})
+MAIN_WINDOW_TITLES = frozenset({"Weixin", "微信"})
 EXCLUDED_MAIN_WINDOW_TITLES = frozenset(
     {
         "Moments",
@@ -326,7 +326,7 @@ def find_main_wechat_window(pid: int) -> dict[str, Any]:
     """
     Locate the main WeChat window across arbitrary displays and window managers.
 
-    Prefers an explicit main window title ('Weixin' / 'WeChat' / '微信') and falls
+    Prefers an explicit main window title ('Weixin' / '微信') and falls
     back to the largest non-dialog layer-0 WeChat window (>= 450x320 pt).
     """
     windows = list_wechat_windows(pid)

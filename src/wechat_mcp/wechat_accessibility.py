@@ -11,15 +11,8 @@ from ApplicationServices import (
     AXUIElementCreateApplication,
     AXValueGetType,
     AXValueGetValue,
-    kAXChildrenAttribute,
-    kAXIdentifierAttribute,
-    kAXPositionAttribute,
-    kAXRoleAttribute,
-    kAXSizeAttribute,
-    kAXTitleAttribute,
     kAXValueCGPointType,
     kAXValueCGSizeType,
-    kAXWindowRole,
 )
 from Quartz import (
     CGEventCreateKeyboardEvent,
@@ -49,7 +42,6 @@ from .wechat_vision import (
     estimate_vertical_shift,
     find_main_wechat_window,
     find_search_popup_window,
-    find_wechat_window_by_title,
     max_region_brightness,
     ocr_region,
 )
@@ -66,7 +58,6 @@ KNOWN_SEARCH_SECTIONS = frozenset(
         "Features",
         "Mini Programs",
         "Internet search results",
-        "Search Network",
         "More",
     }
 )
@@ -74,7 +65,6 @@ KNOWN_SEARCH_SECTIONS = frozenset(
 SEARCH_SUBTITLE_PREFIXES = (
     "Include:",
     "Weixin ID:",
-    "WeChat ID:",
     "[Chat History]",
     "［Chat History］",
     "Nickname:",
@@ -110,25 +100,6 @@ def ax_get(element: Any, attribute: str) -> Any:
     return value
 
 
-def dfs(element: Any, predicate: Callable[[Any, Any, Any, Any], bool]) -> Any:
-    if element is None:
-        return None
-
-    role = ax_get(element, kAXRoleAttribute)
-    title = ax_get(element, kAXTitleAttribute)
-    identifier = ax_get(element, kAXIdentifierAttribute)
-
-    if predicate(element, role, title, identifier):
-        return element
-
-    children = ax_get(element, kAXChildrenAttribute) or []
-    for child in children:
-        found = dfs(child, predicate)
-        if found is not None:
-            return found
-    return None
-
-
 def activate_wechat() -> int:
     """Bring WeChat to the foreground and return its process identifier (PID)."""
     apps = AppKit.NSRunningApplication.runningApplicationsWithBundleIdentifier_(
@@ -146,52 +117,11 @@ def activate_wechat() -> int:
 
 def get_wechat_ax_app() -> Any:
     """
-    Activate WeChat and return its top-level AXUIElement application handle.
+    Activate WeChat and return its top-level AXUIElement application handle
+    (used for OS-level AXMenuBar and top-level AXWindow focus/raise).
     """
     pid = activate_wechat()
     return AXUIElementCreateApplication(pid)
-
-
-def _find_window_by_title(ax_app: Any, title: str) -> dict[str, Any] | Any | None:
-    """
-    Locate a top-level WeChat window with the given title via CGWindowList
-    (falling back to AXWindow traversal if needed).
-    """
-    apps = AppKit.NSRunningApplication.runningApplicationsWithBundleIdentifier_(
-        WECHAT_BUNDLE_ID
-    )
-    if apps:
-        pid = int(apps[0].processIdentifier())
-        win_info = find_wechat_window_by_title(pid, title)
-        if win_info is not None:
-            return win_info
-
-    if ax_app is not None:
-
-        def is_window(el: Any, role: Any, current_title: Any, identifier: Any) -> bool:
-            return (
-                role == kAXWindowRole
-                and isinstance(current_title, str)
-                and current_title == title
-            )
-
-        return dfs(ax_app, is_window)
-    return None
-
-
-def _wait_for_window(
-    ax_app: Any, title: str, timeout: float = 5.0
-) -> dict[str, Any] | Any | None:
-    """Wait for a top-level WeChat window with the given title to appear."""
-    end = time.time() + timeout
-    while time.time() < end:
-        window = _find_window_by_title(ax_app, title)
-        if window is not None:
-            logger.info("Found window %r", title)
-            return window
-        time.sleep(0.1)
-    logger.warning("Timed out waiting for window %r", title)
-    return None
 
 
 def _normalize_chat_title(name: str) -> str:
@@ -412,7 +342,7 @@ def extract_sidebar_chat_targets(
     return results
 
 
-def collect_chat_elements(ax_app: Any = None) -> dict[str, ScreenTarget]:
+def collect_chat_elements() -> dict[str, ScreenTarget]:
     """Collect visible chat targets from the left session list keyed by display name."""
     pid = activate_wechat()
     main_win = find_main_wechat_window(pid)
@@ -421,9 +351,9 @@ def collect_chat_elements(ax_app: Any = None) -> dict[str, ScreenTarget]:
     return extract_sidebar_chat_targets(snapshot, layout.sidebar_list)
 
 
-def find_chat_element_by_name(ax_app: Any, chat_name: str) -> ScreenTarget | None:
+def find_chat_element_by_name(chat_name: str) -> ScreenTarget | None:
     """Find a visible sidebar chat target matching chat_name (exact or case-insensitive)."""
-    chat_elements = collect_chat_elements(ax_app)
+    chat_elements = collect_chat_elements()
     if chat_name in chat_elements:
         return chat_elements[chat_name]
 
@@ -538,39 +468,15 @@ def long_press_screen_point(
         CGEventPost(kCGHIDEventTap, event_up)
 
 
-def _resolve_target_point(element: Any) -> tuple[float, float]:
-    if isinstance(element, ScreenTarget):
-        return (element.screen_x, element.screen_y)
-    if (
-        isinstance(element, tuple)
-        and len(element) == 2
-        and isinstance(element[0], (int, float))
-        and isinstance(element[1], (int, float))
-    ):
-        return (float(element[0]), float(element[1]))
-
-    pos_ref = ax_get(element, kAXPositionAttribute)
-    size_ref = ax_get(element, kAXSizeAttribute)
-    point = axvalue_to_point(pos_ref)
-    size = axvalue_to_size(size_ref)
-    if point is None or size is None:
-        raise RuntimeError("Failed to get bounds for element")
-    return (point[0] + size[0] / 2.0, point[1] + size[1] / 2.0)
+def click_element_center(target: ScreenTarget | tuple[float, float]) -> None:
+    """Synthesize a left mouse click at the visual center of a ScreenTarget or coordinate pair."""
+    if isinstance(target, ScreenTarget):
+        click_screen_point(target.screen_x, target.screen_y)
+    else:
+        click_screen_point(float(target[0]), float(target[1]))
 
 
-def click_element_center(element: Any) -> None:
-    """Synthesize a left mouse click at the visual center of a ScreenTarget or AX element."""
-    cx, cy = _resolve_target_point(element)
-    click_screen_point(cx, cy)
-
-
-def long_press_element_center(element: Any, hold_seconds: float = 2.2) -> None:
-    """Synthesize a long left mouse press at the center of a ScreenTarget or AX element."""
-    cx, cy = _resolve_target_point(element)
-    long_press_screen_point(cx, cy, hold_seconds=hold_seconds)
-
-
-def focus_and_type_search(ax_app: Any, text: str) -> None:
+def focus_and_type_search(text: str) -> None:
     """
     Focus WeChat's global search input via Command+F (with click fallback on the
     detected search bar pill) and paste the query text.
@@ -602,7 +508,7 @@ def focus_and_type_search(ax_app: Any, text: str) -> None:
 
 @dataclass
 class SearchEntry:
-    element: Any
+    element: ScreenTarget
     text: str
     y: float
     is_header: bool = False
@@ -719,7 +625,7 @@ def extract_search_entries_from_popup(popup_snap: WindowSnapshot) -> list[Search
     return entries
 
 
-def get_search_list(ax_app: Any = None, timeout: float = 2.5) -> dict[str, Any]:
+def get_search_list(timeout: float = 2.5) -> dict[str, Any]:
     """
     Wait for and return the CGWindow metadata dict for WeChat's global search popover.
     """
@@ -936,13 +842,13 @@ def _resolve_frame_sections(
 
 
 def _select_contact_from_search_results(
-    ax_app: Any, contact_name: str
+    contact_name: str,
 ) -> tuple[bool, dict[str, list[str]]]:
     """
     Select an exact match from WeChat's global search popover, preferring Contacts
     over Group Chats and preserving section context while scrolling expanded results.
     """
-    search_list = get_search_list(ax_app)
+    search_list = get_search_list()
 
     aggregated_contacts: list[str] = []
     aggregated_groups: list[str] = []
@@ -981,7 +887,7 @@ def _select_contact_from_search_results(
 
     # Anchor top-of-scroll default to the topmost known section in case expanding clipped y=0.
     prev_bottom_section = seen_sections[0] if seen_sections else None
-    search_list = get_search_list(ax_app)
+    search_list = get_search_list()
     center = get_list_center(search_list)
     last_signature: tuple[tuple[str, float], ...] | None = None
     stable = 0
@@ -1004,7 +910,7 @@ def _select_contact_from_search_results(
             ):
                 expanded_sections.add(sec)
                 expanded_now = True
-                search_list = get_search_list(ax_app)
+                search_list = get_search_list()
                 center = get_list_center(search_list)
                 entries = _collect_search_entries(search_list)
                 if not entries:
@@ -1067,9 +973,8 @@ def open_chat_for_contact(chat_name: str) -> dict[str, Any] | None:
     exact match, returning structured candidates when no exact match exists.
     """
     logger.info("Opening chat for name: %s", chat_name)
-    ax_app = get_wechat_ax_app()
 
-    element = find_chat_element_by_name(ax_app, chat_name)
+    element = find_chat_element_by_name(chat_name)
     if element is not None:
         logger.info("Found chat %r in sidebar, clicking center", chat_name)
         click_element_center(element)
@@ -1077,10 +982,10 @@ def open_chat_for_contact(chat_name: str) -> dict[str, Any] | None:
         return None
 
     logger.info("Chat %r not visible in sidebar, using global search", chat_name)
-    focus_and_type_search(ax_app, chat_name)
+    focus_and_type_search(chat_name)
 
     try:
-        found, candidates = _select_contact_from_search_results(ax_app, chat_name)
+        found, candidates = _select_contact_from_search_results(chat_name)
         if found:
             logger.info("Opened chat for %s via search results", chat_name)
             time.sleep(0.4)
@@ -1129,16 +1034,16 @@ def axvalue_to_size(ax_value: Any) -> tuple[float, float] | None:
     return float(cg_size.width), float(cg_size.height)
 
 
-def get_list_center(target: Any) -> tuple[float, float]:
+def get_list_center(target: dict[str, Any] | Rect) -> tuple[float, float]:
     """
-    Compute the global on-screen center point of a Rect/window dict/AX element
+    Compute the global on-screen center point of a CGWindow dict or Rect
     for scroll-wheel dispatch.
     """
     if isinstance(target, dict) and isinstance(target.get("bounds"), Rect):
         return target["bounds"].center
     if isinstance(target, Rect):
         return target.center
-    return _resolve_target_point(target)
+    raise TypeError(f"Unsupported scroll target type: {type(target)!r}")
 
 
 _CACHED_UPWARD_SCROLL_SIGN: int | None = None

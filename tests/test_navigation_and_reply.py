@@ -360,7 +360,7 @@ def test_search_scrolling_retains_scrolled_off_sections_and_expands_delayed_grou
     monkeypatch.setattr(
         wx_ax,
         "get_search_list",
-        lambda _ax=None, timeout=2.5: {"window_id": 99, "bounds": Rect(0, 0, 368, 300)},
+        lambda timeout=2.5: {"window_id": 99, "bounds": Rect(0, 0, 368, 300)},
     )
 
     def fake_collect(_sl: object) -> list[wx_ax.SearchEntry]:
@@ -375,7 +375,7 @@ def test_search_scrolling_retains_scrolled_off_sections_and_expands_delayed_grou
     monkeypatch.setattr(wx_ax, "dismiss_search_popup_if_open", lambda: None)
     monkeypatch.setattr(wx_ax.time, "sleep", lambda _s: None)
 
-    found, candidates = wx_ax._select_contact_from_search_results(None, "Target Group")
+    found, candidates = wx_ax._select_contact_from_search_results("Target Group")
     assert found is True
     assert clicked == ["View All(15)", "View All(20)", "Target Group"]
     assert "C10" in candidates["contacts"]
