@@ -4,14 +4,13 @@ This document provides detailed information about the WeChat MCP server implemen
 
 ## Overview
 
-This project provides an MCP server that automates WeChat on macOS using the Accessibility API and screen capture. It exposes tools that LLMs can call to:
+Because WeChat 4.x for Mac hides its internal macOS Accessibility (`AXUIElement`) widget hierarchy, this project automates WeChat using native single-window `CGWindowListCreateImage` screen capture, Apple `Vision` (`VNRecognizeTextRequest` Accurate CJK + English refinement) OCR, dynamic 2D layout & bubble segmentation, and `CGEvent` / Accessibility input synthesis. It adapts automatically to arbitrary window dimensions, multi-monitor negative screen coordinates, tiling window managers (such as AeroSpace), and scroll-wheel reversers (such as Mos or LinearMouse).
 
-- Fetch recent messages for a specific chat (contact or group)
-- Generate and send a reply to a chat based on recent history
+> **Current UI preset**: WeChat for Mac **English UI + Dark Mode** (full CJK + English OCR for chat titles, contacts, and messages).
 
 ## Tools exposed to MCP clients
 
-The server is implemented in `src/wechat_mcp/mcp_server.py` and defines two `@mcp.tool()` functions:
+The server is implemented in `src/wechat_mcp/mcp_server.py` and defines four `@mcp.tool()` functions:
 
 ### `fetch_messages_by_chat`
 
@@ -42,29 +41,35 @@ Ensures the chat for `chat_name` is open (skipping an extra click when the curre
 
 If an error occurs, the tools return an object containing an `"error"` field describing the issue.
 
-Internally, `fetch_messages_by_chat` scrolls the WeChat message list using the system's standard macOS scroll semantics (no third‑party scroll reversal tools enabled) and continues scrolling until it has assembled the true last `last_n` messages or reached the beginning of the chat history, rather than stopping after a fixed number of scroll steps.
+Internally, `fetch_messages_by_chat` auto-calibrates scroll-wheel polarity using normalized row-profile cross-correlation (supporting both native macOS scrolling and third-party wheel reversers such as Mos or LinearMouse), segments 2D message bubbles and cards while excluding bare timestamps and group sender headers, and merges newly revealed history frames via semi-global suffix-to-prefix sequence alignment until `last_n` messages are collected or the top of the chat is reached.
 
 ### `add_contact_by_wechat_id`
 
 **Signature**:\
 `add_contact_by_wechat_id(wechat_id: str, friending_msg: str | null = null, remark: str | null = null, tags: str | null = null, privacy: str | null = null, hide_my_posts: bool = false, hide_their_posts: bool = false) -> dict`
 
-Adds a new contact using a WeChat ID by driving WeChat’s built‑in “Add Contacts” and “Send Friend Request” flows via the Accessibility API. It:
+Adds a new contact using a WeChat ID by driving WeChat’s built‑in “Add Contacts” and “Send Friend Request” flows via Vision OCR and visual control-state detection. It:
 
 - Types the given `wechat_id` into the global search box via `focus_and_type_search`.
-- In the search results list, finds the **“Search WeChat ID”** card and clicks it.
-- Waits for the **“Add Contacts”** window and clicks the **“Add to Contacts”** button (AXButton with identifier `add_friend_button`).
+- In the floating search results popup, finds the **“Search Weixin ID:<id>”** / **“Search WeChat ID:<id>”** card (scrolling if needed) and clicks it.
+- Waits for the **“Add Contacts”** window and clicks **“Add to Contacts”** (failing fast and closing the dialog if WeChat reports `"User not found"` or `"Messages"`).
 - Waits for the **“Send Friend Request”** window and optionally customizes:
-  - The **friending message** (AXTextArea titled `"Send Friend Request"`).
-  - The **remark** (AXTextField titled `"ModifyRemark"`).
-  - The **privacy** section:
-    - `privacy = "all"` (default) selects `"Chats, Moments, WeRun, etc."` and applies:
-      - `hide_my_posts` → checkbox titled `"Hide My Posts"`
-      - `hide_their_posts` → checkbox titled `"Hide Their Posts"`
-    - `privacy = "chats_only"` selects `"Chats Only"` and ignores the hide flags.
-- Finally clicks the **“OK”** button to submit the friend request.
+  - The **friending message** input field.
+  - The **Alias / remark** input field.
+  - The **Privacy** section (`"all"` → `"Chats, Moments, WeRun, etc."` with visual state inspection/toggling of `"Hide My Posts"` and `"Hide Their Posts"`, or `"chats_only"` → `"Chats Only"`).
+- Clicks **“OK”**, waits for dialog dismissal, and closes the underlying **“Add Contacts”** window cleanly.
 
-On success it returns a JSON object describing the applied settings (including `wechat_id`, `friending_msg`, `remark`, `tags`, `privacy`, and post‑visibility flags). If any step fails (for example the “Search WeChat ID” card is missing or a window does not appear), it returns an object with an `"error"` description, the `wechat_id`, and a `"stage"` field indicating which step failed.
+### `publish_moment_without_media`
+
+**Signature**:\
+`publish_moment_without_media(content: str, publish: bool = true) -> dict`
+
+Publishes (or prepares a draft of) a text-only Moments post without media across both WeChat 4.2's embedded `Discover → Moments` view (`Cmd+4`) and standalone popped-out `"Moments"` windows:
+
+- Switches to Moments without deselecting an already-highlighted green `"Moments"` row, and locates the top-right camera (`Post`) icon across arbitrary window widths and cover photos.
+- Long-presses the camera icon (`1.4s`) to open the compact text-only `"Moments"` composer dialog (or raises and clears an existing draft composer window).
+- Pastes `content` via lossless clipboard snapshot/restore and verifies that the `"Post"` button transitions to enabled green.
+- When `publish=False`, leaves the populated draft window open (`{"content": content, "posted": False}`); when `publish=True`, clicks `"Post"`, waits for composer closure, restores the `Chats` tab if needed, and returns `{"content": content, "posted": True}`.
 
 ## Architecture
 
@@ -83,6 +88,16 @@ The main MCP server implementation that:
   - `add_contact_by_wechat_id(...)`
 - Handles multiple transport types (stdio, streamable-http, sse)
 - Provides the main entry point via the `main()` function
+
+#### `src/wechat_mcp/wechat_vision.py`
+
+Provides the native macOS visual perception layer replacing broken internal AX widget traversal:
+
+- `list_wechat_windows` / `find_main_wechat_window` / `find_wechat_window_by_title` / `find_search_popup_window` - Enumerate on-screen WeChat `CGWindow`s (including `layer=3` floating search popups and negative multi-display coordinates).
+- `capture_window` + `WindowSnapshot` - Capture single windows by `CGWindowID` at native Retina resolution alongside a `1x` logical-point RGB image and local-to-screen coordinate transforms.
+- `ocr_region` - Run dual-pass Apple `Vision` Accurate OCR (`zh-Hans`/`zh-Hant`/`en-US` + `en-US` Latin refinement) in a single `VNImageRequestHandler` pass.
+- `detect_main_window_layout` - Dynamically detect the 3-pane WeChat dividers (`nav_rail`, `sidebar_search_bar`, `sidebar_list`, `chat_header`, `message_area`, `composer_area`) across arbitrary window sizes and splitter widths.
+- `compute_row_profile` / `estimate_vertical_shift` - Measure vertical scroll displacement via mean-centered Pearson cross-correlation.
 
 #### `src/wechat_mcp/wechat_accessibility.py`
 
@@ -199,12 +214,14 @@ You can customize the log directory via:
 
 - `WECHAT_MCP_LOG_DIR` – directory path where `.log` files should be stored (defaults to `logs` under the current working directory)
 
-## macOS and Accessibility requirements
+## macOS Accessibility & Screen Recording requirements
 
-Because this project interacts with WeChat via the macOS Accessibility API:
+Because WeChat 4.x hides its internal Accessibility tree, this project combines `CGWindow` capture + Apple `Vision` OCR with `CGEvent` / Accessibility window management:
 
-- WeChat must be running (`com.tencent.xinWeChat`)
-- The Python process (or the terminal app running it) must have Accessibility permissions enabled in **System Settings → Privacy & Security → Accessibility**
+- WeChat for Mac (`com.tencent.xinWeChat`, `4.x+`) must be running in **English UI + Dark Mode**
+- The Python process (or the terminal / MCP host app running it) must have **both** permissions enabled in **System Settings → Privacy & Security**:
+  1. **Accessibility**
+  2. **Screen & System Audio Recording**
 
 The helper scripts and MCP tools rely on:
 

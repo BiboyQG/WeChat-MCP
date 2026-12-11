@@ -10,7 +10,7 @@
 
 </div>
 
-An MCP server that automates WeChat on macOS using the Accessibility API and screen capture. It enables LLMs to interact with WeChat chats programmatically.
+An MCP server that automates WeChat 4.x+ on macOS using native Apple Vision OCR, dynamic 2D window layout/bubble detection, and Accessibility/Quartz input synthesis — working even though WeChat 4.x hides its internal Accessibility widget tree.
 
 ## Features
 
@@ -85,13 +85,14 @@ codex mcp add wechat-mcp -- uv --directory $(pwd) run wechat-mcp
 
 </details>
 
-### macOS Permissions
+### macOS Permissions & UI Settings
 
-⚠️ **Important**: Grant Accessibility permissions to your terminal:
+⚠️ **Important**: Grant **both** Accessibility and Screen Recording permissions to your terminal (or MCP host app):
 
-1. Open **System Settings → Privacy & Security → Accessibility**
-2. Add your terminal application (Terminal.app, iTerm2, etc.)
-3. Ensure WeChat is running before using the server
+1. Open **System Settings → Privacy & Security → Accessibility** and enable your terminal / MCP host app (Terminal.app, iTerm2, Ghostty, Claude, etc.)
+2. Open **System Settings → Privacy & Security → Screen & System Audio Recording** and enable the same app
+3. Set WeChat for Mac (`4.x+`) to **English** interface language + **Dark Mode** (Chinese chat names, contact names, and message text are fully supported; Chinese UI & Light Mode presets are planned next)
+4. Ensure WeChat is running before using the server (arbitrary window sizes, tiling WMs such as AeroSpace, multi-monitor setups, and scroll tools such as Mos are supported automatically)
 
 ## Usage
 
@@ -155,10 +156,10 @@ uv run wechat-mcp --transport stdio
 
 ## Requirements
 
-- macOS (uses Accessibility API)
-- WeChat for Mac installed and running
+- macOS (Apple Vision framework, Quartz `CGWindow` capture, and Accessibility / `CGEvent` APIs)
+- WeChat for Mac (`4.x+`) installed and running (currently configured to **English UI + Dark Mode**)
 - Python 3.12+
-- Accessibility permissions for terminal
+- **Accessibility** and **Screen Recording** permissions granted to the terminal / MCP host app
 
 ## Contributing
 
