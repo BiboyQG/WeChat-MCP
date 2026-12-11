@@ -69,6 +69,12 @@ def _make_dark_wechat_window(
 @pytest.mark.parametrize(
     ("width", "height", "nav_x", "sidebar_x", "header_y", "composer_y"),
     [
+        # WeChat 4.2 hardware minimum window size with collapsed 76pt avatar-only sidebar
+        (500, 444, 60, 136, 51, 245),
+        # Narrow tall portrait strip
+        (580, 1350, 60, 216, 51, 1151),
+        # Wide ultra-short letterbox window
+        (1050, 460, 60, 300, 51, 261),
         # User's AeroSpace portrait secondary display
         (1080, 1879, 60, 300, 51, 1678),
         # Compact laptop half-screen tile

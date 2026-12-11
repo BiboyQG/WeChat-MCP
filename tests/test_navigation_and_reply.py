@@ -101,6 +101,10 @@ def test_extract_sidebar_chat_targets_skips_previews_and_timestamps(
     assert targets["Alice"].screen_x == pytest.approx(1920.0 + 116.0 + 25.0)
     assert targets["Alice"].screen_y == pytest.approx(-367.0 + 68.0 + 7.0)
 
+    # Collapsed 76pt avatar-only sidebar (500x444 minimum window) returns {} without OCR
+    collapsed_sidebar = Rect(60.0, 52.0, 76.0, 392.0)
+    assert wx_ax.extract_sidebar_chat_targets(snap, collapsed_sidebar) == {}
+
 
 def test_search_popup_parsing_and_exact_matching(
     monkeypatch: pytest.MonkeyPatch,
@@ -414,4 +418,52 @@ def test_pasteboard_snapshot_and_restore_preserves_empty_and_binary() -> None:
         assert bytes(restored_data) == png_bytes
     finally:
         pb.releaseGlobally()
+
+
+def test_dismiss_search_popup_if_open_closes_collapsed_54pt_search_bar(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    class FakeApp:
+        def processIdentifier(self) -> int:
+            return 44162
+
+    fake_appkit = SimpleNamespace(
+        NSRunningApplication=SimpleNamespace(
+            runningApplicationsWithBundleIdentifier_=lambda _bid: [FakeApp()]
+        )
+    )
+    monkeypatch.setattr(wx_ax, "AppKit", fake_appkit)
+    monkeypatch.setattr(
+        wx_ax,
+        "find_main_wechat_window",
+        lambda _pid: {"window_id": 1, "bounds": Rect(1952.0, 122.0, 500.0, 444.0)},
+    )
+    monkeypatch.setattr(wx_ax.time, "sleep", lambda _s: None)
+
+    open_state = {"height": 54.0}
+    seen_min_heights: list[float] = []
+    escapes: list[int] = []
+
+    def fake_find_popup(_pid: int, _bounds: Rect, min_height: float = 85.0):
+        seen_min_heights.append(min_height)
+        if open_state["height"] >= min_height:
+            return {
+                "window_id": 77,
+                "bounds": Rect(2012.0, 122.0, 368.0, open_state["height"]),
+            }
+        return None
+
+    def fake_escape() -> None:
+        escapes.append(1)
+        open_state["height"] = 0.0
+
+    monkeypatch.setattr(wx_ax, "find_search_popup_window", fake_find_popup)
+    monkeypatch.setattr(wx_ax, "press_escape", fake_escape)
+
+    wx_ax.dismiss_search_popup_if_open()
+    assert escapes == [1]
+    assert seen_min_heights == [40.0, 40.0]
+
 

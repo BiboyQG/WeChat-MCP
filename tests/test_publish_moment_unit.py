@@ -256,8 +256,35 @@ def test_is_discover_row_selected_avoids_deselecting_green_active_row() -> None:
     draw.rectangle((60, 54, 300, 96), fill=(7, 193, 96))
     assert _is_discover_row_selected(selected, row_rect) is True
 
+    # In collapsed 500x444 mode (sidebar_span=(60, 136)), green pixels right across
+    # the divider in the content pane [137..190] must NOT false-positive an unselected row!
+    collapsed_row = Rect(64.0, 56.0, 68.0, 36.0)
+    bleed_img = Image.new("RGB", (500, 200), (47, 47, 48))
+    d_bleed = ImageDraw.Draw(bleed_img)
+    d_bleed.rectangle((137, 50, 220, 100), fill=(7, 193, 96))
+    assert (
+        _is_discover_row_selected(
+            bleed_img, collapsed_row, sidebar_span=(60.0, 136.0)
+        )
+        is False
+    )
+    d_bleed.rectangle((60, 54, 136, 96), fill=(7, 193, 96))
+    assert (
+        _is_discover_row_selected(
+            bleed_img, collapsed_row, sidebar_span=(60.0, 136.0)
+        )
+        is True
+    )
+
     # Content literally starting with 'Say something...' still passes _is_post_button_enabled via green Post button
-    from wechat_mcp.publish_moment_utils import _is_post_button_enabled
+    from wechat_mcp.publish_moment_utils import (
+        _is_discover_header_text,
+        _is_post_button_enabled,
+    )
+
+    assert _is_discover_header_text("Discover") is True
+    assert _is_discover_header_text("Disc...") is True
+    assert _is_discover_header_text("Chats") is False
 
     comp_img = Image.new("RGB", (360, 400), (30, 30, 31))
     d_comp = ImageDraw.Draw(comp_img)

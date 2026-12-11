@@ -264,6 +264,7 @@ def test_get_upward_scroll_sign_restores_viewport_after_probe(monkeypatch) -> No
     from wechat_mcp.wechat_vision import WindowSnapshot
 
     monkeypatch.setattr(wa, "_CACHED_UPWARD_SCROLL_SIGN", None)
+    monkeypatch.setattr(wa, "_CACHED_PX_PER_LINE", 14.0)
     monkeypatch.setattr(wa.time, "sleep", lambda _s: None)
 
     scroll_area = Rect(0.0, 0.0, 360.0, 320.0)
@@ -296,9 +297,184 @@ def test_get_upward_scroll_sign_restores_viewport_after_probe(monkeypatch) -> No
 
     sign = wa.get_upward_scroll_sign(win_info, scroll_area)
     assert sign == -1
-    assert len(dispatched) == 2
-    assert dispatched[0] == -dispatched[1]
+    assert len(dispatched) == 3
+    assert sum(dispatched) == 0
     assert scroll_pos == 100
+    # Calibrated 10px/line gain yields small 6-7 line step on a 193pt short viewport (500x444)
+    assert 5 <= wa.compute_scroll_lines(193.0 * 0.34, min_lines=2, max_lines=32) <= 8
+
+    # Periodic green bubbles of varying width in a 500x444 (193pt tall) viewport must NOT alias to negative shift
+    compact_ma = Rect(136.0, 52.0, 364.0, 193.0)
+    f0 = Image.new("RGB", (500, 444), (30, 30, 31))
+    df0 = ImageDraw.Draw(f0)
+    df0.rectangle((360, 92, 430, 132), fill=(68, 207, 141))   # short right bubble
+    df0.rectangle((210, 158, 430, 198), fill=(68, 207, 141))  # wide right bubble (period 66px)
+
+    f1 = Image.new("RGB", (500, 444), (30, 30, 31))
+    df1 = ImageDraw.Draw(f1)
+    df1.rectangle((240, 64, 430, 104), fill=(68, 207, 141))   # newly revealed bubble entering top
+    df1.rectangle((360, 130, 430, 170), fill=(68, 207, 141))  # short bubble shifted +38px
+    df1.rectangle((210, 196, 430, 236), fill=(68, 207, 141))  # wide bubble shifted +38px
+
+    assert estimate_vertical_shift(
+        compute_row_profile(f0, compact_ma),
+        compute_row_profile(f1, compact_ma),
+    ) == 38
+
+
+def test_scroll_calibration_short_headroom_partial_clamp_and_tall_small_shift(
+    monkeypatch,
+) -> None:
+    import wechat_mcp.wechat_accessibility as wa
+    from wechat_mcp.wechat_vision import WindowSnapshot
+
+    monkeypatch.setattr(wa.time, "sleep", lambda _s: None)
+
+    # 1. Tall portrait 1080x1879 sparse viewport with a small 14px shift (high r0 > 0.94, low zero_mae < 4)
+    # must NOT falsely collapse to 0 shift.
+    tall_area = Rect(300.0, 52.0, 780.0, 1627.0)
+    t0 = Image.new("RGB", (1080, 1879), (30, 30, 31))
+    dt0 = ImageDraw.Draw(t0)
+    dt0.rectangle((380, 400, 920, 720), fill=(68, 207, 141))
+    t1 = Image.new("RGB", (1080, 1879), (30, 30, 31))
+    dt1 = ImageDraw.Draw(t1)
+    dt1.rectangle((380, 414, 920, 734), fill=(68, 207, 141))
+    assert (
+        estimate_vertical_shift(
+            compute_row_profile(t0, tall_area),
+            compute_row_profile(t1, tall_area),
+        )
+        == 14
+    )
+
+    # 2. Short-headroom chat under Mos-inverted scrolling: only 32px of upward headroom left,
+    # so step 1 (-probe) moves +32px and hits top (0), step 2 moves 0px, and restore (+2*probe)
+    # moves back down to original scroll_pos=32. Must calibrate sign == -1, never +1!
+    monkeypatch.setattr(wa, "_CACHED_UPWARD_SCROLL_SIGN", None)
+    monkeypatch.setattr(wa, "_CACHED_PX_PER_LINE", 14.0)
+    scroll_area = Rect(0.0, 0.0, 360.0, 300.0)
+    win_info = {"window_id": 101, "bounds": scroll_area}
+    scroll_pos = 32  # 0 = top boundary, 32 = bottom boundary!
+
+    def capture_short_headroom(_win):
+        img = Image.new("RGB", (360, 300), (30, 30, 31))
+        d = ImageDraw.Draw(img)
+        y = 140 - scroll_pos
+        d.rectangle((40, y, 300, y + 48), fill=(68, 207, 141))
+        return WindowSnapshot(101, "Weixin", scroll_area, None, img)
+
+    def scroll_short_headroom(_center, delta_lines: int):
+        nonlocal scroll_pos
+        # Mos-inverted: +delta scrolls DOWN (towards 32), -delta scrolls UP (towards 0)
+        scroll_pos = max(0, min(32, scroll_pos + delta_lines * 20))
+
+    monkeypatch.setattr(wa, "capture_window", capture_short_headroom)
+    monkeypatch.setattr(wa, "post_scroll", scroll_short_headroom)
+
+    assert wa.get_upward_scroll_sign(win_info, scroll_area) == -1
+    assert scroll_pos == 32
+
+    # 3. Partial boundary clamp on step 2 (probe=2, 25px/line -> dy1=+50px, dy2=+10px clamped at top):
+    # _CACHED_PX_PER_LINE must reflect unclipped 25.0px/line rather than 15.0px/line.
+    monkeypatch.setattr(wa, "_CACHED_UPWARD_SCROLL_SIGN", None)
+    monkeypatch.setattr(wa, "_CACHED_PX_PER_LINE", 14.0)
+    tall_scroll_area = Rect(0.0, 0.0, 360.0, 480.0)  # len(prof0)=464 -> probe=2
+    win_info2 = {"window_id": 102, "bounds": tall_scroll_area}
+    pos2 = 60  # top=0, start=60 (only 60px headroom for two 50px steps!)
+
+    def capture_partial(_win):
+        img = Image.new("RGB", (360, 480), (30, 30, 31))
+        d = ImageDraw.Draw(img)
+        y = 220 - pos2
+        d.rectangle((40, y, 300, y + 48), fill=(68, 207, 141))
+        return WindowSnapshot(102, "Weixin", tall_scroll_area, None, img)
+
+    def scroll_partial(_center, delta_lines: int):
+        nonlocal pos2
+        pos2 = max(0, min(60, pos2 + delta_lines * 25))
+
+    monkeypatch.setattr(wa, "capture_window", capture_partial)
+    monkeypatch.setattr(wa, "post_scroll", scroll_partial)
+
+    assert wa.get_upward_scroll_sign(win_info2, tall_scroll_area) == -1
+    assert abs(wa._CACHED_PX_PER_LINE - 25.0) <= 1.5
+
+    # 4. Huge 590x1000 image card on 1080x1879 tall screen shifted by +12px (r0 > 0.985, zero_mae >= 2.0)
+    h0 = Image.new("RGB", (1080, 1879), (30, 30, 31))
+    ImageDraw.Draw(h0).rectangle((370, 300, 960, 1300), fill=(68, 207, 141))
+    h1 = Image.new("RGB", (1080, 1879), (30, 30, 31))
+    ImageDraw.Draw(h1).rectangle((370, 312, 960, 1312), fill=(68, 207, 141))
+    assert (
+        estimate_vertical_shift(
+            compute_row_profile(h0, tall_area),
+            compute_row_profile(h1, tall_area),
+        )
+        == 12
+    )
+
+    # 5. High-gain 80px/line smooth scroll on 500x444 (len(prof0)=177, max_measurable=88)
+    # where 2 steps (160px) exceed n//2 on a non-periodic canvas under Mos-inverted sign=-1.
+    monkeypatch.setattr(wa, "_CACHED_UPWARD_SCROLL_SIGN", None)
+    monkeypatch.setattr(wa, "_CACHED_PX_PER_LINE", 14.0)
+    min_ma = Rect(136.0, 52.0, 364.0, 193.0)
+    win_min = {"window_id": 103, "bounds": Rect(0.0, 0.0, 500.0, 444.0)}
+    pos_hi = 400
+
+    def capture_hi_gain(_win):
+        img = Image.new("RGB", (500, 444), (30, 30, 31))
+        d = ImageDraw.Draw(img)
+        for idx, (bx, bw, bh, col) in enumerate(
+            [
+                (160, 120, 34, (47, 47, 48)),
+                (310, 140, 38, (68, 207, 141)),
+                (160, 230, 44, (47, 47, 48)),
+                (260, 190, 32, (68, 207, 141)),
+                (160, 175, 52, (47, 47, 48)),
+                (340, 110, 36, (68, 207, 141)),
+                (160, 260, 40, (47, 47, 48)),
+                (290, 160, 36, (68, 207, 141)),
+            ]
+        ):
+            by = 60 + idx * 92 - pos_hi
+            d.rectangle((bx, by, bx + bw, by + bh), fill=col)
+        return WindowSnapshot(103, "Weixin", win_min["bounds"], None, img)
+
+    def scroll_hi_gain(_center, delta_lines: int):
+        nonlocal pos_hi
+        pos_hi = max(0, min(600, pos_hi + delta_lines * 80))
+
+    monkeypatch.setattr(wa, "capture_window", capture_hi_gain)
+    monkeypatch.setattr(wa, "post_scroll", scroll_hi_gain)
+
+    assert wa.get_upward_scroll_sign(win_min, min_ma) == -1
+    assert abs(wa._CACHED_PX_PER_LINE - 80.0) <= 2.0
+    assert pos_hi == 400
+
+    # 6. Asymmetric short-headroom boundary fallback must NOT double-count -2*trial_delta gain.
+    monkeypatch.setattr(wa, "_CACHED_UPWARD_SCROLL_SIGN", None)
+    monkeypatch.setattr(wa, "_CACHED_PX_PER_LINE", 14.0)
+    asym_area = Rect(0.0, 0.0, 360.0, 320.0)
+    win_asym = {"window_id": 104, "bounds": asym_area}
+    pos_asym = 25  # +1 line (sign=+1) hits 0 after 25px, -2 restore moves +50px to 75..100
+
+    def capture_asym(_win):
+        img = Image.new("RGB", (360, 320), (30, 30, 31))
+        d = ImageDraw.Draw(img)
+        y = 180 - pos_asym
+        d.rectangle((40, y, 300, y + 48), fill=(68, 207, 141))
+        return WindowSnapshot(104, "Weixin", asym_area, None, img)
+
+    def scroll_asym(_center, delta_lines: int):
+        nonlocal pos_asym
+        # Standard sign=+1: +delta scrolls UP (decreases pos_asym)
+        pos_asym = max(0, min(50, pos_asym - delta_lines * 25))
+
+    monkeypatch.setattr(wa, "capture_window", capture_asym)
+    monkeypatch.setattr(wa, "post_scroll", scroll_asym)
+
+    assert wa.get_upward_scroll_sign(win_asym, asym_area) == 1
+    assert abs(wa._CACHED_PX_PER_LINE - 25.0) <= 1.5
+
 
 
 def test_merge_older_messages_never_deletes_interior_messages_on_repeated_ok() -> None:

@@ -285,7 +285,18 @@ def extract_sidebar_chat_targets(
     Extract visible chat rows from the left session list sidebar, separating
     bright row titles from avatar/unread badges, right-aligned timestamps, and
     dimmer second-line message previews.
+
+    When WeChat is shrunk below ~550pt wide, the sidebar collapses into a ~76pt
+    avatar-only strip with no text titles; return `{}` immediately so callers
+    use global search (Cmd+F).
     """
+    if sidebar_list.width < 110.0:
+        logger.info(
+            "Sidebar collapsed to %.0fpt (<110pt avatar-only mode); skipping sidebar OCR",
+            sidebar_list.width,
+        )
+        return {}
+
     boxes = ocr_region(snapshot, sidebar_list)
     if not boxes:
         return {}
@@ -425,7 +436,7 @@ def press_escape() -> None:
 
 
 def dismiss_search_popup_if_open() -> None:
-    """Press Escape only if WeChat's floating search popover is currently open."""
+    """Press Escape only if WeChat's floating search results or collapsed search bar is open."""
     apps = AppKit.NSRunningApplication.runningApplicationsWithBundleIdentifier_(
         WECHAT_BUNDLE_ID
     )
@@ -436,7 +447,9 @@ def dismiss_search_popup_if_open() -> None:
         main_win = find_main_wechat_window(pid)
     except RuntimeError:
         return
-    if find_search_popup_window(pid, main_win["bounds"]) is not None:
+    for _ in range(2):
+        if find_search_popup_window(pid, main_win["bounds"], min_height=40.0) is None:
+            break
         press_escape()
         time.sleep(0.15)
 
@@ -484,26 +497,38 @@ def focus_and_type_search(text: str) -> None:
     pid = activate_wechat()
     time.sleep(0.1)
 
-    # Command+F focuses the global search field across all WeChat window sizes.
+    # Command+F focuses the global search field across all WeChat window sizes
+    # (in collapsed <550pt mode it animates open a floating top search bar).
     send_key_with_modifiers(3, kCGEventFlagMaskCommand)
-    time.sleep(0.18)
+    time.sleep(0.28)
+    main_win = find_main_wechat_window(pid)
+    collapsed_bar = find_search_popup_window(pid, main_win["bounds"], min_height=40.0)
+    if (
+        collapsed_bar is not None
+        and collapsed_bar["bounds"].y <= main_win["bounds"].y + 14.0
+    ):
+        click_screen_point(
+            collapsed_bar["bounds"].x + 110.0, collapsed_bar["bounds"].y + 28.0
+        )
+        time.sleep(0.08)
     paste_text(text, select_all=True)
-    time.sleep(0.35)
+    time.sleep(0.38)
 
-    # Fallback: if the floating search popup did not appear, click the search bar pill directly.
+    # Fallback: if a populated search results popup (>=85pt tall) did not appear,
+    # click the search bar pill (or magnifying-glass button in collapsed mode) directly.
     main_win = find_main_wechat_window(pid)
     if find_search_popup_window(pid, main_win["bounds"]) is None:
         logger.debug("Search popup not detected after Cmd+F; clicking search bar region")
         snap = capture_window(main_win)
         layout = detect_main_window_layout(snap.image_1x)
         sb = layout.sidebar_search_bar
-        pill_x = sb.x + sb.width * 0.42
-        pill_y = sb.y + sb.height * 0.54
+        pill_x = sb.center[0] if sb.width < 110.0 else (sb.x + sb.width * 0.42)
+        pill_y = sb.y + sb.height * 0.52
         sx, sy = snap.to_screen_point(pill_x, pill_y)
         click_screen_point(sx, sy)
-        time.sleep(0.18)
+        time.sleep(0.22)
         paste_text(text, select_all=True)
-        time.sleep(0.35)
+        time.sleep(0.38)
 
 
 @dataclass
@@ -949,11 +974,15 @@ def _select_contact_from_search_results(
             stable = 0
 
         prev_bottom_section = bottom_sec
+        popup_bounds: Rect = search_list["bounds"]
         downward_sign = -get_upward_scroll_sign(
             window_info=search_list,
-            scroll_area=Rect(0.0, 0.0, search_list["bounds"].width, search_list["bounds"].height),
+            scroll_area=Rect(0.0, 0.0, popup_bounds.width, popup_bounds.height),
         )
-        post_scroll(center, downward_sign * 16)
+        step_lines = compute_scroll_lines(
+            popup_bounds.height * 0.45, min_lines=3, max_lines=16
+        )
+        post_scroll(center, downward_sign * step_lines)
         time.sleep(0.24)
 
     # Dismiss the search popover only if still open so active chat stays selected.
@@ -1047,6 +1076,18 @@ def get_list_center(target: dict[str, Any] | Rect) -> tuple[float, float]:
 
 
 _CACHED_UPWARD_SCROLL_SIGN: int | None = None
+_CACHED_PX_PER_LINE: float = 14.0
+
+
+def compute_scroll_lines(
+    target_pixels: float, min_lines: int = 2, max_lines: int = 35
+) -> int:
+    """
+    Convert a desired logical-pixel scroll step into CGEvent line units using the
+    empirically calibrated pixels-per-line gain (adapting to smooth-scroll tools like Mos).
+    """
+    px_per_line = max(6.0, _CACHED_PX_PER_LINE)
+    return max(min_lines, min(max_lines, int(round(target_pixels / px_per_line))))
 
 
 def get_upward_scroll_sign(
@@ -1056,12 +1097,12 @@ def get_upward_scroll_sign(
     """
     Determine whether +delta (+1) or -delta (-1) scrolls a WeChat viewport UPWARDS
     (towards older content / top of list), automatically adapting to Natural Scrolling
-    settings and third-party wheel reversers such as Mos or LinearMouse.
+    settings and third-party wheel reversers/accelerators such as Mos or LinearMouse.
 
-    Returns +1 or -1 (defaults to +1 when the region is shorter than one screen and
-    cannot scroll in either direction).
+    Also caches the measured pixels-per-line gain so short and tall viewports scroll
+    by consistent fractional viewport steps.
     """
-    global _CACHED_UPWARD_SCROLL_SIGN
+    global _CACHED_UPWARD_SCROLL_SIGN, _CACHED_PX_PER_LINE
     if _CACHED_UPWARD_SCROLL_SIGN is not None:
         return _CACHED_UPWARD_SCROLL_SIGN
 
@@ -1071,41 +1112,123 @@ def get_upward_scroll_sign(
     if len(prof0) < 60:
         return 1
 
-    # Small adaptive probe stays well inside max_shift even on compact windows/popups
-    # and restores the viewport immediately after calibration.
-    probe = max(4, min(7, len(prof0) // 70))
+    # Two-step additive probe stays well inside max_shift even on 444pt-tall windows
+    # with smooth-scroll tools (probe=1 -> 2 lines total ~45px << max_shift=88px),
+    # rejects periodic bubble aliasing via dy1 + dy2 ~= dy_total, and restores viewport.
+    probe = max(1, min(4, len(prof0) // 220))
+    max_measurable = min(900, len(prof0) // 2)
+    boundary_fallback_sign: int | None = None
+    boundary_fallback_gain: float | None = None
 
-    post_scroll(center, probe)
-    time.sleep(0.24)
-    snap1 = capture_window(window_info)
-    prof1 = compute_row_profile(snap1.image_1x, scroll_area)
-    dy_pos = estimate_vertical_shift(prof0, prof1)
-    if dy_pos != 0:
-        post_scroll(center, -probe)
-        time.sleep(0.18)
-        _CACHED_UPWARD_SCROLL_SIGN = 1 if dy_pos > 0 else -1
-        logger.info(
-            "Calibrated upward scroll sign: %+d (probe=%+d, dy=%d)",
-            _CACHED_UPWARD_SCROLL_SIGN,
-            probe,
-            dy_pos,
+    for trial_delta in (probe, -probe):
+        post_scroll(center, trial_delta)
+        time.sleep(0.28)
+        snap1 = capture_window(window_info)
+        prof1 = compute_row_profile(snap1.image_1x, scroll_area)
+        dy1 = estimate_vertical_shift(prof0, prof1)
+        if dy1 == 0:
+            prof0 = prof1
+            continue
+
+        post_scroll(center, trial_delta)
+        time.sleep(0.28)
+        snap2 = capture_window(window_info)
+        prof2 = compute_row_profile(snap2.image_1x, scroll_area)
+        dy2 = estimate_vertical_shift(prof1, prof2)
+        dy_tot = estimate_vertical_shift(prof0, prof2)
+
+        stepped_restore = (abs(dy1) + abs(dy2)) > max_measurable
+        prof_mid: list[Any] | None = None
+        if stepped_restore:
+            post_scroll(center, -trial_delta)
+            time.sleep(0.28)
+            prof_mid = compute_row_profile(
+                capture_window(window_info).image_1x, scroll_area
+            )
+            post_scroll(center, -trial_delta)
+            time.sleep(0.28)
+        else:
+            post_scroll(center, -2 * trial_delta)
+            time.sleep(0.30)
+        prof_restored: list[Any] | None = None
+
+        same_dir_two_step = dy2 != 0 and (dy1 > 0) == (dy2 > 0)
+        if same_dir_two_step and not stepped_restore:
+            consistent_two_step = (
+                dy_tot == 0
+                or abs(dy_tot - (dy1 + dy2)) <= max(10, abs(dy1 + dy2) // 3)
+            )
+        elif same_dir_two_step and prof_mid is not None:
+            # Total two-step displacement exceeds estimate_vertical_shift's n//2 window;
+            # confirm polarity via the single-step intermediate restore displacement.
+            dy_back_check = estimate_vertical_shift(prof2, prof_mid)
+            consistent_two_step = dy_back_check != 0 and (dy_back_check > 0) != (
+                dy1 > 0
+            )
+        else:
+            consistent_two_step = False
+
+        if consistent_two_step:
+            moved_up = dy1 > 0
+            _CACHED_UPWARD_SCROLL_SIGN = (
+                (1 if trial_delta > 0 else -1)
+                if moved_up
+                else (-1 if trial_delta > 0 else 1)
+            )
+            a1, a2 = abs(dy1), abs(dy2)
+            if min(a1, a2) * 2 < max(a1, a2):
+                # Step 2 partially clamped against scroll boundary; use the unclipped step
+                gain = max(a1, a2) / abs(trial_delta)
+            else:
+                gain = (a1 + a2) / (abs(trial_delta) * 2)
+            _CACHED_PX_PER_LINE = max(8.0, min(96.0, gain))
+            logger.info(
+                "Calibrated upward scroll sign: %+d (trial=%+d, dy1=%d, dy2=%d, dy_tot=%d, px_per_line=%.1f)",
+                _CACHED_UPWARD_SCROLL_SIGN,
+                trial_delta,
+                dy1,
+                dy2,
+                dy_tot,
+                _CACHED_PX_PER_LINE,
+            )
+            return _CACHED_UPWARD_SCROLL_SIGN
+
+        prof_restored = compute_row_profile(
+            capture_window(window_info).image_1x, scroll_area
         )
-        return _CACHED_UPWARD_SCROLL_SIGN
+        if (
+            boundary_fallback_sign is None
+            and dy2 == 0
+            and dy_tot != 0
+            and (dy_tot > 0) == (dy1 > 0)
+            and abs(dy_tot - dy1) <= max(6, abs(dy1) // 4)
+        ):
+            ref_prof = prof_mid if prof_mid is not None else prof_restored
+            back_steps = 1 if prof_mid is not None else 2
+            dy_back = estimate_vertical_shift(prof2, ref_prof)
+            if dy_back != 0 and (dy_back > 0) != (dy1 > 0):
+                moved_up = dy1 > 0
+                boundary_fallback_sign = (
+                    (1 if trial_delta > 0 else -1)
+                    if moved_up
+                    else (-1 if trial_delta > 0 else 1)
+                )
+                boundary_fallback_gain = max(
+                    abs(dy1) / abs(trial_delta),
+                    abs(dy_back) / (back_steps * abs(trial_delta)),
+                )
+        prof0 = prof_restored
 
-    post_scroll(center, -probe)
-    time.sleep(0.24)
-    snap2 = capture_window(window_info)
-    prof2 = compute_row_profile(snap2.image_1x, scroll_area)
-    dy_neg = estimate_vertical_shift(prof1, prof2)
-    if dy_neg != 0:
-        post_scroll(center, probe)
-        time.sleep(0.18)
-        _CACHED_UPWARD_SCROLL_SIGN = -1 if dy_neg > 0 else 1
+    if boundary_fallback_sign is not None:
+        _CACHED_UPWARD_SCROLL_SIGN = boundary_fallback_sign
+        if boundary_fallback_gain is not None:
+            _CACHED_PX_PER_LINE = max(
+                _CACHED_PX_PER_LINE, min(96.0, boundary_fallback_gain)
+            )
         logger.info(
-            "Calibrated upward scroll sign: %+d (probe=%+d, dy=%d)",
+            "Calibrated upward scroll sign via short-headroom boundary round-trip: %+d (px_per_line=%.1f)",
             _CACHED_UPWARD_SCROLL_SIGN,
-            -probe,
-            dy_neg,
+            _CACHED_PX_PER_LINE,
         )
         return _CACHED_UPWARD_SCROLL_SIGN
 

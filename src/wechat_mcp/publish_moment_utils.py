@@ -338,7 +338,11 @@ def _find_open_composer_and_timeline(
     return composer, standalone_timeline
 
 
-def _is_discover_row_selected(image_1x: Image.Image, row_rect: Rect) -> bool:
+def _is_discover_row_selected(
+    image_1x: Image.Image,
+    row_rect: Rect,
+    sidebar_span: tuple[float, float] | None = None,
+) -> bool:
     """
     Check whether a row in WeChat 4.2's 'Discover' sidebar is already highlighted
     with WeChat's green selection background (clicking an already-selected row
@@ -350,6 +354,9 @@ def _is_discover_row_selected(image_1x: Image.Image, row_rect: Rect) -> bool:
     stride = w * 3
     x0 = max(0, int(row_rect.x) - 18)
     x1 = min(w, int(row_rect.right) + 32)
+    if sidebar_span is not None:
+        x0 = max(x0, max(0, int(sidebar_span[0])))
+        x1 = min(x1, min(w, int(sidebar_span[1])))
     y0 = max(0, int(row_rect.y) - 6)
     y1 = min(h, int(row_rect.bottom) + 6)
     if x1 <= x0 or y1 <= y0:
@@ -368,12 +375,17 @@ def _is_discover_row_selected(image_1x: Image.Image, row_rect: Rect) -> bool:
     return total > 0 and (green_hits / total) >= 0.15
 
 
+def _is_discover_header_text(text: str) -> bool:
+    norm = text.strip().lower()
+    return norm == "discover" or (norm.startswith("disc") and norm.endswith("..."))
+
+
 def _discover_sidebar_span(image_1x: Image.Image) -> tuple[float, float]:
     try:
         layout = detect_main_window_layout(image_1x)
-        return layout.nav_rail.right, max(180.0, layout.sidebar_list.width)
+        return layout.nav_rail.right, max(68.0, layout.sidebar_list.width)
     except Exception:  # noqa: BLE001
-        return 48.0, min(280.0, max(180.0, float(image_1x.width) * 0.28))
+        return 48.0, min(280.0, max(76.0, float(image_1x.width) * 0.28))
 
 
 def _open_moments_timeline(pid: int) -> tuple[dict[str, Any], bool, bool]:
@@ -397,7 +409,7 @@ def _open_moments_timeline(pid: int) -> tuple[dict[str, Any], bool, bool]:
     sb_x, sb_w = _discover_sidebar_span(main_snap.image_1x)
     top_sidebar = ocr_region(main_snap, Rect(sb_x, 0.0, sb_w, 56.0))
     was_discover = any(
-        b.text.strip().lower() == "discover" for b in top_sidebar
+        _is_discover_header_text(b.text) for b in top_sidebar
     )
 
     # Switch to Moments (Cmd+4 = virtual keycode 21; menu fallback if needed)
@@ -416,7 +428,7 @@ def _open_moments_timeline(pid: int) -> tuple[dict[str, Any], bool, bool]:
         Rect(sb_x, 0.0, sb_w, min(380.0, main_snap.bounds.height)),
     )
     has_discover = any(
-        b.text.strip().lower() == "discover" for b in sidebar_boxes
+        _is_discover_header_text(b.text) for b in sidebar_boxes
     )
     if not has_discover:
         if _trigger_window_moments_menu():
@@ -431,6 +443,9 @@ def _open_moments_timeline(pid: int) -> tuple[dict[str, Any], bool, bool]:
                 main_snap,
                 Rect(sb_x, 0.0, sb_w, min(380.0, main_snap.bounds.height)),
             )
+            has_discover = any(
+                _is_discover_header_text(b.text) for b in sidebar_boxes
+            )
 
     moments_row = next(
         (
@@ -440,17 +455,22 @@ def _open_moments_timeline(pid: int) -> tuple[dict[str, Any], bool, bool]:
         ),
         None,
     )
-    if moments_row is None and not any(
-        b.text.strip().lower() == "discover" for b in sidebar_boxes
-    ):
+    if moments_row is None and not has_discover:
         raise RuntimeError(
             "Could not open WeChat Moments view (neither standalone window nor Discover sidebar appeared)"
         )
 
-    if moments_row is not None and not _is_discover_row_selected(
-        main_snap.image_1x, moments_row.rect
+    # In collapsed narrow windows (e.g. 500x444, sidebar_w ~ 76pt), the 'Moments' label is
+    # elided in the first Discover row (y=56..94) while 'Disc...' confirms Discover mode.
+    target_row_rect = (
+        moments_row.rect
+        if moments_row is not None
+        else Rect(sb_x + 4.0, 56.0, max(20.0, sb_w - 8.0), 36.0)
+    )
+    if not _is_discover_row_selected(
+        main_snap.image_1x, target_row_rect, sidebar_span=(sb_x, sb_x + sb_w)
     ):
-        click_screen_point(*main_snap.rect_to_screen_center(moments_row.rect))
+        click_screen_point(*main_snap.rect_to_screen_center(target_row_rect))
         time.sleep(0.4)
         _, standalone = _find_open_composer_and_timeline(pid)
         if standalone is not None:

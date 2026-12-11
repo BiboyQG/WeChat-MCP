@@ -12,6 +12,7 @@ from .wechat_accessibility import (
     activate_wechat,
     click_element_center,
     click_screen_point,
+    compute_scroll_lines,
     dismiss_search_popup_if_open,
     focus_and_type_search,
     get_search_list,
@@ -146,7 +147,10 @@ def _click_search_weixin_id_card() -> bool:
             window_info=search_list,
             scroll_area=Rect(0.0, 0.0, bounds.width, bounds.height),
         )
-        post_scroll(bounds.center, downward_sign * 16)
+        step_lines = compute_scroll_lines(
+            bounds.height * 0.45, min_lines=3, max_lines=16
+        )
+        post_scroll(bounds.center, downward_sign * step_lines)
         time.sleep(0.24)
 
     dismiss_search_popup_if_open()

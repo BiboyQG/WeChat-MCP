@@ -12,6 +12,7 @@ from .logging_config import logger
 from .wechat_accessibility import (
     _cluster_and_merge_lines,
     activate_wechat,
+    compute_scroll_lines,
     get_upward_scroll_sign,
     post_scroll,
 )
@@ -609,12 +610,16 @@ def fetch_recent_messages(
     snapshot, message_area, upward_sign = scroll_to_bottom(pid)
     center = snapshot.rect_to_screen_center(message_area)
 
-    # Scale upward scroll step to ~35% of message_area height so consecutive frames overlap.
-    upward_lines = max(10, min(35, int(message_area.height / 42.0)))
+    # Scale upward scroll step to ~34% of message_area height using the calibrated
+    # pixels-per-line gain so both 193pt compact viewports and 1600pt tall viewports
+    # preserve >60% inter-frame overlap.
+    upward_lines = compute_scroll_lines(
+        min(460.0, message_area.height * 0.34), min_lines=1, max_lines=32
+    )
 
     messages: list[ChatMessage] = []
     last_sig: bytes | None = None
-    prev_profile: list[float] | None = None
+    prev_profile: list[Any] | None = None
     unchanged_scrolls = 0
     no_new_counter = 0
     empty_moving_scrolls = 0
@@ -669,7 +674,7 @@ def fetch_recent_messages(
         prev_profile = cur_profile
 
         post_scroll(center, upward_sign * upward_lines)
-        time.sleep(0.26)
+        time.sleep(0.32)
         scrolls += 1
 
         main_win = find_main_wechat_window(pid)

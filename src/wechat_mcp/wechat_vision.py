@@ -163,7 +163,9 @@ def find_wechat_window_by_title(pid: int, title: str) -> dict[str, Any] | None:
     return None
 
 
-def find_search_popup_window(pid: int, main_bounds: Rect) -> dict[str, Any] | None:
+def find_search_popup_window(
+    pid: int, main_bounds: Rect, min_height: float = 85.0
+) -> dict[str, Any] | None:
     """
     Locate WeChat 4.x's floating global-search popover window (typically layer > 0).
     """
@@ -186,7 +188,9 @@ def find_search_popup_window(pid: int, main_bounds: Rect) -> dict[str, Any] | No
         height = float(bounds.get("Height", 0.0))
         x = float(bounds.get("X", 0.0))
         y = float(bounds.get("Y", 0.0))
-        if width < 180.0 or height < 40.0:
+        # Default min_height=85 excludes collapsed-mode empty search input bars (~54pt);
+        # callers dismissing any open search overlay pass min_height=40.
+        if width < 180.0 or height < min_height:
             continue
         if not (main_bounds.x - 50.0 <= x <= main_bounds.x + main_bounds.width * 0.65):
             continue
@@ -223,8 +227,13 @@ def max_region_brightness(image_1x: Image.Image, rect: Rect) -> int:
     return best
 
 
-def compute_row_profile(image_1x: Image.Image, area: Rect) -> list[float]:
-    """Compute a 1D horizontal luminance profile for vertical scroll-shift estimation."""
+def compute_row_profile(
+    image_1x: Image.Image, area: Rect, num_bands: int = 16
+) -> list[tuple[float, ...]]:
+    """
+    Compute a 2D multi-band horizontal luminance profile (one `num_bands`-tuple per row)
+    so narrow vs wide bubbles cannot alias during vertical scroll-shift estimation.
+    """
     clamped = area.clamp(float(image_1x.width), float(image_1x.height))
     x0 = max(0, int(clamped.x) + 16)
     y0 = max(0, int(clamped.y) + 8)
@@ -236,28 +245,37 @@ def compute_row_profile(image_1x: Image.Image, area: Rect) -> list[float]:
     rgb = image_1x.convert("RGB")
     raw = rgb.tobytes()
     stride = rgb.width * 3
-    xs = range(x0, x1, 4)
-    n_x = len(xs)
-    if n_x == 0:
-        return []
+    span_w = x1 - x0
+    bands = max(1, min(num_bands, span_w // 8 or 1))
+    band_ranges = [
+        range(
+            x0 + (b * span_w) // bands,
+            max(x0 + (b * span_w) // bands + 1, x0 + ((b + 1) * span_w) // bands),
+            3,
+        )
+        for b in range(bands)
+    ]
 
-    profile: list[float] = []
+    profile: list[tuple[float, ...]] = []
     for y in range(y0, y1):
         roff = y * stride
-        total = 0
-        for x in xs:
-            off = roff + x * 3
-            total += raw[off] + raw[off + 1] * 2 + raw[off + 2]
-        profile.append(total / n_x)
+        row_vals: list[float] = []
+        for xs in band_ranges:
+            total = 0
+            for x in xs:
+                off = roff + x * 3
+                total += raw[off] + raw[off + 1] * 2 + raw[off + 2]
+            row_vals.append(total / len(xs))
+        profile.append(tuple(row_vals))
     return profile
 
 
 def estimate_vertical_shift(
-    profile_before: list[float], profile_after: list[float]
+    profile_before: list[Any], profile_after: list[Any]
 ) -> int:
     """
     Estimate vertical pixel displacement dy such that profile_after[y + dy] ~= profile_before[y]
-    using mean-centered normalized cross-correlation (Pearson r).
+    using 2D multi-band mean-centered normalized cross-correlation (Pearson r).
 
     - dy > 0: content shifted DOWN on screen (viewport scrolled UP towards older items).
     - dy < 0: content shifted UP on screen (viewport scrolled DOWN towards newer items).
@@ -267,17 +285,27 @@ def estimate_vertical_shift(
     if n < 60:
         return 0
 
-    zero_mae = sum(abs(profile_after[i] - profile_before[i]) for i in range(n)) / n
+    first_elem = profile_before[0]
+    k = len(first_elem) if isinstance(first_elem, tuple) else 1
+    if k == 1:
+        flat_a = [float(v[0] if isinstance(v, tuple) else v) for v in profile_before[:n]]
+        flat_b = [float(v[0] if isinstance(v, tuple) else v) for v in profile_after[:n]]
+    else:
+        flat_a = [float(c) for row in profile_before[:n] for c in row[:k]]
+        flat_b = [float(c) for row in profile_after[:n] for c in row[:k]]
+
+    total_cells = n * k
+    zero_mae = sum(abs(flat_b[i] - flat_a[i]) for i in range(total_cells)) / total_cells
     if zero_mae < 0.75:
         return 0
 
-    pref_a = [0.0] * (n + 1)
-    pref_sq_a = [0.0] * (n + 1)
-    pref_b = [0.0] * (n + 1)
-    pref_sq_b = [0.0] * (n + 1)
-    for i in range(n):
-        va = profile_before[i]
-        vb = profile_after[i]
+    pref_a = [0.0] * (total_cells + 1)
+    pref_sq_a = [0.0] * (total_cells + 1)
+    pref_b = [0.0] * (total_cells + 1)
+    pref_sq_b = [0.0] * (total_cells + 1)
+    for i in range(total_cells):
+        va = flat_a[i]
+        vb = flat_b[i]
         pref_a[i + 1] = pref_a[i] + va
         pref_sq_a[i + 1] = pref_sq_a[i] + va * va
         pref_b[i + 1] = pref_b[i] + vb
@@ -285,9 +313,9 @@ def estimate_vertical_shift(
 
     def _corr_at(dy: int) -> float:
         if dy >= 0:
-            a0, b0, count = 0, dy, n - dy
+            a0, b0, count = 0, dy * k, (n - dy) * k
         else:
-            a0, b0, count = -dy, 0, n + dy
+            a0, b0, count = (-dy) * k, 0, (n + dy) * k
         mean_a = (pref_a[a0 + count] - pref_a[a0]) / count
         mean_b = (pref_b[b0 + count] - pref_b[b0]) / count
         var_a = (pref_sq_a[a0 + count] - pref_sq_a[a0]) - count * mean_a * mean_a
@@ -298,8 +326,8 @@ def estimate_vertical_shift(
         dot = sum(
             x * y
             for x, y in zip(
-                profile_before[a0 : a0 + count],
-                profile_after[b0 : b0 + count],
+                flat_a[a0 : a0 + count],
+                flat_b[b0 : b0 + count],
             )
         )
         cov = dot - count * mean_a * mean_b
@@ -310,14 +338,35 @@ def estimate_vertical_shift(
         return 0
 
     max_shift = min(900, n // 2)
-    best_dy = 0
-    best_r = max(0.72, r0 + 0.03)
-    for mag in range(1, max_shift + 1):
+    threshold = max(0.72, min(r0 + 0.03, 0.5 * (r0 + 1.0)))
+    step = 1 if n <= 520 else 2
+
+    scored: list[tuple[float, int]] = []
+    for mag in range(1, max_shift + 1, step):
         for dy in (mag, -mag):
             r = _corr_at(dy)
-            if r > best_r + 1e-4:
-                best_r = r
-                best_dy = dy
+            if r >= threshold:
+                scored.append((r, dy))
+
+    if step == 2 and scored:
+        scored.sort(key=lambda item: item[0], reverse=True)
+        tested = {dy for _, dy in scored}
+        for _, peak_dy in scored[:8]:
+            for neighbor in (peak_dy - 1, peak_dy + 1):
+                if 1 <= abs(neighbor) <= max_shift and neighbor not in tested:
+                    tested.add(neighbor)
+                    r = _corr_at(neighbor)
+                    if r >= threshold:
+                        scored.append((r, neighbor))
+
+    best_dy = 0
+    best_r = threshold
+    # Prefer highest correlation; break near-ties (<=1e-4) in favor of smaller |dy|
+    scored.sort(key=lambda item: abs(item[1]))
+    for r, dy in scored:
+        if r > best_r + 1e-4:
+            best_r = r
+            best_dy = dy
 
     return best_dy
 
@@ -759,11 +808,13 @@ def detect_main_window_layout(image_1x: Image.Image) -> MainWindowLayout:
             f"Could not detect WeChat left navigation rail divider in {width}x{height} window"
         )
 
-    sidebar_max_x = min(width - 200, max(nav_x + 180, int(width * 0.62)))
+    # At minimum window width (500pt), WeChat collapses the session sidebar to a 76pt
+    # avatar-only strip (avatars at nav_x+10..nav_x+50, divider at nav_x+76 = 136).
+    sidebar_max_x = min(width - 200, max(nav_x + 160, int(width * 0.62)))
     sidebar_x = _find_vertical_divider(
         raw,
         width,
-        x_min=nav_x + 150,
+        x_min=nav_x + 64,
         x_max=sidebar_max_x,
         y_samples=y_samples,
         min_edge_ratio=0.72,
@@ -793,7 +844,7 @@ def detect_main_window_layout(image_1x: Image.Image) -> MainWindowLayout:
         right_margin_xs=right_margin_xs,
     )
 
-    composer_min_y = max((header_y or 52) + 100, int(height * 0.42))
+    composer_min_y = max((header_y or 52) + 80, int(height * 0.34))
     composer_max_y = height - 72
     composer_y = (
         _find_horizontal_divider(
