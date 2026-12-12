@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import re
 import threading
 import time
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, Literal
 
 import AppKit
 from ApplicationServices import (
@@ -29,7 +29,11 @@ from Quartz import (
     kCGEventFlagMaskCommand,
     kCGEventLeftMouseDown,
     kCGEventLeftMouseUp,
+    kCGEventMouseMoved,
+    kCGEventRightMouseDown,
+    kCGEventRightMouseUp,
     kCGHIDEventTap,
+    kCGMouseButtonRight,
     kCGMouseEventClickState,
     kCGScrollEventUnitPixel,
 )
@@ -452,6 +456,87 @@ def extract_chat_title_from_header(
     return normalized or None
 
 
+def locate_chat_header_more_button(
+    image_1x: Image.Image, chat_header: Rect
+) -> tuple[float, float]:
+    """
+    Locate the window-local center `(cx, cy)` of the top-right `...` (Chat Info)
+    button inside `chat_header`, adapting to Dark/Light Mode and arbitrary widths.
+    """
+    fallback_x = max(chat_header.x + 16.0, chat_header.right - 26.0)
+    fallback_y = chat_header.center[1]
+    w, h = image_1x.size
+    if w <= 16 or h <= 16 or chat_header.width < 48.0 or chat_header.height < 20.0:
+        return (fallback_x, fallback_y)
+
+    clamped = chat_header.clamp(float(w), float(h))
+    scan_w = min(96.0, max(36.0, clamped.width * 0.42))
+    x0 = max(0, int(clamped.right - scan_w))
+    x1 = min(w, int(clamped.right) - 6)
+    y0 = max(0, int(clamped.y) + 8)
+    y1 = min(h, int(clamped.bottom) - 8)
+    if x1 - x0 < 12 or y1 - y0 < 8:
+        return (fallback_x, fallback_y)
+
+    rgb = image_1x if image_1x.mode == "RGB" else image_1x.convert("RGB")
+    px = rgb.load()
+    if px is None:
+        return (fallback_x, fallback_y)
+
+    rs: list[int] = []
+    gs: list[int] = []
+    bs: list[int] = []
+    for sx in range(x0, x1, max(1, (x1 - x0) // 16)):
+        for sy in (y0, y1 - 1):
+            r, g, b = px[sx, sy]
+            rs.append(r)
+            gs.append(g)
+            bs.append(b)
+    if not rs:
+        return (fallback_x, fallback_y)
+    rs.sort()
+    gs.sort()
+    bs.sort()
+    mid = len(rs) // 2
+    bg_r, bg_g, bg_b = rs[mid], gs[mid], bs[mid]
+
+    active_cols: list[tuple[int, float, int]] = []
+    for x in range(x0, x1):
+        hits = 0
+        sum_y = 0.0
+        for y in range(y0, y1):
+            r, g, b = px[x, y]
+            if (
+                max(abs(r - bg_r), abs(g - bg_g), abs(b - bg_b)) >= 28
+                and (max(r, g, b) - min(r, g, b)) <= 45
+            ):
+                hits += 1
+                sum_y += y
+        if hits >= 2:
+            active_cols.append((x, sum_y / hits, hits))
+
+    if not active_cols:
+        return (fallback_x, fallback_y)
+
+    # Group foreground columns across the ~3-6pt gaps between the three '...' dots.
+    clusters: list[list[tuple[int, float, int]]] = [[active_cols[0]]]
+    for col in active_cols[1:]:
+        if col[0] - clusters[-1][-1][0] <= 7:
+            clusters[-1].append(col)
+        else:
+            clusters.append([col])
+
+    for cluster in reversed(clusters):
+        span_w = cluster[-1][0] - cluster[0][0] + 1
+        total_hits = sum(c[2] for c in cluster)
+        if 6 <= span_w <= 34 and total_hits >= 4:
+            cx = sum(c[0] * c[2] for c in cluster) / total_hits
+            cy = sum(c[1] * c[2] for c in cluster) / total_hits
+            return (float(cx), float(cy))
+
+    return (fallback_x, fallback_y)
+
+
 def get_current_chat_name() -> str | None:
     """Return the display name of the currently open chat via header OCR."""
     _, snapshot, layout = get_or_capture_main_window(post_activate_sleep=0.1)
@@ -714,6 +799,18 @@ def paste_text(text: str, select_all: bool = False) -> None:
         _restore_pasteboard(pb, saved_items)
 
 
+def clear_focused_text() -> None:
+    """
+    Select all and delete text in the currently focused Qt/macOS input field
+    (`Cmd+A` followed by `Delete`), avoiding empty-pasteboard `Cmd+V` no-ops.
+    """
+    invalidate_main_window_cache()
+    send_key_with_modifiers(KEY_A, kCGEventFlagMaskCommand)
+    time.sleep(0.05)
+    send_key_with_modifiers(KEY_DELETE, 0)
+    time.sleep(0.08)
+
+
 def press_return() -> None:
     """Synthesize a Return key press (keycode 36)."""
     send_key_with_modifiers(KEY_RETURN, 0)
@@ -750,6 +847,29 @@ def click_screen_point(cx: float, cy: float) -> None:
     CGEventSetIntegerValueField(event_up, kCGMouseEventClickState, 1)
     CGEventPost(kCGHIDEventTap, event_down)
     CGEventPost(kCGHIDEventTap, event_up)
+
+
+def right_click_screen_point(cx: float, cy: float) -> None:
+    """
+    Move hover focus to `(cx, cy)` and synthesize a right mouse click
+    (`kCGEventRightMouseDown`/`Up` with `kCGMouseButtonRight`) to open Qt context menus.
+    """
+    invalidate_main_window_cache()
+    pt = CGPoint(float(cx), float(cy))
+    move_evt = CGEventCreateMouseEvent(None, kCGEventMouseMoved, pt, 0)
+    CGEventPost(kCGHIDEventTap, move_evt)
+    time.sleep(0.03)
+    down_evt = CGEventCreateMouseEvent(
+        None, kCGEventRightMouseDown, pt, kCGMouseButtonRight
+    )
+    CGEventSetIntegerValueField(down_evt, kCGMouseEventClickState, 1)
+    up_evt = CGEventCreateMouseEvent(
+        None, kCGEventRightMouseUp, pt, kCGMouseButtonRight
+    )
+    CGEventSetIntegerValueField(up_evt, kCGMouseEventClickState, 1)
+    CGEventPost(kCGHIDEventTap, down_evt)
+    time.sleep(0.03)
+    CGEventPost(kCGHIDEventTap, up_evt)
 
 
 def long_press_screen_point(
@@ -1046,12 +1166,14 @@ def _find_exact_match_in_entries(
     entries: list[SearchEntry],
     contact_name: str,
     default_section: str | None = None,
+    expected_kind: Literal["contact", "group"] | None = None,
+    allow_most_used_fallback: bool = True,
 ) -> Any | None:
     """
     Look for an exact match (case-sensitive first, then case-insensitive) in the
-    current snapshot of search results.
+    current snapshot of search results, optionally restricted by `expected_kind`.
 
-    Preference order:
+    Preference order when `expected_kind is None`:
     1. Exact match under "Contacts"
     2. Exact match under "Group Chats"
     3. Built-in "File Transfer" under "Features" when explicitly requested
@@ -1079,7 +1201,8 @@ def _find_exact_match_in_entries(
         is_exact = entry_clean == target
         is_ci = entry_clean.lower() == target_lower
         is_file_transfer_alias = (
-            section in ("Contacts", "Features", "Most used")
+            expected_kind is None
+            and section in ("Contacts", "Features", "Most used")
             and target_lower in FILE_TRANSFER_NAMES
             and entry_clean.lower() in FILE_TRANSFER_NAMES
         )
@@ -1106,6 +1229,19 @@ def _find_exact_match_in_entries(
         elif is_file_transfer_alias:
             if feature_match is None:
                 feature_match = entry.element
+
+    if expected_kind == "contact":
+        return contact_exact or contact_ci or (
+            (most_used_exact or most_used_ci)
+            if (allow_most_used_fallback and group_exact is None and group_ci is None)
+            else None
+        )
+    if expected_kind == "group":
+        return group_exact or group_ci or (
+            (most_used_exact or most_used_ci)
+            if (allow_most_used_fallback and contact_exact is None and contact_ci is None)
+            else None
+        )
 
     return (
         contact_exact
@@ -1214,6 +1350,24 @@ def scroll_popup_down(
     time.sleep(0.24)
 
 
+def scroll_popup_up(
+    popup_info: dict[str, Any],
+    center: tuple[float, float] | None = None,
+) -> None:
+    """Scroll a floating search results popup upward toward the top section."""
+    popup_bounds: Rect = popup_info["bounds"]
+    target_center = center if center is not None else get_list_center(popup_info)
+    upward_sign = get_upward_scroll_sign(
+        window_info=popup_info,
+        scroll_area=Rect(0.0, 0.0, popup_bounds.width, popup_bounds.height),
+    )
+    step_lines = compute_scroll_lines(
+        popup_bounds.height * 0.65, min_lines=4, max_lines=24
+    )
+    post_scroll(target_center, upward_sign * step_lines)
+    time.sleep(0.20)
+
+
 def _resolved_element_title(element: Any, fallback_name: str) -> str:
     raw = str(getattr(element, "text", "") or "").strip()
     if raw:
@@ -1223,10 +1377,16 @@ def _resolved_element_title(element: Any, fallback_name: str) -> str:
 
 def _select_contact_from_search_results(
     contact_name: str,
+    expected_kind: Literal["contact", "group"] | None = None,
 ) -> tuple[str | None, dict[str, list[str]]]:
     """
     Select an exact match from WeChat's global search popover, preferring Contacts
-    over Group Chats and preserving section context while scrolling expanded results.
+    over Group Chats (or filtering by `expected_kind`) and preserving section context.
+
+    When `expected_kind` is specified, explicit `Contacts` / `Group Chats` sections
+    (including `View All(...)` expansion) are checked before falling back to an
+    unambiguous `Most used` / `最常使用` entry so same-named frequent groups/contacts
+    never preempt the explicitly requested chat kind.
 
     Returns `(matched_chat_title_or_none, candidates)`.
     """
@@ -1234,13 +1394,29 @@ def _select_contact_from_search_results(
 
     aggregated_contacts: list[str] = []
     aggregated_groups: list[str] = []
+    explicit_opposite: set[str] = set()
+    opposite_sec = "Group Chats" if expected_kind == "contact" else "Contacts"
     expanded_sections: set[str] = set()
     seen_sections: list[str] = []
     prev_bottom_section: str | None = None
+    strict_section_first = expected_kind is not None
+    target_sections: tuple[str, ...] = (
+        ("Contacts",)
+        if expected_kind == "contact"
+        else ("Group Chats",)
+        if expected_kind == "group"
+        else ("Contacts", "Group Chats")
+    )
 
     def update_candidates(
         entries: list[SearchEntry], default_sec: str | None
     ) -> None:
+        if strict_section_first:
+            hdrs = _build_section_headers(entries)
+            for e in entries:
+                if not e.is_header and not e.is_view_all:
+                    if _classify_section(e, hdrs, default_section=default_sec) == opposite_sec:
+                        explicit_opposite.add(e.text.strip().casefold())
         partial = _summarize_search_candidates(entries, default_section=default_sec)
         for name in partial["contacts"]:
             if name not in aggregated_contacts:
@@ -1253,7 +1429,11 @@ def _select_contact_from_search_results(
     top_sec, bottom_sec = _resolve_frame_sections(entries, seen_sections, None)
     update_candidates(entries, top_sec)
     element = _find_exact_match_in_entries(
-        entries, contact_name, default_section=top_sec
+        entries,
+        contact_name,
+        default_section=top_sec,
+        expected_kind=expected_kind,
+        allow_most_used_fallback=not strict_section_first,
     )
     if element is not None:
         logger.info("Found exact match for %s in initial search results", contact_name)
@@ -1263,9 +1443,21 @@ def _select_contact_from_search_results(
             "group_chats": aggregated_groups[:15],
         }
 
+    top_most_used_el = (
+        _find_exact_match_in_entries(
+            entries,
+            contact_name,
+            default_section=top_sec,
+            expected_kind=expected_kind,
+            allow_most_used_fallback=True,
+        )
+        if strict_section_first
+        else None
+    )
+
     # Anchor top-of-scroll default to the topmost known section in case expanding clips y=0.
     prev_bottom_section = seen_sections[0] if seen_sections else None
-    for sec in ("Contacts", "Group Chats"):
+    for sec in target_sections:
         if sec not in expanded_sections and _expand_section_in_entries(
             entries, sec, default_section=top_sec
         ):
@@ -1279,7 +1471,11 @@ def _select_contact_from_search_results(
             )
             update_candidates(entries, top_sec)
             element = _find_exact_match_in_entries(
-                entries, contact_name, default_section=top_sec
+                entries,
+                contact_name,
+                default_section=top_sec,
+                expected_kind=expected_kind,
+                allow_most_used_fallback=not strict_section_first,
             )
             if element is not None:
                 logger.info(
@@ -1296,6 +1492,7 @@ def _select_contact_from_search_results(
     center = get_list_center(search_list)
     last_signature: tuple[tuple[str, float], ...] | None = None
     stable = 0
+    scrolled_steps = 0
 
     for step in range(80):
         if step > 0:
@@ -1310,7 +1507,7 @@ def _select_contact_from_search_results(
 
             # If Group Chats (or Contacts) View All scrolled into view later, expand and refresh immediately.
             expanded_now = False
-            for sec in ("Contacts", "Group Chats"):
+            for sec in target_sections:
                 if sec not in expanded_sections and _expand_section_in_entries(
                     entries, sec, default_section=top_sec
                 ):
@@ -1332,7 +1529,11 @@ def _select_contact_from_search_results(
                 stable = 0
 
             element = _find_exact_match_in_entries(
-                entries, contact_name, default_section=top_sec
+                entries,
+                contact_name,
+                default_section=top_sec,
+                expected_kind=expected_kind,
+                allow_most_used_fallback=not strict_section_first,
             )
             if element is not None:
                 logger.info(
@@ -1359,6 +1560,44 @@ def _select_contact_from_search_results(
 
         prev_bottom_section = bottom_sec
         scroll_popup_down(search_list, center=center)
+        scrolled_steps += 1
+
+    if top_most_used_el is not None and expected_kind is not None:
+        if contact_name.strip().casefold() in explicit_opposite:
+            top_most_used_el = None
+
+    if top_most_used_el is not None:
+        live_most_used = top_most_used_el
+        if scrolled_steps > 0:
+            prev_top_sig: tuple[tuple[str, float], ...] | None = None
+            for _ in range(max(12, scrolled_steps + 4)):
+                scroll_popup_up(search_list, center=center)
+                top_entries = _collect_search_entries(search_list)
+                if not top_entries:
+                    break
+                cur_top_sig = tuple((e.text, round(e.y, 0)) for e in top_entries[:4])
+                if cur_top_sig == prev_top_sig:
+                    break
+                prev_top_sig = cur_top_sig
+            top_entries = _collect_search_entries(search_list)
+            live_most_used = _find_exact_match_in_entries(
+                top_entries,
+                contact_name,
+                default_section=None,
+                expected_kind=expected_kind,
+                allow_most_used_fallback=True,
+            )
+        if live_most_used is not None:
+            logger.info(
+                "Using unambiguous 'Most used' fallback for %s (expected_kind=%s)",
+                contact_name,
+                expected_kind,
+            )
+            click_element_center(live_most_used)
+            return _resolved_element_title(live_most_used, contact_name), {
+                "contacts": aggregated_contacts[:15],
+                "group_chats": aggregated_groups[:15],
+            }
 
     # Dismiss the search popover only if still open so active chat stays selected.
     dismiss_search_popup_if_open()
@@ -1368,30 +1607,46 @@ def _select_contact_from_search_results(
     }
 
 
-def open_chat_for_contact(chat_name: str) -> dict[str, Any] | None:
+def open_chat_for_contact(
+    chat_name: str,
+    expected_kind: Literal["contact", "group"] | None = None,
+    force_search: bool = False,
+) -> dict[str, Any] | None:
     """
     Open a chat for a given name (contact or group).
 
-    First checks the visible left session list sidebar via OCR; if not found,
-    opens global search (Cmd+F) and searches Contacts / Group Chats for an
-    exact match, returning `{"chat_name": matched_title}` on success or
-    structured `{"error": ..., "candidates": ...}` when no exact match exists.
+    First checks the visible left session list sidebar via OCR (unless `force_search`
+    is True); if not found, opens global search (Cmd+F) and searches Contacts /
+    Group Chats for an exact match, returning `{"chat_name": matched_title}` on
+    success or structured `{"error": ..., "candidates": ...}` when no exact match exists.
     """
-    logger.info("Opening chat for name: %s", chat_name)
+    logger.info(
+        "Opening chat for name: %s (expected_kind=%s, force_search=%s)",
+        chat_name,
+        expected_kind,
+        force_search,
+    )
 
-    element = find_chat_element_by_name(chat_name)
-    if element is not None:
-        logger.info("Found chat %r in sidebar, clicking center", chat_name)
-        click_element_center(element)
-        time.sleep(0.35)
-        return {"chat_name": _resolved_element_title(element, chat_name)}
+    if not force_search:
+        element = find_chat_element_by_name(chat_name)
+        if element is not None:
+            logger.info("Found chat %r in sidebar, clicking center", chat_name)
+            click_element_center(element)
+            time.sleep(0.35)
+            return {"chat_name": _resolved_element_title(element, chat_name)}
 
-    logger.info("Chat %r not visible in sidebar, using global search", chat_name)
+    logger.info("Chat %r not used from sidebar, using global search", chat_name)
     focus_and_type_search(chat_name)
 
     try:
-        matched_title, candidates = _select_contact_from_search_results(chat_name)
-        if matched_title is None and chat_name.strip().lower() in FILE_TRANSFER_NAMES:
+        matched_title, candidates = _select_contact_from_search_results(
+            chat_name, expected_kind=expected_kind
+        )
+        if (
+            matched_title is None
+            and expected_kind is None
+            and chat_name.strip().lower() in FILE_TRANSFER_NAMES
+        ):
             # In WeChat 4.2 global search, multi-word 'File Transfer' can omit the
             # 'Features' section when group/history matches exist, and localized builds
             # index either 'File' ('Features -> File Transfer') or '文件传输助手'.

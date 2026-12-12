@@ -10,7 +10,7 @@ Because WeChat 4.x for Mac hides its internal macOS Accessibility (`AXUIElement`
 
 ## Tools exposed to MCP clients
 
-The server is implemented in `src/wechat_mcp/mcp_server.py` (using `MCPServer` from `mcp 2.x` with `ToolAnnotations`, server-level workflow `instructions`, and a worker-thread GUI mutex) and exposes five `@mcp.tool()` functions:
+The server is implemented in `src/wechat_mcp/mcp_server.py` (using `MCPServer` from `mcp 2.x` with `ToolAnnotations`, server-level workflow `instructions`, and a worker-thread GUI mutex) and exposes seven `@mcp.tool()` functions:
 
 ### `list_recent_chats`
 
@@ -35,9 +35,9 @@ Once open, it fetches up to `limit` (`1..200`) messages skipping the newest `off
 
 ### `reply_to_messages_by_chat`
 
-**Signature**: `reply_to_messages_by_chat(chat_name: str, reply_message: str | list[str] | null = null) -> dict`
+**Signature**: `reply_to_messages_by_chat(chat_name: str, reply_message: str | list[str] | null = null, quote_message: str | null = null, quote_sender: "ME" | "OTHER" | "UNKNOWN" | null = null, quote_occurrence: int = 1) -> dict`
 
-Ensures `chat_name` is open (reusing the active chat case-insensitively) and sends a single message bubble (`str`), multiple sequential bubbles in one call (`list[str]`), or opens the chat without sending (`null` / empty). Returns:
+Ensures `chat_name` is open (reusing the active chat case-insensitively) and sends a single message bubble (`str`), multiple sequential bubbles in one call (`list[str]`), or opens the chat without sending (`null` / empty). When `quote_message` is provided, scrolls upward if needed to locate the `quote_occurrence`-th newest matching bubble (optionally filtered by `quote_sender`), attaches it via WeChat's right-click `Quote` / `引用` context menu, sends the first bubble with the quote, and sends any remaining bubbles sequentially. Returns:
 
 ```json
 {
@@ -48,6 +48,18 @@ Ensures `chat_name` is open (reusing the active chat case-insensitively) and sen
   "sent_messages": ["First bubble", "Second bubble"]
 }
 ```
+
+### `edit_contact_info`
+
+**Signature**: `edit_contact_info(chat_name: str, remark: str | null = null, description: str | null = null) -> dict`
+
+Opens the 1-on-1 contact's `Chat Info` (`...`) drawer → slot-0 contact avatar → Contact Profile / `Edit Contact` (`设置备注和标签`) form, and updates `remark` and/or `description` (`null` leaves a field unchanged; `""` clears it via `Cmd+A` + `Delete`). Returns `{"ok": true, "chat_type": "contact", "previous_chat_name": "...", "chat_name": "...", "display_name_changed": bool, "updated_fields": [...]}`.
+
+### `edit_group_chat_info`
+
+**Signature**: `edit_group_chat_info(chat_name: str, group_remark: str | null = null, my_alias_in_group: str | null = null) -> dict`
+
+Opens the group chat's `Chat Info` (`...`) drawer, scrolls if needed, and updates the private local `group_remark` (`Remark` / `备注` — visible only to you, with guardrails preventing any edit to the public `Group Name` / `群聊名称`) and/or `my_alias_in_group` (`My Alias in Group` / `我在本群的昵称`). Pass `null` to leave a field unchanged or `""` to clear it. Returns `{"ok": true, "chat_type": "group", "previous_chat_name": "...", "chat_name": "...", "display_name_changed": bool, "updated_fields": [...]}`.
 
 Internally, `fetch_messages_by_chat` auto-calibrates scroll-wheel polarity and pixels-per-line gain using 16-band 2D row-profile cross-correlation (supporting both native macOS scrolling and third-party smooth/reverse wheel tools such as Mos), segments 2D message bubbles and cards while excluding bare timestamps and group sender headers, and merges newly revealed history frames via semi-global suffix-to-prefix sequence alignment.
 
@@ -84,6 +96,8 @@ The main MCP server implementation that:
   - `list_recent_chats()`
   - `fetch_messages_by_chat(...)`
   - `reply_to_messages_by_chat(...)`
+  - `edit_contact_info(...)`
+  - `edit_group_chat_info(...)`
   - `add_contact_by_wechat_id(...)`
   - `publish_moment(...)`
 - Handles multiple transport types (stdio, streamable-http, sse)
@@ -145,7 +159,14 @@ Implements multi-screen chat history extraction:
 
 Contains the helpers used by `reply_to_messages_by_chat`:
 
-- `compute_composer_input_point(composer_area)` / `find_input_field()` / `send_message(text)` / `send_messages(messages)` - Focus the upper text zone above WeChat 4.2's bottom toolbar icons, paste single or multi-bubble messages via `NSPasteboard`, and synthesize `Return` via `press_return()` from `wechat_accessibility.py`.
+- `compute_composer_input_point(composer_area)` / `find_input_field()` / `send_message(text)` / `send_messages(messages)` - Focus the composer text zone, paste single or multi-bubble messages via `NSPasteboard`, and synthesize `Return`.
+- `send_quoted_messages(...)` / `score_quote_candidate(...)` / `compute_safe_bubble_right_click_point(...)` / `find_quote_menu_item(...)` - Scroll to locate target bubbles, synthesize safe non-URL right-clicks, click `Quote` / `引用`, verify composer quote attachment, and restore viewport state on abort.
+
+#### `src/wechat_mcp/edit_chat_info_utils.py`
+
+Implements contact and group chat metadata editing:
+
+- `edit_contact_info(...)` / `edit_group_chat_info(...)` - Drive the `Chat Info` (`...`) drawer, slot-0 contact profile card / `Edit Contact` (`设置备注和标签`) form, and group `Remark` / `My Alias in Group` controls across inline `QLineEdit` and modal dialog states, enforcing `Group Name` safety aborts and post-edit `chat_header` title readback.
 
 #### `src/wechat_mcp/logging_config.py`
 

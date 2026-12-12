@@ -54,6 +54,16 @@ class DetectedBubble:
     sender: SenderLabel
 
 
+@dataclass(frozen=True)
+class LocatedChatMessage:
+    """Fused chat message paired with its 2D bubble bounds and merged line boxes."""
+
+    sender: SenderLabel
+    text: str
+    bubble_rect: Rect
+    line_boxes: tuple[OCRTextBox, ...]
+
+
 _NONZERO_TO_ONE_LUT = [0] + [1] * 255
 
 
@@ -609,18 +619,17 @@ def _merge_bubble_lines_with_url_unwrap(
     return "\n".join(chunks)
 
 
-def fuse_bubbles_and_ocr(
+def fuse_bubbles_and_ocr_located(
     bubbles: list[DetectedBubble],
     ocr_boxes: list[OCRTextBox],
     message_area: Rect,
     drop_top_clipped: bool = False,
     drop_bottom_clipped: bool = False,
     bottom_clip_max_height: float | None = None,
-) -> list[ChatMessage]:
+) -> list[LocatedChatMessage]:
     """
-    Assign OCR text lines into detected 2D message bubbles so multi-line messages
-    and file cards stay grouped as single ChatMessage records while bare canvas
-    timestamps and group sender headers are excluded.
+    Assign OCR text lines into detected 2D message bubbles, returning each fused
+    message alongside its visual `bubble_rect` and `line_boxes`.
     """
     if not bubbles or not ocr_boxes:
         return []
@@ -646,7 +655,7 @@ def fuse_bubbles_and_ocr(
     ):
         candidate_bubbles = candidate_bubbles[:-1]
 
-    messages: list[ChatMessage] = []
+    located: list[LocatedChatMessage] = []
     for bubble in candidate_bubbles:
         padded = Rect(
             bubble.rect.x - 4.0,
@@ -667,9 +676,42 @@ def fuse_bubbles_and_ocr(
             merged_lines, bubble.rect, message_area
         )
         if text:
-            messages.append(ChatMessage(sender=bubble.sender, text=text))
+            located.append(
+                LocatedChatMessage(
+                    sender=bubble.sender,
+                    text=text,
+                    bubble_rect=bubble.rect,
+                    line_boxes=tuple(merged_lines),
+                )
+            )
 
-    return messages
+    return located
+
+
+def fuse_bubbles_and_ocr(
+    bubbles: list[DetectedBubble],
+    ocr_boxes: list[OCRTextBox],
+    message_area: Rect,
+    drop_top_clipped: bool = False,
+    drop_bottom_clipped: bool = False,
+    bottom_clip_max_height: float | None = None,
+) -> list[ChatMessage]:
+    """
+    Assign OCR text lines into detected 2D message bubbles so multi-line messages
+    and file cards stay grouped as single ChatMessage records while bare canvas
+    timestamps and group sender headers are excluded.
+    """
+    return [
+        ChatMessage(sender=item.sender, text=item.text)
+        for item in fuse_bubbles_and_ocr_located(
+            bubbles=bubbles,
+            ocr_boxes=ocr_boxes,
+            message_area=message_area,
+            drop_top_clipped=drop_top_clipped,
+            drop_bottom_clipped=drop_bottom_clipped,
+            bottom_clip_max_height=bottom_clip_max_height,
+        )
+    ]
 
 
 def _safe_inner_box(

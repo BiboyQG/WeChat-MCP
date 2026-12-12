@@ -13,10 +13,19 @@ from mcp.types import ToolAnnotations
 from .add_contact_by_wechat_id_utils import (
     add_contact_by_wechat_id as _add_contact_by_wechat_id,
 )
+from .edit_chat_info_utils import (
+    ChatInfoEditError,
+    edit_contact_info as _edit_contact_info,
+    edit_group_chat_info as _edit_group_chat_info,
+)
 from .fetch_messages_by_chat_utils import fetch_messages_page
 from .logging_config import logger
 from .publish_moment_utils import publish_moment as _publish_moment
-from .reply_to_messages_by_chat_utils import send_messages
+from .reply_to_messages_by_chat_utils import (
+    QuoteReplyError,
+    send_messages,
+    send_quoted_messages,
+)
 from .wechat_accessibility import (
     FILE_TRANSFER_NAMES,
     get_current_chat_name,
@@ -40,7 +49,11 @@ _SERVER_INSTRUCTIONS = (
     "(3) When error_code is 'chat_not_found', pick an exact display name from candidates (or ask the user to "
     "disambiguate) instead of guessing. "
     "(4) Keep replies natural for instant messaging (no surrounding quotes or speaker prefixes); pass a "
-    "list[str] to reply_to_messages_by_chat when sending multiple short bubbles in one turn."
+    "list[str] to reply_to_messages_by_chat when sending multiple short bubbles in one turn, and set "
+    "quote_message (with optional quote_sender / quote_occurrence) when quoting a specific earlier message. "
+    "(5) Use edit_contact_info (remark / description) for 1-on-1 contacts and edit_group_chat_info "
+    "(local group_remark / my_alias_in_group) for groups; after changing a remark, use the returned "
+    "`chat_name` for subsequent calls."
 )
 
 mcp = MCPServer(
@@ -62,6 +75,18 @@ _ACTION_ANNOTATIONS = ToolAnnotations(
     read_only_hint=False,
     destructive_hint=False,
     idempotent_hint=False,
+    open_world_hint=True,
+)
+_LOCAL_EDIT_ANNOTATIONS = ToolAnnotations(
+    read_only_hint=False,
+    destructive_hint=False,
+    idempotent_hint=True,
+    open_world_hint=False,
+)
+_GROUP_EDIT_ANNOTATIONS = ToolAnnotations(
+    read_only_hint=False,
+    destructive_hint=False,
+    idempotent_hint=True,
     open_world_hint=True,
 )
 
@@ -275,9 +300,13 @@ def fetch_messages_by_chat(
 def reply_to_messages_by_chat(
     chat_name: str,
     reply_message: str | list[str] | None = None,
+    quote_message: str | None = None,
+    quote_sender: Literal["ME", "OTHER", "UNKNOWN"] | None = None,
+    quote_occurrence: int = 1,
 ) -> dict[str, Any]:
     """
-    Open a WeChat chat and optionally send one or multiple sequential reply bubbles.
+    Open a WeChat chat and optionally send one or multiple sequential reply bubbles,
+    with optional quote-reply targeting an earlier message in the chat.
 
     Args:
     - `chat_name`: Exact contact or group display name (required to prevent sending to
@@ -285,17 +314,27 @@ def reply_to_messages_by_chat(
     - `reply_message`:
       - `str`: send a single message bubble.
       - `list[str]`: send multiple short conversational bubbles in order within a single
-        tool call (each non-empty string is sent as its own message).
-      - `None` or empty: open/focus `chat_name` without sending any message.
+        tool call (when `quote_message` is set, the first bubble carries the quote and
+        remaining bubbles send right after it).
+      - `None` or empty: open/focus `chat_name` without sending any message (invalid
+        when `quote_message` is set).
+    - `quote_message`: Optional text (exact message or distinctive substring from
+      `fetch_messages_by_chat`) of the message bubble to quote. Short tokens (`<=4` ASCII
+      chars like `"ok"` or `<=2` CJK chars like `"好的"`) match full bubble text only.
+    - `quote_sender`: Optional sender filter (`"ME"`, `"OTHER"`, or `"UNKNOWN"`) to
+      disambiguate repeated messages.
+    - `quote_occurrence`: `1`-based match index scanning newest-to-oldest (`1` = most
+      recent matching bubble, `2` = second most recent).
 
     Returns a dict with `ok`, `chat_name`, `sent`, `sent_count`, and `sent_messages`
-    (or `ok=False, error_code="chat_not_found", candidates={...}` when no exact match exists).
+    (plus `quoted` when `quote_message` is used, or `ok=False, error_code=...` on error).
     """
     with _run_serialized():
         logger.info(
-            "Tool reply_to_messages_by_chat called for chat=%r (has_reply=%s)",
+            "Tool reply_to_messages_by_chat called for chat=%r (has_reply=%s, has_quote=%s)",
             chat_name,
             bool(reply_message),
+            quote_message is not None,
         )
         try:
             if not isinstance(chat_name, str) or not chat_name.strip():
@@ -320,6 +359,40 @@ def reply_to_messages_by_chat(
                     "reply_message must be a string, list of strings, or None",
                 )
 
+            if quote_message is not None:
+                if not isinstance(quote_message, str) or not quote_message.strip():
+                    return _reply_failure(
+                        chat_name,
+                        "invalid_argument",
+                        "quote_message must be a non-empty string when provided",
+                    )
+                if not bubbles:
+                    return _reply_failure(
+                        chat_name,
+                        "invalid_argument",
+                        "reply_message must be non-empty when quote_message is provided",
+                    )
+                if quote_sender is not None and quote_sender not in (
+                    "ME",
+                    "OTHER",
+                    "UNKNOWN",
+                ):
+                    return _reply_failure(
+                        chat_name,
+                        "invalid_argument",
+                        "quote_sender must be 'ME', 'OTHER', 'UNKNOWN', or None",
+                    )
+                if (
+                    not isinstance(quote_occurrence, int)
+                    or isinstance(quote_occurrence, bool)
+                    or quote_occurrence < 1
+                ):
+                    return _reply_failure(
+                        chat_name,
+                        "invalid_argument",
+                        "quote_occurrence must be an integer >= 1",
+                    )
+
             resolved_chat, err_payload = _resolve_or_open_chat(chat_name)
             if err_payload is not None or resolved_chat is None:
                 err_dict = err_payload or {}
@@ -330,6 +403,22 @@ def reply_to_messages_by_chat(
                     extra=err_dict,
                 )
 
+            if quote_message is not None:
+                sent_messages, quoted_info = send_quoted_messages(
+                    bubbles,
+                    quote_message=quote_message,
+                    quote_sender=quote_sender,
+                    quote_occurrence=quote_occurrence,
+                )
+                return {
+                    "ok": True,
+                    "chat_name": resolved_chat,
+                    "sent": bool(sent_messages),
+                    "sent_count": len(sent_messages),
+                    "sent_messages": sent_messages,
+                    "quoted": quoted_info,
+                }
+
             sent_messages = send_messages(bubbles) if bubbles else []
             return {
                 "ok": True,
@@ -338,6 +427,14 @@ def reply_to_messages_by_chat(
                 "sent_count": len(sent_messages),
                 "sent_messages": sent_messages,
             }
+        except QuoteReplyError as q_exc:
+            logger.warning(
+                "Quote reply failed for chat=%r (%s): %s",
+                chat_name,
+                q_exc.error_code,
+                q_exc.message,
+            )
+            return _reply_failure(chat_name, q_exc.error_code, q_exc.message)
         except Exception as exc:
             logger.exception(
                 "Error in reply_to_messages_by_chat for chat=%r: %s",
@@ -345,6 +442,140 @@ def reply_to_messages_by_chat(
                 exc,
             )
             return _reply_failure(chat_name, "unexpected_error", str(exc))
+
+
+@mcp.tool(annotations=_LOCAL_EDIT_ANNOTATIONS)
+def edit_contact_info(
+    chat_name: str,
+    remark: str | None = None,
+    description: str | None = None,
+) -> dict[str, Any]:
+    """
+    Edit a 1-on-1 WeChat contact's local remark (`remark`) and/or description (`description`).
+
+    Args:
+    - `chat_name`: Current exact display name of the 1-on-1 contact.
+    - `remark`: New remark / alias for this contact. Pass `None` to leave unchanged, or
+      `""` (empty string) to clear the remark back to their original nickname.
+    - `description`: New contact description note. Pass `None` to leave unchanged, or
+      `""` to clear the description.
+
+    Returns `{"ok": True, "chat_type": "contact", "previous_chat_name": ..., "chat_name": ...,
+    "display_name_changed": bool, "updated_fields": [...]}` (use `chat_name` in subsequent tool calls).
+    """
+    with _run_serialized():
+        logger.info(
+            "Tool edit_contact_info called for chat=%r (has_remark=%s, has_description=%s)",
+            chat_name,
+            remark is not None,
+            description is not None,
+        )
+        try:
+            if not isinstance(chat_name, str) or not chat_name.strip():
+                return {
+                    "ok": False,
+                    "error_code": "invalid_argument",
+                    "error": "chat_name must be a non-empty string",
+                    "chat_name": chat_name,
+                }
+            return _edit_contact_info(
+                chat_name=chat_name,
+                remark=remark,
+                description=description,
+            )
+        except ChatInfoEditError as c_exc:
+            logger.warning(
+                "edit_contact_info failed for chat=%r (%s): %s",
+                chat_name,
+                c_exc.error_code,
+                c_exc.message,
+            )
+            payload: dict[str, Any] = {
+                "ok": False,
+                "error_code": c_exc.error_code,
+                "error": c_exc.message,
+                "chat_name": chat_name,
+            }
+            if c_exc.extra:
+                payload.update(c_exc.extra)
+            return payload
+        except Exception as exc:
+            logger.exception("Error in edit_contact_info for chat=%r: %s", chat_name, exc)
+            return {
+                "ok": False,
+                "error_code": "unexpected_error",
+                "error": str(exc),
+                "chat_name": chat_name,
+            }
+
+
+@mcp.tool(annotations=_GROUP_EDIT_ANNOTATIONS)
+def edit_group_chat_info(
+    chat_name: str,
+    group_remark: str | None = None,
+    my_alias_in_group: str | None = None,
+) -> dict[str, Any]:
+    """
+    Edit a WeChat group chat's local remark (`group_remark`) and/or your own nickname
+    inside that group (`my_alias_in_group`).
+
+    Args:
+    - `chat_name`: Current exact display name of the group chat.
+    - `group_remark`: Private local remark for the group (visible only to you; NEVER
+      modifies the public `Group Name` seen by other members). Pass `None` to leave
+      unchanged, or `""` to clear the local group remark.
+    - `my_alias_in_group`: Your own display alias inside this group (visible to group
+      members). Pass `None` to leave unchanged, or `""` to clear your custom group alias.
+
+    Returns `{"ok": True, "chat_type": "group", "previous_chat_name": ..., "chat_name": ...,
+    "display_name_changed": bool, "updated_fields": [...]}` (use `chat_name` in subsequent tool calls).
+    """
+    with _run_serialized():
+        logger.info(
+            "Tool edit_group_chat_info called for chat=%r (has_group_remark=%s, has_my_alias=%s)",
+            chat_name,
+            group_remark is not None,
+            my_alias_in_group is not None,
+        )
+        try:
+            if not isinstance(chat_name, str) or not chat_name.strip():
+                return {
+                    "ok": False,
+                    "error_code": "invalid_argument",
+                    "error": "chat_name must be a non-empty string",
+                    "chat_name": chat_name,
+                }
+            return _edit_group_chat_info(
+                chat_name=chat_name,
+                group_remark=group_remark,
+                my_alias_in_group=my_alias_in_group,
+            )
+        except ChatInfoEditError as g_exc:
+            logger.warning(
+                "edit_group_chat_info failed for chat=%r (%s): %s",
+                chat_name,
+                g_exc.error_code,
+                g_exc.message,
+            )
+            payload: dict[str, Any] = {
+                "ok": False,
+                "error_code": g_exc.error_code,
+                "error": g_exc.message,
+                "chat_name": chat_name,
+            }
+            if g_exc.extra:
+                payload.update(g_exc.extra)
+            return payload
+        except Exception as exc:
+            logger.exception(
+                "Error in edit_group_chat_info for chat=%r: %s", chat_name, exc
+            )
+            return {
+                "ok": False,
+                "error_code": "unexpected_error",
+                "error": str(exc),
+                "chat_name": chat_name,
+            }
 
 
 @mcp.tool(annotations=_ACTION_ANNOTATIONS)

@@ -121,7 +121,9 @@ wechat-mcp --transport sse --host 127.0.0.1 --port 8000
 
 - **`list_recent_chats`** - 只读获取当前打开的聊天标题与左侧最近会话列表
 - **`fetch_messages_by_chat`** - 支持 `limit` / `offset` 无重复翻页获取聊天消息（省略 `chat_name` 时直接读取当前活跃会话）
-- **`reply_to_messages_by_chat`** - 打开指定会话并发送单条或 `list[str]` 多条连续气泡回复
+- **`reply_to_messages_by_chat`** - 打开指定会话并发送单条、`list[str]` 多条连续气泡或引用指定历史消息（`quote_message`、`quote_sender`、`quote_occurrence`）的回复
+- **`edit_contact_info`** - 修改或清空单聊联系人的备注（`remark`）与描述（`description`）
+- **`edit_group_chat_info`** - 修改或清空群聊的本地备注（`group_remark`，仅自己可见，不改动公共群名）与自己在群里的昵称（`my_alias_in_group`）
 - **`add_contact_by_wechat_id`** - 通过微信号/手机号搜索并发送好友申请（支持验证语、备注及朋友圈权限配置）
 - **`publish_moment`** - 发布纯文字、1–9 张保序图片或单视频朋友圈（或通过 `publish=False` 仅准备草稿）
 

@@ -3,10 +3,11 @@ name: wechat
 description: >-
   Automate WeChat 4.x on macOS via the wechat-mcp MCP tools: inspect active and
   recent chats, summarize or search chat history with non-overlapping offset
-  pagination, draft or send natural multi-bubble IM replies, triage unread or
-  priority chats, add contacts by WeChat ID, and publish or stage Moments posts
-  with photos or video. Use whenever the user mentions WeChat, Weixin, 微信,
-  文件传输助手, Moments, or 朋友圈.
+  pagination, draft or send natural multi-bubble or quoted IM replies, triage
+  unread or priority chats, edit contact remarks/descriptions and group chat
+  local remarks/aliases, add contacts by WeChat ID, and publish or stage Moments
+  posts with photos or video. Use whenever the user mentions WeChat, Weixin,
+  微信, 文件传输助手, Moments, or 朋友圈.
 ---
 
 # WeChat Automation Workflows
@@ -40,12 +41,15 @@ When asked to check multiple chats or catch up on unread updates:
 
 - **Match tone and register**: Read recent `"ME"` and `"OTHER"` bubbles first to match language (Chinese, English, or mixed), formality (friend vs colleague/advisor/group chat), and brevity.
 - **Write like instant messaging**: Do not wrap replies in quotation marks, speaker labels (`"Reply:"`), or Markdown headings/tables unless intentionally sending technical notes. When a casual reply naturally splits into 2–3 short thoughts, pass `reply_message=["第一句", "第二句"]` (`list[str]`) to `reply_to_messages_by_chat` so they send as sequential bubbles in one call.
+- **Quote replies**: To quote a specific earlier message, pass `quote_message="<exact text or distinctive substring>"` (plus optional `quote_sender="OTHER" | "ME"` and `quote_occurrence=1` for repeated short messages like `"ok"` or `"好的"`) to `reply_to_messages_by_chat`. When `reply_message` is a `list[str]`, the first bubble carries the quote and remaining bubbles send right after it.
 - **Hard safety boundaries** (sent WeChat messages cannot be recalled via MCP):
   - Never commit money, schedules/deadlines, binding approvals, or private third-party information on the user's behalf without explicit confirmation.
   - When the user asks to "auto-reply" to a high-stakes or ambiguous message, draft the reply and confirm with the user first (or send only a explicitly requested acknowledgment).
 
-## 5. Adding Contacts & Publishing Moments
+## 5. Editing Contact & Group Chat Info, Adding Contacts & Moments
 
+- **Contact remark & description**: Call `edit_contact_info(chat_name, remark=..., description=...)` (`None` = leave unchanged, `""` = clear). When `remark` changes, use the returned `chat_name` for any subsequent calls to that contact.
+- **Group local remark & my group alias**: Call `edit_group_chat_info(chat_name, group_remark=..., my_alias_in_group=...)` (`None` = leave unchanged, `""` = clear). `group_remark` is a private local alias visible only to the user (never changes the public `Group Name`), whereas `my_alias_in_group` updates the user's own display nickname seen by group members. Use the returned `chat_name` for subsequent calls if `group_remark` changed.
 - **Friend requests**: Call `add_contact_by_wechat_id(wechat_id, friending_msg=..., remark=..., privacy="all" | "chats_only", hide_my_posts=..., hide_their_posts=...)`. Report `error_code: "already_contact"` or `"user_not_found"` directly without retrying blindly.
 - **Moments (`publish=False` draft-first)**: `publish_moment(content="", media_paths=[...], publish=...)` supports text only, `1..9` images attached in exact list order, or `1` video. Unless the user explicitly says to post immediately, default to `publish=False` so the populated WeChat Moments composer stays open on screen for final review.
 

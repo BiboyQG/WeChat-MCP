@@ -79,15 +79,26 @@ def test_mcp_v2_tools_annotations_schemas_and_ergonomics(
                 "list_recent_chats",
                 "fetch_messages_by_chat",
                 "reply_to_messages_by_chat",
+                "edit_contact_info",
+                "edit_group_chat_info",
                 "add_contact_by_wechat_id",
                 "publish_moment",
             }
             assert "media_paths" in by_name["publish_moment"].input_schema["properties"]
+            reply_props = by_name["reply_to_messages_by_chat"].input_schema["properties"]
+            assert "quote_message" in reply_props
+            assert "quote_sender" in reply_props
+            assert "quote_occurrence" in reply_props
+            assert "group_name" not in by_name["edit_group_chat_info"].input_schema["properties"]
 
-            # Read-only vs external-action annotations
+            # Read-only vs local/open-world action annotations
             assert by_name["list_recent_chats"].annotations.read_only_hint is True
             assert by_name["fetch_messages_by_chat"].annotations.read_only_hint is True
             assert by_name["reply_to_messages_by_chat"].annotations.read_only_hint is False
+            assert by_name["edit_contact_info"].annotations.idempotent_hint is True
+            assert by_name["edit_contact_info"].annotations.open_world_hint is False
+            assert by_name["edit_group_chat_info"].annotations.idempotent_hint is True
+            assert by_name["edit_group_chat_info"].annotations.open_world_hint is True
             assert by_name["add_contact_by_wechat_id"].annotations.read_only_hint is False
 
             # Explicit enum in JSON schema for privacy and no dead tags field
@@ -148,6 +159,61 @@ def test_mcp_v2_tools_annotations_schemas_and_ergonomics(
                 "sent_messages": ["Got it", "On my way!"],
             }
             assert sent_batches == [["Got it", "On my way!"]]
+
+            # 5. Quote reply validation & execution via MCP client
+            r_bad_q = _extract_payload(
+                await client.call_tool(
+                    "reply_to_messages_by_chat",
+                    {"chat_name": "file transfer", "quote_message": "earlier msg"},
+                )
+            )
+            assert r_bad_q["ok"] is False
+            assert r_bad_q["error_code"] == "invalid_argument"
+            assert r_bad_q["sent"] is False
+
+            monkeypatch.setattr(
+                server_mod,
+                "send_quoted_messages",
+                lambda msgs, quote_message, quote_sender=None, quote_occurrence=1: (
+                    list(msgs),
+                    {"sender": quote_sender or "OTHER", "text": quote_message},
+                ),
+            )
+            r_quoted = _extract_payload(
+                await client.call_tool(
+                    "reply_to_messages_by_chat",
+                    {
+                        "chat_name": "file transfer",
+                        "reply_message": ["Agreed", "Will follow up"],
+                        "quote_message": "bench + method",
+                        "quote_sender": "OTHER",
+                    },
+                )
+            )
+            assert r_quoted == {
+                "ok": True,
+                "chat_name": "File Transfer",
+                "sent": True,
+                "sent_count": 2,
+                "sent_messages": ["Agreed", "Will follow up"],
+                "quoted": {"sender": "OTHER", "text": "bench + method"},
+            }
+
+            # 6. edit_contact_info & edit_group_chat_info validation via MCP client
+            r_no_fields = _extract_payload(
+                await client.call_tool("edit_contact_info", {"chat_name": "Alice"})
+            )
+            assert r_no_fields["ok"] is False
+            assert r_no_fields["error_code"] == "invalid_argument"
+
+            r_ft_group = _extract_payload(
+                await client.call_tool(
+                    "edit_group_chat_info",
+                    {"chat_name": "File Transfer", "group_remark": "My Files"},
+                )
+            )
+            assert r_ft_group["ok"] is False
+            assert r_ft_group["error_code"] == "unsupported_chat"
 
     anyio.run(_run)
 
@@ -282,6 +348,8 @@ def test_plugin_bundle_and_skill_manifests_stay_consistent() -> None:
         "list_recent_chats",
         "fetch_messages_by_chat",
         "reply_to_messages_by_chat",
+        "edit_contact_info",
+        "edit_group_chat_info",
         "add_contact_by_wechat_id",
         "publish_moment",
     ):

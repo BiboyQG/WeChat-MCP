@@ -171,6 +171,59 @@ def find_wechat_window_by_title(pid: int, title: str) -> dict[str, Any] | None:
     return None
 
 
+def list_wechat_overlay_windows(
+    pid: int,
+    min_width: float = 60.0,
+    min_height: float = 32.0,
+    include_aux_layer0: bool = True,
+    exclude_window_ids: set[int] | frozenset[int] = frozenset(),
+) -> list[dict[str, Any]]:
+    """
+    Return visible WeChat popup, context-menu, profile-card, or dialog CGWindows
+    (`layer > 0`, plus optional non-main `layer == 0` auxiliary windows).
+    """
+    options = (
+        Quartz.kCGWindowListOptionOnScreenOnly
+        | Quartz.kCGWindowListExcludeDesktopElements
+    )
+    raw_windows = Quartz.CGWindowListCopyWindowInfo(options, Quartz.kCGNullWindowID) or []
+    result: list[dict[str, Any]] = []
+    for win in raw_windows:
+        if win.get("kCGWindowOwnerPID") != pid:
+            continue
+        win_id = int(win.get("kCGWindowNumber", -1))
+        if win_id in exclude_window_ids:
+            continue
+        if float(win.get("kCGWindowAlpha", 1.0)) <= 0.01:
+            continue
+        layer = int(win.get("kCGWindowLayer", 0))
+        title = str(win.get("kCGWindowName") or "")
+        if layer < 0:
+            continue
+        if layer == 0:
+            if not include_aux_layer0 or title in MAIN_WINDOW_TITLES:
+                continue
+        bounds = win.get("kCGWindowBounds") or {}
+        width = float(bounds.get("Width", 0.0))
+        height = float(bounds.get("Height", 0.0))
+        if width < min_width or height < min_height:
+            continue
+        result.append(
+            {
+                "window_id": win_id,
+                "title": title,
+                "layer": layer,
+                "bounds": Rect(
+                    x=float(bounds.get("X", 0.0)),
+                    y=float(bounds.get("Y", 0.0)),
+                    width=width,
+                    height=height,
+                ),
+            }
+        )
+    return result
+
+
 def find_search_popup_window(
     pid: int, main_bounds: Rect, min_height: float = 85.0
 ) -> dict[str, Any] | None:
@@ -609,7 +662,7 @@ def capture_window(window_info: dict[str, Any]) -> WindowSnapshot:
 
     return WindowSnapshot(
         window_id=window_id,
-        title=window_info["title"],
+        title=str(window_info.get("title", "")),
         bounds=bounds,
         cg_image=cg_image,
         image_1x=pil_1x,
