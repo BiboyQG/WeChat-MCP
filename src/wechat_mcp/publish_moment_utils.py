@@ -60,6 +60,20 @@ SUPPORTED_IMAGE_EXTENSIONS = frozenset(
 SUPPORTED_VIDEO_EXTENSIONS = frozenset({".mp4", ".mov", ".m4v"})
 MAX_MOMENT_IMAGES = 9
 
+MOMENTS_WINDOW_TITLES = frozenset({"Moments", "朋友圈"})
+_WINDOW_MENU_TITLES = frozenset({"Window", "窗口"})
+_CANCEL_LABELS = frozenset({"cancel", "取消"})
+_POST_LABELS = frozenset({"post", "发表"})
+_PLACEHOLDER_PREFIXES = ("say something", "这一刻的想法")
+_COMPOSER_META_KEYWORDS = (
+    "mention",
+    "visible to",
+    "location",
+    "提醒谁看",
+    "谁可以看",
+    "所在位置",
+)
+
 
 def validate_moment_inputs(
     content: str,
@@ -494,9 +508,9 @@ def _raise_wechat_window(pid: int, win_info: dict[str, Any]) -> bool:
 
 def is_moments_composer_boxes(bounds: Rect, boxes: list[OCRTextBox]) -> bool:
     """
-    Identify the Moments composer dialog (~360x400..720, titled 'Moments') by its
-    dimensions and bottom 'Cancel' + 'Post' action row, distinguishing it from a
-    full standalone Moments timeline window (also titled 'Moments').
+    Identify the Moments composer dialog (~360x400..720, titled 'Moments' / '朋友圈')
+    by its dimensions and bottom 'Cancel'/'取消' + 'Post'/'发表' action row, distinguishing
+    it from a full standalone Moments timeline window.
     """
     if not (240.0 <= bounds.width <= 560.0 and 240.0 <= bounds.height <= 820.0):
         return False
@@ -504,12 +518,13 @@ def is_moments_composer_boxes(bounds: Rect, boxes: list[OCRTextBox]) -> bool:
     bottom_labels = {
         b.text.strip().lower() for b in boxes if b.rect.y >= bottom_cutoff
     }
-    return "cancel" in bottom_labels and "post" in bottom_labels
+    return bool(bottom_labels & _CANCEL_LABELS) and bool(bottom_labels & _POST_LABELS)
 
 
 def _has_say_something_placeholder(boxes: list[OCRTextBox]) -> bool:
     return any(
-        b.rect.y <= 120.0 and b.text.strip().lower().startswith("say something")
+        b.rect.y <= 120.0
+        and b.text.strip().lower().startswith(_PLACEHOLDER_PREFIXES)
         for b in boxes
     )
 
@@ -518,13 +533,13 @@ def _is_post_button_enabled(
     image_1x: Image.Image, boxes: list[OCRTextBox], bounds: Rect
 ) -> bool:
     """
-    Check whether the bottom 'Post' button has turned active WeChat green (indicating
-    non-empty text or attached media is present in the composer).
+    Check whether the bottom 'Post' / '发表' button has turned active WeChat green
+    (indicating non-empty text or attached media is present in the composer).
     """
     post_boxes = [
         b
         for b in boxes
-        if b.text.strip().lower() == "post" and b.rect.y >= bounds.height * 0.62
+        if b.text.strip().lower() in _POST_LABELS and b.rect.y >= bounds.height * 0.62
     ]
     if not post_boxes:
         return not _has_say_something_placeholder(boxes)
@@ -557,20 +572,24 @@ def compute_moments_text_input_point(
     """
     for box in boxes:
         if box.rect.y <= 110.0 and box.text.strip().lower().startswith(
-            "say something"
+            _PLACEHOLDER_PREFIXES
         ):
             return (
                 max(bounds.width * 0.35, min(bounds.width * 0.75, box.rect.center[0])),
                 min(90.0, box.rect.center[1] + 6.0),
             )
 
-    meta_ys = [
-        b.rect.y
-        for b in boxes
-        if b.rect.y >= 120.0
-        and b.text.strip().lower()
-        in ("mention", "visible to", "location", "cancel", "post")
-    ]
+    meta_ys: list[float] = []
+    for b in boxes:
+        if b.rect.y < 120.0:
+            continue
+        low = b.text.strip().lower()
+        if (
+            low in _CANCEL_LABELS
+            or low in _POST_LABELS
+            or any(kw in low for kw in _COMPOSER_META_KEYWORDS)
+        ):
+            meta_ys.append(b.rect.y)
     upper_limit = min(meta_ys) if meta_ys else bounds.height * 0.50
     return (bounds.width * 0.42, max(36.0, min(68.0, upper_limit * 0.28)))
 
@@ -690,18 +709,18 @@ def locate_moments_camera_button(
 
 
 def _trigger_window_moments_menu() -> bool:
-    """Invoke macOS native Menu Bar 'Window -> Moments' if present."""
+    """Invoke macOS native Menu Bar 'Window -> Moments' / '窗口 -> 朋友圈' if present."""
     try:
         ax_app = get_wechat_ax_app()
         menubar = ax_get(ax_app, kAXMenuBarAttribute)
         if menubar is None:
             return False
         for menu_bar_item in ax_get(menubar, kAXChildrenAttribute) or []:
-            if ax_get(menu_bar_item, kAXTitleAttribute) != "Window":
+            if ax_get(menu_bar_item, kAXTitleAttribute) not in _WINDOW_MENU_TITLES:
                 continue
             for submenu in ax_get(menu_bar_item, kAXChildrenAttribute) or []:
                 for item in ax_get(submenu, kAXChildrenAttribute) or []:
-                    if ax_get(item, kAXTitleAttribute) == "Moments":
+                    if ax_get(item, kAXTitleAttribute) in MOMENTS_WINDOW_TITLES:
                         err = AXUIElementPerformAction(item, kAXPressAction)
                         return err == 0
     except Exception:  # noqa: BLE001
@@ -713,14 +732,14 @@ def _find_open_composer_and_timeline(
     pid: int,
 ) -> tuple[tuple[WindowSnapshot, list[OCRTextBox]] | None, dict[str, Any] | None]:
     """
-    Inspect visible 'Moments'-titled windows and classify them into an active
+    Inspect visible 'Moments' / '朋友圈' windows and classify them into an active
     composer dialog (if any) and/or a standalone Moments timeline window (if any).
     """
     composer: tuple[WindowSnapshot, list[OCRTextBox]] | None = None
     standalone_timeline: dict[str, Any] | None = None
 
     for win in list_wechat_windows(pid):
-        if win["title"] != "Moments":
+        if win["title"] not in MOMENTS_WINDOW_TITLES:
             continue
         b: Rect = win["bounds"]
         if 240.0 <= b.width <= 560.0 and 240.0 <= b.height <= 820.0:
@@ -773,7 +792,8 @@ def _discard_existing_composer(
         cancel_candidates = [
             b
             for b in boxes
-            if b.text.strip().lower() == "cancel" and b.rect.y >= snap.bounds.height * 0.62
+            if b.text.strip().lower() in _CANCEL_LABELS
+            and b.rect.y >= snap.bounds.height * 0.62
         ]
         if cancel_candidates:
             cancel_box = max(cancel_candidates, key=lambda b: b.rect.y)
@@ -831,7 +851,17 @@ def _is_discover_row_selected(
 
 def _is_discover_header_text(text: str) -> bool:
     norm = text.strip().lower()
-    return norm == "discover" or (norm.startswith("disc") and norm.endswith("..."))
+    return (
+        norm in ("discover", "发现")
+        or (norm.startswith("disc") and norm.endswith("..."))
+    )
+
+
+def _is_moments_row_text(text: str) -> bool:
+    norm = text.strip().lower()
+    if norm in ("moments", "朋友圈"):
+        return True
+    return len(norm) <= 12 and norm.endswith(("moments", "朋友圈"))
 
 
 def _discover_sidebar_span(image_1x: Image.Image) -> tuple[float, float]:
@@ -898,7 +928,7 @@ def _open_moments_timeline(pid: int) -> tuple[dict[str, Any], bool, bool]:
         (
             b
             for b in sidebar_boxes
-            if b.rect.y >= 42.0 and b.text.strip().lower() == "moments"
+            if b.rect.y >= 42.0 and _is_moments_row_text(b.text)
         ),
         None,
     )
@@ -1236,7 +1266,7 @@ def publish_moment(
         refreshed_boxes = ocr_region(refreshed_snap)
         expects_placeholder_gone = (
             has_text
-            and not clean_content.strip().lower().startswith("say something")
+            and not clean_content.strip().lower().startswith(_PLACEHOLDER_PREFIXES)
         )
         post_ready = _is_post_button_enabled(
             refreshed_snap.image_1x, refreshed_boxes, refreshed_snap.bounds
@@ -1289,7 +1319,7 @@ def publish_moment(
         post_candidates = [
             b
             for b in refreshed_boxes
-            if b.text.strip().lower() == "post"
+            if b.text.strip().lower() in _POST_LABELS
             and b.rect.y >= refreshed_snap.bounds.height * 0.62
         ]
         if not post_candidates:

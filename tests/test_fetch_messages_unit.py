@@ -585,6 +585,55 @@ def test_slice_messages_page_paginates_older_windows_without_duplication() -> No
     assert typing.get_type_hints(fetch_messages_page)["return"] == dict[str, typing.Any]
 
 
+def test_light_mode_detects_gray_other_bubbles_pastel_green_me_and_white_cards() -> None:
+    # Empirically measured WeChat 4.2 Light Mode canvas: (250, 250, 250)
+    img = Image.new("RGB", (964, 741), (250, 250, 250))
+    draw = ImageDraw.Draw(img)
+    ma = Rect(300.0, 51.0, 664.0, 489.0)
+
+    # 1. Centered bare Chinese timestamp strokes on (250, 250, 250) canvas
+    for x in range(590, 670, 4):
+        draw.rectangle((x, 78, x + 1, 89), fill=(175, 175, 178))
+    ts_ocr = OCRTextBox("昨天 14:20", Rect(590.0, 76.0, 80.0, 14.0), 0.95)
+
+    # 2. Left avatar + bare group sender nickname + Light Mode OTHER gray bubble (238, 238, 240)
+    draw.rectangle((318, 112, 354, 148), fill=(235, 240, 248))  # light pastel avatar
+    for x in range(368, 416, 5):
+        draw.rectangle((x, 114, x + 2, 126), fill=(160, 160, 163))
+    nick_ocr = OCRTextBox("张老师", Rect(368.0, 112.0, 48.0, 15.0), 0.95)
+
+    draw.rectangle((368, 134, 680, 196), fill=(238, 238, 240))
+    other_l1 = OCRTextBox("明天下午三点开组会", Rect(380.0, 144.0, 180.0, 16.0), 0.98)
+    other_l2 = OCRTextBox("记得带上实验结果", Rect(380.0, 166.0, 160.0, 16.0), 0.98)
+
+    # 3. Right-aligned Light Mode ME pastel green bubble (159, 240, 161)
+    draw.rectangle((908, 224, 944, 260), fill=(195, 165, 130))
+    draw.rectangle((720, 224, 892, 263), fill=(159, 240, 161))
+    me_ocr = OCRTextBox("收到，准时参加！", Rect(734.0, 236.0, 140.0, 16.0), 0.99)
+
+    # 4. Right-aligned pure-white (255, 255, 255) ME file card on (250, 250, 250) canvas (diff = 5)
+    draw.rectangle((908, 292, 944, 328), fill=(195, 165, 130))
+    draw.rectangle((650, 292, 892, 374), fill=(255, 255, 255))
+    file_l1 = OCRTextBox("组会汇报_终稿.pdf", Rect(664.0, 306.0, 165.0, 16.0), 0.98)
+    file_l2 = OCRTextBox("3.8 MB", Rect(664.0, 344.0, 54.0, 14.0), 0.95)
+
+    bubbles = detect_message_bubbles(img, ma)
+    assert len(bubbles) == 3
+    assert [b.sender for b in bubbles] == ["OTHER", "ME", "ME"]
+
+    msgs = fuse_bubbles_and_ocr(
+        bubbles,
+        [ts_ocr, nick_ocr, other_l1, other_l2, me_ocr, file_l1, file_l2],
+        ma,
+    )
+    assert msgs == [
+        ChatMessage(sender="OTHER", text="明天下午三点开组会\n记得带上实验结果"),
+        ChatMessage(sender="ME", text="收到，准时参加！"),
+        ChatMessage(sender="ME", text="组会汇报_终稿.pdf\n3.8 MB"),
+    ]
+
+
+
 
 
 

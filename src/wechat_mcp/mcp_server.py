@@ -17,6 +17,7 @@ from .logging_config import logger
 from .publish_moment_utils import publish_moment as _publish_moment
 from .reply_to_messages_by_chat_utils import send_messages
 from .wechat_accessibility import (
+    FILE_TRANSFER_NAMES,
     get_current_chat_name,
     inspect_recent_chats,
     open_chat_for_contact,
@@ -78,8 +79,12 @@ def _resolve_or_open_chat(target_name: str) -> tuple[str | None, dict[str, Any] 
         }
 
     current_chat = get_current_chat_name()
-    same_chat = (
-        current_chat is not None and current_chat.casefold() == cleaned.casefold()
+    same_chat = current_chat is not None and (
+        current_chat.casefold() == cleaned.casefold()
+        or (
+            current_chat.casefold() in FILE_TRANSFER_NAMES
+            and cleaned.casefold() in FILE_TRANSFER_NAMES
+        )
     )
     logger.info(
         "Current chat title=%r, target=%r, same_chat=%s",

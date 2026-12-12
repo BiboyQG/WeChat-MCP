@@ -14,7 +14,16 @@ from wechat_mcp.wechat_vision import OCRTextBox, Rect, WindowSnapshot
 def test_matches_search_id_entry_matches_weixin_id_card() -> None:
     assert _matches_search_id_entry("Search Weixin ID:wew123")
     assert _matches_search_id_entry("Search Weixin ID:zzznonexistent98...")
+    assert _matches_search_id_entry("Search mobile/QQ ID:13800138000")
+    assert _matches_search_id_entry("网络查找微信号：wew123")
+    assert _matches_search_id_entry("网络查找微信号:wew123")
+    assert _matches_search_id_entry("网络查找手机/QQ号：13800138000")
+    assert _matches_search_id_entry("网络查找手机号：13800138000")
+    assert _matches_search_id_entry("网络查找QQ号：12345678")
+    assert _matches_search_id_entry("搜索手机号：13800138000")
+    assert _matches_search_id_entry("网络查找WeChat ID：abc_123")
     assert not _matches_search_id_entry("Internet search results")
+    assert not _matches_search_id_entry("网络查找")
     assert not _matches_search_id_entry("Weixin Official Account")
 
 
@@ -274,5 +283,119 @@ def test_inset_rounded_card_controls_and_empty_alias_above_add_tags() -> None:
     ]
     _, remark_taguchi = compute_friend_request_field_points(bounds, boxes_taguchi)
     assert remark_taguchi == Rect(36.0, 174.0, 62.0, 15.0).center
+
+
+def test_add_contact_chinese_ui_and_light_mode_flow(monkeypatch) -> None:
+    import wechat_mcp.add_contact_by_wechat_id_utils as mod
+
+    pastes: list[tuple[str, bool]] = []
+    hide_their_checked = False
+    add_open = False
+    req_open = False
+
+    add_bounds = Rect(500.0, 200.0, 360.0, 560.0)
+    req_bounds = Rect(520.0, 210.0, 360.0, 560.0)
+
+    monkeypatch.setattr(mod, "activate_wechat", lambda: 2399)
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(mod, "focus_and_type_search", lambda _q: None)
+    monkeypatch.setattr(mod, "send_key_with_modifiers", lambda _k, _f: None)
+
+    def fake_click_id_card():
+        nonlocal add_open
+        add_open = True
+        return True
+
+    def fake_find_win(_pid: int, title: str):
+        if title == "添加朋友" and add_open:
+            return {"window_id": 20, "title": "添加朋友", "bounds": add_bounds}
+        if title == "申请添加朋友" and req_open:
+            return {"window_id": 21, "title": "申请添加朋友", "bounds": req_bounds}
+        return None
+
+    def fake_capture(win):
+        # Light Mode dialog (#EDEDED outer background, #FFFFFF rounded card)
+        img = Image.new("RGB", (360, 560), (237, 237, 237))
+        if win["title"] == "申请添加朋友":
+            draw = ImageDraw.Draw(img)
+            draw.rectangle((20, 310, 340, 460), fill=(255, 255, 255))
+            # Green checkmark on '聊天、朋友圈、微信运动等'
+            draw.line((316, 329, 321, 334), fill=(7, 193, 96), width=2)
+            draw.line((321, 334, 330, 323), fill=(7, 193, 96), width=2)
+            # Light Mode OFF gray switch track (229, 229, 229) vs ON green switch
+            draw.rectangle((298, 388, 332, 408), fill=(229, 229, 229))
+            sw_col = (7, 193, 96) if hide_their_checked else (229, 229, 229)
+            draw.rectangle((298, 428, 332, 448), fill=sw_col)
+        return WindowSnapshot(
+            window_id=win["window_id"],
+            title=win["title"],
+            bounds=win["bounds"],
+            cg_image=None,
+            image_1x=img,
+        )
+
+    def fake_ocr(snap: WindowSnapshot):
+        if snap.title == "添加朋友":
+            return [
+                OCRTextBox("添加朋友", Rect(148.0, 14.0, 64.0, 14.0), 0.99),
+                OCRTextBox("添加到通讯录", Rect(132.0, 270.0, 96.0, 14.0), 0.99),
+            ]
+        return [
+            OCRTextBox("申请添加朋友", Rect(132.0, 14.0, 96.0, 14.0), 0.99),
+            OCRTextBox("发送添加朋友申请", Rect(28.0, 52.0, 112.0, 13.0), 0.99),
+            OCRTextBox("我是王小明", Rect(36.0, 80.0, 82.0, 15.0), 0.99),
+            OCRTextBox("设置备注和标签", Rect(28.0, 148.0, 98.0, 13.0), 0.99),
+            OCRTextBox("李雷", Rect(36.0, 174.0, 42.0, 15.0), 0.99),
+            OCRTextBox("设置朋友权限", Rect(28.0, 286.0, 86.0, 13.0), 0.99),
+            OCRTextBox("聊天、朋友圈、微信运动等", Rect(36.0, 322.0, 176.0, 14.0), 0.99),
+            OCRTextBox("仅聊天", Rect(36.0, 354.0, 48.0, 14.0), 0.99),
+            OCRTextBox("不让他（她）看", Rect(36.0, 391.0, 98.0, 14.0), 0.99),
+            OCRTextBox("不看他（她）", Rect(36.0, 431.0, 86.0, 14.0), 0.99),
+            OCRTextBox("取消", Rect(96.0, 508.0, 34.0, 15.0), 0.99),
+            OCRTextBox("确定", Rect(226.0, 508.0, 34.0, 15.0), 0.99),
+        ]
+
+    def fake_click(sx: float, sy: float):
+        nonlocal req_open, hide_their_checked, add_open
+        if add_open and not req_open and abs(sy - (add_bounds.y + 277.0)) <= 12.0:
+            req_open = True
+            return
+        if req_open and abs(sy - (req_bounds.y + 438.0)) <= 12.0:
+            hide_their_checked = not hide_their_checked
+            return
+        if req_open and abs(sx - (req_bounds.x + 243.0)) <= 14.0 and abs(sy - (req_bounds.y + 515.5)) <= 12.0:
+            req_open = False
+            add_open = False
+
+    monkeypatch.setattr(mod, "_click_search_weixin_id_card", fake_click_id_card)
+    monkeypatch.setattr(mod, "find_wechat_window_by_title", fake_find_win)
+    monkeypatch.setattr(mod, "capture_window", fake_capture)
+    monkeypatch.setattr(mod, "ocr_region", fake_ocr)
+    monkeypatch.setattr(mod, "click_screen_point", fake_click)
+    monkeypatch.setattr(
+        mod, "paste_text", lambda txt, select_all=False: pastes.append((txt, select_all))
+    )
+
+    res = add_contact_by_wechat_id(
+        "wxid_zh_test",
+        friending_msg="你好，我是王小明",
+        remark="李雷（同事）",
+        privacy="all",
+        hide_my_posts=False,
+        hide_their_posts=True,
+    )
+    assert res == {
+        "ok": True,
+        "status": "request_sent",
+        "wechat_id": "wxid_zh_test",
+        "friending_msg": "你好，我是王小明",
+        "remark": "李雷（同事）",
+        "privacy": "all",
+        "hide_my_posts": False,
+        "hide_their_posts": True,
+    }
+    assert pastes == [("你好，我是王小明", True), ("李雷（同事）", True)]
+    assert hide_their_checked is True
+
 
 

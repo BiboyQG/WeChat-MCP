@@ -507,4 +507,105 @@ def test_open_panel_hidden_extension_full_order_sort_and_disabled_ok_cleanup(
     assert state["cleanup_called"] == 1
 
 
+def test_publish_moment_chinese_ui_and_light_mode_composer(monkeypatch) -> None:
+    import wechat_mcp.publish_moment_utils as mod
+
+    comp_bounds = Rect(2280.0, 221.0, 360.0, 400.0)
+    zh_boxes = [
+        OCRTextBox("这一刻的想法...", Rect(29.0, 35.0, 112.0, 17.0), 0.99),
+        OCRTextBox("@ 提醒谁看", Rect(31.0, 201.0, 88.0, 24.0), 0.99),
+        OCRTextBox("O 谁可以看", Rect(33.0, 256.0, 92.0, 22.0), 0.99),
+        OCRTextBox("取消", Rect(98.0, 346.0, 36.0, 15.0), 0.99),
+        OCRTextBox("发表", Rect(224.0, 346.0, 36.0, 15.0), 0.99),
+    ]
+    assert is_moments_composer_boxes(comp_bounds, zh_boxes) is True
+    tx, ty = compute_moments_text_input_point(comp_bounds, zh_boxes)
+    assert 80.0 <= tx <= 280.0
+    assert 35.0 <= ty <= 90.0
+
+    # Full mocked Chinese UI + Light Mode text publish flow ('微信' + '朋友圈' + '发现' + '发表')
+    composer_open = False
+    draft_text = ""
+    main_bounds = Rect(1978.0, 51.0, 964.0, 741.0)
+
+    monkeypatch.setattr(mod, "activate_wechat", lambda: 60859)
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(mod, "_close_open_panel_if_present", lambda: None)
+    monkeypatch.setattr(mod, "_raise_wechat_window", lambda _pid, _w: True)
+    monkeypatch.setattr(mod, "send_key_with_modifiers", lambda _k, _f: None)
+
+    def fake_list_wins(_pid: int):
+        wins = [{"window_id": 1, "title": "微信", "bounds": main_bounds, "layer": 0}]
+        if composer_open:
+            wins.append(
+                {"window_id": 2, "title": "朋友圈", "bounds": comp_bounds, "layer": 0}
+            )
+        return wins
+
+    def fake_capture(win):
+        w, h = int(win["bounds"].width), int(win["bounds"].height)
+        img = Image.new("RGB", (w, h), (250, 250, 250))
+        draw = ImageDraw.Draw(img)
+        if win["window_id"] == 1:
+            draw.rectangle((0, 0, 59, h - 1), fill=(233, 233, 233))
+            draw.rectangle((60, 0, 299, h - 1), fill=(230, 230, 232))
+            draw.rectangle((60, 54, 299, 96), fill=(41, 170, 114))
+        elif win["window_id"] == 2 and draft_text:
+            draw.rectangle((196, 336, 286, 368), fill=(7, 193, 96))
+        return WindowSnapshot(win["window_id"], win["title"], win["bounds"], None, img)
+
+    def fake_ocr(snap: WindowSnapshot, region: Rect | None = None):
+        if snap.window_id == 1:
+            if region is not None and region.height <= 60.0:
+                return []
+            return [
+                OCRTextBox("发现", Rect(76.0, 22.0, 32.0, 14.0), 0.99),
+                OCRTextBox("朋友圈", Rect(104.0, 70.0, 48.0, 14.0), 0.99),
+            ]
+        first = (
+            OCRTextBox(draft_text, Rect(30.0, 35.0, 160.0, 18.0), 0.99)
+            if draft_text
+            else OCRTextBox("这一刻的想法...", Rect(29.0, 35.0, 112.0, 17.0), 0.99)
+        )
+        return [first, *zh_boxes[1:]]
+
+    def fake_long_press(_sx: float, _sy: float, hold_seconds: float = 1.4):
+        nonlocal composer_open
+        _ = hold_seconds
+        composer_open = True
+
+    def fake_paste(txt: str, select_all: bool = False):
+        nonlocal draft_text
+        _ = select_all
+        draft_text = txt
+
+    def fake_click(sx: float, sy: float):
+        nonlocal composer_open
+        if (
+            composer_open
+            and abs(sx - (comp_bounds.x + 242.0)) <= 18.0
+            and abs(sy - (comp_bounds.y + 353.5)) <= 16.0
+        ):
+            composer_open = False
+
+    monkeypatch.setattr(mod, "list_wechat_windows", fake_list_wins)
+    monkeypatch.setattr(mod, "find_main_wechat_window", lambda _pid: fake_list_wins(0)[0])
+    monkeypatch.setattr(mod, "capture_window", fake_capture)
+    monkeypatch.setattr(mod, "ocr_region", fake_ocr)
+    monkeypatch.setattr(mod, "long_press_screen_point", fake_long_press)
+    monkeypatch.setattr(mod, "paste_text", fake_paste)
+    monkeypatch.setattr(mod, "click_screen_point", fake_click)
+
+    res = publish_moment("中文界面浅色模式朋友圈发布测试", publish=True)
+    assert res == {
+        "ok": True,
+        "content": "中文界面浅色模式朋友圈发布测试",
+        "media_paths": [],
+        "media_count": 0,
+        "posted": True,
+    }
+    assert composer_open is False
+
+
+
 

@@ -42,42 +42,100 @@ from .wechat_vision import (
     estimate_vertical_shift,
     find_main_wechat_window,
     find_search_popup_window,
+    is_primary_text_box,
     max_region_brightness,
     ocr_region,
 )
 
 WECHAT_BUNDLE_ID = "com.tencent.xinWeChat"
 
+FILE_TRANSFER_NAMES = frozenset({"file transfer", "文件传输助手"})
+
+_CANONICAL_SEARCH_SECTIONS: dict[str, str] = {
+    "most used": "Most used",
+    "最常使用": "Most used",
+    "常用": "Most used",
+    "contacts": "Contacts",
+    "联系人": "Contacts",
+    "group chats": "Group Chats",
+    "群聊": "Group Chats",
+    "chat history": "Chat History",
+    "聊天记录": "Chat History",
+    "chat files": "Chat Files",
+    "聊天文件": "Chat Files",
+    "files": "Files",
+    "文件": "Files",
+    "favorites": "Favorites",
+    "收藏": "Favorites",
+    "official accounts": "Official Accounts",
+    "公众号": "Official Accounts",
+    "subscriptions": "Subscriptions",
+    "订阅号": "Subscriptions",
+    "service accounts": "Service Accounts",
+    "服务号": "Service Accounts",
+    "channels": "Channels",
+    "视频号": "Channels",
+    "moments": "Moments",
+    "朋友圈": "Moments",
+    "articles": "Articles",
+    "文章": "Articles",
+    "features": "Features",
+    "功能": "Features",
+    "mini programs": "Mini Programs",
+    "小程序": "Mini Programs",
+    "recently used mini programs": "Mini Programs",
+    "最近使用的小程序": "Mini Programs",
+    "recent searches": "Recent Searches",
+    "最近搜索": "Recent Searches",
+    "internet search results": "Internet search results",
+    "网络查找": "Internet search results",
+    "搜一搜": "Internet search results",
+    "more": "More",
+    "更多": "More",
+    "search results": "Search Results",
+    "搜索结果": "Search Results",
+}
+
 KNOWN_SEARCH_SECTIONS = frozenset(
-    {
-        "Contacts",
-        "Group Chats",
-        "Chat History",
-        "Official Accounts",
-        "Service Accounts",
-        "Features",
-        "Mini Programs",
-        "Internet search results",
-        "More",
-    }
+    {*_CANONICAL_SEARCH_SECTIONS.keys(), *_CANONICAL_SEARCH_SECTIONS.values()}
 )
 
 SEARCH_SUBTITLE_PREFIXES = (
     "Include:",
+    "Include：",
+    "包含:",
+    "包含：",
     "Weixin ID:",
+    "Weixin ID：",
+    "WeChat ID:",
+    "WeChat ID：",
+    "微信号:",
+    "微信号：",
     "[Chat History]",
     "［Chat History］",
+    "[聊天记录]",
+    "［聊天记录］",
     "Nickname:",
+    "Nickname：",
+    "昵称:",
+    "昵称：",
 )
 
-_VIEW_ALL_RE = re.compile(r"^View\s+A[lI1]{2}(?:\b|\s*[（(])", re.IGNORECASE)
+_VIEW_ALL_RE = re.compile(
+    r"^(?:View\s+A[lI1]{2}(?:\b|\s*[（(])|(?:查看全部|展开全部)(?:$|\s*[（(\d]))",
+    re.IGNORECASE,
+)
 _TIME_LIKE_RE = re.compile(
     r"^(?:"
-    r"\d{1,2}:\d{2}(?:\s?[AP]M)?"
+    r"(?:上午|下午|凌晨|早上|清晨|中午|傍晚|晚上)?\s*\d{1,2}:\d{2}(?:\s?[AP]M)?"
     r"|(?:Yesterday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday"
-    r"|Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:\s+\d{1,2}:\d{2}(?:\s?[AP]M)?)?"
+    r"|Mon|Tue|Wed|Thu|Fri|Sat|Sun"
+    r"|昨天|前天|(?:星期|周)[一二三四五六日天])"
+    r"(?:\s+(?:(?:上午|下午|凌晨|早上|清晨|中午|傍晚|晚上)\s*)?\d{1,2}:\d{2}(?:\s?[AP]M)?)?"
     r"|\d{1,2}/\d{1,2}(?:/\d{2,4})?"
+    r"|\d{2,4}/\d{1,2}/\d{1,2}"
     r"|\d{4}-\d{1,2}-\d{1,2}"
+    r"|(?:\d{2,4}年)?\d{1,2}月\d{1,2}日"
     r")$",
     re.IGNORECASE,
 )
@@ -168,7 +226,9 @@ def extract_chat_title_from_header(
     bright_boxes = [
         b
         for b in boxes
-        if max_region_brightness(snapshot.image_1x, b.rect) >= 170
+        if is_primary_text_box(
+            snapshot.image_1x, b.rect, dark_min_bright=170, light_max_dark=120
+        )
         and b.rect.x < right_cutoff
     ]
     if not bright_boxes:
@@ -331,8 +391,9 @@ def extract_sidebar_chat_targets(
         if last_title_y is not None and (line.rect.y - last_title_y) < 38.0:
             continue
 
-        brightness = max_region_brightness(snapshot.image_1x, line.rect)
-        if brightness < 175:
+        if not is_primary_text_box(
+            snapshot.image_1x, line.rect, dark_min_bright=175, light_max_dark=120
+        ):
             continue
 
         chat_name = line.text.strip()
@@ -388,13 +449,20 @@ def inspect_recent_chats() -> dict[str, Any]:
 
 
 def find_chat_element_by_name(chat_name: str) -> ScreenTarget | None:
-    """Find a visible sidebar chat target matching chat_name (exact or case-insensitive)."""
+    """Find a visible sidebar chat target matching chat_name (exact, case-insensitive, or File Transfer alias)."""
     chat_elements = collect_chat_elements()
     if chat_name in chat_elements:
         return chat_elements[chat_name]
 
     lowered = {name.lower(): el for name, el in chat_elements.items()}
-    return lowered.get(chat_name.lower())
+    target_low = chat_name.strip().lower()
+    if target_low in lowered:
+        return lowered[target_low]
+    if target_low in FILE_TRANSFER_NAMES:
+        for alias in FILE_TRANSFER_NAMES:
+            if alias in lowered:
+                return lowered[alias]
+    return None
 
 
 def send_key_with_modifiers(keycode: int, flags: int) -> None:
@@ -514,13 +582,30 @@ def click_element_center(target: ScreenTarget | tuple[float, float]) -> None:
         click_screen_point(float(target[0]), float(target[1]))
 
 
+_EMPTY_SEARCH_HEADERS = frozenset({"recent searches", "最近搜索"})
+
+
+def _is_empty_search_popup(popup_info: dict[str, Any]) -> bool:
+    """Return True if the search popover is still displaying the empty-query 'Recent Searches' view."""
+    try:
+        psnap = capture_window(popup_info)
+        top_region = Rect(0.0, 0.0, psnap.bounds.width, min(130.0, psnap.bounds.height))
+        for box in ocr_region(psnap, top_region):
+            if box.text.strip().lower() in _EMPTY_SEARCH_HEADERS:
+                return True
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
 def focus_and_type_search(text: str) -> None:
     """
-    Focus WeChat's global search input via Command+F (with click fallback on the
-    detected search bar pill) and paste the query text.
+    Focus WeChat's global search input via Command+F (with direct search-pill click
+    verification when the popup is missing or still showing empty 'Recent Searches')
+    and paste the query text.
     """
     pid = activate_wechat()
-    time.sleep(0.1)
+    time.sleep(0.12)
 
     # Command+F focuses the global search field across all WeChat window sizes
     # (in collapsed <550pt mode it animates open a floating top search bar).
@@ -540,10 +625,12 @@ def focus_and_type_search(text: str) -> None:
     time.sleep(0.38)
 
     # Fallback: if a populated search results popup (>=85pt tall) did not appear,
-    # click the search bar pill (or magnifying-glass button in collapsed mode) directly.
+    # or is still showing the empty-input 'Recent Searches' overlay, click the search
+    # bar pill (or magnifying-glass button in collapsed mode) directly and re-paste.
     main_win = find_main_wechat_window(pid)
-    if find_search_popup_window(pid, main_win["bounds"]) is None:
-        logger.debug("Search popup not detected after Cmd+F; clicking search bar region")
+    popup = find_search_popup_window(pid, main_win["bounds"])
+    if popup is None or _is_empty_search_popup(popup):
+        logger.debug("Search query not populated after Cmd+F; clicking search bar region")
         snap = capture_window(main_win)
         layout = detect_main_window_layout(snap.image_1x)
         sb = layout.sidebar_search_bar
@@ -551,9 +638,20 @@ def focus_and_type_search(text: str) -> None:
         pill_y = sb.y + sb.height * 0.52
         sx, sy = snap.to_screen_point(pill_x, pill_y)
         click_screen_point(sx, sy)
-        time.sleep(0.22)
+        time.sleep(0.24)
+        collapsed_bar = find_search_popup_window(
+            pid, main_win["bounds"], min_height=40.0
+        )
+        if (
+            collapsed_bar is not None
+            and collapsed_bar["bounds"].y <= main_win["bounds"].y + 14.0
+        ):
+            click_screen_point(
+                collapsed_bar["bounds"].x + 110.0, collapsed_bar["bounds"].y + 28.0
+            )
+            time.sleep(0.08)
         paste_text(text, select_all=True)
-        time.sleep(0.38)
+        time.sleep(0.42)
 
 
 @dataclass
@@ -570,14 +668,21 @@ def is_view_all_text(text: str) -> bool:
     return bool(_VIEW_ALL_RE.match(text.strip()))
 
 
+def _is_known_search_section(text: str) -> bool:
+    return text.strip().lower() in _CANONICAL_SEARCH_SECTIONS
+
+
 def _is_section_or_view_all_prefix(candidate: str) -> bool:
     stripped = candidate.strip()
     if is_view_all_text(stripped):
         return True
     lower = stripped.lower()
+    is_non_ascii_prefix = len(lower) >= 2 and not lower.isascii()
     return any(
-        sec.lower() == lower or sec.lower().startswith(f"{lower} ")
-        for sec in KNOWN_SEARCH_SECTIONS
+        sec == lower
+        or sec.startswith(f"{lower} ")
+        or (is_non_ascii_prefix and sec.startswith(lower))
+        for sec in _CANONICAL_SEARCH_SECTIONS
     )
 
 
@@ -633,8 +738,9 @@ def extract_search_entries_from_popup(popup_snap: WindowSnapshot) -> list[Search
                 last_card_y = None
                 continue
 
-            br = max_region_brightness(popup_snap.image_1x, box.rect)
-            if txt in KNOWN_SEARCH_SECTIONS and br < 175:
+            if _is_known_search_section(txt) and not is_primary_text_box(
+                popup_snap.image_1x, box.rect, dark_min_bright=175, light_max_dark=120
+            ):
                 sx, sy = popup_snap.rect_to_screen_center(box.rect)
                 entries.append(
                     SearchEntry(
@@ -715,12 +821,22 @@ def _collect_search_entries(search_list: dict[str, Any] | WindowSnapshot) -> lis
     return extract_search_entries_from_popup(popup_snap)
 
 
+def _canonical_search_section(title: str | None) -> str | None:
+    """Normalize English/Chinese search popup section headers into canonical keys."""
+    if title is None:
+        return None
+    stripped = title.strip()
+    return _CANONICAL_SEARCH_SECTIONS.get(stripped.lower(), stripped)
+
+
 def _build_section_headers(entries: list[SearchEntry]) -> dict[str, float]:
-    """Map verified section header titles to their vertical Y coordinate within the search popup."""
+    """Map verified canonical section headers to their vertical Y coordinate within the search popup."""
     headers: dict[str, float] = {}
     for entry in entries:
-        if entry.is_header and entry.text in KNOWN_SEARCH_SECTIONS:
-            headers[entry.text] = entry.y
+        if entry.is_header and _is_known_search_section(entry.text):
+            canonical = _canonical_search_section(entry.text)
+            if canonical is not None:
+                headers[canonical] = entry.y
     return headers
 
 
@@ -730,10 +846,10 @@ def _classify_section(
     default_section: str | None = None,
 ) -> str | None:
     """
-    Determine which section an entry belongs to by picking the closest header above it,
-    falling back to default_section when the active header has scrolled above the viewport.
+    Determine which canonical section an entry belongs to by picking the closest header
+    above it, falling back to default_section when the active header has scrolled off top.
     """
-    section: str | None = default_section
+    section: str | None = _canonical_search_section(default_section)
     best_y = float("-inf")
     for title, header_y in headers.items():
         if header_y <= entry.y and header_y > best_y:
@@ -765,6 +881,8 @@ def _find_exact_match_in_entries(
 
     contact_exact = None
     contact_ci = None
+    most_used_exact = None
+    most_used_ci = None
     group_exact = None
     group_ci = None
     feature_match = None
@@ -773,28 +891,43 @@ def _find_exact_match_in_entries(
         if entry.is_header or entry.is_view_all:
             continue
         section = _classify_section(entry, headers, default_section=default_section)
-        is_exact = entry.text == target
-        is_ci = entry.text.lower() == target_lower
-        if not is_ci:
+        entry_clean = entry.text.strip()
+        is_exact = entry_clean == target
+        is_ci = entry_clean.lower() == target_lower
+        is_file_transfer_alias = (
+            section in ("Contacts", "Features", "Most used")
+            and target_lower in FILE_TRANSFER_NAMES
+            and entry_clean.lower() in FILE_TRANSFER_NAMES
+        )
+        if not (is_ci or is_file_transfer_alias):
             continue
 
         if section == "Contacts":
             if is_exact and contact_exact is None:
                 contact_exact = entry.element
-            elif contact_ci is None:
+            elif is_ci and contact_ci is None:
                 contact_ci = entry.element
+            elif is_file_transfer_alias and feature_match is None:
+                feature_match = entry.element
+        elif section == "Most used" and is_ci:
+            if is_exact and most_used_exact is None:
+                most_used_exact = entry.element
+            elif most_used_ci is None:
+                most_used_ci = entry.element
         elif section == "Group Chats":
             if is_exact and group_exact is None:
                 group_exact = entry.element
             elif group_ci is None:
                 group_ci = entry.element
-        elif section == "Features" and target_lower == "file transfer":
+        elif is_file_transfer_alias:
             if feature_match is None:
                 feature_match = entry.element
 
     return (
         contact_exact
         or contact_ci
+        or most_used_exact
+        or most_used_ci
         or group_exact
         or group_ci
         or feature_match
@@ -815,7 +948,7 @@ def _summarize_search_candidates(
             continue
 
         section = _classify_section(entry, headers, default_section=default_section)
-        if section == "Contacts":
+        if section in ("Contacts", "Most used"):
             if entry.text not in contacts:
                 contacts.append(entry.text)
         elif section == "Group Chats":
@@ -1040,6 +1173,19 @@ def open_chat_for_contact(chat_name: str) -> dict[str, Any] | None:
 
     try:
         found, candidates = _select_contact_from_search_results(chat_name)
+        if not found and chat_name.strip().lower() in FILE_TRANSFER_NAMES:
+            # In WeChat 4.2 global search, multi-word 'File Transfer' can omit the
+            # 'Features' section when group/history matches exist, and localized builds
+            # index either 'File' ('Features -> File Transfer') or '文件传输助手'.
+            for alt_query in ("File", "文件传输助手"):
+                if alt_query.lower() == chat_name.strip().lower():
+                    continue
+                dismiss_search_popup_if_open()
+                time.sleep(0.12)
+                focus_and_type_search(alt_query)
+                found, _ = _select_contact_from_search_results(chat_name)
+                if found:
+                    break
         if found:
             logger.info("Opened chat for %s via search results", chat_name)
             time.sleep(0.4)

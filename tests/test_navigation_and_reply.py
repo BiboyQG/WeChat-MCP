@@ -467,3 +467,227 @@ def test_dismiss_search_popup_if_open_closes_collapsed_54pt_search_bar(
     assert seen_min_heights == [40.0, 40.0]
 
 
+def test_light_mode_and_chinese_ui_header_sidebar_and_search_popup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Light Mode + Chinese chat header ('科研讨论组（18）')
+    main_img = Image.new("RGB", (964, 741), (250, 250, 250))
+    draw = ImageDraw.Draw(main_img)
+    draw.rectangle((60, 52, 299, 740), fill=(230, 230, 232))
+    draw.rectangle((300, 0, 963, 51), fill=(247, 247, 247))
+
+    header = Rect(300.0, 0.0, 664.0, 51.0)
+    hdr_title = Rect(316.0, 18.0, 88.0, 16.0)
+    hdr_count = Rect(408.0, 18.0, 38.0, 16.0)
+    _paint_text_box(main_img, hdr_title, (33, 33, 35))
+    _paint_text_box(main_img, hdr_count, (33, 33, 35))
+
+    # 2. Light Mode + Chinese sidebar rows with Chinese timestamps & dim gray previews
+    sidebar = Rect(60.0, 52.0, 240.0, 689.0)
+    ft_title = Rect(116.0, 68.0, 84.0, 15.0)
+    ft_time = Rect(236.0, 70.0, 54.0, 12.0)
+    ft_preview = Rect(116.0, 90.0, 140.0, 13.0)
+
+    grp_title = Rect(116.0, 134.0, 72.0, 15.0)
+    grp_time = Rect(244.0, 136.0, 46.0, 12.0)
+    grp_preview = Rect(116.0, 156.0, 130.0, 13.0)
+
+    date_title = Rect(116.0, 200.0, 64.0, 15.0)
+    date_time = Rect(238.0, 202.0, 52.0, 12.0)
+
+    for r in (ft_title, grp_title, date_title):
+        _paint_text_box(main_img, r, (35, 35, 37))
+    for r in (ft_time, ft_preview, grp_time, grp_preview, date_time):
+        _paint_text_box(main_img, r, (165, 165, 168))
+
+    main_snap = WindowSnapshot(
+        window_id=1,
+        title="微信",
+        bounds=Rect(100.0, 50.0, 964.0, 741.0),
+        cg_image=None,
+        image_1x=main_img,
+    )
+
+    monkeypatch.setattr(
+        wx_ax,
+        "ocr_region",
+        lambda _snap, region=None: (
+            [
+                OCRTextBox("科研讨论组", hdr_title, 0.98),
+                OCRTextBox("（18）", hdr_count, 0.98),
+            ]
+            if region is not None and region.y < 10.0
+            else [
+                OCRTextBox("文件传输助手", ft_title, 0.99),
+                OCRTextBox("昨天 19:39", ft_time, 0.95),
+                OCRTextBox("[图片]", ft_preview, 0.92),
+                OCRTextBox("科研讨论组", grp_title, 0.99),
+                OCRTextBox("星期日", grp_time, 0.95),
+                OCRTextBox("小明：收到", grp_preview, 0.92),
+                OCRTextBox("张老师", date_title, 0.99),
+                OCRTextBox("12月11日", date_time, 0.95),
+            ]
+        ),
+    )
+
+    assert wx_ax.extract_chat_title_from_header(main_snap, header) == "科研讨论组"
+    targets = wx_ax.extract_sidebar_chat_targets(main_snap, sidebar)
+    assert list(targets.keys()) == ["文件传输助手", "科研讨论组", "张老师"]
+
+    # Cross-language File Transfer sidebar lookup: 'File Transfer' resolves to '文件传输助手'
+    monkeypatch.setattr(wx_ax, "collect_chat_elements", lambda: targets)
+    ft_target = wx_ax.find_chat_element_by_name("File Transfer")
+    assert ft_target is not None and ft_target.text == "文件传输助手"
+
+    # 3. Light Mode + Chinese search popup with dark shadow border on layer-3 window
+    popup_img = Image.new("RGB", (368, 720), (249, 249, 249))
+    pdraw = ImageDraw.Draw(popup_img)
+    pdraw.rectangle((0, 0, 367, 14), fill=(0, 0, 0))  # outer window shadow strip
+
+    hdr_contacts = Rect(35.0, 26.0, 42.0, 13.0)
+    row_c1 = Rect(79.0, 68.0, 56.0, 15.0)
+    view_all_c = Rect(35.0, 118.0, 78.0, 13.0)
+
+    hdr_groups = Rect(35.0, 162.0, 30.0, 13.0)
+    row_g1 = Rect(79.0, 204.0, 74.0, 15.0)
+    row_g1_sub = Rect(79.0, 226.0, 120.0, 12.0)
+
+    hdr_features = Rect(35.0, 276.0, 30.0, 13.0)
+    row_ft = Rect(79.0, 318.0, 88.0, 15.0)
+
+    hdr_oa = Rect(35.0, 372.0, 44.0, 13.0)
+    row_oa = Rect(79.0, 414.0, 88.0, 15.0)
+
+    for r in (hdr_contacts, hdr_groups, hdr_features, hdr_oa):
+        _paint_text_box(popup_img, r, (166, 166, 168))
+    _paint_text_box(popup_img, view_all_c, (87, 107, 149))
+    for r in (row_c1, row_g1, row_ft, row_oa):
+        _paint_text_box(popup_img, r, (32, 32, 34))
+    _paint_text_box(popup_img, row_g1_sub, (150, 150, 152))
+
+    popup_snap = WindowSnapshot(
+        window_id=88,
+        title="",
+        bounds=Rect(160.0, 95.0, 368.0, 720.0),
+        cg_image=None,
+        image_1x=popup_img,
+    )
+    monkeypatch.setattr(
+        wx_ax,
+        "ocr_region",
+        lambda _snap: [
+            OCRTextBox("联系人", hdr_contacts, 0.99),
+            OCRTextBox("王小明", row_c1, 0.99),
+            OCRTextBox("查看全部（18）", view_all_c, 0.98),
+            OCRTextBox("群聊", hdr_groups, 0.99),
+            OCRTextBox("项目讨论组", row_g1, 0.99),
+            OCRTextBox("包含：王小明", row_g1_sub, 0.96),
+            OCRTextBox("功能", hdr_features, 0.99),
+            OCRTextBox("文件传输助手", row_ft, 0.99),
+            OCRTextBox("公众号", hdr_oa, 0.99),
+            OCRTextBox("王小明", row_oa, 0.99),
+        ],
+    )
+
+    entries = wx_ax.extract_search_entries_from_popup(popup_snap)
+    assert wx_ax.is_view_all_text("查看全部（18）")
+    assert wx_ax.is_view_all_text("展开全部(12)")
+    assert wx_ax._summarize_search_candidates(entries) == {
+        "contacts": ["王小明"],
+        "group_chats": ["项目讨论组"],
+    }
+    # Contacts wins over Official Accounts with the same name
+    matched_c = wx_ax._find_exact_match_in_entries(entries, "王小明")
+    assert matched_c is not None and matched_c.local_rect == row_c1
+    assert wx_ax._find_exact_match_in_entries(entries, "项目讨论组") is not None
+    # Both '文件传输助手' and 'File Transfer' match under '功能' ('Features')
+    assert wx_ax._find_exact_match_in_entries(entries, "文件传输助手") is not None
+    assert wx_ax._find_exact_match_in_entries(entries, "File Transfer") is not None
+
+    # 4. 'Most used' / '最常使用' promotes frequent contacts/groups while 'Chat Files' / '聊天文件' stays excluded
+    hdr_most = wx_ax.SearchEntry(
+        wx_ax.ScreenTarget(35.0, 20.0, Rect(35.0, 20.0, 50.0, 11.0), "最常使用"),
+        "最常使用",
+        20.0,
+        is_header=True,
+    )
+    row_freq = wx_ax.SearchEntry(
+        wx_ax.ScreenTarget(80.0, 62.0, Rect(80.0, 62.0, 60.0, 14.0), "高频联系人"),
+        "高频联系人",
+        62.0,
+    )
+    hdr_files = wx_ax.SearchEntry(
+        wx_ax.ScreenTarget(35.0, 120.0, Rect(35.0, 120.0, 50.0, 11.0), "聊天文件"),
+        "聊天文件",
+        120.0,
+        is_header=True,
+    )
+    row_pdf = wx_ax.SearchEntry(
+        wx_ax.ScreenTarget(80.0, 162.0, Rect(80.0, 162.0, 90.0, 14.0), "高频联系人"),
+        "高频联系人",
+        162.0,
+    )
+    mixed_entries = [hdr_most, row_freq, hdr_files, row_pdf]
+    hit_most = wx_ax._find_exact_match_in_entries(mixed_entries, "高频联系人")
+    assert hit_most is not None and hit_most.local_rect.y == 62.0
+    assert wx_ax._find_exact_match_in_entries([hdr_files, row_pdf], "高频联系人") is None
+
+    # 5. Case-varied headers ('Most Used') and non-chat sections ('收藏' / 'Favorites') prevent leaking
+    # favorites items into Contacts, and cross-language File Transfer works under '联系人' ('Contacts')
+    hdr_contacts_zh = wx_ax.SearchEntry(
+        wx_ax.ScreenTarget(35.0, 20.0, Rect(35.0, 20.0, 44.0, 11.0), "联系人"),
+        "联系人",
+        20.0,
+        is_header=True,
+    )
+    row_ft_under_contacts = wx_ax.SearchEntry(
+        wx_ax.ScreenTarget(80.0, 62.0, Rect(80.0, 62.0, 88.0, 14.0), "文件传输助手"),
+        "文件传输助手",
+        62.0,
+    )
+    row_partial_contact = wx_ax.SearchEntry(
+        wx_ax.ScreenTarget(80.0, 108.0, Rect(80.0, 108.0, 110.0, 14.0), "王小明（实验室）"),
+        "王小明（实验室）",
+        108.0,
+    )
+    hdr_fav = wx_ax.SearchEntry(
+        wx_ax.ScreenTarget(35.0, 156.0, Rect(35.0, 156.0, 36.0, 11.0), "收藏"),
+        "收藏",
+        156.0,
+        is_header=True,
+    )
+    row_fav_same_name = wx_ax.SearchEntry(
+        wx_ax.ScreenTarget(80.0, 198.0, Rect(80.0, 198.0, 56.0, 14.0), "王小明"),
+        "王小明",
+        198.0,
+    )
+    fav_entries = [
+        hdr_contacts_zh,
+        row_ft_under_contacts,
+        row_partial_contact,
+        hdr_fav,
+        row_fav_same_name,
+    ]
+    assert wx_ax._find_exact_match_in_entries(fav_entries, "王小明") is None
+    ft_under_c = wx_ax._find_exact_match_in_entries(fav_entries, "File Transfer")
+    assert ft_under_c is not None and ft_under_c.local_rect.y == 62.0
+    assert wx_ax._is_known_search_section("Most Used")
+    assert wx_ax._is_known_search_section("Internet Search Results")
+    assert {
+        "Contacts",
+        "Group Chats",
+        "Chat History",
+        "Official Accounts",
+        "Service Accounts",
+        "Features",
+        "Mini Programs",
+        "Internet search results",
+        "More",
+        "联系人",
+        "群聊",
+    }.issubset(wx_ax.KNOWN_SEARCH_SECTIONS)
+    assert wx_ax._TIME_LIKE_RE.match("昨天 早上 8:15") is not None
+
+
+
+

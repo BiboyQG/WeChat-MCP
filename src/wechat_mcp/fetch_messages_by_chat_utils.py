@@ -104,6 +104,7 @@ def _avatar_slot_density(
     if x1 - x0 < 6 or y1 - y0 < 6:
         return 0.0
     bg_r, bg_g, bg_b = bg_rgb
+    av_thresh = 8 if (bg_r + bg_g + bg_b) >= 540 else 14
     hits = 0
     total = 0
     for y in range(y0, y1, 2):
@@ -117,7 +118,7 @@ def _avatar_slot_density(
                     abs(raw[off + 1] - bg_g),
                     abs(raw[off + 2] - bg_b),
                 )
-                >= 14
+                >= av_thresh
             ):
                 hits += 1
     return (hits / total) if total > 0 else 0.0
@@ -227,6 +228,9 @@ def detect_message_bubbles(
         return []
 
     lane_w = lane_right - lane_left
+    # In Light Mode, chat canvas is ~(250,250,250) while OTHER bubbles ~(238,238,240)
+    # and white file/link cards (255,255,255) differ by 5..12 RGB levels.
+    contrast_thresh = 4 if (bg_r + bg_g + bg_b) >= 540 else 11
     row_spans: list[tuple[int, int, int] | None] = []
 
     for y in range(y_top, y_bot):
@@ -238,7 +242,7 @@ def detect_message_bubbles(
                 abs(raw[row_off + (lane_left + i) * 3 + 1] - bg_g),
                 abs(raw[row_off + (lane_left + i) * 3 + 2] - bg_b),
             )
-            >= 11
+            >= contrast_thresh
             else 0
             for i in range(lane_w)
         ]

@@ -9,7 +9,7 @@ from PIL import Image
 
 from .logging_config import logger
 
-MAIN_WINDOW_TITLES = frozenset({"Weixin", "微信"})
+MAIN_WINDOW_TITLES = frozenset({"Weixin", "微信", "WeChat"})
 EXCLUDED_MAIN_WINDOW_TITLES = frozenset(
     {
         "Moments",
@@ -18,6 +18,11 @@ EXCLUDED_MAIN_WINDOW_TITLES = frozenset(
         "添加朋友",
         "Send Friend Request",
         "申请添加朋友",
+        "发送添加朋友申请",
+        "Settings",
+        "设置",
+        "Select File",
+        "选择文件",
     }
 )
 
@@ -225,6 +230,90 @@ def max_region_brightness(image_1x: Image.Image, rect: Rect) -> int:
         if m > best:
             best = m
     return best
+
+
+def min_region_channel(image_1x: Image.Image, rect: Rect) -> int:
+    """Return the minimum channel intensity [0..255] inside rect on a 1x RGB image."""
+    clamped = rect.clamp(float(image_1x.width), float(image_1x.height))
+    x0 = int(clamped.x)
+    y0 = int(clamped.y)
+    x1 = min(image_1x.width, int(clamped.right) + 1)
+    y1 = min(image_1x.height, int(clamped.bottom) + 1)
+    if x1 <= x0 or y1 <= y0:
+        return 255
+    crop = image_1x.crop((x0, y0, x1, y1)).convert("RGB")
+    lowest = 255
+    for r, g, b in crop.getdata():
+        m = r if r <= g else g
+        if b < m:
+            m = b
+        if m < lowest:
+            lowest = m
+    return lowest
+
+
+def estimate_surrounding_luminance(image_1x: Image.Image, rect: Rect) -> float:
+    """
+    Estimate local background luminance [0..255] from the 2-4px ring immediately
+    outside rect so both Dark Mode (bright text on dark bg) and Light Mode
+    (dark text on light bg) resolve theme polarity accurately.
+    """
+    w, h = image_1x.size
+    if w <= 0 or h <= 0:
+        return 30.0
+    clamped = rect.clamp(float(w), float(h))
+    x0 = max(0, int(clamped.x))
+    y0 = max(0, int(clamped.y))
+    x1 = min(w, int(clamped.right) + 1)
+    y1 = min(h, int(clamped.bottom) + 1)
+
+    rgb = image_1x.convert("RGB")
+    raw = rgb.tobytes()
+    stride = w * 3
+    lums: list[float] = []
+
+    step_x = max(1, (x1 - x0) // 10)
+    sample_xs = range(x0, max(x0 + 1, x1), step_x)
+    for dy in (-4, -2, 2, 4):
+        sy = (y0 + dy) if dy < 0 else (y1 - 1 + dy)
+        if 0 <= sy < h:
+            roff = sy * stride
+            for sx in sample_xs:
+                off = roff + sx * 3
+                lums.append((raw[off] + raw[off + 1] + raw[off + 2]) / 3.0)
+
+    cy = min(h - 1, max(0, int(round(clamped.center[1]))))
+    roff_cy = cy * stride
+    for dx in (4, 10, 16):
+        sx = x1 - 1 + dx
+        if 0 <= sx < max(1, w - 24):
+            off = roff_cy + sx * 3
+            lums.append((raw[off] + raw[off + 1] + raw[off + 2]) / 3.0)
+
+    if not lums:
+        off = (h // 2) * stride + (w // 2) * 3
+        return (raw[off] + raw[off + 1] + raw[off + 2]) / 3.0
+
+    lums.sort()
+    return lums[len(lums) // 2]
+
+
+def is_primary_text_box(
+    image_1x: Image.Image,
+    rect: Rect,
+    dark_min_bright: int = 175,
+    light_max_dark: int = 120,
+) -> bool:
+    """
+    Determine whether an OCR text box represents high-contrast primary foreground text
+    (e.g. chat header title, sidebar session title, or search result title) rather than
+    dim secondary metadata (e.g. section headers, timestamps, or message previews),
+    adapting automatically to Dark Mode and Light Mode backgrounds.
+    """
+    bg_lum = estimate_surrounding_luminance(image_1x, rect)
+    if bg_lum >= 140.0:
+        return min_region_channel(image_1x, rect) <= light_max_dark
+    return max_region_brightness(image_1x, rect) >= dark_min_bright
 
 
 def compute_row_profile(
@@ -664,6 +753,7 @@ def _find_vertical_divider(
     y_samples: range,
     min_edge_ratio: float,
     require_bg_step: float = 0.0,
+    min_edge_diff: int = 4,
 ) -> int | None:
     """
     Find a persistent vertical pane boundary x in [x_min, x_max] where pixels
@@ -684,7 +774,7 @@ def _find_vertical_divider(
         x_right = min(width - 1, x + 6)
         for y in y_samples:
             row = y * stride
-            if _max_rgb_diff(raw, row + (x - 1) * 3, row + x * 3) >= 4:
+            if _max_rgb_diff(raw, row + (x - 1) * 3, row + x * 3) >= min_edge_diff:
                 edge_hits += 1
             bg_diff_sum += _max_rgb_diff(raw, row + x_left * 3, row + x_right * 3)
 
@@ -794,15 +884,45 @@ def detect_main_window_layout(image_1x: Image.Image) -> MainWindowLayout:
     y_step = max(2, (y_end - y_start) // 240)
     y_samples = range(y_start, y_end, y_step)
 
+    # WeChat's left navigation rail is fixed at ~58..64pt wide across all window sizes,
+    # whereas session-list avatars begin at x >= 70. Bounding x_max <= 68 and requiring
+    # full-height continuity (min_edge_ratio >= 0.80) prevents dense sidebar avatars in
+    # Light Mode from hijacking nav_x before the subtle 2-3 RGB-level Light Mode pass runs.
+    nav_max_x = min(68, width // 4)
     nav_x = _find_vertical_divider(
         raw,
         width,
         x_min=44,
-        x_max=min(92, width // 4),
+        x_max=nav_max_x,
         y_samples=y_samples,
-        min_edge_ratio=0.60,
+        min_edge_ratio=0.80,
         require_bg_step=6.0,
+        min_edge_diff=4,
     )
+    if nav_x is None:
+        # In WeChat 4.x Light Mode, nav_rail ~(233,233,233) and sidebar ~(230,230,232)
+        # transition cleanly by 2-3 RGB levels without a dark 1px hairline.
+        nav_x = _find_vertical_divider(
+            raw,
+            width,
+            x_min=48,
+            x_max=nav_max_x,
+            y_samples=y_samples,
+            min_edge_ratio=0.75,
+            require_bg_step=2.0,
+            min_edge_diff=2,
+        )
+    if nav_x is None:
+        nav_x = _find_vertical_divider(
+            raw,
+            width,
+            x_min=44,
+            x_max=nav_max_x,
+            y_samples=y_samples,
+            min_edge_ratio=0.60,
+            require_bg_step=6.0,
+            min_edge_diff=4,
+        )
     if nav_x is None:
         raise RuntimeError(
             f"Could not detect WeChat left navigation rail divider in {width}x{height} window"
@@ -820,6 +940,19 @@ def detect_main_window_layout(image_1x: Image.Image) -> MainWindowLayout:
         min_edge_ratio=0.72,
         require_bg_step=8.0,
     )
+    if sidebar_x is None:
+        # Light Mode with no active chat open renders an #EDEDED ~(237,237,237) empty
+        # right pane next to the ~(230,230,232) session sidebar (~7 RGB-level step).
+        sidebar_x = _find_vertical_divider(
+            raw,
+            width,
+            x_min=nav_x + 64,
+            x_max=sidebar_max_x,
+            y_samples=y_samples,
+            min_edge_ratio=0.88,
+            require_bg_step=2.0,
+            min_edge_diff=2,
+        )
     if sidebar_x is None:
         raise RuntimeError(
             f"Could not detect WeChat sidebar/chat vertical divider in {width}x{height} window"

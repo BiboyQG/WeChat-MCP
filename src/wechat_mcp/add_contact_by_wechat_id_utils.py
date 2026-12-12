@@ -33,18 +33,102 @@ from .wechat_vision import (
     ocr_region,
 )
 
-_SEARCH_ID_PREFIX = "search weixin id"
+_ADD_CONTACTS_TITLES = ("Add Contacts", "添加朋友")
+_FRIEND_REQUEST_TITLES = ("Send Friend Request", "申请添加朋友", "发送添加朋友申请")
+
+_SEARCH_ID_PREFIXES = (
+    "search weixin id",
+    "search wechat id",
+    "search mobile",
+    "网络查找微信号",
+    "网络查找wechat id",
+    "网络查找手机号",
+    "网络查找手机",
+    "网络查找qq号",
+    "网络查找qq",
+    "搜索微信号",
+    "搜索手机号",
+    "搜索qq号",
+    "查找微信号",
+    "查找手机号",
+    "查找手机",
+    "查找qq号",
+    "查找qq",
+)
 _NOT_FOUND_PHRASES = (
     "user not found",
     "unable to find",
     "does not exist",
     "account exception",
+    "无法找到该用户",
+    "该用户不存在",
+    "用户不存在",
+    "被搜账号状态异常",
+    "帐号状态异常",
+    "账号状态异常",
+    "操作过于频繁",
 )
+_ADD_TO_CONTACTS_LABELS = ("add to contacts", "添加到通讯录")
+_ALREADY_CONTACT_MSG_LABELS = ("messages", "send message", "发消息")
+_MSG_HEADER_LABELS = (
+    "send friend request",
+    "attach a message",
+    "发送添加朋友申请",
+    "申请添加朋友",
+)
+_ALIAS_HEADER_LABELS = (
+    "alias",
+    "set alias",
+    "set alias and tags",
+    "add alias",
+    "设置备注和标签",
+    "设置备注",
+    "备注名",
+    "备注",
+    "添加备注名",
+)
+_PRIVACY_ALL_LABELS = (
+    "chats, moments, werun, etc.",
+    "chats, moments",
+    "聊天、朋友圈、微信运动等",
+    "聊天、朋友圈、wechat运动等",
+    "聊天、朋友圈",
+)
+_PRIVACY_CHATS_ONLY_LABELS = ("chats only", "仅聊天")
+_HIDE_MY_POSTS_LABELS = (
+    "hide my posts",
+    "不让他（她）看",
+    "不让他(她)看",
+    "不让他看",
+    "不让她看",
+)
+_HIDE_THEIR_POSTS_LABELS = (
+    "hide their posts",
+    "hide their moments",
+    "不看他（她）",
+    "不看他(她)",
+    "不看他",
+    "不看她",
+)
+_CONFIRM_BUTTON_LABELS = frozenset({"ok", "确定", "发送"})
 
 
-def _close_window_if_open(pid: int, title: str) -> None:
+def _find_window_by_titles(
+    pid: int, titles: tuple[str, ...]
+) -> dict[str, Any] | None:
+    for title in titles:
+        win = find_wechat_window_by_title(pid, title)
+        if win is not None:
+            return win
+    return None
+
+
+def _close_window_if_open(pid: int, title_or_titles: str | tuple[str, ...]) -> None:
     """Focus and close a specific titled WeChat auxiliary window if open."""
-    win = find_wechat_window_by_title(pid, title)
+    titles = (
+        (title_or_titles,) if isinstance(title_or_titles, str) else title_or_titles
+    )
+    win = _find_window_by_titles(pid, titles)
     if win is None:
         return
 
@@ -54,12 +138,12 @@ def _close_window_if_open(pid: int, title: str) -> None:
     send_key_with_modifiers(13, Quartz.kCGEventFlagMaskCommand)
     time.sleep(0.25)
 
-    win = find_wechat_window_by_title(pid, title)
+    win = _find_window_by_titles(pid, titles)
     if win is not None:
         press_escape()
         time.sleep(0.2)
 
-    win = find_wechat_window_by_title(pid, title)
+    win = _find_window_by_titles(pid, titles)
     if win is not None:
         b2: Rect = win["bounds"]
         click_screen_point(b2.x + 14.0, b2.y + 14.0)
@@ -68,16 +152,21 @@ def _close_window_if_open(pid: int, title: str) -> None:
 
 def _cleanup_friend_dialogs(pid: int) -> None:
     """Ensure no stale Send Friend Request or Add Contacts dialog remains open."""
-    _close_window_if_open(pid, "Send Friend Request")
-    _close_window_if_open(pid, "Add Contacts")
+    _close_window_if_open(pid, _FRIEND_REQUEST_TITLES)
+    _close_window_if_open(pid, _ADD_CONTACTS_TITLES)
 
 
 def _wait_for_titled_window(
-    pid: int, title: str, timeout: float = 5.0
+    pid: int,
+    title_or_titles: str | tuple[str, ...],
+    timeout: float = 5.0,
 ) -> dict[str, Any] | None:
+    titles = (
+        (title_or_titles,) if isinstance(title_or_titles, str) else title_or_titles
+    )
     end = time.time() + timeout
     while time.time() < end:
-        win = find_wechat_window_by_title(pid, title)
+        win = _find_window_by_titles(pid, titles)
         if win is not None:
             return win
         time.sleep(0.2)
@@ -88,10 +177,10 @@ def _matches_search_id_entry(text: str) -> bool:
     norm = text.strip().lower()
     if not norm:
         return False
-    return (
-        norm == _SEARCH_ID_PREFIX
-        or norm.startswith(f"{_SEARCH_ID_PREFIX}:")
-        or norm.startswith(f"{_SEARCH_ID_PREFIX} ")
+    return any(
+        norm == prefix
+        or norm.startswith((f"{prefix}:", f"{prefix}：", f"{prefix} ", f"{prefix}/"))
+        for prefix in _SEARCH_ID_PREFIXES
     )
 
 
@@ -198,7 +287,7 @@ def _click_add_to_contacts_button(pid: int, timeout: float = 5.0) -> None:
     start = time.time()
     end = start + timeout
     while time.time() < end:
-        win = find_wechat_window_by_title(pid, "Add Contacts")
+        win = _find_window_by_titles(pid, _ADD_CONTACTS_TITLES)
         if win is None:
             time.sleep(0.2)
             continue
@@ -207,7 +296,7 @@ def _click_add_to_contacts_button(pid: int, timeout: float = 5.0) -> None:
         boxes = ocr_region(snap)
 
         add_btn = _find_label_box(
-            boxes, ("add to contacts",), min_y=100.0, allow_prefix=True
+            boxes, _ADD_TO_CONTACTS_LABELS, min_y=100.0, allow_prefix=True
         )
         if add_btn is not None:
             logger.info("Clicking 'Add to Contacts' button at %s", add_btn.rect)
@@ -218,7 +307,7 @@ def _click_add_to_contacts_button(pid: int, timeout: float = 5.0) -> None:
         for box in boxes:
             low = box.text.strip().lower()
             if any(phrase in low for phrase in _NOT_FOUND_PHRASES):
-                _close_window_if_open(pid, "Add Contacts")
+                _close_window_if_open(pid, _ADD_CONTACTS_TITLES)
                 raise _AddContactStepError(
                     f"WeChat could not find user ID ({box.text.strip()})",
                     error_code="user_not_found",
@@ -226,10 +315,10 @@ def _click_add_to_contacts_button(pid: int, timeout: float = 5.0) -> None:
 
         if time.time() - start >= 1.2:
             msg_btn = _find_label_box(
-                boxes, ("messages", "send message"), min_y=180.0
+                boxes, _ALREADY_CONTACT_MSG_LABELS, min_y=180.0
             )
             if msg_btn is not None:
-                _close_window_if_open(pid, "Add Contacts")
+                _close_window_if_open(pid, _ADD_CONTACTS_TITLES)
                 raise _AddContactStepError(
                     "Contact is already in WeChat contacts ('Messages' shown instead of 'Add to Contacts')",
                     error_code="already_contact",
@@ -237,7 +326,7 @@ def _click_add_to_contacts_button(pid: int, timeout: float = 5.0) -> None:
 
         time.sleep(0.35)
 
-    _close_window_if_open(pid, "Add Contacts")
+    _close_window_if_open(pid, _ADD_CONTACTS_TITLES)
     raise _AddContactStepError(
         "Could not find 'Add to Contacts' button in Add Contacts window",
         error_code="ui_step_failed",
@@ -370,7 +459,7 @@ def inspect_row_control_state(
                 if g - r >= 35 and g - b >= 20:
                     green_hits += 1
                     green_sum_x += x
-                if max(abs(r - bg_r), abs(g - bg_g), abs(b - bg_b)) >= 14:
+                if max(abs(r - bg_r), abs(g - bg_g), abs(b - bg_b)) >= 12:
                     fg_hits += 1
                     sum_x += x
         density = (fg_hits / total) if total > 0 else 0.0
@@ -401,7 +490,7 @@ def inspect_row_control_state(
 def _set_checkbox_by_title(
     pid: int, title_candidates: tuple[str, ...], desired: bool
 ) -> None:
-    win = find_wechat_window_by_title(pid, "Send Friend Request")
+    win = _find_window_by_titles(pid, _FRIEND_REQUEST_TITLES)
     if win is None:
         logger.warning("Send Friend Request window missing before setting %r", title_candidates[0])
         return
@@ -437,7 +526,7 @@ def _set_checkbox_by_title(
 def _click_privacy_option(
     pid: int, label_candidates: tuple[str, ...]
 ) -> None:
-    win = find_wechat_window_by_title(pid, "Send Friend Request")
+    win = _find_window_by_titles(pid, _FRIEND_REQUEST_TITLES)
     if win is None:
         logger.warning("Send Friend Request window missing before privacy selection")
         return
@@ -471,7 +560,7 @@ def compute_friend_request_field_points(
     win_h = bounds.height
 
     alias_label = _find_label_box(
-        boxes, ("alias", "set alias", "add alias"), min_y=36.0
+        boxes, _ALIAS_HEADER_LABELS, min_y=36.0
     )
     lower_sec_min_y = (
         (alias_label.rect.bottom + 36.0) if alias_label is not None else 90.0
@@ -480,10 +569,16 @@ def compute_friend_request_field_points(
         "tags",
         "add tags",
         "tag",
+        "标签",
+        "添加标签",
         "privacy",
         "set privacy",
+        "朋友权限",
+        "设置朋友权限",
         "chats, moments",
         "chats only",
+        "聊天、朋友圈",
+        "仅聊天",
     )
     lower_sec_candidates = [
         b
@@ -491,7 +586,7 @@ def compute_friend_request_field_points(
         if b.rect.y >= lower_sec_min_y
         and any(
             b.text.strip().lower() == p
-            or b.text.strip().lower().startswith((f"{p} ", f"{p}:", f"{p}("))
+            or b.text.strip().lower().startswith((f"{p} ", f"{p}:", f"{p}：", f"{p}(", f"{p}（"))
             for p in lower_sec_prefixes
         )
     ]
@@ -513,7 +608,7 @@ def compute_friend_request_field_points(
 
     msg_header = _find_label_box(
         boxes,
-        ("send friend request", "attach a message"),
+        _MSG_HEADER_LABELS,
         min_y=34.0,
         max_y=msg_section_bottom - 18.0,
     )
@@ -523,8 +618,7 @@ def compute_friend_request_field_points(
             for b in boxes
             if 38.0 <= b.rect.y < msg_section_bottom - 6.0
             and (msg_header is None or b.rect.y > msg_header.rect.bottom + 2.0)
-            and b.text.strip().lower()
-            not in ("send friend request", "attach a message")
+            and b.text.strip().lower() not in _MSG_HEADER_LABELS
         ),
         None,
     )
@@ -609,18 +703,14 @@ def _configure_friend_request_window(
             logger.info("Updated remark/alias text")
 
     if privacy_mode == "chats_only":
-        _click_privacy_option(pid, ("chats only",))
+        _click_privacy_option(pid, _PRIVACY_CHATS_ONLY_LABELS)
         logger.info("Privacy set to Chats Only")
     else:
-        _click_privacy_option(
-            pid, ("chats, moments, werun, etc.", "chats, moments")
-        )
+        _click_privacy_option(pid, _PRIVACY_ALL_LABELS)
         logger.info("Privacy set to Chats, Moments, WeRun, etc.")
 
-        _set_checkbox_by_title(pid, ("hide my posts",), hide_my_posts)
-        _set_checkbox_by_title(
-            pid, ("hide their posts", "hide their moments"), hide_their_posts
-        )
+        _set_checkbox_by_title(pid, _HIDE_MY_POSTS_LABELS, hide_my_posts)
+        _set_checkbox_by_title(pid, _HIDE_THEIR_POSTS_LABELS, hide_their_posts)
 
     return privacy_mode
 
@@ -688,7 +778,7 @@ def add_contact_by_wechat_id(
                 "stage": "search_wechat_id",
             }
 
-        add_window = _wait_for_titled_window(pid, "Add Contacts", timeout=5.0)
+        add_window = _wait_for_titled_window(pid, _ADD_CONTACTS_TITLES, timeout=5.0)
         if add_window is None:
             error_msg = (
                 "The 'Add Contacts' window did not appear after selecting "
@@ -724,17 +814,17 @@ def add_contact_by_wechat_id(
             }
 
         request_window = _wait_for_titled_window(
-            pid, "Send Friend Request", timeout=5.0
+            pid, _FRIEND_REQUEST_TITLES, timeout=5.0
         )
         if request_window is None:
             # Check whether the target account auto-accepted without verification
-            add_win_after = find_wechat_window_by_title(pid, "Add Contacts")
+            add_win_after = _find_window_by_titles(pid, _ADD_CONTACTS_TITLES)
             if add_win_after is not None:
                 after_boxes = ocr_region(capture_window(add_win_after))
                 if _find_label_box(
-                    after_boxes, ("messages", "send message"), min_y=180.0
+                    after_boxes, _ALREADY_CONTACT_MSG_LABELS, min_y=180.0
                 ) is not None:
-                    _close_window_if_open(pid, "Add Contacts")
+                    _close_window_if_open(pid, _ADD_CONTACTS_TITLES)
                     result: dict[str, Any] = {
                         "ok": True,
                         "status": "added",
@@ -747,7 +837,7 @@ def add_contact_by_wechat_id(
                         result["hide_my_posts"] = hide_my_posts
                         result["hide_their_posts"] = hide_their_posts
                     return result
-                _close_window_if_open(pid, "Add Contacts")
+                _close_window_if_open(pid, _ADD_CONTACTS_TITLES)
 
             error_msg = (
                 "The 'Send Friend Request' window did not appear after "
@@ -773,13 +863,13 @@ def add_contact_by_wechat_id(
         )
 
         # Re-capture before locating OK in case privacy toggle expanded window height
-        final_win = find_wechat_window_by_title(pid, "Send Friend Request") or request_window
+        final_win = _find_window_by_titles(pid, _FRIEND_REQUEST_TITLES) or request_window
         final_snap = capture_window(final_win)
         final_boxes = ocr_region(final_snap)
         ok_candidates = [
             b
             for b in final_boxes
-            if b.text.strip().lower() == "ok"
+            if b.text.strip().lower() in _CONFIRM_BUTTON_LABELS
             and b.rect.y >= final_snap.bounds.height * 0.55
         ]
         if not ok_candidates:
@@ -800,11 +890,11 @@ def add_contact_by_wechat_id(
 
         dismiss_deadline = time.time() + 3.0
         while time.time() < dismiss_deadline:
-            if find_wechat_window_by_title(pid, "Send Friend Request") is None:
+            if _find_window_by_titles(pid, _FRIEND_REQUEST_TITLES) is None:
                 break
             time.sleep(0.15)
 
-        if find_wechat_window_by_title(pid, "Send Friend Request") is not None:
+        if _find_window_by_titles(pid, _FRIEND_REQUEST_TITLES) is not None:
             _cleanup_friend_dialogs(pid)
             return {
                 "ok": False,
@@ -814,7 +904,7 @@ def add_contact_by_wechat_id(
                 "stage": "confirm_request",
             }
 
-        _close_window_if_open(pid, "Add Contacts")
+        _close_window_if_open(pid, _ADD_CONTACTS_TITLES)
 
         result = {
             "ok": True,

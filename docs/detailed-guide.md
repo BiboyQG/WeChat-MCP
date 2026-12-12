@@ -6,7 +6,7 @@ This document provides detailed information about the WeChat MCP server implemen
 
 Because WeChat 4.x for Mac hides its internal macOS Accessibility (`AXUIElement`) widget hierarchy, this project automates WeChat using native single-window `CGWindowListCreateImage` screen capture, Apple `Vision` (`VNRecognizeTextRequest` Accurate CJK + English refinement) OCR, dynamic 2D layout & bubble segmentation, and `CGEvent` / Accessibility input synthesis. It adapts automatically to arbitrary window dimensions, multi-monitor negative screen coordinates, tiling window managers (such as AeroSpace), and scroll-wheel reversers (such as Mos or LinearMouse).
 
-> **Current UI preset**: WeChat for Mac **English UI + Dark Mode** (full CJK + English OCR for chat titles, contacts, and messages).
+> **Supported UI presets**: WeChat for Mac (`4.x+`) across **English** and **Simplified Chinese (`简体中文`)** UI languages in both **Dark Mode** and **Light Mode** (all 4 combinations, with full CJK + English OCR for chat titles, contacts, and messages).
 
 ## Tools exposed to MCP clients
 
@@ -170,7 +170,7 @@ You can customize the log directory via:
 
 Because WeChat 4.x hides its internal Accessibility tree, this project combines `CGWindow` capture + Apple `Vision` OCR with `CGEvent` / Accessibility window management:
 
-- WeChat for Mac (`com.tencent.xinWeChat`, `4.x+`) must be running in **English UI + Dark Mode**
+- WeChat for Mac (`com.tencent.xinWeChat`, `4.x+`) must be running (**English** or **Simplified Chinese** UI, **Dark Mode** or **Light Mode**)
 - The Python process (or the terminal / MCP host app running it) must have **both** permissions enabled in **System Settings → Privacy & Security**:
   1. **Accessibility**
   2. **Screen & System Audio Recording**
@@ -260,7 +260,7 @@ The search implementation prefers exact matches. If a contact name is not found:
 - [x] Add contact using WeChat ID
 - [x] Refactor wechat accessibility codebase
 - [ ] Edit contact/group chat info
-- [x] Publish moment w/o media
+- [x] Publish moment with text, images, or video
 - [ ] Fetch moments by chat name
-- [ ] Support WeChat with Chinese language
+- [x] Support WeChat with Chinese language and Light Mode
 - [ ] Identify OTHER with explicit name
