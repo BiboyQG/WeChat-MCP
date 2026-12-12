@@ -1,0 +1,14 @@
+{
+  "name": "wechat-mcp-marketplace",
+  "description": "Official WeChat-MCP plugin marketplace for macOS WeChat 4.x automation via Apple Vision OCR and MCP.",
+  "owner": {
+    "name": "Banghao Chi"
+  },
+  "plugins": [
+    {
+      "name": "wechat-mcp",
+      "source": "./plugins/wechat-mcp",
+      "description": "Automate WeChat 4.x on macOS: inspect recent chats, read paginated history, send multi-bubble replies, add contacts, and publish Moments."
+    }
+  ]
+}

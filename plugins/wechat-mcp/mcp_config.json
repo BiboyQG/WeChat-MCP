@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "wechat-mcp": {
+      "command": "uvx",
+      "args": [
+        "--from",
+        "git+https://github.com/BiboyQG/WeChat-MCP",
+        "wechat-mcp"
+      ]
+    }
+  }
+}

@@ -213,3 +213,50 @@ def test_mcp_v2_concurrent_tool_calls_are_serialized(
     anyio.run(_run)
     assert in_flight["max_seen"] == 1
     assert sent_log == [("Alice", ["Hello Alice"])]
+
+
+def test_plugin_bundle_and_skill_manifests_stay_consistent() -> None:
+    from pathlib import Path
+    import tomllib
+
+    repo_root = Path(__file__).resolve().parent.parent
+    pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+    pkg_version = pyproject["project"]["version"]
+
+    plugin_dir = repo_root / "plugins" / "wechat-mcp"
+    agy_manifest = json.loads(
+        (plugin_dir / "plugin.json").read_text(encoding="utf-8")
+    )
+    claude_manifest = json.loads(
+        (plugin_dir / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8")
+    )
+    marketplace = json.loads(
+        (repo_root / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8")
+    )
+    mcp_cfg = json.loads(
+        (plugin_dir / "mcp_config.json").read_text(encoding="utf-8")
+    )
+    skill_md = (
+        plugin_dir / "skills" / "wechat" / "SKILL.md"
+    ).read_text(encoding="utf-8")
+
+    assert agy_manifest["name"] == "wechat-mcp"
+    assert claude_manifest["name"] == "wechat-mcp"
+    assert agy_manifest["version"] == pkg_version
+    assert claude_manifest["version"] == pkg_version
+    assert marketplace["plugins"][0]["name"] == "wechat-mcp"
+    assert marketplace["plugins"][0]["source"] == "./plugins/wechat-mcp"
+    assert "wechat-mcp" in mcp_cfg["mcpServers"]
+    assert mcp_cfg["mcpServers"]["wechat-mcp"]["command"] == "uvx"
+    assert (plugin_dir / agy_manifest["logo"]).is_file()
+    assert (plugin_dir / claude_manifest["icon"]).is_file()
+    assert skill_md.startswith("---\nname: wechat\ndescription:")
+    for tool_name in (
+        "list_recent_chats",
+        "fetch_messages_by_chat",
+        "reply_to_messages_by_chat",
+        "add_contact_by_wechat_id",
+        "publish_moment",
+    ):
+        assert tool_name in skill_md
+

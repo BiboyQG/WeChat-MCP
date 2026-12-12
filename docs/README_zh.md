@@ -19,68 +19,75 @@
 - 📷 发布纯文字、最多 9 张保序图片或单视频朋友圈，并支持仅填充草稿模式（`publish=False`）
 - 👥 通过微信号添加联系人并配置隐私选项
 - 🔍 智能聊天搜索，支持精确名称匹配
+- 🧩 内置跨平台 **Plugin + `wechat` Skill**（`plugins/wechat-mcp/`），一键适配 Claude Code、Codex 与 Antigravity
 
-## 快速开始
+## 快速接入（Quick Setup）
 
-### 安装
+### 方式一：复制粘贴给你的 Coding Agent 自动配好（推荐）
 
-```bash
-pip install wechat-mcp-server
+将下面这段话直接复制粘贴给 **Claude Code**、**Codex** 或 **Antigravity**，Agent 会自动阅读本仓库说明、按自身运行环境注册 `wechat-mcp` MCP 服务与 `wechat` 工作流技能、预热 `uvx` 缓存并检查 macOS 权限：
+
+```text
+请参考 https://raw.githubusercontent.com/BiboyQG/WeChat-MCP/master/README.md 为我当前的 macOS coding agent 配置 WeChat-MCP（https://github.com/BiboyQG/WeChat-MCP）：
+1. 确认本机已安装 `uv`（`uvx`），运行以下命令预热运行环境并检查 macOS 权限：
+   uvx --from git+https://github.com/BiboyQG/WeChat-MCP python -c "import Quartz, ApplicationServices as AS; print('Accessibility:', bool(AS.AXIsProcessTrusted()), 'ScreenRecording:', bool(Quartz.CGPreflightScreenCaptureAccess()))"
+2. 自动识别你当前所在的 Agent 环境（Claude Code、Codex 或 Antigravity），按 README.md 中对应命令全局配置 `wechat-mcp` MCP Server 并安装内置的 `wechat` skill（`plugins/wechat-mcp/skills/wechat/SKILL.md`）。
+3. 告诉我已完成的配置项、是否还需要在「系统设置 -> 隐私与安全性」中开启辅助功能或录屏权限，以及是否需要重启/刷新当前会话来激活 MCP 工具。
 ```
 
-### 在 Claude Code 中配置
+### 方式二：各家 CLI 一行命令安装
+
+需在 macOS 上安装微信 Mac 版（`4.x+`）及 [`uv`](https://docs.astral.sh/uv/)（`curl -LsSf https://astral.sh/uv/install.sh | sh`）。
+
+#### Claude Code
 
 ```bash
-# 如果通过 pip 安装
-claude mcp add --transport stdio wechat-mcp -- wechat-mcp
+# 一键安装完整 Plugin（同时注册 wechat-mcp MCP 服务与 wechat 技能）
+claude plugin install wechat-mcp --marketplace BiboyQG/WeChat-MCP
+# （或在 Claude Code 交互界面内直接输入：/plugin install wechat-mcp --marketplace BiboyQG/WeChat-MCP）
 
-# 如果使用 uv 进行开发
-claude mcp add --transport stdio wechat-mcp -- uv --directory $(pwd) run wechat-mcp
+# 或仅在用户全局范围注册 MCP 服务
+claude mcp add -s user wechat-mcp -- uvx --from git+https://github.com/BiboyQG/WeChat-MCP wechat-mcp
+```
+
+#### Codex
+
+```bash
+# 全局注册 MCP 服务 + 安装通用 wechat 技能
+codex mcp add wechat-mcp -- uvx --from git+https://github.com/BiboyQG/WeChat-MCP wechat-mcp
+mkdir -p ~/.agents/skills/wechat && curl -fsSL https://raw.githubusercontent.com/BiboyQG/WeChat-MCP/master/plugins/wechat-mcp/skills/wechat/SKILL.md -o ~/.agents/skills/wechat/SKILL.md
+```
+
+#### Antigravity (`agy`)
+
+```bash
+# 全局注册 MCP 服务 + 安装 wechat 技能
+agy mcp add wechat-mcp uvx --from git+https://github.com/BiboyQG/WeChat-MCP wechat-mcp
+mkdir -p ~/.gemini/config/skills/wechat && curl -fsSL https://raw.githubusercontent.com/BiboyQG/WeChat-MCP/master/plugins/wechat-mcp/skills/wechat/SKILL.md -o ~/.gemini/config/skills/wechat/SKILL.md
+
+# （若已将本仓库克隆到本地，也可直接一键安装完整 Plugin：）
+# agy plugin install ./plugins/wechat-mcp
 ```
 
 <details>
-<summary>在 Claude Desktop 中配置</summary>
+<summary>在 Claude Desktop / 原生 MCP JSON 中配置</summary>
 
 ```json
-// 如果通过 pip 安装
 {
   "mcpServers": {
     "wechat-mcp": {
-      "type": "stdio",
-      "command": "wechat-mcp"
-    }
-  }
-}
-
-// 如果使用 uv 进行开发
-{
-  "mcpServers": {
-    "wechat-mcp": {
-      "type": "stdio",
-      "command": "uv",
+      "command": "uvx",
       "args": [
-        "--directory",
-        "{path/to/wechat-mcp}",
-        "run",
+        "--from",
+        "git+https://github.com/BiboyQG/WeChat-MCP",
         "wechat-mcp"
-      ],
+      ]
     }
   }
 }
 ```
 
-</details>
-
-<details>
-<summary>在 Codex 中配置</summary>
-
-```bash
-# 如果通过 pip 安装
-codex mcp add wechat-mcp -- wechat-mcp
-
-# 如果使用 uv 进行开发
-codex mcp add wechat-mcp -- uv --directory $(pwd) run wechat-mcp
-```
+> **提示**：若已通过 PyPI 安装正式发布包（`pip install wechat-mcp-server` / `uv tool install wechat-mcp-server`），也可将 `"git+https://github.com/BiboyQG/WeChat-MCP"` 替换为 `"wechat-mcp-server"`。
 
 </details>
 
@@ -127,7 +134,7 @@ wechat-mcp --transport sse --host 127.0.0.1 --port 8000
 curl -LsSf https://astral.sh/uv/install.sh | sh
 
 # 克隆并设置
-git clone https://github.com/yourusername/WeChat-MCP.git
+git clone https://github.com/BiboyQG/WeChat-MCP.git
 cd WeChat-MCP
 uv sync
 
@@ -138,6 +145,7 @@ uv run wechat-mcp --transport stdio
 ## 文档
 
 - 📘 [详细指南](detailed-guide.md) - 完整的 API 文档和架构说明
+- 🧩 [Plugin 与 Skill 说明](../plugins/wechat-mcp/README.md) - 跨 Claude Code、Codex 与 Antigravity 的插件及 [`SKILL.md`](../plugins/wechat-mcp/skills/wechat/SKILL.md)
 
 ## 系统要求
 

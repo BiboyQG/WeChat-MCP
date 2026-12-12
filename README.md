@@ -19,68 +19,75 @@ An MCP server that automates WeChat 4.x+ on macOS using native Apple Vision OCR,
 - 📷 Publish Moments posts with text, up to 9 ordered photos, or a video (plus optional draft-only mode)
 - 👥 Add contacts using WeChat ID with configurable privacy
 - 🔍 Smart chat search with exact name matching
+- 🧩 Bundled **Plugin + `wechat` Skill** (`plugins/wechat-mcp/`) for Claude Code, Codex, and Antigravity
 
-## Quick Start
+## Quick Setup
 
-### Installation
+### Option 1: Paste to Your Coding Agent (Recommended)
 
-```bash
-pip install wechat-mcp-server
+Copy and paste the prompt below into **Claude Code**, **Codex**, or **Antigravity** — your agent will read this repository, configure the `wechat-mcp` MCP server + `wechat` workflow skill for itself, pre-warm `uvx`, and check macOS permissions automatically:
+
+```text
+Set up WeChat-MCP (https://github.com/BiboyQG/WeChat-MCP) for my current coding agent on macOS by following https://raw.githubusercontent.com/BiboyQG/WeChat-MCP/master/README.md:
+1. Ensure `uv` (`uvx`) is installed, then pre-warm the runtime and check macOS permissions by running:
+   uvx --from git+https://github.com/BiboyQG/WeChat-MCP python -c "import Quartz, ApplicationServices as AS; print('Accessibility:', bool(AS.AXIsProcessTrusted()), 'ScreenRecording:', bool(Quartz.CGPreflightScreenCaptureAccess()))"
+2. Detect which coding agent environment you are running in (Claude Code, Codex, or Antigravity) and run the matching setup commands from README.md to install both the `wechat-mcp` MCP server and the `wechat` skill (`plugins/wechat-mcp/skills/wechat/SKILL.md`).
+3. Report what you configured, whether Accessibility or Screen Recording still needs to be enabled in System Settings -> Privacy & Security, and whether I need to reload/restart this session to activate the MCP tools.
 ```
 
-### Setup with Claude Code
+### Option 2: One-Line CLI Setup
+
+Requires [`uv`](https://docs.astral.sh/uv/) (`curl -LsSf https://astral.sh/uv/install.sh | sh`) on macOS with WeChat for Mac (`4.x+`) installed.
+
+#### Claude Code
 
 ```bash
-# If installed via pip
-claude mcp add --transport stdio wechat-mcp -- wechat-mcp
+# Install full plugin (registers both the wechat-mcp MCP server and the wechat skill)
+claude plugin install wechat-mcp --marketplace BiboyQG/WeChat-MCP
+# (Or inside an interactive Claude Code session: /plugin install wechat-mcp --marketplace BiboyQG/WeChat-MCP)
 
-# If using uv for development
-claude mcp add --transport stdio wechat-mcp -- uv --directory $(pwd) run wechat-mcp
+# Or register only the MCP server at user scope
+claude mcp add -s user wechat-mcp -- uvx --from git+https://github.com/BiboyQG/WeChat-MCP wechat-mcp
+```
+
+#### Codex
+
+```bash
+# Register the global MCP server + install the universal wechat skill
+codex mcp add wechat-mcp -- uvx --from git+https://github.com/BiboyQG/WeChat-MCP wechat-mcp
+mkdir -p ~/.agents/skills/wechat && curl -fsSL https://raw.githubusercontent.com/BiboyQG/WeChat-MCP/master/plugins/wechat-mcp/skills/wechat/SKILL.md -o ~/.agents/skills/wechat/SKILL.md
+```
+
+#### Antigravity (`agy`)
+
+```bash
+# Register the global MCP server + install the wechat skill
+agy mcp add wechat-mcp uvx --from git+https://github.com/BiboyQG/WeChat-MCP wechat-mcp
+mkdir -p ~/.gemini/config/skills/wechat && curl -fsSL https://raw.githubusercontent.com/BiboyQG/WeChat-MCP/master/plugins/wechat-mcp/skills/wechat/SKILL.md -o ~/.gemini/config/skills/wechat/SKILL.md
+
+# (Or if you cloned this repository locally, install the bundled plugin in one step:)
+# agy plugin install ./plugins/wechat-mcp
 ```
 
 <details>
-<summary>Setup with Claude Desktop</summary>
+<summary>Setup with Claude Desktop / Raw MCP JSON</summary>
 
 ```json
-// If installed via pip
 {
   "mcpServers": {
     "wechat-mcp": {
-      "type": "stdio",
-      "command": "wechat-mcp"
-    }
-  }
-}
-
-// If using uv for development
-{
-  "mcpServers": {
-    "wechat-mcp": {
-      "type": "stdio",
-      "command": "uv",
+      "command": "uvx",
       "args": [
-        "--directory",
-        "{path/to/wechat-mcp}",
-        "run",
+        "--from",
+        "git+https://github.com/BiboyQG/WeChat-MCP",
         "wechat-mcp"
-      ],
+      ]
     }
   }
 }
 ```
 
-</details>
-
-<details>
-<summary>Setup with Codex</summary>
-
-```bash
-# If installed via pip
-codex mcp add wechat-mcp -- wechat-mcp
-
-# If using uv for development
-codex mcp add wechat-mcp -- uv --directory $(pwd) run wechat-mcp
-```
+> **Tip**: If you installed a release from PyPI (`pip install wechat-mcp-server` / `uv tool install wechat-mcp-server`), you can also replace `"git+https://github.com/BiboyQG/WeChat-MCP"` with `"wechat-mcp-server"`, or run `"wechat-mcp"` directly.
 
 </details>
 
@@ -127,7 +134,7 @@ See [detailed API documentation](docs/detailed-guide.md) for full tool specifica
 curl -LsSf https://astral.sh/uv/install.sh | sh
 
 # Clone and setup
-git clone https://github.com/yourusername/WeChat-MCP.git
+git clone https://github.com/BiboyQG/WeChat-MCP.git
 cd WeChat-MCP
 uv sync
 
@@ -138,6 +145,7 @@ uv run wechat-mcp --transport stdio
 ## Documentation
 
 - 📘 [Detailed Guide](docs/detailed-guide.md) - Complete API documentation and architecture
+- 🧩 [Plugin & Skill Bundle](plugins/wechat-mcp/README.md) - Bundled MCP config and [`SKILL.md`](plugins/wechat-mcp/skills/wechat/SKILL.md) for Claude Code, Codex, and Antigravity
 
 ## Requirements
 

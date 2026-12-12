@@ -1,0 +1,14 @@
+{
+  "name": "wechat-mcp",
+  "version": "0.2.0",
+  "description": "Automate WeChat 4.x on macOS via Apple Vision OCR: inspect recent chats, read paginated history, send multi-bubble replies, add contacts, and publish Moments.",
+  "author": {
+    "name": "Banghao Chi",
+    "url": "https://github.com/BiboyQG"
+  },
+  "homepage": "https://github.com/BiboyQG/WeChat-MCP",
+  "repository": "https://github.com/BiboyQG/WeChat-MCP",
+  "license": "MIT",
+  "icon": "assets/icon.png",
+  "mcpServers": "./mcp_config.json"
+}
