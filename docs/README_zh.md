@@ -14,9 +14,9 @@
 
 ## 功能特性
 
-- 📨 获取任何聊天（联系人或群组）的最近消息
-- ✍️ 基于聊天历史自动发送回复
-- 📷 发布纯文字朋友圈消息，并可设置仅创建草稿
+- 📨 获取任何聊天（联系人或群组）的历史消息，支持基于 `limit` / `offset` 的无重复向上翻页
+- ✍️ 基于聊天历史发送单条或多条连续气泡回复
+- 📷 发布纯文字、最多 9 张保序图片或单视频朋友圈，并支持仅填充草稿模式（`publish=False`）
 - 👥 通过微信号添加联系人并配置隐私选项
 - 🔍 智能聊天搜索，支持精确名称匹配
 - 🤖 5 个专门为微信自动化设计的 Claude Code 子代理
@@ -103,18 +103,19 @@ codex mcp add wechat-mcp -- uv --directory $(pwd) run wechat-mcp
 wechat-mcp --transport stdio
 
 # 使用 HTTP 传输方式运行
-wechat-mcp --transport streamable-http
+wechat-mcp --transport streamable-http --host 127.0.0.1 --port 8000
 
 # 使用 SSE 传输方式运行
-wechat-mcp --transport sse
+wechat-mcp --transport sse --host 127.0.0.1 --port 8000
 ```
 
 ### 可用的 MCP 工具
 
-- **`fetch_messages_by_chat`** - 获取聊天的最近消息
-- **`reply_to_messages_by_chat`** - 向聊天发送回复
-- **`add_contact_by_wechat_id`** - 通过微信号添加联系人并发送好友申请
-- **`publish_moment_without_media`** - 发布纯文字朋友圈（无图片或视频），也可以通过 `publish=False` 仅填充草稿而不真正发布
+- **`list_recent_chats`** - 只读获取当前打开的聊天标题与左侧最近会话列表
+- **`fetch_messages_by_chat`** - 支持 `limit` / `offset` 无重复翻页获取聊天消息（省略 `chat_name` 时直接读取当前活跃会话）
+- **`reply_to_messages_by_chat`** - 打开指定会话并发送单条或 `list[str]` 多条连续气泡回复
+- **`add_contact_by_wechat_id`** - 通过微信号/手机号搜索并发送好友申请（支持验证语、备注及朋友圈权限配置）
+- **`publish_moment`** - 发布纯文字、1–9 张保序图片或单视频朋友圈（或通过 `publish=False` 仅准备草稿）
 
 完整的工具规格请查看[详细 API 文档](detailed-guide.md)。
 

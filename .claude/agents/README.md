@@ -199,7 +199,7 @@
 
 ### 使用建议
 
-1. **首次使用**：先用默认系统提示词（[`CLAUDE.md`](../../CLAUDE.md)）熟悉功能
+1. **首次使用**：MCP 服务端已内置推荐工具调用流程说明（`MCPServer.instructions`），建议先阅读 [`AGENTS.md`](../../AGENTS.md) 与 [详细指南](../../docs/detailed-guide.md) 了解工具参数
 2. **重要消息**：涉及重要决定时，不要使用 WeChat-MCP
 3. **多轮对话**：可以在同一对话中连续使用多个子代理
 4. **自定义调整**：可以编辑 `.claude/agents/` 下的 markdown 文件来调整子代理行为

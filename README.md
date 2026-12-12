@@ -14,9 +14,9 @@ An MCP server that automates WeChat 4.x+ on macOS using native Apple Vision OCR,
 
 ## Features
 
-- 📨 Fetch recent messages from any chat (contact or group)
-- ✍️ Send automated replies based on chat history
-- 📷 Publish text-only Moments posts, with optional draft-only mode
+- 📨 Fetch recent messages from any chat (contact or group) with non-overlapping `limit`/`offset` pagination
+- ✍️ Send single or multi-bubble conversational replies based on chat history
+- 📷 Publish Moments posts with text, up to 9 ordered photos, or a video (plus optional draft-only mode)
 - 👥 Add contacts using WeChat ID with configurable privacy
 - 🔍 Smart chat search with exact name matching
 - 🤖 5 specialized Claude Code sub-agents for smart WeChat automation
@@ -103,18 +103,19 @@ codex mcp add wechat-mcp -- uv --directory $(pwd) run wechat-mcp
 wechat-mcp --transport stdio
 
 # Run with HTTP transport
-wechat-mcp --transport streamable-http
+wechat-mcp --transport streamable-http --host 127.0.0.1 --port 8000
 
 # Run with SSE transport
-wechat-mcp --transport sse
+wechat-mcp --transport sse --host 127.0.0.1 --port 8000
 ```
 
 ### Available MCP Tools
 
-- **`fetch_messages_by_chat`** - Get recent messages from a chat
-- **`reply_to_messages_by_chat`** - Send a reply to a chat
-- **`add_contact_by_wechat_id`** - Add a new contact using a WeChat ID and send a friend request
-- **`publish_moment_without_media`** - Publish a text-only Moments post (no photos or videos); optionally only prepare a draft without posting via `publish=False`
+- **`list_recent_chats`** - Inspect the currently active chat and visible recent sessions in the left sidebar (read-only)
+- **`fetch_messages_by_chat`** - Fetch chat messages with non-overlapping `limit` / `offset` pagination (or read the currently open chat when `chat_name` is omitted)
+- **`reply_to_messages_by_chat`** - Open a chat and send a single reply or a `list[str]` of sequential message bubbles
+- **`add_contact_by_wechat_id`** - Search a WeChat ID / phone number and send a friend request with configurable remark and privacy
+- **`publish_moment`** - Publish a Moments post with text, up to 9 ordered local images, or 1 video (or stage an unposted draft via `publish=False`)
 
 See [detailed API documentation](docs/detailed-guide.md) for full tool specifications.
 

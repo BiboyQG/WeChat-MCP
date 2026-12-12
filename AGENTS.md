@@ -1,22 +1,25 @@
 # Repository Guidelines
 
 ## Project Structure & Modules
-- Core code lives in `src/wechat_mcp` (MCP server, Vision OCR/layout perception, input/accessibility helpers, logging).
+- Core code lives in `src/wechat_mcp`:
+  - `mcp_server.py`: `MCPServer` (`mcp 2.x`) entry point, worker-thread GUI serialization lock, server instructions, `ToolAnnotations`, and the 5 exposed MCP tools (`list_recent_chats`, `fetch_messages_by_chat`, `reply_to_messages_by_chat`, `add_contact_by_wechat_id`, `publish_moment`).
+  - `wechat_vision.py`: `CGWindow` capture, Apple `Vision` Accurate OCR (with English refinement on Latin tokens), dynamic 2D layout detection, and multi-band row-profile scroll-shift estimation.
+  - `wechat_accessibility.py`: shared `CGEvent` mouse/keyboard/scroll synthesis, lossless `NSPasteboard` restore, scroll-polarity/gain auto-calibration, active-chat/sidebar OCR discovery, and `Cmd+F` global search navigation.
+  - `fetch_messages_by_chat_utils.py`, `reply_to_messages_by_chat_utils.py`, `add_contact_by_wechat_id_utils.py`, `publish_moment_utils.py`: per-tool Vision/Accessibility workflows (2D bubble segmentation + `limit`/`offset` pagination, multi-bubble IM sending, friend-request visual control inspection, and text/image/video Moments publishing via `NSOpenPanel`).
+  - `logging_config.py`: structured `stderr` + rotating/file logging under `logs/` (configurable via `WECHAT_MCP_LOG_DIR`).
 - Entry point is `wechat_mcp.mcp_server:main`, exposed as the `wechat-mcp` script.
-- Logs are written under `logs/` by default (configurable via `WECHAT_MCP_LOG_DIR`).
-- Keep `CGWindow` capture, Apple `Vision` OCR, and dynamic 2D layout detection in `wechat_vision.py`, and shared navigation / `CGEvent` / Accessibility helpers in `wechat_accessibility.py`.
 
 ## Build, Run & Development
-- Install dependencies: `uv sync` from the repository root.
+- Install dependencies: `uv sync` from the repository root (`mcp[cli] >= 2.3.0`, `pyobjc >= 12.1`, `pillow >= 10.0.0`).
 - Run the MCP server (stdio): `uv run wechat-mcp --transport stdio`.
-- Run over HTTP/SSE: `uv run wechat-mcp --transport streamable-http` or `--transport sse`.
+- Run over HTTP/SSE: `uv run wechat-mcp --transport streamable-http --host 127.0.0.1 --port 8000` or `--transport sse`.
 - Enable protocol debugging: `uv run wechat-mcp --mcp-debug --transport stdio`.
 
 ## Coding Style & Naming
 - Python 3.12+, PEP 8 style, 4-space indentation, type hints where practical.
 - Use `snake_case` for functions/variables, `PascalCase` for classes, and relative imports within `wechat_mcp`.
 - Prefer structured logging via `logging_config.logger`; avoid `print` for runtime behavior.
-- Keep functions small, with clear docstrings explaining interaction with macOS Accessibility APIs.
+- Keep functions small, with clear docstrings explaining interaction with macOS Vision, Quartz, and Accessibility APIs.
 
 ## Testing Guidelines
 - Automated unit tests live under `tests/` (`test_*_unit.py`, `test_wechat_vision.py`, `test_navigation_and_reply.py`) using `pytest`.
@@ -25,12 +28,12 @@
 - Avoid hitting real WeChat windows, Screen Recording, or Accessibility APIs in unit tests; isolate them behind helper functions and use synthetic PIL images or fakes.
 
 ## Commit & Pull Request Guidelines
-- Follow Conventional Commit style seen in history (e.g., `feat:`, `docs:`, `refactor(scope):`).
+- Follow Conventional Commit style seen in history (e.g., `feat:`, `fix:`, `docs:`, `refactor(scope):`).
 - Keep commits focused and descriptive; explain behavior changes, not just code moves.
 - PRs should include: summary, motivation, how to reproduce/verify, and any macOS/WeChat version specifics.
-- Attach relevant log snippets from `logs/wechat_mcp.log` when debugging Accessibility issues.
+- Attach relevant log snippets from `logs/wechat_mcp.log` when debugging Vision or Accessibility issues.
 
 ## Agent-Specific Instructions
 - Keep diffs minimal and localized; avoid large refactors unless explicitly requested.
-- Preserve existing logging, error handling, and transport behavior when extending features.
-- Update `README.md` and this file when adding new tools, transports, or configuration knobs.
+- Preserve existing logging, error handling, GUI mutual-exclusion locking, and transport behavior when extending features.
+- Update `README.md`, `docs/`, and this file when adding new tools, transports, or configuration knobs.

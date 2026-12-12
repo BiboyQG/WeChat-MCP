@@ -10,13 +10,21 @@ Because WeChat 4.x for Mac hides its internal macOS Accessibility (`AXUIElement`
 
 ## Tools exposed to MCP clients
 
-The server is implemented in `src/wechat_mcp/mcp_server.py` and defines four `@mcp.tool()` functions:
+The server is implemented in `src/wechat_mcp/mcp_server.py` (using `MCPServer` from `mcp 2.x` with `ToolAnnotations`, server-level workflow `instructions`, and a worker-thread GUI mutex) and exposes five `@mcp.tool()` functions:
+
+### `list_recent_chats`
+
+**Signature**: `list_recent_chats() -> dict`
+
+Captures a single read-only snapshot of WeChat's main window (zero clicks or scrolling) and returns `{"ok": true, "current_chat": str | null, "sidebar_collapsed": bool, "recent_chats": list[str]}` ordered from most recent at top to older below.
 
 ### `fetch_messages_by_chat`
 
-**Signature**: `fetch_messages_by_chat(chat_name: str, last_n: int = 50) -> list[dict]`
+**Signature**: `fetch_messages_by_chat(chat_name: str | null = null, limit: int = 50, offset: int = 0) -> dict`
 
-Opens the chat for `chat_name` (first via the left session list, then via the global search box if needed). When using global search it prefers an **exact name match** in the "Contacts" section, then in the "Group Chats" section, and explicitly ignores matches under "Chat History", "Official Accounts", or "More". If no exact match is found, it does **not** fall back to the top search result; instead it returns a structured error plus up to 15 candidate names from each of "Contacts" and "Group Chats" so the LLM can choose a more specific target. Once a chat is successfully opened, it uses scrolling plus screenshots to collect the **true last** `last_n` messages, even if they span multiple screens of history. Each message is a JSON object:
+Opens the chat for `chat_name` (or reads the currently open chat when `chat_name` is omitted; active-chat matching is case-insensitive). When using global search it prefers an **exact name match** in `"Contacts"`, then `"Group Chats"`, ignoring `"Chat History"`, `"Official Accounts"`, or `"More"`. On miss it returns `{"ok": false, "error_code": "chat_not_found", "candidates": {"contacts": [...], "group_chats": [...]}}`.
+
+Once open, it fetches up to `limit` (`1..200`) messages skipping the newest `offset` (`>= 0`) messages from the bottom, returning `{"ok": true, "chat_name": "...", "messages": [...], "returned_count": n, "offset": offset, "limit": limit, "has_more": bool, "next_offset": int | null}` so agents can page backward (`offset=next_offset`) without duplicating newer messages already in their context window. Each message in `"messages"` is:
 
 ```json
 {
@@ -27,49 +35,39 @@ Opens the chat for `chat_name` (first via the left session list, then via the gl
 
 ### `reply_to_messages_by_chat`
 
-**Signature**: `reply_to_messages_by_chat(chat_name: str, reply_message: str | null = null) -> dict`
+**Signature**: `reply_to_messages_by_chat(chat_name: str, reply_message: str | list[str] | null = null) -> dict`
 
-Ensures the chat for `chat_name` is open (skipping an extra click when the current chat already matches), and (optionally) sends the provided `reply_message` using the Accessibility-based `send_message` helper. This tool is intended to be driven by the LLM that is already using this MCP: first call `fetch_messages_by_chat`, then compose a reply, then call this tool with that reply. Returns:
+Ensures `chat_name` is open (reusing the active chat case-insensitively) and sends a single message bubble (`str`), multiple sequential bubbles in one call (`list[str]`), or opens the chat without sending (`null` / empty). Returns:
 
 ```json
 {
-  "chat_name": "The chat (contact or group)",
-  "reply_message": "The message that was sent (or null)",
-  "sent": true
+  "ok": true,
+  "chat_name": "Resolved chat title",
+  "sent": true,
+  "sent_count": 2,
+  "sent_messages": ["First bubble", "Second bubble"]
 }
 ```
 
-If an error occurs, the tools return an object containing an `"error"` field describing the issue.
-
-Internally, `fetch_messages_by_chat` auto-calibrates scroll-wheel polarity using normalized row-profile cross-correlation (supporting both native macOS scrolling and third-party wheel reversers such as Mos or LinearMouse), segments 2D message bubbles and cards while excluding bare timestamps and group sender headers, and merges newly revealed history frames via semi-global suffix-to-prefix sequence alignment until `last_n` messages are collected or the top of the chat is reached.
+Internally, `fetch_messages_by_chat` auto-calibrates scroll-wheel polarity and pixels-per-line gain using 16-band 2D row-profile cross-correlation (supporting both native macOS scrolling and third-party smooth/reverse wheel tools such as Mos), segments 2D message bubbles and cards while excluding bare timestamps and group sender headers, and merges newly revealed history frames via semi-global suffix-to-prefix sequence alignment.
 
 ### `add_contact_by_wechat_id`
 
 **Signature**:\
-`add_contact_by_wechat_id(wechat_id: str, friending_msg: str | null = null, remark: str | null = null, tags: str | null = null, privacy: str | null = null, hide_my_posts: bool = false, hide_their_posts: bool = false) -> dict`
+`add_contact_by_wechat_id(wechat_id: str, friending_msg: str | null = null, remark: str | null = null, privacy: "all" | "chats_only" = "all", hide_my_posts: bool = false, hide_their_posts: bool = false) -> dict`
 
-Adds a new contact using a WeChat ID by driving WeChat’s built‑in “Add Contacts” and “Send Friend Request” flows via Vision OCR and visual control-state detection. It:
+Adds a new contact using a 6–20 character WeChat ID or bound phone number by driving WeChat’s built‑in “Add Contacts” and “Send Friend Request” flows via Vision OCR and visual control-state detection. Returns `{"ok": true, "status": "request_sent" | "added", ...}` on success, or `{"ok": false, "error_code": "already_contact" | "user_not_found" | "search_entry_not_found" | ..., "stage": "...", "error": "..."}`.
 
-- Types the given `wechat_id` into the global search box via `focus_and_type_search`.
-- In the floating search results popup, finds the **“Search Weixin ID:<id>”** card (scrolling if needed) and clicks it.
-- Waits for the **“Add Contacts”** window and clicks **“Add to Contacts”** (failing fast and closing the dialog if WeChat reports `"User not found"` or `"Messages"`).
-- Waits for the **“Send Friend Request”** window and optionally customizes:
-  - The **friending message** input field.
-  - The **Alias / remark** input field.
-  - The **Privacy** section (`"all"` → `"Chats, Moments, WeRun, etc."` with visual state inspection/toggling of `"Hide My Posts"` and `"Hide Their Posts"`, or `"chats_only"` → `"Chats Only"`).
-- Clicks **“OK”**, waits for dialog dismissal, and closes the underlying **“Add Contacts”** window cleanly.
-
-### `publish_moment_without_media`
+### `publish_moment`
 
 **Signature**:\
-`publish_moment_without_media(content: str, publish: bool = true) -> dict`
+`publish_moment(content: str = "", media_paths: list[str] | null = null, publish: bool = true) -> dict`
 
-Publishes (or prepares a draft of) a text-only Moments post without media across both WeChat 4.2's embedded `Discover → Moments` view (`Cmd+4`) and standalone popped-out `"Moments"` windows:
+Publishes (or stages as an unposted draft when `publish=false`) a WeChat Moments post with text only, media only (`1..9` ordered images or `1` video), or both text and media:
 
-- Switches to Moments without deselecting an already-highlighted green `"Moments"` row, and locates the top-right camera (`Post`) icon across arbitrary window widths and cover photos.
-- Long-presses the camera icon (`1.4s`) to open the compact text-only `"Moments"` composer dialog (or raises and clears an existing draft composer window).
-- Pastes `content` via lossless clipboard snapshot/restore and verifies that the `"Post"` button transitions to enabled green.
-- When `publish=False`, leaves the populated draft window open (`{"content": content, "posted": False}`); when `publish=True`, clicks `"Post"`, waits for composer closure, restores the `Chats` tab if needed, and returns `{"content": content, "posted": True}`.
+- Validates `content` and `media_paths` upfront (checking file existence, non-zero size, supported extensions, no mixed image+video, and max 9 images / 1 video).
+- For text-only posts, long-presses the Moments camera button (`1.4s`) to open the text composer; for media posts, stages numbered hardlinks/copies and drives macOS's native `NSOpenPanel` (`open-panel` / `GoToWindow` / `ListView` strict ascending filename sort) so multiple photos attach in exact `media_paths` order, discarding any stale prior draft first.
+- Returns `{"ok": true, "content": content, "media_paths": [...], "media_count": k, "posted": bool}`.
 
 ## Architecture
 
@@ -83,9 +81,11 @@ The main MCP server implementation that:
 
 - Creates an `MCPServer` server instance (`mcp 2.x`)
 - Defines the tool functions decorated with `@mcp.tool()`
+  - `list_recent_chats()`
   - `fetch_messages_by_chat(...)`
   - `reply_to_messages_by_chat(...)`
   - `add_contact_by_wechat_id(...)`
+  - `publish_moment(...)`
 - Handles multiple transport types (stdio, streamable-http, sse)
 - Provides the main entry point via the `main()` function
 
@@ -129,9 +129,9 @@ Implements the Vision-backed flow for adding contacts by WeChat ID:
 
 #### `src/wechat_mcp/publish_moment_utils.py`
 
-Implements the Vision-backed flow for publishing a Moments post without media:
+Implements the Vision + `NSOpenPanel` Accessibility flow for publishing Moments posts with text, images, or video:
 
-- `publish_moment_without_media(content, publish=True)` - Support both WeChat 4.2's embedded `Discover → Moments` view (`Cmd+4`) and standalone `"Moments"` windows, long-pressing the top-right camera button to open the text-only composer dialog.
+- `publish_moment(content="", media_paths=None, publish=True)` / `validate_moment_inputs(...)` - Support both WeChat 4.2's embedded `Discover → Moments` view (`Cmd+4`) and standalone `"Moments"` windows, long-pressing the camera button for text-only posts or selecting 1..9 ordered staged images / 1 video via macOS's native `NSOpenPanel`.
 - `locate_moments_camera_button(image_1x, is_standalone)` / `is_moments_composer_boxes(bounds, boxes)` / `_is_post_button_enabled(...)` - Locate the camera icon across light/dark cover photos, distinguish the `360x400` composer dialog from standalone timeline windows, and verify green `"Post"` button activation.
 
 #### `src/wechat_mcp/fetch_messages_by_chat_utils.py`
@@ -139,7 +139,7 @@ Implements the Vision-backed flow for publishing a Moments post without media:
 Implements multi-screen chat history extraction:
 
 - `estimate_canvas_background(image_1x, message_area)` / `detect_message_bubbles(image_1x, message_area)` - Segment 2D message bubbles and cards while excluding bare timestamps and group sender headers, classifying `ME` / `OTHER` / `UNKNOWN` via green fill, left/right avatar occupancy, and horizontal margins.
-- `fuse_bubbles_and_ocr(...)` / `merge_older_messages(older_visible, accumulated)` / `fetch_recent_messages(last_n, max_scrolls)` - Group multiline bubble OCR and stitch upward scroll frames via semi-global suffix-to-prefix DP alignment.
+- `fuse_bubbles_and_ocr(...)` / `merge_older_messages(older_visible, accumulated)` / `slice_messages_page(...)` / `fetch_messages_page(limit, offset)` - Group multiline bubble OCR, stitch upward scroll frames via semi-global suffix-to-prefix DP alignment, and slice non-overlapping pagination windows.
 
 #### `src/wechat_mcp/reply_to_messages_by_chat_utils.py`
 
