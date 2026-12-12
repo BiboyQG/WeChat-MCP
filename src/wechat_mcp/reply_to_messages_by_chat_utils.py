@@ -62,17 +62,34 @@ def find_input_field() -> tuple[float, float]:
     return snapshot.to_screen_point(local_x, local_y)
 
 
+def send_messages(messages: list[str]) -> list[str]:
+    """
+    Send one or more sequential chat bubbles in the currently open chat,
+    focusing the composer input region once and pasting each non-empty string.
+    """
+    cleaned = [m for m in messages if isinstance(m, str) and m.strip()]
+    if not cleaned:
+        return []
+
+    screen_x, screen_y = find_input_field()
+    click_screen_point(screen_x, screen_y)
+    time.sleep(0.1)
+
+    for idx, text in enumerate(cleaned):
+        logger.info("Sending message %d/%d (%d chars)", idx + 1, len(cleaned), len(text))
+        paste_text(text, select_all=False)
+        time.sleep(0.08)
+        press_return()
+        if idx + 1 < len(cleaned):
+            time.sleep(0.22)
+
+    logger.info("Sent %d message(s)", len(cleaned))
+    return cleaned
+
+
 def send_message(text: str) -> None:
     """
     Send a message in the currently open chat by clicking the dynamically
     detected composer text region, pasting via NSPasteboard, and pressing Return.
     """
-    logger.info("Sending message of length %d characters", len(text))
-    screen_x, screen_y = find_input_field()
-    click_screen_point(screen_x, screen_y)
-    time.sleep(0.1)
-
-    paste_text(text, select_all=False)
-    time.sleep(0.08)
-    press_return()
-    logger.info("Message sent")
+    send_messages([text])

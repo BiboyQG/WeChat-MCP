@@ -362,6 +362,31 @@ def collect_chat_elements() -> dict[str, ScreenTarget]:
     return extract_sidebar_chat_targets(snapshot, layout.sidebar_list)
 
 
+def inspect_recent_chats() -> dict[str, Any]:
+    """
+    Capture a single read-only snapshot of WeChat's main window to report the
+    currently active chat title and the visible recent session names ordered
+    top-to-bottom.
+    """
+    pid = activate_wechat()
+    time.sleep(0.08)
+    main_win = find_main_wechat_window(pid)
+    snapshot = capture_window(main_win)
+    layout = detect_main_window_layout(snapshot.image_1x)
+    current_chat = (
+        extract_chat_title_from_header(snapshot, layout.chat_header)
+        if layout.chat_header is not None
+        else None
+    )
+    sidebar_collapsed = layout.sidebar_list.width < 110.0
+    targets = extract_sidebar_chat_targets(snapshot, layout.sidebar_list)
+    return {
+        "current_chat": current_chat,
+        "sidebar_collapsed": sidebar_collapsed,
+        "recent_chats": list(targets.keys()),
+    }
+
+
 def find_chat_element_by_name(chat_name: str) -> ScreenTarget | None:
     """Find a visible sidebar chat target matching chat_name (exact or case-insensitive)."""
     chat_elements = collect_chat_elements()

@@ -598,6 +598,8 @@ def publish_moment_without_media(
     """
     if not isinstance(content, str) or not content.strip():
         return {
+            "ok": False,
+            "error_code": "invalid_argument",
             "error": "content must be a non-empty string",
             "content": content,
             "stage": "validate_input",
@@ -634,6 +636,8 @@ def publish_moment_without_media(
                 chk_win = _find_window_by_id(pid, composer_wid)
                 if chk_win is None:
                     return {
+                        "ok": False,
+                        "error_code": "ui_step_failed",
                         "error": "Moments composer window closed unexpectedly while clearing existing draft",
                         "content": content,
                         "stage": "set_text",
@@ -651,6 +655,8 @@ def publish_moment_without_media(
                 time.sleep(0.15)
             else:
                 return {
+                    "ok": False,
+                    "error_code": "ui_step_failed",
                     "error": "Could not clear existing draft in Moments composer before updating text",
                     "content": content,
                     "stage": "set_text",
@@ -662,6 +668,8 @@ def publish_moment_without_media(
         refreshed_win = _find_window_by_id(pid, composer_wid)
         if refreshed_win is None:
             return {
+                "ok": False,
+                "error_code": "ui_step_failed",
                 "error": "Moments composer window closed unexpectedly while entering text",
                 "content": content,
                 "stage": "set_text",
@@ -687,6 +695,8 @@ def publish_moment_without_media(
                 refreshed_snap.image_1x, refreshed_boxes, refreshed_snap.bounds
             ):
                 return {
+                    "ok": False,
+                    "error_code": "ui_step_failed",
                     "error": "Failed to populate text into Moments composer ('Post' remained disabled)",
                     "content": content,
                     "stage": "set_text",
@@ -697,6 +707,7 @@ def publish_moment_without_media(
                 "Moments composer text updated; publish=False so leaving draft open"
             )
             return {
+                "ok": True,
                 "content": content,
                 "posted": False,
             }
@@ -711,6 +722,8 @@ def publish_moment_without_media(
             error_msg = "Could not find 'Post' button in Moments composer"
             logger.warning(error_msg)
             return {
+                "ok": False,
+                "error_code": "ui_step_failed",
                 "error": error_msg,
                 "content": content,
                 "stage": "post_button",
@@ -728,6 +741,8 @@ def publish_moment_without_media(
 
         if _find_window_by_id(pid, composer_wid) is not None:
             return {
+                "ok": False,
+                "error_code": "ui_step_failed",
                 "error": "Moments composer window remained open after clicking 'Post'",
                 "content": content,
                 "stage": "post_button",
@@ -740,12 +755,15 @@ def publish_moment_without_media(
 
         logger.info("Moments post submitted successfully")
         return {
+            "ok": True,
             "content": content,
             "posted": True,
         }
     except Exception as exc:  # noqa: BLE001
         logger.exception("Error while publishing moment without media: %s", exc)
         return {
+            "ok": False,
+            "error_code": "unexpected_error",
             "error": str(exc),
             "content": content,
             "stage": "unexpected_error",

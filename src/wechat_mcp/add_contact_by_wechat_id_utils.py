@@ -183,6 +183,12 @@ def _find_label_box(
     return None
 
 
+class _AddContactStepError(RuntimeError):
+    def __init__(self, message: str, error_code: str = "ui_step_failed") -> None:
+        super().__init__(message)
+        self.error_code = error_code
+
+
 def _click_add_to_contacts_button(pid: int, timeout: float = 5.0) -> None:
     """
     Wait for network lookup inside the 'Add Contacts' window and click
@@ -213,8 +219,9 @@ def _click_add_to_contacts_button(pid: int, timeout: float = 5.0) -> None:
             low = box.text.strip().lower()
             if any(phrase in low for phrase in _NOT_FOUND_PHRASES):
                 _close_window_if_open(pid, "Add Contacts")
-                raise RuntimeError(
-                    f"WeChat could not find user ID ({box.text.strip()})"
+                raise _AddContactStepError(
+                    f"WeChat could not find user ID ({box.text.strip()})",
+                    error_code="user_not_found",
                 )
 
         if time.time() - start >= 1.2:
@@ -223,15 +230,17 @@ def _click_add_to_contacts_button(pid: int, timeout: float = 5.0) -> None:
             )
             if msg_btn is not None:
                 _close_window_if_open(pid, "Add Contacts")
-                raise RuntimeError(
-                    "Contact is already in WeChat contacts ('Messages' shown instead of 'Add to Contacts')"
+                raise _AddContactStepError(
+                    "Contact is already in WeChat contacts ('Messages' shown instead of 'Add to Contacts')",
+                    error_code="already_contact",
                 )
 
         time.sleep(0.35)
 
     _close_window_if_open(pid, "Add Contacts")
-    raise RuntimeError(
-        "Could not find 'Add to Contacts' button in Add Contacts window"
+    raise _AddContactStepError(
+        "Could not find 'Add to Contacts' button in Add Contacts window",
+        error_code="ui_step_failed",
     )
 
 
@@ -556,13 +565,21 @@ def compute_friend_request_field_points(
     return msg_pt, remark_pt
 
 
+def _normalize_privacy_mode(privacy: str | None) -> str | None:
+    raw = (privacy if privacy is not None else "all").strip().lower()
+    if raw in ("all", ""):
+        return "all"
+    if raw in ("chats_only", "chats-only", "chats only"):
+        return "chats_only"
+    return None
+
+
 def _configure_friend_request_window(
     pid: int,
     snap: WindowSnapshot,
     friending_msg: str | None,
     remark: str | None,
-    tags: str | None,
-    privacy: str | None,
+    privacy_mode: str,
     hide_my_posts: bool,
     hide_their_posts: bool,
 ) -> str:
@@ -591,16 +608,10 @@ def _configure_friend_request_window(
             time.sleep(0.2)
             logger.info("Updated remark/alias text")
 
-    if tags is not None:
-        logger.info("Tags argument provided but tag editing is not implemented yet")
-
-    privacy_mode = (privacy or "all").strip().lower()
-    if privacy_mode in ("chats_only", "chats-only", "chats only"):
-        privacy_mode = "chats_only"
+    if privacy_mode == "chats_only":
         _click_privacy_option(pid, ("chats only",))
         logger.info("Privacy set to Chats Only")
     else:
-        privacy_mode = "all"
         _click_privacy_option(
             pid, ("chats, moments, werun, etc.", "chats, moments")
         )
@@ -618,8 +629,7 @@ def add_contact_by_wechat_id(
     wechat_id: str,
     friending_msg: str | None = None,
     remark: str | None = None,
-    tags: str | None = None,
-    privacy: str | None = None,
+    privacy: str | None = "all",
     hide_my_posts: bool = False,
     hide_their_posts: bool = False,
 ) -> dict[str, Any]:
@@ -630,8 +640,24 @@ def add_contact_by_wechat_id(
     clean_id = wechat_id.strip() if isinstance(wechat_id, str) else ""
     if not clean_id:
         return {
+            "ok": False,
+            "error_code": "invalid_argument",
             "error": "wechat_id must be a non-empty string",
             "wechat_id": wechat_id,
+            "stage": "validate_input",
+        }
+
+    normalized_privacy = (
+        _normalize_privacy_mode(privacy)
+        if privacy is None or isinstance(privacy, str)
+        else None
+    )
+    if normalized_privacy is None:
+        return {
+            "ok": False,
+            "error_code": "invalid_argument",
+            "error": "privacy must be 'all' or 'chats_only'",
+            "wechat_id": clean_id,
             "stage": "validate_input",
         }
 
@@ -647,16 +673,18 @@ def add_contact_by_wechat_id(
 
         if not _click_search_weixin_id_card():
             error_msg = (
-                "Could not find a 'Search Weixin ID' entry "
-                "in WeChat's global search results."
+                "Could not find a 'Search Weixin ID' entry in WeChat's global search results "
+                "(verify the ID is a valid 6-20 character WeChat ID or phone number)."
             )
             logger.warning(
                 "add_contact_by_wechat_id(%s) failed at Search Weixin ID step",
                 clean_id,
             )
             return {
+                "ok": False,
+                "error_code": "search_entry_not_found",
                 "error": error_msg,
-                "wechat_id": wechat_id,
+                "wechat_id": clean_id,
                 "stage": "search_wechat_id",
             }
 
@@ -667,18 +695,31 @@ def add_contact_by_wechat_id(
                 "Search Weixin ID."
             )
             return {
+                "ok": False,
+                "error_code": "ui_step_failed",
                 "error": error_msg,
-                "wechat_id": wechat_id,
+                "wechat_id": clean_id,
                 "stage": "add_contacts_window",
             }
 
         try:
             _click_add_to_contacts_button(pid, timeout=5.0)
+        except _AddContactStepError as exc:
+            _cleanup_friend_dialogs(pid)
+            return {
+                "ok": False,
+                "error_code": exc.error_code,
+                "error": str(exc),
+                "wechat_id": clean_id,
+                "stage": "click_add_to_contacts_button",
+            }
         except RuntimeError as exc:
             _cleanup_friend_dialogs(pid)
             return {
+                "ok": False,
+                "error_code": "ui_step_failed",
                 "error": str(exc),
-                "wechat_id": wechat_id,
+                "wechat_id": clean_id,
                 "stage": "click_add_to_contacts_button",
             }
 
@@ -694,20 +735,15 @@ def add_contact_by_wechat_id(
                     after_boxes, ("messages", "send message"), min_y=180.0
                 ) is not None:
                     _close_window_if_open(pid, "Add Contacts")
-                    applied_privacy = (
-                        "chats_only"
-                        if (privacy or "all").strip().lower()
-                        in ("chats_only", "chats-only", "chats only")
-                        else "all"
-                    )
                     result: dict[str, Any] = {
-                        "wechat_id": wechat_id,
+                        "ok": True,
+                        "status": "added",
+                        "wechat_id": clean_id,
                         "friending_msg": friending_msg,
                         "remark": remark,
-                        "tags": tags,
-                        "privacy": applied_privacy,
+                        "privacy": normalized_privacy,
                     }
-                    if applied_privacy == "all":
+                    if normalized_privacy == "all":
                         result["hide_my_posts"] = hide_my_posts
                         result["hide_their_posts"] = hide_their_posts
                     return result
@@ -718,8 +754,10 @@ def add_contact_by_wechat_id(
                 "clicking 'Add to Contacts'."
             )
             return {
+                "ok": False,
+                "error_code": "ui_step_failed",
                 "error": error_msg,
-                "wechat_id": wechat_id,
+                "wechat_id": clean_id,
                 "stage": "send_friend_request_window",
             }
 
@@ -729,8 +767,7 @@ def add_contact_by_wechat_id(
             req_snap,
             friending_msg=friending_msg,
             remark=remark,
-            tags=tags,
-            privacy=privacy,
+            privacy_mode=normalized_privacy,
             hide_my_posts=hide_my_posts,
             hide_their_posts=hide_their_posts,
         )
@@ -750,8 +787,10 @@ def add_contact_by_wechat_id(
             error_msg = "Could not find 'OK' button in Send Friend Request window."
             logger.warning(error_msg)
             return {
+                "ok": False,
+                "error_code": "ui_step_failed",
                 "error": error_msg,
-                "wechat_id": wechat_id,
+                "wechat_id": clean_id,
                 "stage": "confirm_request",
             }
 
@@ -768,18 +807,21 @@ def add_contact_by_wechat_id(
         if find_wechat_window_by_title(pid, "Send Friend Request") is not None:
             _cleanup_friend_dialogs(pid)
             return {
+                "ok": False,
+                "error_code": "ui_step_failed",
                 "error": "'Send Friend Request' window remained open after clicking 'OK'.",
-                "wechat_id": wechat_id,
+                "wechat_id": clean_id,
                 "stage": "confirm_request",
             }
 
         _close_window_if_open(pid, "Add Contacts")
 
         result = {
-            "wechat_id": wechat_id,
+            "ok": True,
+            "status": "request_sent",
+            "wechat_id": clean_id,
             "friending_msg": friending_msg,
             "remark": remark,
-            "tags": tags,
             "privacy": applied_privacy,
         }
         if applied_privacy == "all":
@@ -798,6 +840,8 @@ def add_contact_by_wechat_id(
             "Error while adding contact by WeChat ID %s: %s", wechat_id, exc
         )
         return {
+            "ok": False,
+            "error_code": "unexpected_error",
             "error": str(exc),
-            "wechat_id": wechat_id,
+            "wechat_id": clean_id or wechat_id,
         }

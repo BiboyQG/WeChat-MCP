@@ -4,7 +4,7 @@ from dataclasses import asdict, dataclass
 from difflib import SequenceMatcher
 import re
 import time
-from typing import Literal
+from typing import Any, Literal
 
 from PIL import Image
 
@@ -595,16 +595,17 @@ def merge_older_messages(
     return older_visible + accumulated, True
 
 
-def fetch_recent_messages(
-    last_n: int = 100,
+def _collect_recent_messages_raw(
+    stop_count: int,
     max_scrolls: int | None = None,
-) -> list[ChatMessage]:
+) -> tuple[list[ChatMessage], bool]:
     """
-    Fetch the true last N messages from the currently open WeChat chat across
-    arbitrary window sizes and multiple screens of scroll history.
+    Collect up to `stop_count` recent messages from the currently open chat,
+    returning `(chronological_messages, history_exhausted)` where
+    `history_exhausted` is True when scrolling reached the top of extractable history.
     """
-    if last_n <= 0:
-        return []
+    if stop_count <= 0:
+        return [], False
 
     pid = activate_wechat()
     snapshot, message_area, upward_sign = scroll_to_bottom(pid)
@@ -624,6 +625,7 @@ def fetch_recent_messages(
     no_new_counter = 0
     empty_moving_scrolls = 0
     scrolls = 0
+    exhausted = False
 
     while True:
         cur_sig = _message_area_signature(snapshot.image_1x, message_area)
@@ -660,12 +662,10 @@ def fetch_recent_messages(
             else:
                 no_new_counter += 1
 
-        if (
-            at_top
-            or len(messages) >= last_n
-            or no_new_counter >= 4
-            or empty_moving_scrolls >= 20
-        ):
+        if at_top or no_new_counter >= 4 or empty_moving_scrolls >= 20:
+            exhausted = True
+            break
+        if len(messages) >= stop_count:
             break
         if max_scrolls is not None and scrolls >= max_scrolls:
             break
@@ -690,6 +690,97 @@ def fetch_recent_messages(
             post_scroll(center, -upward_sign * 600)
             time.sleep(0.04)
 
+    return messages, exhausted
+
+
+def slice_messages_page(
+    raw_messages: list[ChatMessage],
+    exhausted: bool,
+    limit: int,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """
+    Slice chronologically ordered `raw_messages` (oldest -> newest) into a non-overlapping
+    page skipping the newest `offset` messages and returning up to `limit` older messages
+    (still ordered oldest -> newest), together with `has_more` and `next_offset`.
+    """
+    if limit <= 0:
+        raise ValueError("limit must be >= 1")
+    if offset < 0:
+        raise ValueError("offset must be >= 0")
+
+    target = offset + limit
+    raw_total = len(raw_messages)
+    kept = raw_messages[-target:] if raw_total > target else list(raw_messages)
+    kept_len = len(kept)
+
+    if offset == 0:
+        page = kept
+    elif kept_len <= offset:
+        page = []
+    else:
+        page = kept[: kept_len - offset]
+
+    has_more = bool(page) and ((raw_total > target) or (not exhausted))
+    next_offset = (offset + len(page)) if has_more else None
+    return {
+        "messages": [msg.to_dict() for msg in page],
+        "returned_count": len(page),
+        "offset": offset,
+        "limit": limit,
+        "has_more": has_more,
+        "next_offset": next_offset,
+    }
+
+
+def fetch_messages_page(
+    limit: int = 50,
+    offset: int = 0,
+    max_scrolls: int | None = None,
+) -> dict[str, Any]:
+    """
+    Fetch a paginated slice of chat messages from the currently open WeChat chat
+    without duplicating messages across consecutive `offset` pages.
+    """
+    if limit <= 0:
+        raise ValueError("limit must be >= 1")
+    if offset < 0:
+        raise ValueError("offset must be >= 0")
+
+    stop_count = offset + limit + 1
+    raw_messages, exhausted = _collect_recent_messages_raw(
+        stop_count=stop_count, max_scrolls=max_scrolls
+    )
+    page_info = slice_messages_page(
+        raw_messages=raw_messages,
+        exhausted=exhausted,
+        limit=limit,
+        offset=offset,
+    )
+    logger.info(
+        "Fetched page of %d messages (limit=%d, offset=%d, has_more=%s)",
+        page_info["returned_count"],
+        limit,
+        offset,
+        page_info["has_more"],
+    )
+    return page_info
+
+
+def fetch_recent_messages(
+    last_n: int = 100,
+    max_scrolls: int | None = None,
+) -> list[ChatMessage]:
+    """
+    Fetch the true last N messages from the currently open WeChat chat across
+    arbitrary window sizes and multiple screens of scroll history.
+    """
+    if last_n <= 0:
+        return []
+
+    messages, _ = _collect_recent_messages_raw(
+        stop_count=last_n, max_scrolls=max_scrolls
+    )
     if len(messages) > last_n:
         messages = messages[-last_n:]
 

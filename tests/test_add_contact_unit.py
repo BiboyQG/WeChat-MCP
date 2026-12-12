@@ -196,16 +196,21 @@ def test_add_contact_full_mocked_flow_configures_fields_toggles_and_clicks_ok(
     assert add_open is False
     assert req_open is False
     assert res == {
+        "ok": True,
+        "status": "request_sent",
         "wechat_id": "wew123",
         "friending_msg": "Hello from MCP",
         "remark": "Friend Wew",
-        "tags": None,
         "privacy": "all",
         "hide_my_posts": True,
         "hide_their_posts": False,
     }
     assert pastes == [("Hello from MCP", True), ("Friend Wew", True)]
     assert hide_my_checked is True
+
+    bad_privacy = add_contact_by_wechat_id("wew123", privacy="public")
+    assert bad_privacy["ok"] is False
+    assert bad_privacy["error_code"] == "invalid_argument"
 
 
 def test_inset_rounded_card_controls_and_empty_alias_above_add_tags() -> None:

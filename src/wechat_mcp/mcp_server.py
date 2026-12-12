@@ -4,250 +4,405 @@ import argparse
 from importlib.metadata import PackageNotFoundError, version
 import logging
 import threading
-from typing import Any
+from typing import Any, Literal
 
 from mcp.server.mcpserver import MCPServer
+from mcp.types import ToolAnnotations
 
-from .logging_config import logger
 from .add_contact_by_wechat_id_utils import (
     add_contact_by_wechat_id as _add_contact_by_wechat_id,
 )
-from .fetch_messages_by_chat_utils import ChatMessage, fetch_recent_messages
+from .fetch_messages_by_chat_utils import fetch_messages_page
+from .logging_config import logger
 from .publish_moment_utils import (
     publish_moment_without_media as _publish_moment_without_media,
 )
-from .reply_to_messages_by_chat_utils import send_message
-from .wechat_accessibility import get_current_chat_name, open_chat_for_contact
+from .reply_to_messages_by_chat_utils import send_messages
+from .wechat_accessibility import (
+    get_current_chat_name,
+    inspect_recent_chats,
+    open_chat_for_contact,
+)
 
 try:
     _PACKAGE_VERSION = version("wechat-mcp-server")
 except PackageNotFoundError:
     _PACKAGE_VERSION = "0.2.0"
 
-mcp = MCPServer("WeChat Helper MCP Server", version=_PACKAGE_VERSION)
+_SERVER_INSTRUCTIONS = (
+    "Automate WeChat for Mac via native Vision OCR and synthetic input. "
+    "Recommended agent workflow: "
+    "(1) Call list_recent_chats when you need the active chat title or visible recent sessions. "
+    "(2) Call fetch_messages_by_chat(chat_name, limit=..., offset=0) before replying; if more older context "
+    "is needed and has_more is true, call again with offset=next_offset so newer messages already in context "
+    "are not duplicated. "
+    "(3) When error_code is 'chat_not_found', pick an exact display name from candidates (or ask the user to "
+    "disambiguate) instead of guessing. "
+    "(4) Keep replies natural for instant messaging (no surrounding quotes or speaker prefixes); pass a "
+    "list[str] to reply_to_messages_by_chat when sending multiple short bubbles in one turn."
+)
+
+mcp = MCPServer(
+    "WeChat Helper MCP Server",
+    version=_PACKAGE_VERSION,
+    instructions=_SERVER_INSTRUCTIONS,
+)
 # mcp 2.x dispatches sync tools onto AnyIO worker threads; serialize physical
 # WeChat window/clipboard interactions across concurrent tool invocations.
 _WECHAT_GUI_LOCK = threading.RLock()
 
+_READ_ONLY_ANNOTATIONS = ToolAnnotations(
+    read_only_hint=True,
+    destructive_hint=False,
+    idempotent_hint=True,
+    open_world_hint=False,
+)
+_ACTION_ANNOTATIONS = ToolAnnotations(
+    read_only_hint=False,
+    destructive_hint=False,
+    idempotent_hint=False,
+    open_world_hint=True,
+)
 
-@mcp.tool()
-def fetch_messages_by_chat(
-    chat_name: str,
-    last_n: int = 50,
-) -> list[dict[str, Any]]:
+
+def _resolve_or_open_chat(target_name: str) -> tuple[str | None, dict[str, Any] | None]:
     """
-    Fetch recent messages for a specific chat (contact or group).
+    Ensure `target_name` is open in WeChat (reusing the active chat case-insensitively),
+    returning `(resolved_chat_name, error_payload)`.
+    """
+    cleaned = target_name.strip()
+    if not cleaned:
+        return None, {
+            "ok": False,
+            "error_code": "invalid_argument",
+            "error": "chat_name must be a non-empty string",
+            "chat_name": target_name,
+        }
 
-    This will:
-    - Look for the chat in the left sidebar session list
-    - If found, click it to open the chat
-    - If not found, search for the chat via the search box
-    - Once the chat is open, retrieve recent messages from that chat
+    current_chat = get_current_chat_name()
+    same_chat = (
+        current_chat is not None and current_chat.casefold() == cleaned.casefold()
+    )
+    logger.info(
+        "Current chat title=%r, target=%r, same_chat=%s",
+        current_chat,
+        cleaned,
+        same_chat,
+    )
+    if same_chat and current_chat is not None:
+        return current_chat, None
+
+    open_result = open_chat_for_contact(cleaned)
+    if isinstance(open_result, dict) and open_result.get("error"):
+        candidates = open_result.get("candidates", {"contacts": [], "group_chats": []})
+        return None, {
+            "ok": False,
+            "error_code": "chat_not_found",
+            "error": (
+                f"No exact chat match for {cleaned!r}. "
+                "Select an exact display name from `candidates` (or ask the user to clarify) and retry."
+            ),
+            "chat_name": cleaned,
+            "candidates": candidates,
+        }
+
+    resolved = get_current_chat_name() or cleaned
+    return resolved, None
+
+
+@mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
+def list_recent_chats() -> dict[str, Any]:
+    """
+    Inspect WeChat's currently open chat and visible recent sessions in the left sidebar.
+
+    Read-only single-frame snapshot (no clicks or scrolling). Use this first when the
+    user refers to "the current chat", "recent messages", or an approximate contact/group
+    name whose exact WeChat display title is unknown.
+
+    Returns a dict with:
+    - `ok`: bool
+    - `current_chat`: active chat header title, or None if no chat pane is open
+    - `sidebar_collapsed`: True when the window is shrunk to avatar-only sidebar mode (<110pt)
+    - `recent_chats`: visible session display names ordered most-recent first (top-to-bottom)
     """
     with _WECHAT_GUI_LOCK:
         try:
-            logger.info("Tool fetch_messages_by_chat called for chat=%s", chat_name)
-            current_chat = get_current_chat_name()
-            same_chat = current_chat == chat_name if current_chat is not None else False
-            logger.info(
-                "Current chat title=%r, target=%r, same_chat=%s",
-                current_chat,
-                chat_name,
-                same_chat,
-            )
-            if not same_chat:
-                open_result = open_chat_for_contact(chat_name)
-                if isinstance(open_result, dict) and open_result.get("error"):
-                    # No exact match; surface candidates instead of forcing a chat.
-                    logger.info(
-                        "open_chat_for_contact returned candidates for chat=%s; "
-                        "skipping message fetch",
-                        chat_name,
-                    )
-                    enriched = dict(open_result)
-                    enriched.setdefault("tool", "fetch_messages_by_chat")
-                    return [enriched]
-
-            messages: list[ChatMessage] = fetch_recent_messages(last_n=last_n)
-            result = [msg.to_dict() for msg in messages]
-            logger.info("Returning %d messages for chat=%s", len(result), chat_name)
-            return result
+            logger.info("Tool list_recent_chats called")
+            info = inspect_recent_chats()
+            return {"ok": True, **info}
         except Exception as exc:
-            logger.exception(
-                "Error in fetch_messages_by_chat for chat=%s: %s",
-                chat_name,
-                exc,
-            )
-            return [
-                {
-                    "error": str(exc),
-                    "chat_name": chat_name,
-                }
-            ]
+            logger.exception("Error in list_recent_chats: %s", exc)
+            return {
+                "ok": False,
+                "error_code": "unexpected_error",
+                "error": str(exc),
+            }
 
 
-@mcp.tool()
-def reply_to_messages_by_chat(
-    chat_name: str,
-    reply_message: str | None = None,
+@mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
+def fetch_messages_by_chat(
+    chat_name: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
 ) -> dict[str, Any]:
     """
-    Optionally send a reply to a chat (contact or group).
+    Fetch messages from a WeChat chat (contact or group) with non-overlapping pagination.
 
-    This tool is designed to be driven by the LLM using this MCP:
-    - Call fetch_messages_by_chat first to inspect conversation history.
-    - Have the LLM compose a reply string.
-    - Call this tool with that reply string to send it.
+    Args:
+    - `chat_name`: Exact display name of the contact or group. Omit or pass None to read
+      from whichever chat is currently open in WeChat.
+    - `limit`: Maximum number of messages to return in this page (`1..200`, default `50`).
+    - `offset`: Number of newest messages at the bottom of the chat to skip (`>= 0`, default `0`).
+      For example, after calling with `limit=50, offset=0`, pass `limit=50, offset=50` (or
+      `offset=next_offset`) to fetch the *preceding* 50 older messages without re-returning
+      the newest 50 messages already in your context window.
 
-    If reply_message is None or empty, no message is sent; the tool still
-    ensures the chat is open.
+    Returns a dict with:
+    - `ok`: bool
+    - `chat_name`: resolved chat title
+    - `messages`: list of `{"sender": "ME" | "OTHER" | "UNKNOWN", "text": str}` ordered oldest -> newest
+    - `returned_count`, `offset`, `limit`
+    - `has_more`: True if older messages exist above this page
+    - `next_offset`: integer offset to pass on the next call when `has_more` is True, else None
+    - On exact-match miss: `ok=False`, `error_code="chat_not_found"`, and `candidates`.
     """
-    logger.info(
-        "Tool reply_to_messages_by_chat called for chat=%s (has_reply=%s)",
-        chat_name,
-        bool(reply_message),
-    )
     with _WECHAT_GUI_LOCK:
         try:
-            current_chat = get_current_chat_name()
-            same_chat = current_chat == chat_name if current_chat is not None else False
             logger.info(
-                "Current chat title=%r, target=%r, same_chat=%s",
-                current_chat,
+                "Tool fetch_messages_by_chat called (chat=%r, limit=%r, offset=%r)",
                 chat_name,
-                same_chat,
+                limit,
+                offset,
             )
-            if not same_chat:
-                open_result = open_chat_for_contact(chat_name)
-                if isinstance(open_result, dict) and open_result.get("error"):
-                    logger.info(
-                        "open_chat_for_contact returned candidates for chat=%s; "
-                        "skipping reply send",
-                        chat_name,
-                    )
-                    enriched: dict[str, Any] = {
-                        "error": open_result.get("error"),
-                        "chat_name": chat_name,
-                        "candidates": open_result.get("candidates", {}),
-                        "reply_message": reply_message,
-                        "sent": False,
-                        "tool": "reply_to_messages_by_chat",
+            if not isinstance(limit, int) or isinstance(limit, bool) or not (1 <= limit <= 200):
+                return {
+                    "ok": False,
+                    "error_code": "invalid_argument",
+                    "error": "limit must be an integer between 1 and 200",
+                    "chat_name": chat_name,
+                }
+            if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+                return {
+                    "ok": False,
+                    "error_code": "invalid_argument",
+                    "error": "offset must be a non-negative integer",
+                    "chat_name": chat_name,
+                }
+
+            if chat_name is None:
+                resolved_chat = get_current_chat_name()
+                if resolved_chat is None:
+                    return {
+                        "ok": False,
+                        "error_code": "no_active_chat",
+                        "error": (
+                            "No chat is currently open in WeChat. Pass `chat_name` or "
+                            "call `list_recent_chats` to inspect available sessions."
+                        ),
+                        "chat_name": None,
                     }
-                    return enriched
+            else:
+                resolved_chat, err_payload = _resolve_or_open_chat(chat_name)
+                if err_payload is not None or resolved_chat is None:
+                    return err_payload or {
+                        "ok": False,
+                        "error_code": "chat_not_found",
+                        "error": f"Could not open chat {chat_name!r}",
+                        "chat_name": chat_name,
+                    }
 
-            sent = False
-            if reply_message is not None and reply_message.strip():
-                send_message(reply_message)
-                sent = True
-                logger.info(
-                    "Reply sent to chat=%s; message length=%d",
-                    chat_name,
-                    len(reply_message),
-                )
-
+            page = fetch_messages_page(limit=limit, offset=offset)
             return {
-                "chat_name": chat_name,
-                "reply_message": reply_message,
-                "sent": sent,
+                "ok": True,
+                "chat_name": resolved_chat,
+                **page,
             }
         except Exception as exc:
             logger.exception(
-                "Error in reply_to_messages_by_chat for chat=%s: %s",
+                "Error in fetch_messages_by_chat for chat=%r: %s",
                 chat_name,
                 exc,
             )
             return {
+                "ok": False,
+                "error_code": "unexpected_error",
                 "error": str(exc),
                 "chat_name": chat_name,
             }
 
 
-@mcp.tool()
+@mcp.tool(annotations=_ACTION_ANNOTATIONS)
+def reply_to_messages_by_chat(
+    chat_name: str,
+    reply_message: str | list[str] | None = None,
+) -> dict[str, Any]:
+    """
+    Open a WeChat chat and optionally send one or multiple sequential reply bubbles.
+
+    Args:
+    - `chat_name`: Exact contact or group display name (required to prevent sending to
+      the wrong chat; call `list_recent_chats` first if you need the active chat's name).
+    - `reply_message`:
+      - `str`: send a single message bubble.
+      - `list[str]`: send multiple short conversational bubbles in order within a single
+        tool call (each non-empty string is sent as its own message).
+      - `None` or empty: open/focus `chat_name` without sending any message.
+
+    Returns a dict with `ok`, `chat_name`, `sent`, `sent_count`, and `sent_messages`
+    (or `ok=False, error_code="chat_not_found", candidates={...}` when no exact match exists).
+    """
+    with _WECHAT_GUI_LOCK:
+        logger.info(
+            "Tool reply_to_messages_by_chat called for chat=%r (has_reply=%s)",
+            chat_name,
+            bool(reply_message),
+        )
+        try:
+            if not isinstance(chat_name, str) or not chat_name.strip():
+                return {
+                    "ok": False,
+                    "error_code": "invalid_argument",
+                    "error": "chat_name must be a non-empty string",
+                    "chat_name": chat_name,
+                    "sent": False,
+                    "sent_count": 0,
+                    "sent_messages": [],
+                }
+
+            if reply_message is None:
+                bubbles: list[str] = []
+            elif isinstance(reply_message, str):
+                bubbles = [reply_message] if reply_message.strip() else []
+            elif isinstance(reply_message, list) and all(
+                isinstance(item, str) for item in reply_message
+            ):
+                bubbles = [item for item in reply_message if item.strip()]
+            else:
+                return {
+                    "ok": False,
+                    "error_code": "invalid_argument",
+                    "error": "reply_message must be a string, list of strings, or None",
+                    "chat_name": chat_name,
+                    "sent": False,
+                    "sent_count": 0,
+                    "sent_messages": [],
+                }
+
+            resolved_chat, err_payload = _resolve_or_open_chat(chat_name)
+            if err_payload is not None or resolved_chat is None:
+                failure = dict(err_payload or {})
+                failure.update(
+                    {
+                        "ok": False,
+                        "sent": False,
+                        "sent_count": 0,
+                        "sent_messages": [],
+                    }
+                )
+                return failure
+
+            sent_messages = send_messages(bubbles) if bubbles else []
+            return {
+                "ok": True,
+                "chat_name": resolved_chat,
+                "sent": bool(sent_messages),
+                "sent_count": len(sent_messages),
+                "sent_messages": sent_messages,
+            }
+        except Exception as exc:
+            logger.exception(
+                "Error in reply_to_messages_by_chat for chat=%r: %s",
+                chat_name,
+                exc,
+            )
+            return {
+                "ok": False,
+                "error_code": "unexpected_error",
+                "error": str(exc),
+                "chat_name": chat_name,
+                "sent": False,
+                "sent_count": 0,
+                "sent_messages": [],
+            }
+
+
+@mcp.tool(annotations=_ACTION_ANNOTATIONS)
 def add_contact_by_wechat_id(
     wechat_id: str,
     friending_msg: str | None = None,
     remark: str | None = None,
-    tags: str | None = None,
-    privacy: str | None = None,
+    privacy: Literal["all", "chats_only"] = "all",
     hide_my_posts: bool = False,
     hide_their_posts: bool = False,
 ) -> dict[str, Any]:
     """
-    Add a new contact using a WeChat ID.
+    Search for a user by WeChat ID (or phone number) and send a friend request.
 
-    This tool automates the WeChat flow:
-    - Type the given WeChat ID into the global search box.
-    - Click the "Search Weixin ID" card in the search results popup.
-    - In the "Add Contacts" window, click "Add to Contacts".
-    - In the "Send Friend Request" window, optionally customize the
-      friending message, remark, and privacy options, then confirm.
+    Args:
+    - `wechat_id`: Target user's 6-20 character WeChat ID or bound phone number.
+    - `friending_msg`: Optional verification greeting entered under "Send Friend Request".
+    - `remark`: Optional remark / alias assigned to the contact.
+    - `privacy`: `"all"` (default, selects "Chats, Moments, WeRun, etc." and applies
+      `hide_my_posts` / `hide_their_posts`) or `"chats_only"` (selects "Chats Only").
+    - `hide_my_posts`: Hide your Moments posts from this contact when `privacy == "all"`.
+    - `hide_their_posts`: Hide their Moments posts when `privacy == "all"`.
 
-    The `privacy` argument controls the "Privacy" section of the
-    friend-request window:
-    - "all" (default) selects "Chats, Moments, WeRun, etc." and applies
-      the `hide_my_posts` / `hide_their_posts` flags.
-    - "chats_only" selects "Chats Only" and ignores the hide flags.
+    Returns `{"ok": True, "status": "request_sent" | "added", ...}` on success, or
+    `{"ok": False, "error_code": "already_contact" | "user_not_found" | "search_entry_not_found" | ...}`
+    with `stage` and `error` details.
     """
-    logger.info(
-        "Tool add_contact_by_wechat_id called for ID=%s (privacy=%r, hide_my_posts=%s, hide_their_posts=%s)",
-        wechat_id,
-        privacy,
-        hide_my_posts,
-        hide_their_posts,
-    )
     with _WECHAT_GUI_LOCK:
+        logger.info(
+            "Tool add_contact_by_wechat_id called for ID=%r (privacy=%r, hide_my_posts=%s, hide_their_posts=%s)",
+            wechat_id,
+            privacy,
+            hide_my_posts,
+            hide_their_posts,
+        )
         try:
-            result = _add_contact_by_wechat_id(
+            return _add_contact_by_wechat_id(
                 wechat_id=wechat_id,
                 friending_msg=friending_msg,
                 remark=remark,
-                tags=tags,
                 privacy=privacy,
                 hide_my_posts=hide_my_posts,
                 hide_their_posts=hide_their_posts,
             )
-            return result
         except Exception as exc:
             logger.exception(
-                "Error in add_contact_by_wechat_id for ID=%s: %s",
+                "Error in add_contact_by_wechat_id for ID=%r: %s",
                 wechat_id,
                 exc,
             )
             return {
+                "ok": False,
+                "error_code": "unexpected_error",
                 "error": str(exc),
                 "wechat_id": wechat_id,
             }
 
 
-@mcp.tool()
+@mcp.tool(annotations=_ACTION_ANNOTATIONS)
 def publish_moment_without_media(
     content: str,
     publish: bool = True,
 ) -> dict[str, Any]:
     """
-    Publish a Moments post containing only text (no media).
-
-    This will:
-    - Open the main WeChat window and click the "Moments" button.
-    - Long-press the "Post" button in the Moments window to open the
-      composer sheet.
-    - Fill the text entry area with the provided content.
-    - If `publish` is True (default), click the "Post" button in the
-      sheet to publish the moment; if False, leave the composer open
-      without sending.
+    Publish a text-only WeChat Moments post (or prepare an unposted draft when `publish=False`).
     """
-    logger.info(
-        "Tool publish_moment_without_media called (content_length=%d, publish=%s)",
-        len(content) if isinstance(content, str) else -1,
-        publish,
-    )
     with _WECHAT_GUI_LOCK:
+        logger.info(
+            "Tool publish_moment_without_media called (content_length=%d, publish=%s)",
+            len(content) if isinstance(content, str) else -1,
+            publish,
+        )
         try:
-            result = _publish_moment_without_media(content=content, publish=publish)
-            return result
+            return _publish_moment_without_media(content=content, publish=publish)
         except Exception as exc:
             logger.exception("Error in publish_moment_without_media: %s", exc)
             return {
+                "ok": False,
+                "error_code": "unexpected_error",
                 "error": str(exc),
                 "content": content,
             }

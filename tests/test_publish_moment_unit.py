@@ -230,7 +230,11 @@ def test_publish_moment_without_media_draft_and_post_flows(monkeypatch) -> None:
 
     # 1. Draft mode (publish=False) leaves composer open with text populated
     res_draft = publish_moment_without_media("今天吃了好吃的午餐！🍜", publish=False)
-    assert res_draft == {"content": "今天吃了好吃的午餐！🍜", "posted": False}
+    assert res_draft == {
+        "ok": True,
+        "content": "今天吃了好吃的午餐！🍜",
+        "posted": False,
+    }
     assert composer_open is True
     assert draft_text == "今天吃了好吃的午餐！🍜"
     assert len(long_presses) == 1
@@ -240,7 +244,11 @@ def test_publish_moment_without_media_draft_and_post_flows(monkeypatch) -> None:
 
     # 2. Subsequent publish=True raises composer, clears old draft (verifying gray Post), pastes new text, and posts
     res_post = publish_moment_without_media("Final moment text", publish=True)
-    assert res_post == {"content": "Final moment text", "posted": True}
+    assert res_post == {
+        "ok": True,
+        "content": "Final moment text",
+        "posted": True,
+    }
     assert 2 in raised_wids
     assert composer_open is False
     assert draft_text == "Final moment text"

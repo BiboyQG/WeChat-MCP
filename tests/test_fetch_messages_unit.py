@@ -7,6 +7,7 @@ from wechat_mcp.fetch_messages_by_chat_utils import (
     detect_message_bubbles,
     fuse_bubbles_and_ocr,
     merge_older_messages,
+    slice_messages_page,
 )
 from wechat_mcp.wechat_vision import (
     OCRTextBox,
@@ -546,6 +547,43 @@ def test_merge_older_messages_tolerates_mid_overlap_ocr_indel_on_tall_screens() 
     assert len(merged) == 7
     assert merged[0].text == "Genuinely older message revealed at top"
     assert merged[-1].text == "Newest bottom message"
+
+
+def test_slice_messages_page_paginates_older_windows_without_duplication() -> None:
+    full_history = [ChatMessage("OTHER" if i % 2 else "ME", f"m{i}") for i in range(1, 13)]
+
+    # Page 1: newest 5 messages [m8..m12] when raw collector gathered 6+ messages [m7..m12]
+    p1 = slice_messages_page(full_history[-6:], exhausted=False, limit=5, offset=0)
+    assert [m["text"] for m in p1["messages"]] == ["m8", "m9", "m10", "m11", "m12"]
+    assert p1["has_more"] is True
+    assert p1["next_offset"] == 5
+
+    # Page 2: preceding 5 older messages [m3..m7] (zero overlap with p1!)
+    p2 = slice_messages_page(full_history[-11:], exhausted=False, limit=5, offset=5)
+    assert [m["text"] for m in p2["messages"]] == ["m3", "m4", "m5", "m6", "m7"]
+    assert p2["has_more"] is True
+    assert p2["next_offset"] == 10
+
+    # Page 3: hits top of history (exhausted=True) with remaining 2 oldest messages [m1, m2]
+    p3 = slice_messages_page(full_history, exhausted=True, limit=5, offset=10)
+    assert [m["text"] for m in p3["messages"]] == ["m1", "m2"]
+    assert p3["returned_count"] == 2
+    assert p3["has_more"] is False
+    assert p3["next_offset"] is None
+
+    # Page 4 beyond top returns empty with has_more=False
+    p4 = slice_messages_page(full_history, exhausted=True, limit=5, offset=12)
+    assert p4["messages"] == []
+    assert p4["has_more"] is False
+    assert p4["next_offset"] is None
+
+    # Runtime type reflection on public pagination helpers must resolve cleanly
+    import typing
+    from wechat_mcp.fetch_messages_by_chat_utils import fetch_messages_page
+
+    assert typing.get_type_hints(slice_messages_page)["return"] == dict[str, typing.Any]
+    assert typing.get_type_hints(fetch_messages_page)["return"] == dict[str, typing.Any]
+
 
 
 
