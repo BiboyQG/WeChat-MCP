@@ -33,11 +33,13 @@ Once open, it fetches up to `limit` (`1..200`) messages skipping the newest `off
 }
 ```
 
+Internally, `fetch_messages_by_chat` auto-calibrates scroll-wheel polarity and pixels-per-line gain using 16-band 2D row-profile cross-correlation (supporting both native macOS scrolling and third-party smooth/reverse wheel tools such as Mos), segments 2D message bubbles and cards while excluding bare timestamps and group sender headers, and merges newly revealed history frames via semi-global suffix-to-prefix sequence alignment.
+
 ### `reply_to_messages_by_chat`
 
 **Signature**: `reply_to_messages_by_chat(chat_name: str, reply_message: str | list[str] | null = null, quote_message: str | null = null, quote_sender: "ME" | "OTHER" | "UNKNOWN" | null = null, quote_occurrence: int = 1) -> dict`
 
-Ensures `chat_name` is open (reusing the active chat case-insensitively) and sends a single message bubble (`str`), multiple sequential bubbles in one call (`list[str]`), or opens the chat without sending (`null` / empty). When `quote_message` is provided, scrolls upward if needed to locate the `quote_occurrence`-th newest matching bubble (optionally filtered by `quote_sender`), attaches it via WeChat's right-click `Quote` / `引用` context menu, sends the first bubble with the quote, and sends any remaining bubbles sequentially. Returns:
+Ensures `chat_name` is open (reusing the active chat case-insensitively) and sends a single message bubble (`str`), multiple sequential bubbles in one call (`list[str]`), or opens the chat without sending (`null` / empty). When `quote_message` is provided, scrolls upward if needed to locate the `quote_occurrence`-th newest matching bubble (optionally filtered by `quote_sender`), attaches it via WeChat's right-click `Quote` / `引用` context menu, sends the first bubble with the quote, and sends any remaining bubbles sequentially. Returns (with the optional `"quoted"` field included when `quote_message` is provided):
 
 ```json
 {
@@ -45,7 +47,11 @@ Ensures `chat_name` is open (reusing the active chat case-insensitively) and sen
   "chat_name": "Resolved chat title",
   "sent": true,
   "sent_count": 2,
-  "sent_messages": ["First bubble", "Second bubble"]
+  "sent_messages": ["First bubble", "Second bubble"],
+  "quoted": {
+    "sender": "OTHER",
+    "text": "Matched message text"
+  }
 }
 ```
 
@@ -60,8 +66,6 @@ Opens the 1-on-1 contact's `Chat Info` (`...`) drawer → slot-0 contact avatar 
 **Signature**: `edit_group_chat_info(chat_name: str, group_remark: str | null = null, my_alias_in_group: str | null = null) -> dict`
 
 Opens the group chat's `Chat Info` (`...`) drawer, scrolls if needed, and updates the private local `group_remark` (`Remark` / `备注` — visible only to you, with guardrails preventing any edit to the public `Group Name` / `群聊名称`) and/or `my_alias_in_group` (`My Alias in Group` / `我在本群的昵称`). Pass `null` to leave a field unchanged or `""` to clear it. Returns `{"ok": true, "chat_type": "group", "previous_chat_name": "...", "chat_name": "...", "display_name_changed": bool, "updated_fields": [...]}`.
-
-Internally, `fetch_messages_by_chat` auto-calibrates scroll-wheel polarity and pixels-per-line gain using 16-band 2D row-profile cross-correlation (supporting both native macOS scrolling and third-party smooth/reverse wheel tools such as Mos), segments 2D message bubbles and cards while excluding bare timestamps and group sender headers, and merges newly revealed history frames via semi-global suffix-to-prefix sequence alignment.
 
 ### `add_contact_by_wechat_id`
 
@@ -107,7 +111,7 @@ The main MCP server implementation that:
 
 Provides the native macOS visual perception layer replacing broken internal AX widget traversal:
 
-- `list_wechat_windows` / `find_main_wechat_window` / `find_wechat_window_by_title` / `find_search_popup_window` - Enumerate on-screen WeChat `CGWindow`s (including `layer=3` floating search popups and negative multi-display coordinates).
+- `list_wechat_windows` / `find_main_wechat_window` / `find_wechat_window_by_title` / `find_search_popup_window` / `list_wechat_overlay_windows` - Enumerate on-screen WeChat `CGWindow`s (including `layer=3` floating search popups, context-menu / profile-card / modal overlay windows, and negative multi-display coordinates).
 - `capture_window` + `WindowSnapshot` - Capture single windows by `CGWindowID` at native Retina resolution alongside a `1x` logical-point RGB image and local-to-screen coordinate transforms.
 - `ocr_region` - Run dual-pass Apple `Vision` Accurate OCR (`zh-Hans`/`zh-Hant`/`en-US` + `en-US` Latin refinement) in a single `VNImageRequestHandler` pass.
 - `detect_main_window_layout` - Dynamically detect the 3-pane WeChat dividers (`nav_rail`, `sidebar_search_bar`, `sidebar_list`, `chat_header`, `message_area`, `composer_area`) across arbitrary window sizes and splitter widths.
@@ -119,16 +123,16 @@ Holds the shared `CGEvent` input synthesis, clipboard management, OS-level windo
 
 **Input synthesis, clipboard & scroll calibration:**
 
-- `click_screen_point(cx, cy)` / `long_press_screen_point(cx, cy, hold_seconds)` / `click_element_center(target)` - Synthesize mouse clicks and long-presses
+- `click_screen_point(cx, cy)` / `right_click_screen_point(cx, cy)` / `long_press_screen_point(cx, cy, hold_seconds)` / `click_element_center(target)` - Synthesize left/right mouse clicks (including Qt context-menu hover + right-click) and long-presses
 - `send_key_with_modifiers(keycode, flags)` / `press_return()` / `press_escape()` - Keyboard input simulation
-- `paste_text(text, select_all)` - Lossless `NSPasteboard` snapshot, paste, and restore
+- `paste_text(text, select_all)` / `clear_focused_text()` - Lossless `NSPasteboard` snapshot, paste, restore, and `Cmd+A` + `Delete` field clearing
 - `get_upward_scroll_sign(window_info, scroll_area)` / `post_scroll(center, delta_lines)` - Auto-calibrate scroll polarity (adapting to Natural Scrolling and tools such as Mos) and restore viewport position
 - `activate_wechat()` / `get_wechat_ax_app()` / `ax_get()` / `axvalue_to_point()` / `axvalue_to_size()` - Foreground WeChat and inspect OS-level `AXWindow` / `AXMenuBar` attributes
 
 **Chat navigation & global search:**
 
-- `get_current_chat_name()` / `extract_chat_title_from_header()` / `_normalize_chat_title()` - Read active chat header title via OCR
-- `collect_chat_elements()` / `find_chat_element_by_name(chat_name)` / `extract_sidebar_chat_targets()` - Enumerate visible left-sidebar chats while filtering unread badges, avatars, previews, and timestamps
+- `get_current_chat_name()` / `extract_chat_title_from_header()` / `_normalize_chat_title()` / `locate_chat_header_more_button(image_1x, chat_header)` - Read active chat header title via OCR and locate the top-right `...` (`Chat Info`) button across Dark/Light Mode
+- `inspect_recent_chats()` / `collect_chat_elements()` / `find_chat_element_by_name(chat_name)` / `extract_sidebar_chat_targets()` - Inspect active chat + visible left-sidebar sessions in a single read-only capture while filtering unread badges, avatars, previews, and timestamps
 - `open_chat_for_contact(chat_name)` - Open chat via sidebar first, then global search (`Contacts` → `Group Chats`, returning up to 15 candidates per category when no exact match exists)
 - `focus_and_type_search(text)` / `get_search_list()` / `dismiss_search_popup_if_open()` - Drive `Cmd+F` search bar and locate the `layer=3` floating search popup
 - `extract_search_entries_from_popup()` / `_select_contact_from_search_results(contact_name)` - Parse and scroll search popup sections while expanding `"View All"`
@@ -291,7 +295,7 @@ The search implementation prefers exact matches. If a contact name is not found:
 - [x] Prefer exact match in Contacts/Group Chats search results
 - [x] Add contact using WeChat ID
 - [x] Refactor wechat accessibility codebase
-- [ ] Edit contact/group chat info
+- [x] Edit contact/group chat info
 - [x] Publish moment with text, images, or video
 - [ ] Fetch moments by chat name
 - [x] Support WeChat with Chinese language and Light Mode

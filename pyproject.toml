@@ -60,8 +60,12 @@ packages = ["src/wechat_mcp"]
 [tool.hatch.build.targets.sdist]
 exclude = [
     "/.claude",
+    "/.claude-plugin",
     "/.github",
+    "/.gitignore",
+    "/AGENTS.md",
     "/logs",
+    "/plugins",
     "/uv.lock",
 ]
 
