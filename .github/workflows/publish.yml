@@ -9,6 +9,8 @@ on:
       - 'docs/**'
       - '*.md'
       - '.github/ISSUE_TEMPLATE/**'
+  pull_request:
+    branches: [master, main]
   workflow_dispatch:
     inputs:
       environment:
@@ -36,23 +38,24 @@ jobs:
     - name: Install uv
       uses: astral-sh/setup-uv@v4
       with:
+        python-version: "3.12"
         enable-cache: true
         cache-dependency-glob: "uv.lock"
-    
-    - name: Set up Python
-      uses: actions/setup-python@v5
-      with:
-        python-version: "3.12"
     
     - name: Install dependencies
       run: uv sync --locked --dev
     
+    - name: Run unit tests
+      run: uv run pytest
+    
     - name: Generate dynamic version for TestPyPI
-      if: github.event_name == 'push'
+      if: >-
+        github.event_name == 'push' ||
+        (github.event_name == 'workflow_dispatch' && inputs.environment == 'testpypi')
       run: |
-        # Create dev version for TestPyPI: 0.1.2.dev20250802034521
+        # Create dev version for TestPyPI: 0.3.0.dev20261212051000
         TIMESTAMP=$(date +"%Y%m%d%H%M%S")
-        CURRENT_VERSION=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
+        CURRENT_VERSION=$(uv run python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
         DEV_VERSION="${CURRENT_VERSION}.dev${TIMESTAMP}"
         # Update version in pyproject.toml temporarily
         sed -i.bak "s/version = \"${CURRENT_VERSION}\"/version = \"${DEV_VERSION}\"/" pyproject.toml
@@ -62,10 +65,13 @@ jobs:
       run: uv build
     
     - name: Restore original version
-      if: github.event_name == 'push'
+      if: >-
+        github.event_name == 'push' ||
+        (github.event_name == 'workflow_dispatch' && inputs.environment == 'testpypi')
       run: mv pyproject.toml.bak pyproject.toml
     
     - name: Store the distribution packages
+      if: github.event_name != 'pull_request'
       uses: actions/upload-artifact@v4
       with:
         name: python-package-distributions
@@ -146,8 +152,10 @@ jobs:
     - name: Upload artifact signatures to GitHub Release
       env:
         GITHUB_TOKEN: ${{ github.token }}
+        TAG_NAME: ${{ github.ref_name }}
+        REPO_NAME: ${{ github.repository }}
       run: >-
         gh release upload
-        '${{ github.ref_name }}' dist/**
+        "$TAG_NAME" dist/*
         --clobber
-        --repo '${{ github.repository }}'
+        --repo "$REPO_NAME"

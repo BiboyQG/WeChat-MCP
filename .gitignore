@@ -5,12 +5,17 @@ build/
 dist/
 wheels/
 *.egg-info
+.pytest_cache/
 
 # Virtual environments
 .venv
 
 # Logging
 logs/
+
+# macOS & local agent directories
+.DS_Store
+.claude/
 
 # node_modules
 node_modules/

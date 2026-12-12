@@ -6,14 +6,14 @@
   - `wechat_vision.py`: `CGWindow` capture, Apple `Vision` Accurate OCR (with English refinement on Latin tokens), dynamic 2D layout detection, and multi-band row-profile scroll-shift estimation.
   - `wechat_accessibility.py`: shared `CGEvent` mouse/keyboard/scroll synthesis, lossless `NSPasteboard` restore, scroll-polarity/gain auto-calibration, active-chat/sidebar OCR discovery, and `Cmd+F` global search navigation.
   - `fetch_messages_by_chat_utils.py`, `reply_to_messages_by_chat_utils.py`, `add_contact_by_wechat_id_utils.py`, `publish_moment_utils.py`: per-tool Vision/Accessibility workflows (2D bubble segmentation + `limit`/`offset` pagination, multi-bubble IM sending, friend-request visual control inspection, and text/image/video Moments publishing via `NSOpenPanel`).
-  - `logging_config.py`: structured `stderr` + rotating/file logging under `logs/` (configurable via `WECHAT_MCP_LOG_DIR`).
+  - `logging_config.py`: structured `stderr` + rotating file logging under `logs/` (configurable via `WECHAT_MCP_LOG_DIR`, falling back to `~/Library/Logs/wechat_mcp` when the working directory is read-only).
 - Entry point is `wechat_mcp.mcp_server:main`, exposed as the `wechat-mcp` script.
 - Agent plugin & skill distribution lives in `plugins/wechat-mcp/` (plus `.claude-plugin/marketplace.json` at the repository root):
   - `plugin.json` (Antigravity manifest), `.claude-plugin/plugin.json` (Claude Code manifest), `mcp_config.json` (shared `uvx` MCP server definition), and `skills/wechat/SKILL.md` (universal progressive-disclosure workflow skill for Claude Code, Codex, and Antigravity).
   - Validate edits to plugin metadata with `agy plugin validate --strict plugins/wechat-mcp` and `claude plugin validate --strict .`.
 
 ## Build, Run & Development
-- Install dependencies: `uv sync` from the repository root (`mcp[cli] >= 2.3.0`, `pyobjc >= 12.1`, `pillow >= 10.0.0`).
+- Install dependencies: `uv sync` from the repository root (`mcp[cli] >= 2.3.0`, `pyobjc-framework-Cocoa >= 12.1`, `pyobjc-framework-Quartz >= 12.1`, `pyobjc-framework-Vision >= 12.1`, `pyobjc-framework-ApplicationServices >= 12.1`, `pillow >= 10.0.0`).
 - Run the MCP server (stdio): `uv run wechat-mcp --transport stdio`.
 - Run over HTTP/SSE: `uv run wechat-mcp --transport streamable-http --host 127.0.0.1 --port 8000` or `--transport sse`.
 - Enable protocol debugging: `uv run wechat-mcp --mcp-debug --transport stdio`.

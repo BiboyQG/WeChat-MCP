@@ -106,7 +106,7 @@ Holds the shared `CGEvent` input synthesis, clipboard management, OS-level windo
 **Input synthesis, clipboard & scroll calibration:**
 
 - `click_screen_point(cx, cy)` / `long_press_screen_point(cx, cy, hold_seconds)` / `click_element_center(target)` - Synthesize mouse clicks and long-presses
-- `send_key_with_modifiers(keycode, flags)` / `press_escape()` - Keyboard input simulation
+- `send_key_with_modifiers(keycode, flags)` / `press_return()` / `press_escape()` - Keyboard input simulation
 - `paste_text(text, select_all)` - Lossless `NSPasteboard` snapshot, paste, and restore
 - `get_upward_scroll_sign(window_info, scroll_area)` / `post_scroll(center, delta_lines)` - Auto-calibrate scroll polarity (adapting to Natural Scrolling and tools such as Mos) and restore viewport position
 - `activate_wechat()` / `get_wechat_ax_app()` / `ax_get()` / `axvalue_to_point()` / `axvalue_to_size()` - Foreground WeChat and inspect OS-level `AXWindow` / `AXMenuBar` attributes
@@ -145,13 +145,13 @@ Implements multi-screen chat history extraction:
 
 Contains the helpers used by `reply_to_messages_by_chat`:
 
-- `compute_composer_input_point(composer_area)` / `find_input_field()` / `send_message(text)` - Focus the upper text zone above WeChat 4.2's bottom toolbar icons, paste via `NSPasteboard`, and synthesize `Return`.
+- `compute_composer_input_point(composer_area)` / `find_input_field()` / `send_message(text)` / `send_messages(messages)` - Focus the upper text zone above WeChat 4.2's bottom toolbar icons, paste single or multi-bubble messages via `NSPasteboard`, and synthesize `Return` via `press_return()` from `wechat_accessibility.py`.
 
 #### `src/wechat_mcp/logging_config.py`
 
-Configures dual logging:
+Configures dual non-propagating logging:
 
-- File handler: writes to `logs/wechat_mcp.log` (DEBUG level)
+- Rotating file handler (`RotatingFileHandler`, `5 MB` × 3 backups): writes to `logs/wechat_mcp.log` (DEBUG level), automatically falling back to `~/Library/Logs/wechat_mcp/wechat_mcp.log` when the working directory is read-only
 - Console handler: writes to stderr (INFO level)
 - Customizable via `WECHAT_MCP_LOG_DIR` environment variable
 
@@ -159,12 +159,12 @@ Configures dual logging:
 
 The project has a comprehensive logging setup:
 
-- Logs are written to a file under the `logs/` directory (by default `logs/wechat_mcp.log`)
+- Logs are written via a `RotatingFileHandler` (`5 MB` per file, 3 backups) to `logs/wechat_mcp.log` by default, falling back to `~/Library/Logs/wechat_mcp/wechat_mcp.log` when the current working directory is read-only
 - Logs are also sent to the terminal (stderr)
 
 You can customize the log directory via:
 
-- `WECHAT_MCP_LOG_DIR` – directory path where `.log` files should be stored (defaults to `logs` under the current working directory)
+- `WECHAT_MCP_LOG_DIR` – directory path where `.log` files should be stored (defaults to `logs` under the current working directory, with automatic fallback to `~/Library/Logs/wechat_mcp` when `cwd` is read-only)
 
 ## macOS Accessibility & Screen Recording requirements
 
@@ -186,10 +186,12 @@ The helper scripts and MCP tools rely on:
 From `pyproject.toml`:
 
 ```
-pyobjc >= 12.1                          # macOS accessibility bridge
-pyobjc-framework-applicationservices   # Accessibility frameworks
-pillow >= 10.0.0                        # Image processing for sender detection
-mcp[cli] >= 2.3.0                       # MCP 2.x server framework & CLI
+pyobjc-framework-Cocoa >= 12.1                # AppKit app/window & NSPasteboard bindings
+pyobjc-framework-Quartz >= 12.1               # CGWindow capture & CGEvent input synthesis
+pyobjc-framework-Vision >= 12.1               # Native Apple Vision OCR (VNRecognizeTextRequest)
+pyobjc-framework-ApplicationServices >= 12.1  # macOS Accessibility (AXUIElement) frameworks
+pillow >= 10.0.0                              # 2D layout, bubble segmentation & row-profile correlation
+mcp[cli] >= 2.3.0                             # MCP 2.x server framework & CLI
 ```
 
 ## Supported Transports
@@ -233,12 +235,21 @@ uv run wechat-mcp --transport stdio
 
 ### Accessibility Permissions
 
-If you get errors about accessibility permissions:
+If mouse clicks, keyboard shortcuts, or `NSOpenPanel` interactions fail with accessibility permission errors:
 
 1. Open **System Settings → Privacy & Security → Accessibility**
-2. Add your terminal application (Terminal.app, iTerm2, etc.)
+2. Add your terminal or MCP host application (Terminal.app, iTerm2, Ghostty, Claude, etc.)
 3. Enable the checkbox for that application
-4. Restart your terminal
+4. Restart your terminal / MCP host application
+
+### Screen & System Audio Recording Permissions
+
+If `CGWindow` captures return blank frames or fail to inspect WeChat windows:
+
+1. Open **System Settings → Privacy & Security → Screen & System Audio Recording**
+2. Add the same terminal or MCP host application
+3. Enable the checkbox for that application
+4. Restart your terminal / MCP host application so macOS applies the updated screen-capture entitlement
 
 ### WeChat Not Found
 
