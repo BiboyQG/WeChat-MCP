@@ -458,6 +458,387 @@ def test_cgimage_to_pil_decodes_all_32bit_byte_orders_and_row_stride_padding() -
     assert list(pil_16.getdata()) == [p1, p2, p1, p2]
 
 
+def test_refine_ascii_boxes_url_substrings_sibling_guards_and_continuations() -> None:
+    # 1. Pure-ASCII wrapped URL continuation lines (0/o, dver/aver, and @1x trailing '|' noise)
+    primary = [
+        OCRTextBox(
+            "【腾讯文档】 Task Description https://docs.qq.com/doc/",
+            Rect(368.0, 620.0, 340.0, 16.0),
+            0.50,
+        ),
+        OCRTextBox(
+            "DVmN6VUFYb3pUZGhC?aver=",
+            Rect(368.0, 642.0, 178.0, 16.0),
+            0.50,
+        ),
+        OCRTextBox(
+            "【腾讯文档】RelatedWorks https://docs.qq.com/doc/",
+            Rect(368.0, 690.0, 315.0, 16.0),
+            0.50,
+        ),
+        OCRTextBox(
+            "DVnVWaoVjeFdoWGZk?aver=",
+            Rect(368.0, 712.0, 182.0, 16.0),
+            0.50,
+        ),
+    ]
+    english = [
+        OCRTextBox(
+            "[14iff) Task Description https://docs.qq.com/doc/",
+            Rect(368.0, 620.0, 340.0, 16.0),
+            1.00,
+        ),
+        OCRTextBox(
+            "DVmN6VUFYb3pUZGhC?dver=|",
+            Rect(368.0, 642.0, 180.0, 16.0),
+            1.00,
+        ),
+        OCRTextBox(
+            "[f4iff) RelatedWorks https://docs.qq.com/doc/",
+            Rect(368.0, 690.0, 315.0, 16.0),
+            1.00,
+        ),
+        OCRTextBox(
+            "DVnVWa0VjeFd0WGZk?dver=",
+            Rect(368.0, 712.0, 182.0, 16.0),
+            1.00,
+        ),
+    ]
+    refined = refine_ascii_boxes_with_english(primary, english)
+    assert [b.text for b in refined] == [
+        "【腾讯文档】 Task Description https://docs.qq.com/doc/",
+        "DVmN6VUFYb3pUZGhC?dver=",
+        "【腾讯文档】RelatedWorks https://docs.qq.com/doc/",
+        "DVnVWa0VjeFd0WGZk?dver=",
+    ]
+
+    # 2. Split sibling CJK + ASCII box where en-US merges both into one pure-ASCII box:
+    # must NOT inject "** " prefix via whole-box replacement, while still refining the URL.
+    split_primary = [
+        OCRTextBox("参考", Rect(368.0, 100.0, 28.0, 16.0), 0.90),
+        OCRTextBox(
+            "（https://docs.qq.com/doc/DVnVWaoVjeFdoWGZk?aver=）",
+            Rect(398.0, 100.0, 310.0, 16.0),
+            0.50,
+        ),
+    ]
+    merged_en = [
+        OCRTextBox(
+            "** (https://docs.qq.com/doc/DVnVWa0VjeFd0WGZk?dver=)",
+            Rect(368.0, 100.0, 340.0, 16.0),
+            1.00,
+        ),
+    ]
+    split_refined = refine_ascii_boxes_with_english(split_primary, merged_en)
+    assert [b.text for b in split_refined] == [
+        "参考",
+        "（https://docs.qq.com/doc/DVnVWa0VjeFd0WGZk?dver=）",
+    ]
+
+    # 3. Unspaced mixed CJK+URL+CJK, two URLs on one line, htps:// + fullwidth comma bridge,
+    # illegal '|' inside URL ('pul|/22'), Cyrillic homoglyph defense, and wrapped mixed continuation.
+    mixed_primary = [
+        OCRTextBox(
+            "请看https://docs.qq，.com/doc/DVnVWaoVjeFdoWGZk?aver=谢谢",
+            Rect(368.0, 200.0, 380.0, 16.0),
+            0.50,
+        ),
+        OCRTextBox(
+            "两个链接：htps://a.co/Aob1与https://github.com/org/repo/pull/22快看",
+            Rect(368.0, 230.0, 410.0, 16.0),
+            0.50,
+        ),
+        OCRTextBox(
+            "论文 https://arxiv.org/abs/2503.01928v2。",
+            Rect(368.0, 260.0, 270.0, 16.0),
+            0.50,
+        ),
+        OCRTextBox(
+            "详见（https://docs.qq.com/doc/",
+            Rect(368.0, 300.0, 210.0, 16.0),
+            0.50,
+        ),
+        OCRTextBox(
+            "DVnVWaoVjeFdoWGZk?aver=）请查收",
+            Rect(368.0, 322.0, 235.0, 16.0),
+            0.50,
+        ),
+    ]
+    mixed_en = [
+        OCRTextBox(
+            "ì#https://docs.qq.com/doc/DVnVWa0VjeFd0WGZk?dver=11185",
+            Rect(368.0, 200.0, 380.0, 16.0),
+            1.00,
+        ),
+        OCRTextBox(
+            "** https://a.co/A0b15https://github.com/org/repo/pul|/22-T",
+            Rect(368.0, 230.0, 410.0, 16.0),
+            1.00,
+        ),
+        OCRTextBox(
+            "iX https://arxiv.org/abs/2503.01928\u04432.",
+            Rect(368.0, 260.0, 270.0, 16.0),
+            1.00,
+        ),
+        OCRTextBox(
+            "i#(https://docs.qq.com/doc/",
+            Rect(368.0, 300.0, 210.0, 16.0),
+            1.00,
+        ),
+        OCRTextBox(
+            "DVnVWa0VjeFd0WGZk?dver=)118",
+            Rect(368.0, 322.0, 235.0, 16.0),
+            1.00,
+        ),
+    ]
+    mixed_refined = refine_ascii_boxes_with_english(mixed_primary, mixed_en)
+    assert [b.text for b in mixed_refined] == [
+        "请看https://docs.qq.com/doc/DVnVWa0VjeFd0WGZk?dver=谢谢",
+        "两个链接：https://a.co/A0b1与https://github.com/org/repo/pull/22快看",
+        "论文 https://arxiv.org/abs/2503.01928v2。",
+        "详见（https://docs.qq.com/doc/",
+        "DVnVWa0VjeFd0WGZk?dver=）请查收",
+    ]
+
+
+def test_ocr_region_disables_language_correction_on_auxiliary_english_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import Quartz
+    import wechat_mcp.wechat_vision as wv
+
+    created_requests: list[object] = []
+
+    class FakeTextRequest:
+        def __init__(self) -> None:
+            self.level = None
+            self.languages: list[str] = []
+            self.uses_language_correction: bool | None = None
+
+        @classmethod
+        def alloc(cls) -> FakeTextRequest:
+            return cls()
+
+        def init(self) -> FakeTextRequest:
+            created_requests.append(self)
+            return self
+
+        def setRecognitionLevel_(self, level: object) -> None:
+            self.level = level
+
+        def setRecognitionLanguages_(self, langs: list[str]) -> None:
+            self.languages = list(langs)
+
+        def setUsesLanguageCorrection_(self, flag: bool) -> None:
+            self.uses_language_correction = flag
+
+        def results(self) -> list[object]:
+            return []
+
+    class FakeHandler:
+        @classmethod
+        def alloc(cls) -> FakeHandler:
+            return cls()
+
+        def initWithCGImage_options_(self, _cg: object, _opts: object) -> FakeHandler:
+            return self
+
+        def performRequests_error_(
+            self, reqs: list[FakeTextRequest], _err: object
+        ) -> tuple[bool, None]:
+            assert len(reqs) == 2
+            return True, None
+
+    cs = Quartz.CGColorSpaceCreateDeviceRGB()
+    raw = b"\x20\x20\x20\xff" * 64
+    provider = Quartz.CGDataProviderCreateWithData(None, raw, len(raw), None)
+    cg_img = Quartz.CGImageCreate(
+        8, 8, 8, 32, 32, cs, Quartz.kCGImageAlphaLast, provider, None, False, 0
+    )
+    snap = WindowSnapshot(
+        window_id=1,
+        title="Weixin",
+        bounds=Rect(0.0, 0.0, 8.0, 8.0),
+        cg_image=cg_img,
+        image_1x=Image.new("RGB", (8, 8), (32, 32, 32)),
+    )
+
+    monkeypatch.setattr(wv.Vision, "VNRecognizeTextRequest", FakeTextRequest)
+    monkeypatch.setattr(wv.Vision, "VNImageRequestHandler", FakeHandler)
+
+    wv.ocr_region(snap, uses_language_correction=True)
+    assert len(created_requests) == 2
+    primary_req, en_req = created_requests  # type: ignore[misc]
+    assert primary_req.languages == ["zh-Hans", "zh-Hant", "en-US"]
+    assert primary_req.uses_language_correction is True
+    assert en_req.languages == ["en-US"]
+    assert en_req.uses_language_correction is False
+
+
+def test_refine_ascii_boxes_round1_review_regressions() -> None:
+    # 1. Row-clustering across 0.2pt vertical jitter (straddling 7*(k+0.5)=108.5) + left/right
+    # avatar glyphs ("AI" at x=324, "ME" at x=916) must not flip row order or clobber continuation.
+    primary = [
+        OCRTextBox("AI", Rect(324.0, 100.2, 18.0, 16.0), 0.90),
+        OCRTextBox("详见", Rect(368.0, 100.6, 28.0, 16.0), 0.90),
+        OCRTextBox(
+            "（https://docs.qq.com/doc/",
+            Rect(398.0, 100.4, 210.0, 16.0),
+            0.50,
+        ),
+        OCRTextBox("ME", Rect(916.0, 100.5, 22.0, 16.0), 0.90),
+        OCRTextBox(
+            "DVnVWaoVjeFdoWGZk?aver=）请查收",
+            Rect(368.0, 122.0, 235.0, 16.0),
+            0.50,
+        ),
+        OCRTextBox("Note请看", Rect(368.0, 144.0, 70.0, 16.0), 0.90),
+    ]
+    english = [
+        OCRTextBox("AI", Rect(324.0, 100.2, 18.0, 16.0), 1.00),
+        OCRTextBox(
+            "i#(https://docs.qq.com/doc/",
+            Rect(368.0, 100.4, 240.0, 16.0),
+            1.00,
+        ),
+        OCRTextBox("ME", Rect(916.0, 100.5, 22.0, 16.0), 1.00),
+        OCRTextBox(
+            "DVnVWa0VjeFd0WGZk?dver=)118",
+            Rect(368.0, 122.0, 235.0, 16.0),
+            1.00,
+        ),
+        OCRTextBox("N0te*#", Rect(368.0, 144.0, 70.0, 16.0), 1.00),
+    ]
+    refined = refine_ascii_boxes_with_english(primary, english)
+    assert [b.text for b in refined] == [
+        "AI",
+        "详见",
+        "（https://docs.qq.com/doc/",
+        "ME",
+        "DVnVWa0VjeFd0WGZk?dver=）请查收",
+        "Note请看",
+    ]
+
+    # 2. Dropped leading 'h' in en-US ('i#ttps://...') must not eat '#', multi-URL lines with
+    # one missed en_box must not cross-overwrite '?tab=1' -> '?tab=2', and 'https：／／' /
+    # 'ttps://' / 'htps:/' / standalone '．' / wrap after '？' must all normalize cleanly.
+    p2 = [
+        OCRTextBox("请看https://example.com/aob1谢谢", Rect(368.0, 200.0, 260.0, 16.0), 0.5),
+        OCRTextBox(
+            "对比 https://docs.qq.com/sheet/DVnVWaoVjeFdoWGZk?tab=1 和 https://docs.qq.com/sheet/DVnVWaoVjeFdoWGZk?tab=2",
+            Rect(368.0, 230.0, 620.0, 16.0),
+            0.5,
+        ),
+        OCRTextBox(
+            "链接 https：／／docs．qq.com/doc/Aob1 与 ttps://a.co/Cod2 及 htps:/b.co/Eof3",
+            Rect(368.0, 260.0, 520.0, 16.0),
+            0.5,
+        ),
+        OCRTextBox(
+            "请看 https://docs.qq.com/doc/DVmN6VUFYb3pUZGhC？",
+            Rect(368.0, 300.0, 340.0, 16.0),
+            0.5,
+        ),
+        OCRTextBox(
+            "aver=）谢谢",
+            Rect(368.0, 322.0, 95.0, 16.0),
+            0.5,
+        ),
+    ]
+    e2 = [
+        OCRTextBox("i#ttps://example.com/a0b111", Rect(368.0, 200.0, 260.0, 16.0), 1.0),
+        # First URL's en_box was missed; only right-half en_box for tab=2 exists
+        OCRTextBox(
+            "https://docs.qq.com/sheet/DVnVWa0VjeFd0WGZk?tab=2",
+            Rect(695.0, 230.0, 290.0, 16.0),
+            1.0,
+        ),
+        OCRTextBox(
+            "** https://docs.qq.com/doc/A0b1 5 https://a.co/C0d2 x https://b.co/E0f3",
+            Rect(368.0, 260.0, 520.0, 16.0),
+            1.0,
+        ),
+        OCRTextBox(
+            "i# https://docs.qq.com/doc/DVmN6VUFYb3pUZGhC?",
+            Rect(368.0, 300.0, 340.0, 16.0),
+            1.0,
+        ),
+        OCRTextBox(
+            "dver=)11",
+            Rect(368.0, 322.0, 95.0, 16.0),
+            1.0,
+        ),
+    ]
+    r2 = refine_ascii_boxes_with_english(p2, e2)
+    assert [b.text for b in r2] == [
+        "请看https://example.com/a0b1谢谢",
+        "对比 https://docs.qq.com/sheet/DVnVWaoVjeFdoWGZk?tab=1 和 https://docs.qq.com/sheet/DVnVWa0VjeFd0WGZk?tab=2",
+        "链接 https://docs.qq.com/doc/A0b1 与 https://a.co/C0d2 及 https://b.co/E0f3",
+        "请看 https://docs.qq.com/doc/DVmN6VUFYb3pUZGhC？",
+        "dver=）谢谢",
+    ]
+
+    # 3. Round-2 boundary guards: tall/mid-row avatar boxes, split URL on Line 1, 4.5pt space
+    # before 'Note请看', identical duplicate URLs in separate en_boxes, shared single en_box
+    # multi-URL tail reservation, standalone trailing '？', and zero-slash 'tps:1200' safety.
+    p3 = [
+        OCRTextBox("VIP", Rect(320.0, 106.0, 26.0, 22.0), 0.90),
+        OCRTextBox("请看 https://docs.qq.com/", Rect(368.0, 100.0, 190.0, 16.0), 0.50),
+        OCRTextBox("doc/", Rect(559.0, 100.0, 32.0, 16.0), 0.50),
+        OCRTextBox("sub", Rect(322.0, 113.0, 22.0, 12.0), 0.85),
+        OCRTextBox("DVnVWaoVjeFdoWGZk", Rect(368.0, 122.0, 145.0, 16.0), 0.50),
+        OCRTextBox("Note请看", Rect(517.5, 122.0, 68.0, 16.0), 0.90),
+        OCRTextBox("https://example.com？", Rect(368.0, 160.0, 155.0, 16.0), 0.50),
+        OCRTextBox("指标 https://example.com/", Rect(368.0, 190.0, 180.0, 16.0), 0.50),
+        OCRTextBox("tps:1200 吞吐量", Rect(368.0, 212.0, 120.0, 16.0), 0.90),
+        OCRTextBox(
+            "主站 https://docs.qq.com/doc/DVnVWaoVjeFdoWGZk 备用 https://docs.qq.com/doc/DVnVWaoVjeFdoWGZk",
+            Rect(368.0, 250.0, 560.0, 16.0),
+            0.50,
+        ),
+        OCRTextBox(
+            "对比 https://docs.qq.com/sheet/DVnVWaoVjeFdoWGZk?tab=a 和 https://docs.qq.com/sheet/DVnVWaoVjeFdoWGZk?tab=a",
+            Rect(368.0, 280.0, 620.0, 16.0),
+            0.50,
+        ),
+    ]
+    e3 = [
+        OCRTextBox("VIP", Rect(320.0, 106.0, 26.0, 22.0), 1.00),
+        OCRTextBox("i# https://docs.qq.com/", Rect(368.0, 100.0, 190.0, 16.0), 1.00),
+        OCRTextBox("doc/", Rect(559.0, 100.0, 32.0, 16.0), 1.00),
+        OCRTextBox("sub", Rect(322.0, 113.0, 22.0, 12.0), 1.00),
+        OCRTextBox("DVnVWa0VjeFd0WGZk", Rect(368.0, 122.0, 145.0, 16.0), 1.00),
+        OCRTextBox("N0te*#", Rect(517.5, 122.0, 68.0, 16.0), 1.00),
+        OCRTextBox("https://example.com?", Rect(368.0, 160.0, 155.0, 16.0), 1.00),
+        OCRTextBox("i# https://example.com/", Rect(368.0, 190.0, 180.0, 16.0), 1.00),
+        OCRTextBox("tps:1200 #i*", Rect(368.0, 212.0, 120.0, 16.0), 1.00),
+        OCRTextBox("https://docs.qq.com/doc/DVnVWa0VjeFd0WGZk", Rect(398.0, 250.0, 240.0, 16.0), 1.00),
+        OCRTextBox("https://docs.qq.com/doc/DVnVWa0VjeFd0WGZk", Rect(680.0, 250.0, 240.0, 16.0), 1.00),
+        OCRTextBox(
+            "# https://docs.qq.com/sheet/DVnVWa0VjeFd0WGZk?tab=d # https://docs.qq.com/sheet/DVnVWa0VjeFd0WGZk?tab=a",
+            Rect(368.0, 280.0, 620.0, 16.0),
+            1.00,
+        ),
+    ]
+    r3 = refine_ascii_boxes_with_english(p3, e3)
+    assert [b.text for b in r3] == [
+        "VIP",
+        "请看 https://docs.qq.com/",
+        "doc/",
+        "sub",
+        "DVnVWa0VjeFd0WGZk",
+        "Note请看",
+        "https://example.com？",
+        "指标 https://example.com/",
+        "tps:1200 吞吐量",
+        "主站 https://docs.qq.com/doc/DVnVWa0VjeFd0WGZk 备用 https://docs.qq.com/doc/DVnVWa0VjeFd0WGZk",
+        "对比 https://docs.qq.com/sheet/DVnVWa0VjeFd0WGZk?tab=d 和 https://docs.qq.com/sheet/DVnVWa0VjeFd0WGZk?tab=a",
+    ]
+
+
+
+
+
 
 
 

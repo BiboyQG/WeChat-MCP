@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from operator import sub
+import re
 from typing import Any
 
 import Quartz
@@ -650,7 +651,71 @@ def _observations_to_boxes(
     return boxes
 
 
-_CJK_FULLWIDTH_PUNCT = frozenset("［］（）｛｝：；，。！？、～—…‘’“”《》【】")
+_CJK_FULLWIDTH_PUNCT = frozenset("［］（）｛｝：；，。！？、～—…‘’“”《》【】／＝＆＃＿．·")
+
+_VALID_ASCII_URL_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    "-._~:/?#[]@!$&'()*+,;=%"
+)
+
+_FULLWIDTH_URL_MAP = str.maketrans(
+    {
+        "：": ":",
+        "／": "/",
+        "？": "?",
+        "＝": "=",
+        "＆": "&",
+        "＃": "#",
+        "～": "~",
+        "＿": "_",
+        "．": ".",
+    }
+)
+
+_OCR_CONFUSION_GROUPS = (
+    frozenset("0OoQ"),
+    frozenset("1Il|i"),
+    frozenset("da"),
+    frozenset("qg9"),
+    frozenset("?7"),
+    frozenset("-_="),
+    frozenset("vwVW"),
+    frozenset("po"),
+    frozenset("5Ss"),
+    frozenset("2Zz"),
+    frozenset("8B"),
+    frozenset("ft"),
+    frozenset("ij"),
+    frozenset("ce"),
+    frozenset("uv"),
+    frozenset("rn"),
+)
+
+_OCR_CONFUSION_PAIRS: frozenset[tuple[str, str]] = frozenset(
+    (a, b) for grp in _OCR_CONFUSION_GROUPS for a in grp for b in grp if a != b
+)
+
+URL_CANDIDATE_RE = re.compile(
+    r"(?<![A-Za-z0-9@_/])"
+    r"(?:"
+    r"(?:h?t+ps?|ftp)[:：][/／][/／]?"
+    r"|www\.[A-Za-z0-9]"
+    r"|(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+"
+    r"(?:com|cn|org|net|io|edu|gov|ai|dev|app|me|co|cc|hk|tw|jp|uk)(?::\d{2,5})?/"
+    r")"
+    r"(?:"
+    r"[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%：／？＝＆＃～＿．]"
+    r"|[，。、；](?=[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%])"
+    r")*",
+    re.IGNORECASE,
+)
+
+URL_CONTINUATION_PREFIX_RE = re.compile(
+    r"^(?:"
+    r"[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%：／？＝＆＃～＿．]"
+    r"|[，。、；](?=[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%])"
+    r")+"
+)
 
 
 def _is_ascii_or_fullwidth_punct(text: str) -> bool:
@@ -658,50 +723,517 @@ def _is_ascii_or_fullwidth_punct(text: str) -> bool:
     return all(ch.isascii() or ch in _CJK_FULLWIDTH_PUNCT for ch in text)
 
 
+def trim_url_span(
+    text: str,
+    start: int,
+    end: int,
+    *,
+    preserve_wrap_delims: bool = False,
+) -> tuple[int, int]:
+    """Strip sentence-trailing punctuation and unmatched closing brackets from a URL span."""
+    trailing_punct = (
+        ",;!'\"，。、；！"
+        if preserve_wrap_delims
+        else ".,;:!?'\"．，。、；：！？"
+    )
+    while end > start:
+        ch = text[end - 1]
+        if ch in trailing_punct:
+            end -= 1
+            continue
+        if ch == ")" and text[start:end].count(")") > text[start:end].count("("):
+            end -= 1
+            continue
+        if ch == "]" and text[start:end].count("]") > text[start:end].count("["):
+            end -= 1
+            continue
+        if ch == "}" and text[start:end].count("}") > text[start:end].count("{"):
+            end -= 1
+            continue
+        break
+    return start, end
+
+
+def _fix_url_scheme(match: re.Match[str]) -> str:
+    head = match.group(1)
+    is_upper = head[0].isupper()
+    lower = head.lower()
+    if lower.startswith("f"):
+        proto = "FTP" if is_upper else "ftp"
+    elif lower.endswith("s"):
+        proto = "HTTPS" if is_upper else "https"
+    else:
+        proto = "HTTP" if is_upper else "http"
+    return f"{proto}://"
+
+
+def _normalize_cjk_url(raw_url: str) -> str:
+    """Normalize CJK OCR fullwidth symbol glitches and dropped-char scheme typos inside URLs."""
+    dedup_dots = re.sub(r"\.[．，。、；]+|[．，。、；]+\.", ".", raw_url)
+    mapped = dedup_dots.translate(_FULLWIDTH_URL_MAP)
+    cleaned = "".join(ch for ch in mapped if ch not in "，。、；")
+    return re.sub(r"^(h?t+ps?|ftp):/+", _fix_url_scheme, cleaned, flags=re.IGNORECASE)
+
+
+def _align_url_with_english(
+    cjk_url: str, en_text: str, min_avg_score: float = 1.20
+) -> tuple[str, int]:
+    """
+    Semi-global character alignment of `cjk_url` against `en_text` (free start and
+    free end in `en_text`), taking English glyph calls (`0`/`o`, `d`/`a`, etc.) while
+    slicing off garbled adjacent CJK characters and rejecting cross-URL mismatches.
+    """
+    norm = _normalize_cjk_url(cjk_url)
+    m = len(norm)
+    n = len(en_text)
+    if m < 4 or n < 4:
+        return norm, 0
+
+    dp = [[0.0] * (n + 1) for _ in range(m + 1)]
+    bt = [[0] * (n + 1) for _ in range(m + 1)]
+    for i in range(1, m + 1):
+        dp[i][0] = i * -1.6
+        bt[i][0] = 2
+
+    for i in range(1, m + 1):
+        ca = norm[i - 1]
+        row_prev = dp[i - 1]
+        row_cur = dp[i]
+        bt_cur = bt[i]
+        for j in range(1, n + 1):
+            cb = en_text[j - 1]
+            if cb.isspace():
+                sub_s = -4.0
+                ins_pen = -0.5
+            else:
+                ins_pen = -1.3
+                if ca == cb:
+                    sub_s = 2.0
+                elif ca.lower() == cb.lower() and ca.isascii() and cb.isascii():
+                    sub_s = 1.2
+                elif (ca, cb) in _OCR_CONFUSION_PAIRS:
+                    sub_s = 1.1
+                else:
+                    sub_s = -1.9
+
+            v_diag = row_prev[j - 1] + sub_s
+            v_up = row_prev[j] - 1.6
+            v_left = row_cur[j - 1] + ins_pen
+            if v_diag >= v_up and v_diag >= v_left:
+                row_cur[j] = v_diag
+                bt_cur[j] = 1
+            elif v_left >= v_up:
+                row_cur[j] = v_left
+                bt_cur[j] = 3
+            else:
+                row_cur[j] = v_up
+                bt_cur[j] = 2
+
+    best_j = max(range(1, n + 1), key=lambda j: dp[m][j])
+    if dp[m][best_j] / m < min_avg_score:
+        return norm, 0
+
+    out_chars: list[str] = []
+    consec_bad = 0
+    max_consec_bad = 0
+    i, j = m, best_j
+    while i > 0 and j > 0:
+        op = bt[i][j]
+        if op == 1:
+            ca = norm[i - 1]
+            cb = en_text[j - 1]
+            is_compatible = (
+                ca == cb
+                or (ca.isascii() and cb.isascii() and ca.lower() == cb.lower())
+                or (ca, cb) in _OCR_CONFUSION_PAIRS
+            )
+            if is_compatible:
+                consec_bad = 0
+                out_chars.append(cb if cb in _VALID_ASCII_URL_CHARS else ca)
+            else:
+                consec_bad += 1
+                max_consec_bad = max(max_consec_bad, consec_bad)
+                out_chars.append(ca)
+            i -= 1
+            j -= 1
+        elif op == 3:
+            cb = en_text[j - 1]
+            if not cb.isspace():
+                consec_bad += 1
+                max_consec_bad = max(max_consec_bad, consec_bad)
+            if cb in _VALID_ASCII_URL_CHARS:
+                out_chars.append(cb)
+            j -= 1
+        else:
+            consec_bad += 1
+            max_consec_bad = max(max_consec_bad, consec_bad)
+            out_chars.append(norm[i - 1])
+            i -= 1
+    while i > 0:
+        consec_bad += 1
+        max_consec_bad = max(max_consec_bad, consec_bad)
+        out_chars.append(norm[i - 1])
+        i -= 1
+
+    if max_consec_bad >= 3:
+        return norm, 0
+
+    return _normalize_cjk_url("".join(reversed(out_chars))), best_j
+
+
+def _same_visual_row(a: Rect, b: Rect) -> bool:
+    v_inter = min(a.bottom, b.bottom) - max(a.y, b.y)
+    min_h = max(1.0, min(a.height, b.height))
+    return (
+        v_inter >= 0.35 * min_h
+        or abs(a.center[1] - b.center[1]) <= max(8.0, 0.6 * min_h)
+    )
+
+
+def _overlaps_sibling_box(
+    en_rect: Rect, target_box: OCRTextBox, primary_boxes: list[OCRTextBox]
+) -> bool:
+    for other in primary_boxes:
+        if other is target_box or not _same_visual_row(target_box.rect, other.rect):
+            continue
+        h_inter = min(en_rect.right, other.rect.right) - max(en_rect.x, other.rect.x)
+        if h_inter > max(4.0, 0.25 * min(other.rect.width, other.rect.height)):
+            return True
+    return False
+
+
+_TRAILING_FULLWIDTH_SENTENCE_MAP = {
+    "？": "?",
+    "。": ".",
+    "！": "!",
+    "：": ":",
+    "；": ";",
+    "，": ",",
+    "、": ",",
+}
+
+
+def _sanitize_whole_english_text(primary_text: str, en_text: str) -> str:
+    """Clean rare 1-char anti-aliasing artifacts (`|`, `_`) introduced on pure-ASCII URL lines."""
+    if (
+        primary_text
+        and en_text
+        and _TRAILING_FULLWIDTH_SENTENCE_MAP.get(primary_text[-1]) == en_text[-1]
+    ):
+        en_text = en_text[:-1] + primary_text[-1]
+    looks_url = bool(URL_CANDIDATE_RE.search(primary_text)) or (
+        " " not in primary_text and any(ch in primary_text for ch in "/?=&")
+    )
+    if not looks_url:
+        return en_text
+    if (
+        len(en_text) == len(primary_text) + 1
+        and en_text[-1] in "|_"
+        and primary_text[-1] in "/=&"
+    ):
+        en_text = en_text[:-1]
+    if "|" in en_text and "|" not in primary_text:
+        aligned, _ = _align_url_with_english(primary_text, en_text)
+        return aligned
+    return en_text
+
+
+def _visual_text_units(text: str) -> float:
+    return sum(1.0 if ch.isascii() else 1.85 for ch in text)
+
+
+def _collect_span_english_text(
+    box: OCRTextBox,
+    english_boxes: list[OCRTextBox],
+    span_start: int,
+    span_end: int,
+    multi_span: bool,
+) -> tuple[str, tuple[int, ...]]:
+    total_u = max(1.0, _visual_text_units(box.text))
+    u0 = _visual_text_units(box.text[:span_start])
+    u1 = u0 + _visual_text_units(box.text[span_start:span_end])
+    est_x0 = box.rect.x + box.rect.width * (u0 / total_u)
+    est_x1 = box.rect.x + box.rect.width * (u1 / total_u)
+    span_w = max(8.0, est_x1 - est_x0)
+    pad = 12.0 if multi_span else max(24.0, box.rect.width * 0.20)
+    win_x0 = max(box.rect.x - 12.0, est_x0 - pad)
+    win_x1 = min(box.rect.right + 12.0, est_x1 + pad)
+
+    row_en: list[OCRTextBox] = []
+    for en_box in english_boxes:
+        if not _same_visual_row(box.rect, en_box.rect):
+            continue
+        h_inter = min(win_x1, en_box.rect.right) - max(win_x0, en_box.rect.x)
+        min_ref = min(max(1.0, en_box.rect.width), span_w)
+        if h_inter >= (0.35 * min_ref if multi_span else 1.0) and en_box.text:
+            row_en.append(en_box)
+    if not row_en:
+        return "", ()
+    row_en.sort(key=lambda b: b.rect.x)
+    return " ".join(b.text for b in row_en), tuple(id(b) for b in row_en)
+
+
+def _ends_with_unclosed_url(text: str, prev_was_cont: bool = False) -> bool:
+    stripped = text.rstrip()
+    if not stripped:
+        return False
+    matches = list(URL_CANDIDATE_RE.finditer(stripped))
+    if matches:
+        last_m = matches[-1]
+        _, end = trim_url_span(
+            stripped,
+            last_m.start(),
+            last_m.end(),
+            preserve_wrap_delims=(last_m.end() == len(stripped)),
+        )
+        return end == len(stripped) and (end - last_m.start()) >= 6
+    if prev_was_cont:
+        m_cont = URL_CONTINUATION_PREFIX_RE.match(stripped)
+        if m_cont is not None:
+            _, end = trim_url_span(
+                stripped,
+                0,
+                m_cont.end(),
+                preserve_wrap_delims=(m_cont.end() == len(stripped)),
+            )
+            return end == len(stripped)
+    return False
+
+
+def _cluster_visual_rows(boxes: list[OCRTextBox]) -> list[list[int]]:
+    """Cluster box indices into top-to-bottom visual rows, each sorted left-to-right."""
+    by_cy = sorted(range(len(boxes)), key=lambda idx: boxes[idx].rect.center[1])
+    rows: list[list[int]] = []
+    row_cys: list[float] = []
+
+    for idx in by_cy:
+        rect = boxes[idx].rect
+        cy = rect.center[1]
+        best_r: int | None = None
+        best_dist = float("inf")
+        for r_idx, r_members in enumerate(rows):
+            dist = abs(cy - row_cys[r_idx])
+            if dist < best_dist and all(
+                _same_visual_row(rect, boxes[m].rect) for m in r_members
+            ):
+                best_dist = dist
+                best_r = r_idx
+        if best_r is None:
+            rows.append([idx])
+            row_cys.append(cy)
+        else:
+            rows[best_r].append(idx)
+            row_cys[best_r] = sum(
+                boxes[m].rect.center[1] for m in rows[best_r]
+            ) / len(rows[best_r])
+
+    ordered_rows = [
+        row for _, row in sorted(zip(row_cys, rows), key=lambda pair: pair[0])
+    ]
+    for row in ordered_rows:
+        row.sort(key=lambda idx: boxes[idx].rect.x)
+    return ordered_rows
+
+
 def refine_ascii_boxes_with_english(
     primary_boxes: list[OCRTextBox],
     english_boxes: list[OCRTextBox],
 ) -> list[OCRTextBox]:
     """
-    Replace Latin text decoded by Apple's CJK recognizer (which occasionally
-    confuses Latin glyphs like 'f'/'t' or substitutes fullwidth brackets '［］')
-    with the dedicated en-US recognizer output when bounding boxes align, while
-    leaving all CJK/mixed boxes untouched.
+    Replace pure-Latin boxes and embedded URL spans decoded by Apple's CJK
+    recognizer with the dedicated literal `en-US` recognizer output (`LC=False`),
+    guarding against merged-box CJK garble while preserving surrounding CJK text.
     """
-    if not english_boxes:
+    if not english_boxes or not primary_boxes:
         return primary_boxes
 
-    refined: list[OCRTextBox] = []
+    stage1: list[OCRTextBox] = []
+    replaced_whole: list[bool] = []
+
     for box in primary_boxes:
-        if not _is_ascii_or_fullwidth_punct(box.text):
-            refined.append(box)
-            continue
-
-        best_en: OCRTextBox | None = None
-        best_overlap = 0.0
-        for en_box in english_boxes:
-            if not en_box.text.isascii():
-                continue
-            overlap = box.rect.iou(en_box.rect)
-            en_cx, en_cy = en_box.rect.center
-            centers_aligned = box.rect.contains_point(en_cx, en_cy) and (
-                abs(en_box.rect.width - box.rect.width)
-                <= max(12.0, box.rect.width * 0.35)
-            )
-            if (overlap >= 0.40 or centers_aligned) and overlap >= best_overlap:
-                best_overlap = max(overlap, 0.40)
-                best_en = en_box
-
-        if best_en is not None and best_en.confidence >= box.confidence:
-            refined.append(
-                OCRTextBox(
-                    text=best_en.text,
-                    rect=box.rect,
-                    confidence=best_en.confidence,
+        if _is_ascii_or_fullwidth_punct(box.text):
+            best_en: OCRTextBox | None = None
+            best_overlap = 0.0
+            edge_tol = max(12.0, box.rect.height * 0.9)
+            for en_box in english_boxes:
+                if not en_box.text.isascii():
+                    continue
+                if (
+                    abs(en_box.rect.x - box.rect.x) > edge_tol
+                    or abs(en_box.rect.right - box.rect.right) > edge_tol
+                ):
+                    continue
+                if _overlaps_sibling_box(en_box.rect, box, primary_boxes):
+                    continue
+                overlap = box.rect.iou(en_box.rect)
+                en_cx, en_cy = en_box.rect.center
+                centers_aligned = box.rect.contains_point(en_cx, en_cy) and (
+                    abs(en_box.rect.width - box.rect.width)
+                    <= max(12.0, box.rect.width * 0.35)
                 )
+                if (overlap >= 0.40 or centers_aligned) and overlap >= best_overlap:
+                    best_overlap = max(overlap, 0.40)
+                    best_en = en_box
+
+            if best_en is not None and best_en.confidence >= box.confidence:
+                cleaned = _sanitize_whole_english_text(box.text, best_en.text)
+                stage1.append(
+                    OCRTextBox(
+                        text=cleaned,
+                        rect=box.rect,
+                        confidence=best_en.confidence,
+                    )
+                )
+                replaced_whole.append(True)
+                continue
+
+        stage1.append(box)
+        replaced_whole.append(False)
+
+    # Path B: Refine URL substrings inside mixed CJK+URL boxes (and wrapped URL
+    # continuation prefixes followed by CJK/brackets) per horizontal row segment
+    # so side avatar glyphs never pollute bubble continuation state.
+    refined = list(stage1)
+    active_segments: list[tuple[tuple[float, ...], Rect, bool]] = []
+
+    for row in _cluster_visual_rows(refined):
+        row_top = min(refined[i].rect.y for i in row)
+        segments: list[list[int]] = [[row[0]]]
+        for idx in row[1:]:
+            prev_rect = refined[segments[-1][-1]].rect
+            cur_rect = refined[idx].rect
+            max_seg_gap = max(12.0, min(prev_rect.height, cur_rect.height) * 0.85)
+            if cur_rect.x - prev_rect.right <= max_seg_gap:
+                segments[-1].append(idx)
+            else:
+                segments.append([idx])
+
+        cur_segments: list[tuple[tuple[float, ...], Rect, bool]] = []
+        for seg in segments:
+            seg_first = refined[seg[0]].rect
+            seg_xs = tuple(refined[i].rect.x for i in seg)
+            seg_top = min(refined[i].rect.y for i in seg)
+            seg_bottom = max(refined[i].rect.bottom for i in seg)
+            seg_rect = Rect(
+                seg_first.x,
+                seg_top,
+                refined[seg[-1]].rect.right - seg_first.x,
+                seg_bottom - seg_top,
             )
-        else:
-            refined.append(box)
+            seg_continues_prev = any(
+                p_unclosed
+                and any(abs(seg_first.x - px) <= 20.0 for px in p_xs)
+                and -2.0
+                <= (seg_top - p_rect.bottom)
+                <= max(16.0, p_rect.height * 1.1)
+                for p_xs, p_rect, p_unclosed in active_segments
+            )
+
+            carry_cont = seg_continues_prev
+            last_box_was_cont = False
+            for pos, idx in enumerate(seg):
+                box = refined[idx]
+                if pos > 0:
+                    prev_in_seg = refined[seg[pos - 1]].rect
+                    if box.rect.x - prev_in_seg.right >= 3.0:
+                        carry_cont = False
+                is_wrapped_next_line = carry_cont
+
+                if not replaced_whole[idx]:
+                    spans: list[tuple[int, int]] = []
+                    for m in URL_CANDIDATE_RE.finditer(box.text):
+                        s, e = trim_url_span(box.text, m.start(), m.end())
+                        if e - s >= 6:
+                            spans.append((s, e))
+
+                    if is_wrapped_next_line and (not spans or spans[0][0] > 0):
+                        m_cont = URL_CONTINUATION_PREFIX_RE.match(box.text)
+                        if m_cont is not None:
+                            _, e_cont = trim_url_span(box.text, 0, m_cont.end())
+                            rest = box.text[e_cont:]
+                            is_prose = (
+                                box.text[:e_cont].isalpha()
+                                and rest.startswith(" ")
+                                and len(rest) > 1
+                                and rest[1].isascii()
+                                and rest[1].isalpha()
+                            )
+                            if e_cont >= 3 and not is_prose:
+                                spans = [
+                                    (0, e_cont),
+                                    *[(s, e) for s, e in spans if s >= e_cont],
+                                ]
+
+                    if spans:
+                        multi_span = len(spans) > 1
+                        span_en = [
+                            _collect_span_english_text(
+                                box, english_boxes, s, e, multi_span=multi_span
+                            )
+                            for s, e in spans
+                        ]
+                        parts: list[str] = []
+                        text_cursor = 0
+                        en_cursor = 0
+                        prev_en_key: tuple[int, ...] = ()
+                        for sp_i, (s, e) in enumerate(spans):
+                            parts.append(box.text[text_cursor:s])
+                            en_line, en_key = span_en[sp_i]
+                            if en_key != prev_en_key:
+                                en_cursor = 0
+                                prev_en_key = en_key
+                            if en_line:
+                                avail = en_line[en_cursor:]
+                                tail_min = sum(
+                                    max(4, int((e2 - s2) * 0.75))
+                                    for (s2, e2), (_, k2) in zip(
+                                        spans[sp_i + 1 :], span_en[sp_i + 1 :]
+                                    )
+                                    if k2 == en_key
+                                )
+                                if tail_min > 0 and len(avail) >= (e - s) + tail_min:
+                                    avail = avail[: len(avail) - tail_min]
+                                aligned_url, end_j = _align_url_with_english(
+                                    box.text[s:e], avail
+                                )
+                                parts.append(aligned_url)
+                                if end_j > 0:
+                                    en_cursor += end_j
+                            else:
+                                parts.append(_normalize_cjk_url(box.text[s:e]))
+                            text_cursor = e
+                        parts.append(box.text[text_cursor:])
+                        new_text = "".join(parts)
+                        if new_text != box.text:
+                            box = OCRTextBox(
+                                text=new_text,
+                                rect=box.rect,
+                                confidence=box.confidence,
+                            )
+                            refined[idx] = box
+
+                box_unclosed = _ends_with_unclosed_url(
+                    box.text, prev_was_cont=is_wrapped_next_line
+                )
+                last_box_was_cont = is_wrapped_next_line
+                carry_cont = box_unclosed
+
+            seg_unclosed = _ends_with_unclosed_url(
+                refined[seg[-1]].text, prev_was_cont=last_box_was_cont
+            )
+            cur_segments.append((seg_xs, seg_rect, seg_unclosed))
+
+        kept_prev = [
+            (p_xs, p_rect, p_unclosed)
+            for p_xs, p_rect, p_unclosed in active_segments
+            if (row_top - p_rect.bottom) <= max(16.0, p_rect.height * 1.1)
+            and not any(
+                min(c_rect.right, p_rect.right) - max(c_rect.x, p_rect.x) > 4.0
+                for _, c_rect, _ in cur_segments
+            )
+        ]
+        active_segments = kept_prev + cur_segments
+
     return refined
 
 
@@ -756,7 +1288,9 @@ def ocr_region(
         en_request = Vision.VNRecognizeTextRequest.alloc().init()
         en_request.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
         en_request.setRecognitionLanguages_(["en-US"])
-        en_request.setUsesLanguageCorrection_(uses_language_correction)
+        # Keep language correction disabled on the auxiliary English pass so non-dictionary
+        # URLs, slugs, IDs, and query strings are not confidence-penalized or respelled.
+        en_request.setUsesLanguageCorrection_(False)
         requests.append(en_request)
 
     handler = Vision.VNImageRequestHandler.alloc().initWithCGImage_options_(

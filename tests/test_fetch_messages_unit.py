@@ -1068,6 +1068,191 @@ def test_incremental_ocr_edge_cases_and_signature_bounds(monkeypatch) -> None:
     assert fmu._overlap_strip_matches(card_prev, card_cur, ma_rect, 300.0, 100)
 
 
+def test_fuse_bubbles_unwraps_soft_wrapped_urls_without_merging_manual_newlines() -> None:
+    from wechat_mcp.fetch_messages_by_chat_utils import DetectedBubble
+
+    ma = Rect(300.0, 52.0, 745.0, 957.0)
+
+    # 1. Early delimiter wrap ('/doc/') in wide multi-line bubble + 3-line wrap + trailing '）谢谢'
+    b1 = DetectedBubble(Rect(368.0, 100.0, 430.0, 62.0), "OTHER")
+    b2 = DetectedBubble(Rect(368.0, 180.0, 310.0, 84.0), "OTHER")
+    b3 = DetectedBubble(Rect(368.0, 280.0, 360.0, 62.0), "OTHER")
+
+    # 2. Must NOT unwrap: two distinct URLs on consecutive lines, narrow shrink-wrapped manual
+    # newline ('https://a.co/x\nThanks'), and wide bubble followed by prose or standalone 'OK'.
+    b_two_urls = DetectedBubble(Rect(368.0, 360.0, 360.0, 62.0), "OTHER")
+    b_narrow = DetectedBubble(Rect(368.0, 440.0, 120.0, 58.0), "ME")
+    b_prose = DetectedBubble(Rect(368.0, 520.0, 420.0, 84.0), "OTHER")
+
+    ocr_boxes = [
+        # b1: Line 1 wraps 103pt before bubble.right because 178pt slug cannot fit
+        OCRTextBox(
+            "【腾讯文档】RelatedWorks https://docs.qq.com/doc/",
+            Rect(380.0, 110.0, 315.0, 16.0),
+            0.95,
+        ),
+        OCRTextBox(
+            "DVnVWa0VjeFd0WGZk?dver=",
+            Rect(380.0, 132.0, 182.0, 16.0),
+            1.00,
+        ),
+        # b2: 3-line wrapped URL ('https://' -> 'docs.qq.com/doc/' -> 'DVmN6VUFYb3pUZGhC?dver=')
+        OCRTextBox(
+            "【腾讯文档】 Task Description https://",
+            Rect(380.0, 190.0, 285.0, 16.0),
+            0.95,
+        ),
+        OCRTextBox(
+            "docs.qq.com/doc/",
+            Rect(380.0, 212.0, 132.0, 16.0),
+            1.00,
+        ),
+        OCRTextBox(
+            "DVmN6VUFYb3pUZGhC?dver=",
+            Rect(380.0, 234.0, 180.0, 16.0),
+            1.00,
+        ),
+        # b3: Wrapped parenthesized URL ending with closing fullwidth bracket + Chinese
+        OCRTextBox(
+            "请看（https://docs.qq.com/doc/",
+            Rect(380.0, 290.0, 235.0, 16.0),
+            0.95,
+        ),
+        OCRTextBox(
+            "DVnVWa0VjeFd0WGZk?dver=）谢谢",
+            Rect(380.0, 312.0, 226.0, 16.0),
+            0.95,
+        ),
+        # b_two_urls: Two separate URLs on two lines
+        OCRTextBox(
+            "https://docs.qq.com/doc/DVmN6VUFYb3pUZGhC?dver=",
+            Rect(380.0, 370.0, 336.0, 16.0),
+            1.00,
+        ),
+        OCRTextBox(
+            "https://docs.qq.com/doc/DVnVWa0VjeFd0WGZk?dver=",
+            Rect(380.0, 392.0, 336.0, 16.0),
+            1.00,
+        ),
+        # b_narrow: Short link + manual newline 'Thanks' in shrink-wrapped narrow bubble
+        OCRTextBox("https://a.co/x", Rect(380.0, 450.0, 96.0, 16.0), 1.00),
+        OCRTextBox("Thanks", Rect(380.0, 472.0, 48.0, 16.0), 1.00),
+        # b_prose: Wide URL line followed by manual-newline English sentence and standalone 'OK'
+        OCRTextBox(
+            "https://docs.qq.com/doc/DVnVWa0VjeFd0WGZk?dver=",
+            Rect(380.0, 530.0, 385.0, 16.0),
+            1.00,
+        ),
+        OCRTextBox(
+            "Please review section two before noon",
+            Rect(380.0, 552.0, 260.0, 16.0),
+            1.00,
+        ),
+        OCRTextBox("OK", Rect(380.0, 574.0, 24.0, 16.0), 1.00),
+    ]
+
+    msgs = fuse_bubbles_and_ocr(
+        [b1, b2, b3, b_two_urls, b_narrow, b_prose], ocr_boxes, ma
+    )
+    assert [m.text for m in msgs] == [
+        "【腾讯文档】RelatedWorks https://docs.qq.com/doc/DVnVWa0VjeFd0WGZk?dver=",
+        "【腾讯文档】 Task Description https://docs.qq.com/doc/DVmN6VUFYb3pUZGhC?dver=",
+        "请看（https://docs.qq.com/doc/DVnVWa0VjeFd0WGZk?dver=）谢谢",
+        "https://docs.qq.com/doc/DVmN6VUFYb3pUZGhC?dver=\nhttps://docs.qq.com/doc/DVnVWa0VjeFd0WGZk?dver=",
+        "https://a.co/x\nThanks",
+        "https://docs.qq.com/doc/DVnVWa0VjeFd0WGZk?dver=\nPlease review section two before noon\nOK",
+    ]
+
+
+def test_fuse_bubbles_url_unwrap_query_breaks_filenames_and_cjk_lists() -> None:
+    from wechat_mcp.fetch_messages_by_chat_utils import DetectedBubble
+
+    ma = Rect(300.0, 52.0, 745.0, 957.0)
+
+    bubbles = [
+        # 1. 3-line wrap breaking right after '?' on Line 2 ('DVmN6VUFYb3pUZGhC?' -> 'dver=1&tab=BB08J2')
+        DetectedBubble(Rect(368.0, 80.0, 300.0, 84.0), "OTHER"),
+        # 2. Short prefix before '?' ('watch?v=...') after '/' delimiter wrap
+        DetectedBubble(Rect(368.0, 180.0, 360.0, 62.0), "OTHER"),
+        # 3. Path filename ending in '.cc' ('attention.cc') and hyphenated host wrap ('wandb-internal-')
+        DetectedBubble(Rect(368.0, 260.0, 420.0, 62.0), "OTHER"),
+        DetectedBubble(Rect(368.0, 340.0, 340.0, 62.0), "OTHER"),
+        # 4. Must NOT unwrap: Chinese numbered list ('1、...', '2.请...') and bare 'www.' host + 'Details'
+        DetectedBubble(Rect(368.0, 420.0, 420.0, 84.0), "OTHER"),
+        DetectedBubble(Rect(368.0, 520.0, 380.0, 62.0), "OTHER"),
+    ]
+
+    boxes = [
+        # Bubble 1: 3-line wrap with '?' at end of Line 2 (and fullwidth '？' variant)
+        OCRTextBox("【腾讯文档】 Task https://docs.qq.com/doc/", Rect(380.0, 90.0, 265.0, 16.0), 0.95),
+        OCRTextBox("DVmN6VUFYb3pUZGhC？", Rect(380.0, 112.0, 172.0, 16.0), 1.0),
+        OCRTextBox("dver=1&tab=BB08J2", Rect(380.0, 134.0, 145.0, 16.0), 1.0),
+        # Bubble 2: 'watch?v=...' after 'youtube.com/'
+        OCRTextBox("视频链接 https://www.youtube.com/", Rect(380.0, 190.0, 255.0, 16.0), 0.95),
+        OCRTextBox("watch?v=dQw4w9WgXcQ", Rect(380.0, 212.0, 165.0, 16.0), 1.0),
+        # Bubble 3a: '.../csrc/' + 'attention.cc'
+        OCRTextBox("请看源码 https://github.com/vllm-project/vllm/blob/main/csrc/", Rect(380.0, 270.0, 385.0, 16.0), 0.95),
+        OCRTextBox("attention.cc", Rect(380.0, 292.0, 84.0, 16.0), 1.0),
+        # Bubble 3b: 'https://wandb-internal-' + 'prod.company.com/project/run123'
+        OCRTextBox("面板 https://wandb-internal-", Rect(380.0, 350.0, 210.0, 16.0), 0.95),
+        OCRTextBox("prod.company.com/project/run123", Rect(380.0, 372.0, 240.0, 16.0), 1.0),
+        # Bubble 4a: Full-width URL followed by Chinese numbered items '1、...' and '2.请...'
+        OCRTextBox("https://docs.qq.com/doc/DVnVWa0VjeFd0WGZk?dver=", Rect(380.0, 430.0, 390.0, 16.0), 1.0),
+        OCRTextBox("1、请先看第三章", Rect(380.0, 452.0, 120.0, 16.0), 0.95),
+        OCRTextBox("2.请大家下班前填完", Rect(380.0, 474.0, 140.0, 16.0), 0.95),
+        # Bubble 4b: Bare 'www.example.com' host-only followed by manual newline 'Details'
+        OCRTextBox("这是一个非常长的官网入口说明 www.example.com", Rect(380.0, 530.0, 348.0, 16.0), 0.95),
+        OCRTextBox("Details", Rect(380.0, 552.0, 52.0, 16.0), 1.0),
+    ]
+
+    msgs = fuse_bubbles_and_ocr(bubbles, boxes, ma)
+    assert [m.text for m in msgs] == [
+        "【腾讯文档】 Task https://docs.qq.com/doc/DVmN6VUFYb3pUZGhC?dver=1&tab=BB08J2",
+        "视频链接 https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "请看源码 https://github.com/vllm-project/vllm/blob/main/csrc/attention.cc",
+        "面板 https://wandb-internal-prod.company.com/project/run123",
+        "https://docs.qq.com/doc/DVnVWa0VjeFd0WGZk?dver=\n1、请先看第三章\n2.请大家下班前填完",
+        "这是一个非常长的官网入口说明 www.example.com\nDetails",
+    ]
+
+    # Round-2 boundary guards: 2-line question keeping trailing '？', pure punctuation lines
+    # ('???', '---'), '1）...' / '2．...' / '(1)...' lists vs wrapped '（https://.../pull/12\n3）谢谢',
+    # and 'https://example.com：\nDetails' non-port rejection.
+    extra_bubbles = [
+        DetectedBubble(Rect(368.0, 600.0, 380.0, 62.0), "OTHER"),
+        DetectedBubble(Rect(368.0, 680.0, 420.0, 84.0), "OTHER"),
+        DetectedBubble(Rect(368.0, 780.0, 420.0, 106.0), "OTHER"),
+        DetectedBubble(Rect(368.0, 900.0, 360.0, 62.0), "OTHER"),
+        DetectedBubble(Rect(368.0, 980.0, 380.0, 62.0), "OTHER"),
+    ]
+    extra_boxes = [
+        OCRTextBox("你看过这个文档 https://docs.qq.com/doc/", Rect(380.0, 610.0, 310.0, 16.0), 0.95),
+        OCRTextBox("DVmN6VUFYb3pUZGhC？", Rect(380.0, 632.0, 175.0, 16.0), 1.0),
+        OCRTextBox("https://docs.qq.com/doc/DVnVWa0VjeFd0WGZk?dver=", Rect(380.0, 690.0, 390.0, 16.0), 1.0),
+        OCRTextBox("???", Rect(380.0, 712.0, 24.0, 16.0), 1.0),
+        OCRTextBox("---", Rect(380.0, 734.0, 24.0, 16.0), 1.0),
+        OCRTextBox("https://docs.qq.com/doc/DVnVWa0VjeFd0WGZk?dver=", Rect(380.0, 790.0, 390.0, 16.0), 1.0),
+        OCRTextBox("1）请先看第三章", Rect(380.0, 812.0, 120.0, 16.0), 0.95),
+        OCRTextBox("2．请大家下班前填完", Rect(380.0, 834.0, 140.0, 16.0), 0.95),
+        OCRTextBox("(1) 补充说明", Rect(380.0, 856.0, 95.0, 16.0), 0.95),
+        OCRTextBox("请看（https://github.com/org/repo/pull/12", Rect(380.0, 910.0, 325.0, 16.0), 0.95),
+        OCRTextBox("3）谢谢", Rect(380.0, 932.0, 56.0, 16.0), 0.95),
+        OCRTextBox("请访问我们的官网地址 https://example.com：", Rect(380.0, 990.0, 345.0, 16.0), 0.95),
+        OCRTextBox("Details", Rect(380.0, 1012.0, 52.0, 16.0), 1.0),
+    ]
+    extra_msgs = fuse_bubbles_and_ocr(extra_bubbles, extra_boxes, Rect(300.0, 52.0, 745.0, 1020.0))
+    assert [m.text for m in extra_msgs] == [
+        "你看过这个文档 https://docs.qq.com/doc/DVmN6VUFYb3pUZGhC？",
+        "https://docs.qq.com/doc/DVnVWa0VjeFd0WGZk?dver=\n???\n---",
+        "https://docs.qq.com/doc/DVnVWa0VjeFd0WGZk?dver=\n1）请先看第三章\n2．请大家下班前填完\n(1) 补充说明",
+        "请看（https://github.com/org/repo/pull/123）谢谢",
+        "请访问我们的官网地址 https://example.com：\nDetails",
+    ]
+
+
+
+
+
 
 
 

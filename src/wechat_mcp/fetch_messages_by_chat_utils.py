@@ -20,13 +20,18 @@ from .wechat_accessibility import (
 from .wechat_vision import (
     OCRTextBox,
     Rect,
+    URL_CANDIDATE_RE,
+    URL_CONTINUATION_PREFIX_RE,
     WindowSnapshot,
+    _FULLWIDTH_URL_MAP,
+    _normalize_cjk_url,
     capture_window,
     compute_row_profile,
     detect_main_window_layout,
     estimate_vertical_shift,
     find_main_wechat_window,
     ocr_region,
+    trim_url_span,
 )
 
 SenderLabel = Literal["ME", "OTHER", "UNKNOWN"]
@@ -329,6 +334,281 @@ def detect_message_bubbles(
     return bubbles
 
 
+_NEW_SCHEME_OR_MARKER_RE = re.compile(
+    r"^(?:"
+    r"(?:h?t+ps?|ftp|mailto)[:：]"
+    r"|[-*•]\s"
+    r"|\d+[.．)]\s"
+    r"|\d+、"
+    r"|\d+[.．](?=[^\x00-\x7f])"
+    r"|(?:\(\d+\)|（\d+）|\[\d+\])(?:\s|(?=[^\x00-\x7f]))"
+    r"|[A-Za-z][A-Za-z0-9_-]{0,15}(?::\s|：)"
+    r")",
+    re.IGNORECASE,
+)
+
+_PAREN_LIST_MARKER_RE = re.compile(r"^\d+([)）])(?:\s|[^\x00-\x7f])")
+
+_BARE_DOMAIN_START_RE = re.compile(
+    r"^(?:"
+    r"www\.[A-Za-z0-9]"
+    r"|(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+"
+    r"(?:com|cn|org|net|io|edu|gov|ai|dev|app|me|co|cc|hk|tw|jp|uk)(?::\d{2,5})?/"
+    r")",
+    re.IGNORECASE,
+)
+
+_STANDALONE_SHORT_WORDS = frozenset(
+    {
+        "ack",
+        "btw",
+        "cool",
+        "done",
+        "good",
+        "great",
+        "hello",
+        "hey",
+        "hi",
+        "k",
+        "kk",
+        "kkk",
+        "lgtm",
+        "nice",
+        "no",
+        "nope",
+        "note",
+        "ok",
+        "okay",
+        "okkk",
+        "ping",
+        "please",
+        "pls",
+        "ps",
+        "sure",
+        "tbd",
+        "thank",
+        "thanks",
+        "thx",
+        "todo",
+        "ty",
+        "wip",
+        "yep",
+        "yes",
+    }
+)
+
+
+def _extract_trailing_unclosed_url(text: str) -> str | None:
+    """Return the normalized URL suffix if `text` ends directly inside an unclosed URL."""
+    stripped = text.rstrip()
+    if not stripped:
+        return None
+    matches = list(URL_CANDIDATE_RE.finditer(stripped))
+    if not matches:
+        return None
+    last_m = matches[-1]
+    start, end = trim_url_span(
+        stripped,
+        last_m.start(),
+        last_m.end(),
+        preserve_wrap_delims=(last_m.end() == len(stripped)),
+    )
+    if end == len(stripped) and (end - start) >= 6:
+        return _normalize_cjk_url(stripped[start:end])
+    return None
+
+
+def _is_url_host_only(url_tail: str) -> bool:
+    if "://" in url_tail:
+        after_scheme = url_tail.split("://", 1)[1]
+        return bool(after_scheme) and not any(ch in after_scheme for ch in "/?#")
+    if url_tail.lower().startswith("www."):
+        return not any(ch in url_tail for ch in "/?#")
+    return False
+
+
+def _looks_url_like_token(token: str) -> bool:
+    if any(ch in "/?&=#%_~+:" for ch in token) or any(ch.isdigit() for ch in token):
+        return True
+    return any(ch.isupper() for ch in token[1:]) and any(ch.islower() for ch in token)
+
+
+def _try_unwrap_url_line(
+    active_url_tail: str,
+    prev_chunk: str,
+    prev_box: OCRTextBox,
+    cur_box: OCRTextBox,
+    cur_text: str,
+    bubble_rect: Rect,
+    message_area: Rect,
+) -> tuple[str, str | None] | None:
+    """
+    If `cur_box` is a soft-wrapped continuation of `active_url_tail` inside `bubble_rect`,
+    return `(joined_cur_text, next_active_url_tail)`; otherwise return `None`.
+    """
+    v_gap = cur_box.rect.y - prev_box.rect.bottom
+    if not (-3.0 <= v_gap <= max(16.0, prev_box.rect.height * 1.15)):
+        return None
+    if abs(cur_box.rect.x - prev_box.rect.x) > 22.0:
+        return None
+    if _NEW_SCHEME_OR_MARKER_RE.match(cur_text):
+        return None
+    m_plist = _PAREN_LIST_MARKER_RE.match(cur_text)
+    if m_plist is not None:
+        open_ch = "(" if m_plist.group(1) == ")" else "（"
+        close_ch = m_plist.group(1)
+        if prev_chunk.count(open_ch) <= prev_chunk.count(close_ch):
+            return None
+
+    host_only = _is_url_host_only(active_url_tail)
+    if _BARE_DOMAIN_START_RE.match(cur_text):
+        allow_domain_cont = active_url_tail.endswith("://") or (
+            host_only
+            and active_url_tail.endswith((".", "-"))
+            and not cur_text.lower().startswith("www.")
+        )
+        if not allow_domain_cont:
+            return None
+
+    m_cont = URL_CONTINUATION_PREFIX_RE.match(cur_text)
+    if m_cont is None:
+        return None
+
+    # Use 1:1 length-preserving fullwidth translation first so `raw_slice_end` maps
+    # directly onto `cur_text` even when `cur_text` contains bridged CJK commas.
+    mapped_prefix = cur_text[: m_cont.end()].translate(_FULLWIDTH_URL_MAP)
+    combined = active_url_tail + mapped_prefix
+    _, trimmed_end = trim_url_span(
+        combined,
+        0,
+        len(combined),
+        preserve_wrap_delims=(m_cont.end() == len(cur_text.rstrip())),
+    )
+    raw_slice_end = trimmed_end - len(active_url_tail)
+    if raw_slice_end <= 0:
+        return None
+
+    raw_slice = cur_text[:raw_slice_end]
+    trailing_fw = ""
+    while raw_slice and raw_slice[-1] in "？．：":
+        trailing_fw = raw_slice[-1] + trailing_fw
+        raw_slice = raw_slice[:-1]
+    prefix_core = _normalize_cjk_url(raw_slice)
+    prefix = prefix_core + trailing_fw.translate(_FULLWIDTH_URL_MAP)
+    if not prefix or not any(ch.isalnum() for ch in prefix):
+        return None
+    rest = cur_text[raw_slice_end:]
+
+    url_like = _looks_url_like_token(prefix)
+    if rest:
+        if rest[0] == " ":
+            after_space = rest.lstrip(" ")
+            if (
+                after_space
+                and after_space[0].isascii()
+                and after_space[0].isalnum()
+                and not (url_like and len(prefix) >= 6)
+            ):
+                return None
+        elif rest[0].isascii() and rest[0] not in ")]}>.,;:!?'\"":
+            return None
+
+    if not url_like:
+        if prefix.lower() in _STANDALONE_SHORT_WORDS:
+            return None
+        if active_url_tail.endswith(("?", ":")):
+            return None
+        if (
+            active_url_tail.endswith("=")
+            and prefix.isalpha()
+            and (prefix.isupper() or prefix[0].isupper())
+        ):
+            return None
+
+    if host_only:
+        if active_url_tail.endswith(":") and not prefix[0].isdigit():
+            return None
+        if active_url_tail[-1] not in ".-:" and prefix[0] not in "/?.#:":
+            return None
+
+    unit1_len = len(prefix)
+    for idx in range(1, len(prefix)):
+        if prefix[idx] in "/-":
+            unit1_len = idx + 1
+            break
+
+    visual_units = sum(1.0 if ch.isascii() else 1.85 for ch in cur_text)
+    char_w = max(5.5, min(11.0, cur_box.rect.width / max(1.0, visual_units)))
+    w_unit1 = unit1_len * char_w
+
+    min_wrap_w = min(230.0, message_area.width * 0.42)
+    if (prev_box.rect.width + w_unit1) < min_wrap_w:
+        return None
+
+    right_slack = max(28.0, prev_box.rect.height * 1.8)
+    near_right_edge = (bubble_rect.right - prev_box.rect.right) <= right_slack
+    delimiter_wrap = (
+        active_url_tail[-1] in "/?&=#-_%.:" or prefix[0] in "/?&=#%"
+    ) and (prev_box.rect.right + w_unit1) >= (bubble_rect.right - right_slack)
+    if not (near_right_edge or delimiter_wrap):
+        return None
+
+    joined_cur = prefix_core + trailing_fw + rest
+    next_tail = (
+        (active_url_tail + prefix)
+        if not rest.strip()
+        else _extract_trailing_unclosed_url(rest)
+    )
+    return joined_cur, next_tail
+
+
+def _merge_bubble_lines_with_url_unwrap(
+    merged_lines: list[OCRTextBox],
+    bubble_rect: Rect,
+    message_area: Rect,
+) -> str:
+    """Join intra-bubble visual lines, omitting `\\n` across soft-wrapped URL breaks."""
+    non_empty = [
+        (line, line.text.strip()) for line in merged_lines if line.text.strip()
+    ]
+    if not non_empty:
+        return ""
+    if len(non_empty) == 1:
+        return non_empty[0][1]
+
+    first_box, first_text = non_empty[0]
+    chunks: list[str] = [first_text]
+    prev_box = first_box
+    active_url_tail = _extract_trailing_unclosed_url(first_text)
+
+    for cur_box, cur_text in non_empty[1:]:
+        if active_url_tail is not None:
+            unwrapped = _try_unwrap_url_line(
+                active_url_tail,
+                chunks[-1],
+                prev_box,
+                cur_box,
+                cur_text,
+                bubble_rect,
+                message_area,
+            )
+            if unwrapped is not None:
+                joined_cur, active_url_tail = unwrapped
+                if chunks[-1] and chunks[-1][-1] in "？．：":
+                    chunks[-1] = chunks[-1][:-1] + chunks[-1][-1].translate(
+                        _FULLWIDTH_URL_MAP
+                    )
+                chunks[-1] += joined_cur
+                prev_box = cur_box
+                continue
+
+        chunks.append(cur_text)
+        prev_box = cur_box
+        active_url_tail = _extract_trailing_unclosed_url(cur_text)
+
+    return "\n".join(chunks)
+
+
 def fuse_bubbles_and_ocr(
     bubbles: list[DetectedBubble],
     ocr_boxes: list[OCRTextBox],
@@ -383,7 +663,9 @@ def fuse_bubbles_and_ocr(
         merged_lines = _cluster_and_merge_lines(
             inside, cy_tolerance=7.0, max_gap=max(24.0, bubble.rect.width)
         )
-        text = "\n".join(line.text.strip() for line in merged_lines if line.text.strip())
+        text = _merge_bubble_lines_with_url_unwrap(
+            merged_lines, bubble.rect, message_area
+        )
         if text:
             messages.append(ChatMessage(sender=bubble.sender, text=text))
 
