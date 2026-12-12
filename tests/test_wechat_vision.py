@@ -3,73 +3,28 @@ from __future__ import annotations
 import pytest
 from PIL import Image, ImageDraw
 
+from conftest import make_dark_wechat_window
 from wechat_mcp.wechat_vision import (
     OCRTextBox,
     Rect,
     WindowSnapshot,
     cgimage_to_pil,
+    compute_region_signature,
+    compute_row_profile,
     detect_main_window_layout,
     estimate_surrounding_luminance,
+    estimate_vertical_shift,
+    find_box_matching_phrases,
     find_main_wechat_window,
+    find_search_popup_window,
     is_primary_text_box,
+    list_wechat_overlay_windows,
+    list_wechat_windows,
     max_region_brightness,
     min_region_channel,
     refine_ascii_boxes_with_english,
+    signatures_match,
 )
-
-
-def _make_dark_wechat_window(
-    width: int,
-    height: int,
-    nav_x: int = 60,
-    sidebar_x: int = 300,
-    header_y: int | None = 51,
-    composer_y: int | None = None,
-    with_bubbles: bool = True,
-) -> Image.Image:
-    """Synthesize a Dark Mode WeChat 4.x window at arbitrary resolution and splitter layout."""
-    img = Image.new("RGB", (width, height), (30, 30, 31))
-    draw = ImageDraw.Draw(img)
-
-    # Left navigation rail
-    draw.rectangle((0, 0, nav_x - 1, height - 1), fill=(69, 69, 71))
-    # Session list sidebar + 1px splitter
-    draw.rectangle((nav_x, 0, sidebar_x - 1, height - 1), fill=(47, 47, 48))
-    draw.line((sidebar_x, 0, sidebar_x, height - 1), fill=(32, 32, 33))
-
-    # Search bar pill in top sidebar
-    draw.rectangle((nav_x, 0, sidebar_x - 1, 51), fill=(59, 59, 61))
-    draw.rectangle((nav_x + 12, 16, sidebar_x - 45, 39), fill=(69, 69, 71))
-
-    if header_y is not None and composer_y is not None:
-        # Header bottom 1px hairline
-        draw.line((sidebar_x + 1, header_y, width - 1, header_y), fill=(37, 37, 38))
-        # Composer top 2px hairline + bottom status hairline near H-14
-        draw.line((sidebar_x + 1, composer_y, width - 1, composer_y), fill=(41, 41, 42))
-        draw.line(
-            (sidebar_x + 1, composer_y + 1, width - 1, composer_y + 1),
-            fill=(43, 43, 44),
-        )
-        draw.line(
-            (sidebar_x + 1, height - 14, width - 1, height - 14),
-            fill=(41, 41, 42),
-        )
-
-        if with_bubbles and composer_y - header_y > 240:
-            # Draw left-aligned OTHER avatars/bubbles to verify they don't fool sidebar_x
-            y_cursor = header_y + 30
-            while y_cursor + 50 < composer_y - 20:
-                draw.rectangle(
-                    (sidebar_x + 20, y_cursor, sidebar_x + 56, y_cursor + 36),
-                    fill=(90, 120, 160),
-                )
-                draw.rectangle(
-                    (sidebar_x + 68, y_cursor, min(width - 60, sidebar_x + 260), y_cursor + 42),
-                    fill=(47, 47, 48),
-                )
-                y_cursor += 95
-
-    return img
 
 
 @pytest.mark.parametrize(
@@ -99,13 +54,14 @@ def test_detect_main_window_layout_across_sizes(
     header_y: int,
     composer_y: int,
 ) -> None:
-    img = _make_dark_wechat_window(
+    img = make_dark_wechat_window(
         width=width,
         height=height,
         nav_x=nav_x,
         sidebar_x=sidebar_x,
         header_y=header_y,
         composer_y=composer_y,
+        with_bubbles=True,
     )
     layout = detect_main_window_layout(img)
 
@@ -122,7 +78,7 @@ def test_detect_main_window_layout_across_sizes(
 
 
 def test_detect_main_window_layout_when_no_chat_open() -> None:
-    img = _make_dark_wechat_window(
+    img = make_dark_wechat_window(
         width=960,
         height=720,
         nav_x=60,
@@ -194,7 +150,7 @@ def test_detect_main_window_layout_ignores_wide_message_bubbles(
     bubble_left: int,
     bubble_right: int,
 ) -> None:
-    img = _make_dark_wechat_window(
+    img = make_dark_wechat_window(
         width=width,
         height=height,
         nav_x=60,
@@ -604,16 +560,28 @@ def test_refine_ascii_boxes_url_substrings_sibling_guards_and_continuations() ->
 def test_ocr_region_disables_language_correction_on_auxiliary_english_request(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from types import SimpleNamespace
     import Quartz
     import wechat_mcp.wechat_vision as wv
 
-    created_requests: list[object] = []
+    def make_obs(text: str, conf: float = 0.80) -> object:
+        cand = SimpleNamespace(string=lambda: text, confidence=lambda: conf)
+        bb = SimpleNamespace(
+            origin=SimpleNamespace(x=0.1, y=0.2),
+            size=SimpleNamespace(width=0.6, height=0.2),
+        )
+        return SimpleNamespace(topCandidates_=lambda _n: [cand], boundingBox=lambda: bb)
+
+    created_requests: list[FakeTextRequest] = []
+    performed_batches: list[tuple[object, list[FakeTextRequest]]] = []
+    scenario = {"primary": [make_obs("File Transter", 0.50)], "en": [make_obs("File Transfer", 1.00)]}
 
     class FakeTextRequest:
         def __init__(self) -> None:
             self.level = None
             self.languages: list[str] = []
             self.uses_language_correction: bool | None = None
+            self._results: list[object] = []
 
         @classmethod
         def alloc(cls) -> FakeTextRequest:
@@ -633,7 +601,7 @@ def test_ocr_region_disables_language_correction_on_auxiliary_english_request(
             self.uses_language_correction = flag
 
         def results(self) -> list[object]:
-            return []
+            return self._results
 
     class FakeHandler:
         @classmethod
@@ -646,7 +614,13 @@ def test_ocr_region_disables_language_correction_on_auxiliary_english_request(
         def performRequests_error_(
             self, reqs: list[FakeTextRequest], _err: object
         ) -> tuple[bool, None]:
-            assert len(reqs) == 2
+            performed_batches.append((self, list(reqs)))
+            for req in reqs:
+                req._results = (
+                    list(scenario["en"])
+                    if req.languages == ["en-US"]
+                    else list(scenario["primary"])
+                )
             return True, None
 
     cs = Quartz.CGColorSpaceCreateDeviceRGB()
@@ -658,21 +632,43 @@ def test_ocr_region_disables_language_correction_on_auxiliary_english_request(
     snap = WindowSnapshot(
         window_id=1,
         title="Weixin",
-        bounds=Rect(0.0, 0.0, 8.0, 8.0),
+        bounds=Rect(0.0, 0.0, 100.0, 80.0),
         cg_image=cg_img,
-        image_1x=Image.new("RGB", (8, 8), (32, 32, 32)),
+        image_1x=Image.new("RGB", (100, 80), (32, 32, 32)),
     )
 
     monkeypatch.setattr(wv.Vision, "VNRecognizeTextRequest", FakeTextRequest)
     monkeypatch.setattr(wv.Vision, "VNImageRequestHandler", FakeHandler)
 
-    wv.ocr_region(snap, uses_language_correction=True)
+    # 1. ASCII box triggers stage-2 en_request (LC=False) on the SAME handler instance
+    boxes_ascii = wv.ocr_region(snap, uses_language_correction=True)
+    assert [b.text for b in boxes_ascii] == ["File Transfer"]
     assert len(created_requests) == 2
-    primary_req, en_req = created_requests  # type: ignore[misc]
+    assert len(performed_batches) == 2
+    assert performed_batches[0][0] is performed_batches[1][0]
+    assert len(performed_batches[0][1]) == 1 and len(performed_batches[1][1]) == 1
+    primary_req, en_req = created_requests
     assert primary_req.languages == ["zh-Hans", "zh-Hant", "en-US"]
     assert primary_req.uses_language_correction is True
     assert en_req.languages == ["en-US"]
     assert en_req.uses_language_correction is False
+
+    # 2. Pure-CJK observations skip stage-2 en_request completely
+    created_requests.clear()
+    performed_batches.clear()
+    scenario["primary"] = [make_obs("聊天信息", 0.96), make_obs("备注", 0.95)]
+    boxes_cjk = wv.ocr_region(snap, uses_language_correction=True)
+    assert [b.text for b in boxes_cjk] == ["聊天信息", "备注"]
+    assert len(created_requests) == 1
+    assert len(performed_batches) == 1
+
+    # 3. Empty OCR results also skip stage-2 en_request completely
+    created_requests.clear()
+    performed_batches.clear()
+    scenario["primary"] = []
+    assert wv.ocr_region(snap, uses_language_correction=True) == []
+    assert len(created_requests) == 1
+    assert len(performed_batches) == 1
 
 
 def test_refine_ascii_boxes_round1_review_regressions() -> None:
@@ -834,6 +830,185 @@ def test_refine_ascii_boxes_round1_review_regressions() -> None:
         "主站 https://docs.qq.com/doc/DVnVWa0VjeFd0WGZk 备用 https://docs.qq.com/doc/DVnVWa0VjeFd0WGZk",
         "对比 https://docs.qq.com/sheet/DVnVWa0VjeFd0WGZk?tab=d 和 https://docs.qq.com/sheet/DVnVWa0VjeFd0WGZk?tab=a",
     ]
+
+
+def test_cgwindow_enumeration_helpers_share_visibility_filter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import wechat_mcp.wechat_vision as wv
+
+    raw_cgwindows = [
+        # Main window (layer 0)
+        {
+            "kCGWindowOwnerPID": 777,
+            "kCGWindowNumber": 10,
+            "kCGWindowName": "Weixin",
+            "kCGWindowLayer": 0,
+            "kCGWindowAlpha": 1.0,
+            "kCGWindowBounds": {"X": 100, "Y": 50, "Width": 1000, "Height": 720},
+        },
+        # Auxiliary layer-0 dialog (e.g. Profile Card / Edit Contact)
+        {
+            "kCGWindowOwnerPID": 777,
+            "kCGWindowNumber": 11,
+            "kCGWindowName": "",
+            "kCGWindowLayer": 0,
+            "kCGWindowAlpha": 1.0,
+            "kCGWindowBounds": {"X": 260, "Y": 160, "Width": 320, "Height": 380},
+        },
+        # Floating context menu / search popup (layer 3)
+        {
+            "kCGWindowOwnerPID": 777,
+            "kCGWindowNumber": 12,
+            "kCGWindowName": "",
+            "kCGWindowLayer": 3,
+            "kCGWindowAlpha": 1.0,
+            "kCGWindowBounds": {"X": 160, "Y": 90, "Width": 368, "Height": 640},
+        },
+        # Collapsed 54pt search input pill (layer 3)
+        {
+            "kCGWindowOwnerPID": 777,
+            "kCGWindowNumber": 13,
+            "kCGWindowName": "",
+            "kCGWindowLayer": 3,
+            "kCGWindowAlpha": 1.0,
+            "kCGWindowBounds": {"X": 160, "Y": 52, "Width": 368, "Height": 54},
+        },
+        # Transparent / hidden window (alpha 0.0) and foreign PID window must be ignored
+        {
+            "kCGWindowOwnerPID": 777,
+            "kCGWindowNumber": 14,
+            "kCGWindowLayer": 0,
+            "kCGWindowAlpha": 0.0,
+            "kCGWindowBounds": {"X": 100, "Y": 50, "Width": 800, "Height": 600},
+        },
+        {
+            "kCGWindowOwnerPID": 999,
+            "kCGWindowNumber": 15,
+            "kCGWindowLayer": 0,
+            "kCGWindowAlpha": 1.0,
+            "kCGWindowBounds": {"X": 100, "Y": 50, "Width": 800, "Height": 600},
+        },
+    ]
+    monkeypatch.setattr(
+        wv.Quartz, "CGWindowListCopyWindowInfo", lambda _opts, _wid: raw_cgwindows
+    )
+
+    layer0 = list_wechat_windows(777)
+    assert [w["window_id"] for w in layer0] == [10, 11]
+    assert set(layer0[0].keys()) == {"window_id", "title", "bounds"}
+
+    overlays = list_wechat_overlay_windows(777, exclude_window_ids={13})
+    assert [w["window_id"] for w in overlays] == [11, 12]
+    overlays_no_aux = list_wechat_overlay_windows(777, include_aux_layer0=False)
+    assert [w["window_id"] for w in overlays_no_aux] == [12, 13]
+
+    main_bounds = Rect(100.0, 50.0, 1000.0, 720.0)
+    popup = find_search_popup_window(777, main_bounds)
+    assert popup is not None and popup["window_id"] == 12
+    # When only the 54pt collapsed bar is visible, default min_height=85 skips it while min_height=40 finds it
+    monkeypatch.setattr(
+        wv.Quartz,
+        "CGWindowListCopyWindowInfo",
+        lambda _opts, _wid: [w for w in raw_cgwindows if w["kCGWindowNumber"] != 12],
+    )
+    assert find_search_popup_window(777, main_bounds) is None
+    collapsed = find_search_popup_window(777, main_bounds, min_height=40.0)
+    assert collapsed is not None and collapsed["window_id"] == 13
+
+
+def test_compute_region_signature_signatures_match_and_find_box_matching_phrases() -> None:
+    rgba = Image.new("RGBA", (400, 220), (30, 30, 31, 255))
+    ImageDraw.Draw(rgba).rectangle((50, 40, 260, 140), fill=(68, 207, 141, 255))
+    region = Rect(20.0, 20.0, 320.0, 160.0)
+
+    sig_a = compute_region_signature(rgba, region, grid_size=(64, 24), insets=(6, 4, 6, 6))
+    assert len(sig_a) == 64 * 24 * 3
+    assert signatures_match(sig_a, sig_a) is True
+    assert signatures_match(sig_a, None) is False
+    assert signatures_match(None, sig_a) is False
+    assert signatures_match(sig_a, sig_a[:-3]) is False
+
+    #Collapsed insets or out-of-bounds rects return b""
+    assert compute_region_signature(rgba, Rect(10.0, 10.0, 10.0, 10.0), insets=(6, 4, 6, 6)) == b""
+    assert compute_region_signature(rgba, Rect(500.0, 300.0, 50.0, 50.0)) == b""
+
+    # Minor <=4 single-byte compositor jitter matches under default (0.018, 4), while larger diff rejects
+    jittered = bytes([min(255, sig_a[0] + 3)]) + sig_a[1:]
+    assert signatures_match(sig_a, jittered) is True
+    spiked = bytes([min(255, sig_a[0] + 9)]) + sig_a[1:]
+    assert signatures_match(sig_a, spiked) is False
+    assert signatures_match(sig_a, spiked, max_mean_diff=1.5, max_channel_diff=16) is True
+
+    # Non-multiple-of-3 byte buffer exercises direct byte fallback cleanly
+    assert signatures_match(b"\x10\x20\x30\x40", b"\x12\x20\x30\x40", max_mean_diff=1.0, max_channel_diff=4) is True
+    assert signatures_match(b"\x10\x20\x30\x40", b"\x19\x20\x30\x40", max_mean_diff=5.0, max_channel_diff=4) is False
+
+    boxes = [
+        OCRTextBox("  普通消息  ", Rect(10.0, 10.0, 80.0, 16.0), 0.9),
+        OCRTextBox("  Unable to Quote retracted content  ", Rect(10.0, 40.0, 220.0, 16.0), 0.95),
+    ]
+    assert (
+        find_box_matching_phrases(boxes, (p for p in ("不存在", "UNABLE TO QUOTE")))
+        == "Unable to Quote retracted content"
+    )
+    assert find_box_matching_phrases(boxes, ("群聊名称", "设置备注")) is None
+
+
+def test_estimate_vertical_shift_1d_to_2d_narrow_bubble_and_cross_side_card_alias() -> None:
+    tall_area = Rect(300.0, 52.0, 780.0, 1627.0)
+
+    # 1. Single narrow 1-band green bubble (45x36 out of 740px width) moved by odd (+173px) and even (-244px) shifts
+    for expected_dy in (173, -244):
+        f0 = Image.new("RGB", (1080, 1879), (30, 30, 31))
+        ImageDraw.Draw(f0).rectangle((880, 600, 925, 636), fill=(68, 207, 141))
+        f1 = Image.new("RGB", (1080, 1879), (30, 30, 31))
+        ImageDraw.Draw(f1).rectangle(
+            (880, 600 + expected_dy, 925, 636 + expected_dy), fill=(68, 207, 141)
+        )
+        assert (
+            estimate_vertical_shift(
+                compute_row_profile(f0, tall_area),
+                compute_row_profile(f1, tall_area),
+            )
+            == expected_dy
+        )
+
+    # 2. Low-1D-variance balanced dark/bright split card (<0.4*n 1D variance) falls back cleanly to full 2D
+    lm0 = Image.new("RGB", (1080, 1879), (80, 80, 80))
+    dlm0 = ImageDraw.Draw(lm0)
+    dlm0.rectangle((368, 420, 630, 720), fill=(30, 30, 30))
+    dlm0.rectangle((631, 420, 893, 720), fill=(130, 130, 130))
+    lm1 = Image.new("RGB", (1080, 1879), (80, 80, 80))
+    dlm1 = ImageDraw.Draw(lm1)
+    dlm1.rectangle((368, 539, 630, 839), fill=(30, 30, 30))
+    dlm1.rectangle((631, 539, 893, 839), fill=(130, 130, 130))
+    assert (
+        estimate_vertical_shift(
+            compute_row_profile(lm0, tall_area),
+            compute_row_profile(lm1, tall_area),
+        )
+        == 119
+    )
+
+    # 3. Cross-side 300px tall card 1D alias (dy=-60 broad 1D plateau vs true 2D shift dy=+420)
+    ca = Image.new("RGB", (1080, 1879), (30, 30, 31))
+    dca = ImageDraw.Draw(ca)
+    dca.rectangle((368, 200, 540, 500), fill=(90, 90, 95))
+    dca.rectangle((368, 600, 480, 650), fill=(68, 207, 141))
+
+    cb = Image.new("RGB", (1080, 1879), (30, 30, 31))
+    dcb = ImageDraw.Draw(cb)
+    dcb.rectangle((760, 140, 932, 440), fill=(120, 210, 140))
+    dcb.rectangle((368, 620, 540, 920), fill=(90, 90, 95))
+    dcb.rectangle((368, 1020, 480, 1070), fill=(68, 207, 141))
+    assert (
+        estimate_vertical_shift(
+            compute_row_profile(ca, tall_area),
+            compute_row_profile(cb, tall_area),
+        )
+        == 420
+    )
 
 
 

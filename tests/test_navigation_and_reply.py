@@ -4,18 +4,9 @@ import pytest
 from PIL import Image, ImageDraw
 
 import wechat_mcp.wechat_accessibility as wx_ax
+from conftest import make_snapshot, paint_text_box
 from wechat_mcp.reply_to_messages_by_chat_utils import compute_composer_input_point
 from wechat_mcp.wechat_vision import OCRTextBox, Rect, WindowSnapshot
-
-
-def _paint_text_box(
-    img: Image.Image, rect: Rect, color: tuple[int, int, int]
-) -> None:
-    draw = ImageDraw.Draw(img)
-    draw.rectangle(
-        (int(rect.x), int(rect.y), int(rect.right), int(rect.bottom)),
-        fill=color,
-    )
 
 
 def test_normalize_chat_title() -> None:
@@ -33,9 +24,9 @@ def test_extract_chat_title_from_header_ignores_right_icons(
     title_part1 = Rect(316.0, 19.0, 70.0, 16.0)
     title_count = Rect(392.0, 19.0, 36.0, 16.0)
     right_dots = Rect(1030.0, 20.0, 22.0, 12.0)
-    _paint_text_box(img, title_part1, (228, 228, 230))
-    _paint_text_box(img, title_count, (228, 228, 230))
-    _paint_text_box(img, right_dots, (180, 180, 180))
+    paint_text_box(img, title_part1, (228, 228, 230))
+    paint_text_box(img, title_count, (228, 228, 230))
+    paint_text_box(img, right_dots, (180, 180, 180))
 
     snap = WindowSnapshot(
         window_id=1,
@@ -71,11 +62,11 @@ def test_extract_sidebar_chat_targets_skips_previews_and_timestamps(
     r_bob_title = Rect(116.0, 134.0, 60.0, 14.0)
     r_bob_preview = Rect(116.0, 155.0, 140.0, 14.0)
 
-    _paint_text_box(img, r_alice_title, (228, 228, 230))
-    _paint_text_box(img, r_alice_time, (124, 124, 127))
-    _paint_text_box(img, r_alice_preview, (245, 221, 86))
-    _paint_text_box(img, r_bob_title, (228, 228, 230))
-    _paint_text_box(img, r_bob_preview, (124, 124, 127))
+    paint_text_box(img, r_alice_title, (228, 228, 230))
+    paint_text_box(img, r_alice_time, (124, 124, 127))
+    paint_text_box(img, r_alice_preview, (245, 221, 86))
+    paint_text_box(img, r_bob_title, (228, 228, 230))
+    paint_text_box(img, r_bob_preview, (124, 124, 127))
 
     snap = WindowSnapshot(
         window_id=1,
@@ -125,11 +116,11 @@ def test_search_popup_parsing_and_exact_matching(
     row_oa_item = Rect(79.0, 390.0, 113.0, 14.0)
 
     for r in (hdr_contacts, hdr_groups, hdr_features):
-        _paint_text_box(popup_img, r, (118, 118, 122))
-    _paint_text_box(popup_img, view_all_c, (122, 135, 159))
+        paint_text_box(popup_img, r, (118, 118, 122))
+    paint_text_box(popup_img, view_all_c, (122, 135, 159))
     for r in (row_c1, row_g1, row_ft, row_oa_item):
-        _paint_text_box(popup_img, r, (224, 224, 228))
-    _paint_text_box(popup_img, row_g1_sub, (28, 141, 88))
+        paint_text_box(popup_img, r, (224, 224, 228))
+    paint_text_box(popup_img, row_g1_sub, (28, 141, 88))
 
     popup_snap = WindowSnapshot(
         window_id=99,
@@ -204,9 +195,9 @@ def test_sidebar_filters_unread_badges_avatars_and_merges_jittered_words(
     weekday_time = Rect(248.0, 136.0, 42.0, 11.0)
 
     for r in (badge_rect, avatar_txt, alice_rect, word_my, word_group):
-        _paint_text_box(img, r, (235, 235, 235))
+        paint_text_box(img, r, (235, 235, 235))
     for r in (compound_time, weekday_time):
-        _paint_text_box(img, r, (124, 124, 127))
+        paint_text_box(img, r, (124, 124, 127))
 
     snap = WindowSnapshot(
         window_id=1,
@@ -246,8 +237,8 @@ def test_sidebar_preserves_sun_and_monday_names_in_title_column(
     r_alice_sun = Rect(156.0, 134.0, 26.0, 14.0)
 
     for r in (r_sun, r_wei, r_alice, r_alice_sun):
-        _paint_text_box(img, r, (235, 235, 235))
-    _paint_text_box(img, r_time, (124, 124, 127))
+        paint_text_box(img, r, (235, 235, 235))
+    paint_text_box(img, r_time, (124, 124, 127))
 
     snap = WindowSnapshot(
         window_id=1,
@@ -287,11 +278,11 @@ def test_search_popup_cross_x65_split_header_and_jittered_words(
     va_part2 = Rect(66.0, 120.0, 44.0, 12.0)
 
     for r in (hdr_part1, hdr_part2):
-        _paint_text_box(popup_img, r, (118, 118, 122))
+        paint_text_box(popup_img, r, (118, 118, 122))
     for r in (name_part1, name_part2):
-        _paint_text_box(popup_img, r, (224, 224, 228))
+        paint_text_box(popup_img, r, (224, 224, 228))
     for r in (va_part1, va_part2):
-        _paint_text_box(popup_img, r, (122, 135, 159))
+        paint_text_box(popup_img, r, (122, 135, 159))
 
     popup_snap = WindowSnapshot(
         window_id=99,
@@ -510,8 +501,8 @@ def test_light_mode_and_chinese_ui_header_sidebar_and_search_popup(
     header = Rect(300.0, 0.0, 664.0, 51.0)
     hdr_title = Rect(316.0, 18.0, 88.0, 16.0)
     hdr_count = Rect(408.0, 18.0, 38.0, 16.0)
-    _paint_text_box(main_img, hdr_title, (33, 33, 35))
-    _paint_text_box(main_img, hdr_count, (33, 33, 35))
+    paint_text_box(main_img, hdr_title, (33, 33, 35))
+    paint_text_box(main_img, hdr_count, (33, 33, 35))
 
     # 2. Light Mode + Chinese sidebar rows with Chinese timestamps & dim gray previews
     sidebar = Rect(60.0, 52.0, 240.0, 689.0)
@@ -527,9 +518,9 @@ def test_light_mode_and_chinese_ui_header_sidebar_and_search_popup(
     date_time = Rect(238.0, 202.0, 52.0, 12.0)
 
     for r in (ft_title, grp_title, date_title):
-        _paint_text_box(main_img, r, (35, 35, 37))
+        paint_text_box(main_img, r, (35, 35, 37))
     for r in (ft_time, ft_preview, grp_time, grp_preview, date_time):
-        _paint_text_box(main_img, r, (165, 165, 168))
+        paint_text_box(main_img, r, (165, 165, 168))
 
     main_snap = WindowSnapshot(
         window_id=1,
@@ -590,11 +581,11 @@ def test_light_mode_and_chinese_ui_header_sidebar_and_search_popup(
     row_oa = Rect(79.0, 414.0, 88.0, 15.0)
 
     for r in (hdr_contacts, hdr_groups, hdr_features, hdr_oa):
-        _paint_text_box(popup_img, r, (166, 166, 168))
-    _paint_text_box(popup_img, view_all_c, (87, 107, 149))
+        paint_text_box(popup_img, r, (166, 166, 168))
+    paint_text_box(popup_img, view_all_c, (87, 107, 149))
     for r in (row_c1, row_g1, row_ft, row_oa):
-        _paint_text_box(popup_img, r, (32, 32, 34))
-    _paint_text_box(popup_img, row_g1_sub, (150, 150, 152))
+        paint_text_box(popup_img, r, (32, 32, 34))
+    paint_text_box(popup_img, row_g1_sub, (150, 150, 152))
 
     popup_snap = WindowSnapshot(
         window_id=88,
@@ -718,6 +709,163 @@ def test_light_mode_and_chinese_ui_header_sidebar_and_search_popup(
         "群聊",
     }.issubset(wx_ax.KNOWN_SEARCH_SECTIONS)
     assert wx_ax._TIME_LIKE_RE.match("昨天 早上 8:15") is not None
+
+
+def test_matches_menu_label_and_is_same_chat_name() -> None:
+    quote_labels = frozenset({"quote", "引用"})
+    edit_labels = frozenset({"edit contact", "设置备注和标签"})
+
+    assert wx_ax.matches_menu_label("Quote", quote_labels) is True
+    assert wx_ax.matches_menu_label("  G Quote… ", quote_labels) is True
+    assert wx_ax.matches_menu_label("→ 引用...", quote_labels) is True
+    assert wx_ax.matches_menu_label("✎ 设置备注和标签...", edit_labels) is True
+    assert wx_ax.matches_menu_label("12 Edit Contact", edit_labels) is True
+    assert wx_ax.matches_menu_label("   ...  ", quote_labels) is False
+    assert wx_ax.matches_menu_label("Quote reply message", quote_labels) is False
+
+    assert wx_ax.is_same_chat_name("Alice Wang", "  alice wang ") is True
+    assert wx_ax.is_same_chat_name(None, "Alice") is False
+    assert wx_ax.is_same_chat_name("Alice", "   ") is False
+    assert wx_ax.is_same_chat_name("文件传输助手", "File Transfer") is True
+    assert (
+        wx_ax.is_same_chat_name(
+            "文件传输助手", "File Transfer", allow_file_transfer_alias=False
+        )
+        is False
+    )
+
+
+def test_poll_until_bounds_monkeypatched_sleep_and_preserves_caller_seams(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr(wx_ax.time, "sleep", lambda s: sleeps.append(s))
+
+    # 1. Immediate hit incurs zero sleeps when sleep_first=False
+    assert wx_ax.poll_until(lambda: "ready", timeout=1.0, interval=0.1) == "ready"
+    assert sleeps == []
+
+    # 2. Delayed hit with sleep_first=True sleeps before every probe
+    calls = {"n": 0}
+
+    def delayed_probe() -> str | None:
+        calls["n"] += 1
+        return "found" if calls["n"] == 3 else None
+
+    assert (
+        wx_ax.poll_until(delayed_probe, timeout=1.0, interval=0.15, sleep_first=True)
+        == "found"
+    )
+    assert calls["n"] == 3
+    assert sleeps == [0.15, 0.15, 0.15]
+
+    # 3. Always-None probe under no-op time.sleep terminates strictly at max_polls without busy-spinning
+    sleeps.clear()
+    miss_calls = {"n": 0}
+
+    def miss_probe() -> None:
+        miss_calls["n"] += 1
+        return None
+
+    assert wx_ax.poll_until(miss_probe, timeout=0.5, interval=0.1) is None
+    assert miss_calls["n"] == 7  # int(0.5 / 0.1) + 2 == 7
+    assert len(sleeps) == 6
+
+    # 4. get_search_list uses bounded poll_until and honors wx_ax monkeypatches
+    monkeypatch.setattr(wx_ax, "_get_running_wechat_pid", lambda required=False: 4321)
+    monkeypatch.setattr(
+        wx_ax,
+        "find_main_wechat_window",
+        lambda _pid: {"window_id": 1, "bounds": Rect(0.0, 0.0, 900.0, 700.0)},
+    )
+    popup_polls = {"n": 0}
+    monkeypatch.setattr(
+        wx_ax,
+        "find_search_popup_window",
+        lambda _pid, _bounds: (popup_polls.__setitem__("n", popup_polls["n"] + 1) or None),
+    )
+    with pytest.raises(RuntimeError, match="search results popup"):
+        wx_ax.get_search_list(timeout=0.35)
+    assert popup_polls["n"] == 5
+
+
+def test_search_popup_snapshot_cache_reuses_fresh_frame_and_invalidates_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bounds = Rect(180.0, 90.0, 368.0, 420.0)
+    popup_info = {"window_id": 77, "bounds": bounds}
+    popup_img = Image.new("RGB", (368, 420), (42, 42, 44))
+    hdr_rect = Rect(35.0, 20.0, 52.0, 12.0)
+    row_rect = Rect(79.0, 66.0, 84.0, 14.0)
+    paint_text_box(popup_img, hdr_rect, (118, 118, 122))
+    paint_text_box(popup_img, row_rect, (224, 224, 228))
+    snap = make_snapshot(popup_img, bounds=bounds, window_id=77, title="")
+
+    captures = {"n": 0}
+    ocr_mode = {"empty": False}
+
+    def fake_capture(_win: dict[str, object]) -> WindowSnapshot:
+        captures["n"] += 1
+        return snap
+
+    def fake_ocr(_snap: WindowSnapshot, region: Rect | None = None) -> list[OCRTextBox]:
+        if ocr_mode["empty"]:
+            return [OCRTextBox("最近搜索", hdr_rect, 0.99)]
+        if region is not None:
+            return [OCRTextBox("Contacts", hdr_rect, 0.99)]
+        return [
+            OCRTextBox("Contacts", hdr_rect, 0.99),
+            OCRTextBox("Alice Wang", row_rect, 0.98),
+        ]
+
+    monkeypatch.setattr(wx_ax, "capture_window", fake_capture)
+    monkeypatch.setattr(wx_ax, "ocr_region", fake_ocr)
+    monkeypatch.setattr(wx_ax, "_get_running_wechat_pid", lambda required=False: None)
+
+    with wx_ax.wechat_turn_cache():
+        # Non-empty _is_empty_search_popup caches psnap; _collect_search_entries reuses it once
+        assert wx_ax._is_empty_search_popup(popup_info) is False
+        assert captures["n"] == 1
+        entries = wx_ax._collect_search_entries(popup_info)
+        assert captures["n"] == 1
+        assert [e.text for e in entries if not e.is_header] == ["Alice Wang"]
+
+        # One-shot consumption: a subsequent _collect_search_entries captures fresh
+        wx_ax._collect_search_entries(popup_info)
+        assert captures["n"] == 2
+
+        # invalidate_main_window_cache() clears cached search_popup immediately
+        assert wx_ax._is_empty_search_popup(popup_info) is False
+        assert captures["n"] == 3
+        wx_ax.invalidate_main_window_cache()
+        wx_ax._collect_search_entries(popup_info)
+        assert captures["n"] == 4
+
+        # Resized popup bounds or replaced capture_window bypasses cached psnap
+        assert wx_ax._is_empty_search_popup(popup_info) is False
+        assert captures["n"] == 5
+        wx_ax._collect_search_entries(
+            {"window_id": 77, "bounds": Rect(180.0, 90.0, 368.0, 560.0)}
+        )
+        assert captures["n"] == 6
+
+        assert wx_ax._is_empty_search_popup(popup_info) is False
+        assert captures["n"] == 7
+        monkeypatch.setattr(
+            wx_ax, "capture_window", lambda w: fake_capture(w)
+        )
+        wx_ax._collect_search_entries(popup_info)
+        assert captures["n"] == 8
+
+        # Empty '最近搜索' popup returns True and must NOT cache psnap
+        ocr_mode["empty"] = True
+        assert wx_ax._is_empty_search_popup(popup_info) is True
+        assert getattr(wx_ax._TURN_CACHE, "search_popup", None) is None
+        ocr_mode["empty"] = False
+        assert wx_ax._is_empty_search_popup(popup_info) is False
+
+    # Exiting wechat_turn_cache() clears _TURN_CACHE.search_popup
+    assert getattr(wx_ax._TURN_CACHE, "search_popup", None) is None
 
 
 

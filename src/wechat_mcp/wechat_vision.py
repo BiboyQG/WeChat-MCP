@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 import math
 from operator import sub
@@ -8,7 +9,7 @@ from typing import Any
 
 import Quartz
 import Vision
-from PIL import Image
+from PIL import Image, ImageChops
 
 from .logging_config import logger
 
@@ -53,9 +54,6 @@ class Rect:
 
     def contains_point(self, px: float, py: float) -> bool:
         return self.x <= px <= self.right and self.y <= py <= self.bottom
-
-    def offset(self, dx: float, dy: float) -> Rect:
-        return Rect(self.x + dx, self.y + dy, self.width, self.height)
 
     def iou(self, other: Rect) -> float:
         ix0 = max(self.x, other.x)
@@ -128,39 +126,50 @@ def ensure_screen_recording_permission() -> None:
         )
 
 
-def list_wechat_windows(pid: int) -> list[dict[str, Any]]:
-    """Return visible standard (layer-0) CGWindow dictionaries belonging to WeChat."""
+def _iter_visible_wechat_cgwindows(pid: int) -> Iterator[dict[str, Any]]:
+    """Yield visible on-screen CGWindow metadata dicts owned by `pid` (`alpha > 0.01`)."""
     options = (
         Quartz.kCGWindowListOptionOnScreenOnly
         | Quartz.kCGWindowListExcludeDesktopElements
     )
-    raw_windows = Quartz.CGWindowListCopyWindowInfo(options, Quartz.kCGNullWindowID) or []
-    result: list[dict[str, Any]] = []
+    raw_windows = (
+        Quartz.CGWindowListCopyWindowInfo(options, Quartz.kCGNullWindowID) or []
+    )
     for win in raw_windows:
         if win.get("kCGWindowOwnerPID") != pid:
             continue
-        if win.get("kCGWindowLayer", 0) != 0:
-            continue
         if float(win.get("kCGWindowAlpha", 1.0)) <= 0.01:
             continue
-        bounds = win.get("kCGWindowBounds") or {}
-        width = float(bounds.get("Width", 0.0))
-        height = float(bounds.get("Height", 0.0))
-        if width < 120.0 or height < 80.0:
+        raw_id = win.get("kCGWindowNumber")
+        if raw_id is None:
             continue
-        result.append(
-            {
-                "window_id": int(win["kCGWindowNumber"]),
-                "title": str(win.get("kCGWindowName") or ""),
-                "bounds": Rect(
-                    x=float(bounds.get("X", 0.0)),
-                    y=float(bounds.get("Y", 0.0)),
-                    width=width,
-                    height=height,
-                ),
-            }
-        )
-    return result
+        bounds = win.get("kCGWindowBounds") or {}
+        yield {
+            "window_id": int(raw_id),
+            "title": str(win.get("kCGWindowName") or ""),
+            "layer": int(win.get("kCGWindowLayer", 0)),
+            "bounds": Rect(
+                x=float(bounds.get("X", 0.0)),
+                y=float(bounds.get("Y", 0.0)),
+                width=float(bounds.get("Width", 0.0)),
+                height=float(bounds.get("Height", 0.0)),
+            ),
+        }
+
+
+def list_wechat_windows(pid: int) -> list[dict[str, Any]]:
+    """Return visible standard (layer-0) CGWindow dictionaries belonging to WeChat."""
+    return [
+        {
+            "window_id": win["window_id"],
+            "title": win["title"],
+            "bounds": win["bounds"],
+        }
+        for win in _iter_visible_wechat_cgwindows(pid)
+        if win["layer"] == 0
+        and win["bounds"].width >= 120.0
+        and win["bounds"].height >= 80.0
+    ]
 
 
 def find_wechat_window_by_title(pid: int, title: str) -> dict[str, Any] | None:
@@ -182,45 +191,21 @@ def list_wechat_overlay_windows(
     Return visible WeChat popup, context-menu, profile-card, or dialog CGWindows
     (`layer > 0`, plus optional non-main `layer == 0` auxiliary windows).
     """
-    options = (
-        Quartz.kCGWindowListOptionOnScreenOnly
-        | Quartz.kCGWindowListExcludeDesktopElements
-    )
-    raw_windows = Quartz.CGWindowListCopyWindowInfo(options, Quartz.kCGNullWindowID) or []
     result: list[dict[str, Any]] = []
-    for win in raw_windows:
-        if win.get("kCGWindowOwnerPID") != pid:
+    for win in _iter_visible_wechat_cgwindows(pid):
+        if win["window_id"] in exclude_window_ids:
             continue
-        win_id = int(win.get("kCGWindowNumber", -1))
-        if win_id in exclude_window_ids:
-            continue
-        if float(win.get("kCGWindowAlpha", 1.0)) <= 0.01:
-            continue
-        layer = int(win.get("kCGWindowLayer", 0))
-        title = str(win.get("kCGWindowName") or "")
+        layer = win["layer"]
         if layer < 0:
             continue
-        if layer == 0:
-            if not include_aux_layer0 or title in MAIN_WINDOW_TITLES:
-                continue
-        bounds = win.get("kCGWindowBounds") or {}
-        width = float(bounds.get("Width", 0.0))
-        height = float(bounds.get("Height", 0.0))
-        if width < min_width or height < min_height:
+        if layer == 0 and (
+            not include_aux_layer0 or win["title"] in MAIN_WINDOW_TITLES
+        ):
             continue
-        result.append(
-            {
-                "window_id": win_id,
-                "title": title,
-                "layer": layer,
-                "bounds": Rect(
-                    x=float(bounds.get("X", 0.0)),
-                    y=float(bounds.get("Y", 0.0)),
-                    width=width,
-                    height=height,
-                ),
-            }
-        )
+        bounds = win["bounds"]
+        if bounds.width < min_width or bounds.height < min_height:
+            continue
+        result.append(win)
     return result
 
 
@@ -230,72 +215,141 @@ def find_search_popup_window(
     """
     Locate WeChat 4.x's floating global-search popover window (typically layer > 0).
     """
-    options = (
-        Quartz.kCGWindowListOptionOnScreenOnly
-        | Quartz.kCGWindowListExcludeDesktopElements
-    )
-    raw_windows = Quartz.CGWindowListCopyWindowInfo(options, Quartz.kCGNullWindowID) or []
-    candidates: list[dict[str, Any]] = []
-    for win in raw_windows:
-        if win.get("kCGWindowOwnerPID") != pid:
-            continue
-        layer = int(win.get("kCGWindowLayer", 0))
-        if layer <= 0:
-            continue
-        if float(win.get("kCGWindowAlpha", 1.0)) <= 0.01:
-            continue
-        bounds = win.get("kCGWindowBounds") or {}
-        width = float(bounds.get("Width", 0.0))
-        height = float(bounds.get("Height", 0.0))
-        x = float(bounds.get("X", 0.0))
-        y = float(bounds.get("Y", 0.0))
-        # Default min_height=85 excludes collapsed-mode empty search input bars (~54pt);
-        # callers dismissing any open search overlay pass min_height=40.
-        if width < 180.0 or height < min_height:
-            continue
-        if not (main_bounds.x - 50.0 <= x <= main_bounds.x + main_bounds.width * 0.65):
-            continue
-        candidates.append(
-            {
-                "window_id": int(win["kCGWindowNumber"]),
-                "title": str(win.get("kCGWindowName") or ""),
-                "layer": layer,
-                "bounds": Rect(x=x, y=y, width=width, height=height),
-            }
+    # Default min_height=85 excludes collapsed-mode empty search input bars (~54pt);
+    # callers dismissing any open search overlay pass min_height=40.
+    candidates = [
+        win
+        for win in _iter_visible_wechat_cgwindows(pid)
+        if win["layer"] > 0
+        and win["bounds"].width >= 180.0
+        and win["bounds"].height >= min_height
+        and (
+            main_bounds.x - 50.0
+            <= win["bounds"].x
+            <= main_bounds.x + main_bounds.width * 0.65
         )
+    ]
     if not candidates:
         return None
     return max(candidates, key=lambda w: w["bounds"].width * w["bounds"].height)
 
 
-def max_region_brightness(image_1x: Image.Image, rect: Rect) -> int:
-    """Return the peak channel intensity [0..255] inside rect on a 1x RGB image."""
+def _region_rgb_extrema(
+    image_1x: Image.Image, rect: Rect
+) -> tuple[tuple[int, int], ...] | None:
     clamped = rect.clamp(float(image_1x.width), float(image_1x.height))
     x0 = int(clamped.x)
     y0 = int(clamped.y)
     x1 = min(image_1x.width, int(clamped.right) + 1)
     y1 = min(image_1x.height, int(clamped.bottom) + 1)
     if x1 <= x0 or y1 <= y0:
-        return 0
+        return None
     crop = image_1x.crop((x0, y0, x1, y1))
     if crop.mode != "RGB":
         crop = crop.convert("RGB")
-    return max(hi for _, hi in crop.getextrema())
+    return crop.getextrema()
+
+
+def max_region_brightness(image_1x: Image.Image, rect: Rect) -> int:
+    """Return the peak channel intensity [0..255] inside rect on a 1x RGB image."""
+    extrema = _region_rgb_extrema(image_1x, rect)
+    return 0 if extrema is None else max(hi for _, hi in extrema)
 
 
 def min_region_channel(image_1x: Image.Image, rect: Rect) -> int:
     """Return the minimum channel intensity [0..255] inside rect on a 1x RGB image."""
-    clamped = rect.clamp(float(image_1x.width), float(image_1x.height))
-    x0 = int(clamped.x)
-    y0 = int(clamped.y)
-    x1 = min(image_1x.width, int(clamped.right) + 1)
-    y1 = min(image_1x.height, int(clamped.bottom) + 1)
+    extrema = _region_rgb_extrema(image_1x, rect)
+    return 255 if extrema is None else min(lo for lo, _ in extrema)
+
+
+def compute_region_signature(
+    image_1x: Image.Image,
+    rect: Rect,
+    *,
+    grid_size: tuple[int, int] = (64, 24),
+    insets: tuple[int, int, int, int] = (6, 4, 6, 6),
+) -> bytes:
+    """
+    Compute a downsampled 1x RGB pixel signature for `rect` after clamping to
+    `image_1x` and applying `(left, top, right, bottom)` insets, passing `box=`
+    directly to `Image.resize` without an intermediate `.crop()` copy.
+    """
+    w, h = image_1x.size
+    if w <= 0 or h <= 0 or grid_size[0] <= 0 or grid_size[1] <= 0:
+        return b""
+    clamped = rect.clamp(float(w), float(h))
+    pad_l, pad_t, pad_r, pad_b = insets
+    x0 = max(0, int(clamped.x) + pad_l)
+    y0 = max(0, int(clamped.y) + pad_t)
+    x1 = min(w, int(clamped.right) - pad_r)
+    y1 = min(h, int(clamped.bottom) - pad_b)
     if x1 <= x0 or y1 <= y0:
-        return 255
-    crop = image_1x.crop((x0, y0, x1, y1))
-    if crop.mode != "RGB":
-        crop = crop.convert("RGB")
-    return min(lo for lo, _ in crop.getextrema())
+        return b""
+    rgb = image_1x if image_1x.mode == "RGB" else image_1x.convert("RGB")
+    return rgb.resize(
+        grid_size, Image.Resampling.BILINEAR, box=(x0, y0, x1, y1)
+    ).tobytes()
+
+
+def signatures_match(
+    sig_a: bytes | None,
+    sig_b: bytes | None,
+    max_mean_diff: float = 0.018,
+    max_channel_diff: int = 4,
+    *,
+    max_mae: float | None = None,
+) -> bool:
+    """
+    Compare two downsampled RGB signature buffers while tolerating minor stationary
+    compositor jitter (`<= 4` per-cell channel diff and `<= 0.018` mean diff by default)
+    without misclassifying low-contrast Light Mode white-card or small-bubble scrolls.
+    """
+    if sig_a is None or sig_b is None:
+        return False
+    if sig_a == sig_b:
+        return True
+    n_bytes = len(sig_a)
+    if n_bytes == 0 or n_bytes != len(sig_b):
+        return False
+    eff_max_mean = max_mean_diff if max_mae is None else max_mae
+    if n_bytes % 3 == 0:
+        n_px = n_bytes // 3
+        img_a = Image.frombuffer("RGB", (n_px, 1), sig_a, "raw", "RGB", 0, 1)
+        img_b = Image.frombuffer("RGB", (n_px, 1), sig_b, "raw", "RGB", 0, 1)
+        diff = ImageChops.difference(img_a, img_b)
+        max_d = max(hi for _, hi in diff.getextrema())
+        if max_d > max_channel_diff:
+            return False
+        hist = diff.histogram()
+        total_d = sum(
+            i * (hist[i] + hist[256 + i] + hist[512 + i])
+            for i in range(1, max_d + 1)
+        )
+        return (total_d / n_bytes) <= eff_max_mean
+    diffs = list(map(abs, map(sub, sig_a, sig_b)))
+    if max(diffs) > max_channel_diff:
+        return False
+    return (sum(diffs) / n_bytes) <= eff_max_mean
+
+
+def find_box_matching_phrases(
+    boxes: Iterable[OCRTextBox], phrases: Iterable[str]
+) -> str | None:
+    """
+    Return `box.text.strip()` for the first OCR box containing any phrase in `phrases`
+    (case-insensitive substring match), or `None` if no box matches.
+    """
+    folded_phrases = tuple(p.casefold() for p in phrases if p)
+    if not folded_phrases:
+        return None
+    for box in boxes:
+        stripped = box.text.strip()
+        if not stripped:
+            continue
+        low = stripped.casefold()
+        if any(phrase in low for phrase in folded_phrases):
+            return stripped
+    return None
 
 
 def estimate_surrounding_luminance(image_1x: Image.Image, rect: Rect) -> float:
@@ -385,32 +439,29 @@ def compute_row_profile(
     span_w = x1 - x0
     stride = span_w * 3
     bands = max(1, min(num_bands, span_w // 8 or 1))
-    band_specs: list[tuple[int, int, int, int, int, int, int]] = []
+    band_specs: list[tuple[int, int, int]] = []
     for b in range(bands):
         bx0 = (b * span_w) // bands
         bx1 = max(bx0 + 1, ((b + 1) * span_w) // bands)
         last_x = bx0 + ((bx1 - 1 - bx0) // 3) * 3
-        r0 = bx0 * 3
-        r1 = last_x * 3 + 1
         cnt = (last_x - bx0) // 3 + 1
-        band_specs.append((r0, r1, r0 + 1, r1 + 1, r0 + 2, r1 + 2, cnt))
+        band_specs.append((bx0 * 3, last_x * 3 + 3, cnt))
 
-    n_rows = y1 - y0
-    profile: list[tuple[float, ...]] = []
-    for r_idx in range(n_rows):
-        roff = r_idx * stride
-        profile.append(
-            tuple(
+    _sum = sum
+    return [
+        tuple(
+            [
                 (
-                    sum(raw[roff + r0 : roff + r1 : 9])
-                    + 2 * sum(raw[roff + g0 : roff + g1 : 9])
-                    + sum(raw[roff + b0 : roff + b1 : 9])
+                    _sum(raw[roff + s0 : roff + s1 : 9])
+                    + (_sum(raw[roff + s0 + 1 : roff + s1 : 9]) << 1)
+                    + _sum(raw[roff + s0 + 2 : roff + s1 : 9])
                 )
                 / cnt
-                for r0, r1, g0, g1, b0, b1, cnt in band_specs
-            )
+                for s0, s1, cnt in band_specs
+            ]
         )
-    return profile
+        for roff in range(0, (y1 - y0) * stride, stride)
+    ]
 
 
 def estimate_vertical_shift(
@@ -491,22 +542,93 @@ def estimate_vertical_shift(
     step = 1 if n <= 520 else 2
 
     scored: list[tuple[float, int]] = []
-    for mag in range(1, max_shift + 1, step):
-        for dy in (mag, -mag):
-            r = _corr_at(dy)
-            if r >= threshold:
-                scored.append((r, dy))
+    if k > 1 and n > 280:
+        inv_k = 1.0 / k
+        row_a = [(pref_a[(r + 1) * k] - pref_a[r * k]) * inv_k for r in range(n)]
+        row_b = [(pref_b[(r + 1) * k] - pref_b[r * k]) * inv_k for r in range(n)]
+        p1_a = [0.0] * (n + 1)
+        p1_sq_a = [0.0] * (n + 1)
+        p1_b = [0.0] * (n + 1)
+        p1_sq_b = [0.0] * (n + 1)
+        s1a = s1qa = s1b = s1qb = 0.0
+        for r in range(n):
+            ra = row_a[r]
+            rb = row_b[r]
+            s1a += ra
+            s1qa += ra * ra
+            s1b += rb
+            s1qb += rb * rb
+            p1_a[r + 1] = s1a
+            p1_sq_a[r + 1] = s1qa
+            p1_b[r + 1] = s1b
+            p1_sq_b[r + 1] = s1qb
 
-    if step == 2 and scored:
-        scored.sort(key=lambda item: item[0], reverse=True)
-        tested = {dy for _, dy in scored}
-        for _, peak_dy in scored[:8]:
-            for neighbor in (peak_dy - 1, peak_dy + 1):
-                if 1 <= abs(neighbor) <= max_shift and neighbor not in tested:
-                    tested.add(neighbor)
-                    r = _corr_at(neighbor)
-                    if r >= threshold:
-                        scored.append((r, neighbor))
+        full_var_1a = s1qa - (s1a * s1a) / n
+        full_var_1b = s1qb - (s1b * s1b) / n
+        if full_var_1a >= 0.4 * n and full_var_1b >= 0.4 * n:
+            peaks_1d: list[tuple[float, int]] = []
+            r1_by_dy: dict[int, float] = {}
+            for mag in range(1, max_shift + 1, step):
+                for dy in (mag, -mag):
+                    if dy >= 0:
+                        a0, b0, m = 0, dy, n - dy
+                    else:
+                        a0, b0, m = -dy, 0, n + dy
+                    ma = (p1_a[a0 + m] - p1_a[a0]) / m
+                    mb = (p1_b[b0 + m] - p1_b[b0]) / m
+                    va1 = (p1_sq_a[a0 + m] - p1_sq_a[a0]) - m * ma * ma
+                    vb1 = (p1_sq_b[b0 + m] - p1_sq_b[b0]) - m * mb * mb
+                    if va1 < 0.05 * m or vb1 < 0.05 * m:
+                        continue
+                    cov1 = sumprod(row_a[a0 : a0 + m], row_b[b0 : b0 + m]) - m * ma * mb
+                    r1 = cov1 / sqrt(va1 * vb1)
+                    r1_by_dy[dy] = r1
+                    if r1 >= 0.45:
+                        peaks_1d.append((r1, dy))
+
+            if peaks_1d:
+                peaks_1d.sort(key=lambda item: item[0], reverse=True)
+                local_peaks = [
+                    dy
+                    for r1, dy in peaks_1d
+                    if r1 >= r1_by_dy.get(dy - step, -2.0)
+                    and r1 >= r1_by_dy.get(dy + step, -2.0)
+                ]
+                chosen_1d = local_peaks[:32]
+                chosen_set = set(chosen_1d)
+                for _, dy in peaks_1d:
+                    if len(chosen_1d) >= 40:
+                        break
+                    if dy not in chosen_set:
+                        chosen_set.add(dy)
+                        chosen_1d.append(dy)
+
+                tested_2d: set[int] = set()
+                for cand_dy in chosen_1d:
+                    for dy in (cand_dy, cand_dy - 1, cand_dy + 1):
+                        if 1 <= abs(dy) <= max_shift and dy not in tested_2d:
+                            tested_2d.add(dy)
+                            r = _corr_at(dy)
+                            if r >= threshold:
+                                scored.append((r, dy))
+
+    if not scored:
+        for mag in range(1, max_shift + 1, step):
+            for dy in (mag, -mag):
+                r = _corr_at(dy)
+                if r >= threshold:
+                    scored.append((r, dy))
+
+        if step == 2 and scored:
+            scored.sort(key=lambda item: item[0], reverse=True)
+            tested = {dy for _, dy in scored}
+            for _, peak_dy in scored[:8]:
+                for neighbor in (peak_dy - 1, peak_dy + 1):
+                    if 1 <= abs(neighbor) <= max_shift and neighbor not in tested:
+                        tested.add(neighbor)
+                        r = _corr_at(neighbor)
+                        if r >= threshold:
+                            scored.append((r, neighbor))
 
     best_dy = 0
     best_r = threshold
@@ -1290,6 +1412,22 @@ def refine_ascii_boxes_with_english(
     return refined
 
 
+_EN_REFINEMENT_FULLWIDTH_CHARS = frozenset("？．：／")
+
+
+def _needs_english_ocr_refinement(boxes: list[OCRTextBox]) -> bool:
+    """
+    Return True when `boxes` contains at least one non-whitespace ASCII glyph or
+    fullwidth URL delimiter (`"？．：／"`) that `refine_ascii_boxes_with_english`
+    could refine.
+    """
+    for box in boxes:
+        for ch in box.text:
+            if (ch.isascii() and not ch.isspace()) or ch in _EN_REFINEMENT_FULLWIDTH_CHARS:
+                return True
+    return False
+
+
 def ocr_region(
     snapshot: WindowSnapshot,
     region: Rect | None = None,
@@ -1333,28 +1471,26 @@ def ocr_region(
     request.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
     request.setRecognitionLanguages_(list(languages))
     request.setUsesLanguageCorrection_(uses_language_correction)
-    requests = [request]
 
+    handler = Vision.VNImageRequestHandler.alloc().initWithCGImage_options_(
+        sub_cg, None
+    )
+    ok, err = handler.performRequests_error_([request], None)
+    if not ok:
+        raise RuntimeError(f"Apple Vision OCR request failed: {err}")
+
+    boxes = _observations_to_boxes(request.results(), target_rect, min_confidence)
     has_cjk = any(lang.startswith(("zh", "yue", "ja", "ko")) for lang in languages)
-    en_request = None
-    if has_cjk and "en-US" in languages:
+    if has_cjk and "en-US" in languages and _needs_english_ocr_refinement(boxes):
         en_request = Vision.VNRecognizeTextRequest.alloc().init()
         en_request.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
         en_request.setRecognitionLanguages_(["en-US"])
         # Keep language correction disabled on the auxiliary English pass so non-dictionary
         # URLs, slugs, IDs, and query strings are not confidence-penalized or respelled.
         en_request.setUsesLanguageCorrection_(False)
-        requests.append(en_request)
-
-    handler = Vision.VNImageRequestHandler.alloc().initWithCGImage_options_(
-        sub_cg, None
-    )
-    ok, err = handler.performRequests_error_(requests, None)
-    if not ok:
-        raise RuntimeError(f"Apple Vision OCR request failed: {err}")
-
-    boxes = _observations_to_boxes(request.results(), target_rect, min_confidence)
-    if en_request is not None:
+        en_ok, en_err = handler.performRequests_error_([en_request], None)
+        if not en_ok:
+            raise RuntimeError(f"Apple Vision OCR request failed: {en_err}")
         en_boxes = _observations_to_boxes(
             en_request.results(), target_rect, min_confidence
         )

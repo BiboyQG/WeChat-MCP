@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import re
 import threading
 import time
-from typing import Any, Callable, Iterator, Literal
+from typing import Any, Callable, Iterator, Literal, TypeVar
 
 import AppKit
 from ApplicationServices import (
@@ -188,8 +188,9 @@ class _MainWindowCacheEntry:
 
 
 def invalidate_main_window_cache() -> None:
-    """Invalidate any cached main-window snapshot/layout for the current turn."""
+    """Invalidate any cached main-window or search-popup snapshot for the current turn."""
     _TURN_CACHE.entry = None
+    _TURN_CACHE.search_popup = None
 
 
 @contextmanager
@@ -202,6 +203,7 @@ def wechat_turn_cache() -> Iterator[None]:
     depth = int(getattr(_TURN_CACHE, "depth", 0))
     if depth == 0:
         _TURN_CACHE.entry = None
+        _TURN_CACHE.search_popup = None
     _TURN_CACHE.depth = depth + 1
     try:
         yield
@@ -210,6 +212,7 @@ def wechat_turn_cache() -> Iterator[None]:
         _TURN_CACHE.depth = new_depth
         if new_depth == 0:
             _TURN_CACHE.entry = None
+            _TURN_CACHE.search_popup = None
 
 
 def is_wechat_green_rgb(r: int, g: int, b: int) -> bool:
@@ -278,6 +281,83 @@ def find_bottom_action_box(
     if not candidates:
         return None
     return max(candidates, key=lambda b: b.rect.y)
+
+
+_MENU_ICON_PREFIX_RE = re.compile(r"^(?:[^\w\s]{1,3}|[A-Za-z0-9]{1,2})\s+")
+_T = TypeVar("_T")
+
+
+def matches_menu_label(text: str, labels: frozenset[str]) -> bool:
+    """
+    Match a context-menu OCR string against casefolded `labels`, stripping trailing
+    ellipses (`'...'` / `'…'`) and leading 1x SVG icon glyphs (e.g. `'G Quote'`).
+    """
+    cleaned = text.strip().strip("….").strip()
+    if not cleaned:
+        return False
+    if cleaned.casefold() in labels:
+        return True
+    stripped_icon = _MENU_ICON_PREFIX_RE.sub("", cleaned).strip("….").strip()
+    return bool(stripped_icon) and stripped_icon.casefold() in labels
+
+
+def is_same_chat_name(
+    current_title: str | None,
+    target_name: str,
+    *,
+    allow_file_transfer_alias: bool = True,
+) -> bool:
+    """
+    Return True when `current_title` matches `target_name` case-insensitively
+    (optionally treating `'File Transfer'` and `'文件传输助手'` as equivalent).
+    """
+    if current_title is None:
+        return False
+    cur_clean = current_title.strip()
+    tgt_clean = target_name.strip()
+    if not cur_clean or not tgt_clean:
+        return False
+    cur_fold = cur_clean.casefold()
+    tgt_fold = tgt_clean.casefold()
+    if cur_fold == tgt_fold:
+        return True
+    return (
+        allow_file_transfer_alias
+        and cur_fold in FILE_TRANSFER_NAMES
+        and tgt_fold in FILE_TRANSFER_NAMES
+    )
+
+
+def poll_until(
+    probe_fn: Callable[[], _T | None],
+    *,
+    timeout: float,
+    interval: float,
+    sleep_first: bool = False,
+) -> _T | None:
+    """
+    Poll `probe_fn()` until it returns a non-`None` value or `timeout` elapses.
+
+    Bounds total iterations by `max_polls = max(2, int(timeout / max(0.01, interval)) + 2)`
+    so unit tests that monkeypatch `time.sleep` to a no-op never busy-spin, while
+    invoking `probe_fn()` directly so caller-module monkeypatches remain active.
+    """
+    eff_timeout = max(0.0, float(timeout))
+    eff_interval = max(0.0, float(interval))
+    max_polls = max(2, int(eff_timeout / max(0.01, eff_interval)) + 2)
+    deadline = time.monotonic() + eff_timeout
+
+    for attempt in range(max_polls):
+        if sleep_first and eff_interval > 0.0:
+            time.sleep(eff_interval)
+        result = probe_fn()
+        if result is not None:
+            return result
+        if time.monotonic() >= deadline:
+            break
+        if not sleep_first and attempt + 1 < max_polls and eff_interval > 0.0:
+            time.sleep(eff_interval)
+    return None
 
 
 def ax_get(element: Any, attribute: str) -> Any:
@@ -907,9 +987,18 @@ def _is_empty_search_popup(popup_info: dict[str, Any]) -> bool:
         top_region = Rect(0.0, 0.0, psnap.bounds.width, min(130.0, psnap.bounds.height))
         for box in ocr_region(psnap, top_region):
             if box.text.strip().lower() in _EMPTY_SEARCH_HEADERS:
+                _TURN_CACHE.search_popup = None
                 return True
     except Exception:  # noqa: BLE001
+        _TURN_CACHE.search_popup = None
         return False
+    _TURN_CACHE.search_popup = (
+        popup_info["window_id"],
+        popup_info["bounds"],
+        psnap,
+        time.monotonic(),
+        capture_window,
+    )
     return False
 
 
@@ -1100,12 +1189,13 @@ def get_search_list(timeout: float = 2.5) -> dict[str, Any]:
     assert pid is not None
     main_win = find_main_wechat_window(pid)
 
-    end = time.time() + timeout
-    while time.time() < end:
-        popup = find_search_popup_window(pid, main_win["bounds"])
-        if popup is not None:
-            return popup
-        time.sleep(0.1)
+    popup = poll_until(
+        lambda: find_search_popup_window(pid, main_win["bounds"]),
+        timeout=timeout,
+        interval=0.1,
+    )
+    if popup is not None:
+        return popup
 
     raise RuntimeError("Could not find WeChat global search results popup window")
 
@@ -1115,13 +1205,24 @@ def _collect_search_entries(search_list: dict[str, Any] | WindowSnapshot) -> lis
     if isinstance(search_list, WindowSnapshot):
         popup_snap = search_list
     else:
-        pid = _get_running_wechat_pid(required=False)
-        if pid is not None:
-            main_win = find_main_wechat_window(pid)
-            refreshed = find_search_popup_window(pid, main_win["bounds"])
-            if refreshed is not None:
-                search_list = refreshed
-        popup_snap = capture_window(search_list)
+        cached_popup = getattr(_TURN_CACHE, "search_popup", None)
+        _TURN_CACHE.search_popup = None
+        if (
+            cached_popup is not None
+            and (time.monotonic() - cached_popup[3]) <= _MAIN_WINDOW_CACHE_MAX_AGE_S
+            and cached_popup[4] is capture_window
+            and search_list.get("window_id") == cached_popup[0]
+            and search_list.get("bounds") == cached_popup[1]
+        ):
+            popup_snap = cached_popup[2]
+        else:
+            pid = _get_running_wechat_pid(required=False)
+            if pid is not None:
+                main_win = find_main_wechat_window(pid)
+                refreshed = find_search_popup_window(pid, main_win["bounds"])
+                if refreshed is not None:
+                    search_list = refreshed
+            popup_snap = capture_window(search_list)
     return extract_search_entries_from_popup(popup_snap)
 
 
