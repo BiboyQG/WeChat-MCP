@@ -19,7 +19,6 @@ An MCP server that automates WeChat 4.x+ on macOS using native Apple Vision OCR,
 - 📷 Publish Moments posts with text, up to 9 ordered photos, or a video (plus optional draft-only mode)
 - 👥 Add contacts using WeChat ID with configurable privacy
 - 🔍 Smart chat search with exact name matching
-- 🤖 5 specialized Claude Code sub-agents for smart WeChat automation
 
 ## Quick Start
 
@@ -119,20 +118,6 @@ wechat-mcp --transport sse --host 127.0.0.1 --port 8000
 
 See [detailed API documentation](docs/detailed-guide.md) for full tool specifications.
 
-## Claude Code Sub-Agents
-
-This project includes 5 intelligent sub-agents designed specifically for WeChat automation. They enable natural language control of WeChat through Claude Code.
-
-### Available Sub-Agents
-
-1. **Chat-summarizer** - Summarize chat history and extract key information
-2. **Auto-replier** - Auto-generate and send appropriate replies
-3. **Message-searcher** - Search chat history for specific content
-4. **Multi-chat-checker** - Monitor multiple chats and prioritize messages
-5. **Chat-insights** - Analyze relationship dynamics and communication patterns
-
-📖 [View complete sub-agents guide](.claude/agents/README.md)
-
 ## Development
 
 ### Local Setup with uv
@@ -153,7 +138,6 @@ uv run wechat-mcp --transport stdio
 ## Documentation
 
 - 📘 [Detailed Guide](docs/detailed-guide.md) - Complete API documentation and architecture
-- 🤖 [Sub-Agents Guide](.claude/agents/README.md) - How to use Claude Code sub-agents
 
 ## Requirements
 
