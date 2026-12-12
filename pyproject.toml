@@ -4,6 +4,7 @@ version = "0.3.0"
 description = "WeChat 4.x+ MCP server on macOS powered by Apple Vision OCR and Quartz/Accessibility input synthesis"
 readme = "README.md"
 requires-python = ">=3.12"
+license = "MIT"
 authors = [{ name = "Banghao Chi", email = "banghao2@illinois.edu" }]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -16,6 +17,7 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
 ]
 keywords = [
     "wechat",
@@ -26,8 +28,10 @@ keywords = [
     "chatbot",
 ]
 dependencies = [
-    "pyobjc>=12.1",
-    "pyobjc-framework-applicationservices>=12.1",
+    "pyobjc-framework-Cocoa>=12.1",
+    "pyobjc-framework-Quartz>=12.1",
+    "pyobjc-framework-Vision>=12.1",
+    "pyobjc-framework-ApplicationServices>=12.1",
     "pillow>=10.0.0",
     "mcp[cli]>=2.3.0",
 ]
@@ -52,3 +56,14 @@ dev = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/wechat_mcp"]
+
+[tool.hatch.build.targets.sdist]
+exclude = [
+    "/.claude",
+    "/.github",
+    "/logs",
+    "/uv.lock",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
