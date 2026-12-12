@@ -1,12 +1,246 @@
+/* Latin subsets only: CJK text falls through to the system fonts in the stack. */
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url('@fontsource-variable/inter/files/inter-latin-wght-normal.woff2') format('woff2-variations');
+  unicode-range:
+    U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329,
+    U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: 'JetBrains Mono';
+  font-style: normal;
+  font-weight: 100 800;
+  font-display: swap;
+  src: url('@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2')
+    format('woff2-variations');
+  unicode-range:
+    U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329,
+    U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
 :root {
-  font-synthesis: none;
-  text-rendering: optimizeLegibility;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
+  --font-sans:
+    'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei',
+    sans-serif;
+  --font-mono: 'JetBrains Mono', 'SF Mono', Menlo, monospace;
+
+  --page: 1180px;
+  --gutter: clamp(20px, 4vw, 32px);
+  --nav-h: 56px;
+  --radius: 6px;
+
+  color-scheme: light;
+  --bg: #f8f8f6;
+  --surface: #ffffff;
+  --inset: #f1f1ee;
+  --line: #e2e2dc;
+  --line-strong: #cdcdc6;
+  --fg: #17181a;
+  --fg-2: #4d4f56;
+  --fg-3: #63656c;
+  --green: #07c160;
+  --green-strong: #059649;
+  /* #059649 is 3.9:1 on white, so small green text uses a darker step. */
+  --green-text: #047437;
+  --bubble-me: #a5e8c3;
+  --bubble-me-fg: #0b2b19;
+}
+
+[data-theme='dark'] {
+  color-scheme: dark;
+  --bg: #0b0c0e;
+  --surface: #111316;
+  --inset: #171a1e;
+  --line: #23272c;
+  --line-strong: #353a41;
+  --fg: #ecedef;
+  --fg-2: #a8acb3;
+  --fg-3: #7f848c;
+  --green: #1ad171;
+  --green-strong: #1ad171;
+  --green-text: #1ad171;
+  --bubble-me: #1a7a48;
+  --bubble-me-fg: #f1fff7;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  /* Keeps an element scrolled into view by keyboard focus clear of the sticky nav. */
+  scroll-padding-top: calc(var(--nav-h) + 16px);
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
 }
 
 body {
   margin: 0;
-  min-width: 320px;
-  min-height: 100vh;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-sans);
+  font-size: 16px;
+  line-height: 1.6;
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+h1,
+h2,
+h3,
+p,
+ul,
+ol,
+dl,
+dd,
+figure,
+pre {
+  margin: 0;
+}
+
+ul,
+ol {
+  padding: 0;
+  list-style: none;
+}
+
+h1,
+h2,
+h3 {
+  font-weight: 620;
+  text-wrap: balance;
+}
+
+a {
+  color: inherit;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.2em;
+}
+
+button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+code,
+pre {
+  font-family: var(--font-mono);
+  font-variant-ligatures: none;
+}
+
+/* Inline identifiers inside prose. */
+:where(p, li, dd, dt, h3, span, figcaption) > code {
+  padding: 0.08em 0.32em;
+  border-radius: 4px;
+  background: var(--inset);
+  font-size: 0.86em;
+  overflow-wrap: anywhere;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+
+:focus-visible {
+  outline: 2px solid var(--green-strong);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
+/* <main> takes focus only from script, when the view changes. */
+main:focus-visible {
+  outline: none;
+}
+
+::selection {
+  background: color-mix(in srgb, var(--green) 30%, transparent);
+}
+
+.container {
+  width: min(100% - 2 * var(--gutter), var(--page));
+  margin-inline: auto;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* Shared section frame: hairline on top, title left, lede right. */
+.section {
+  padding-block: clamp(56px, 7vw, 88px);
+  border-top: 1px solid var(--line);
+}
+
+.section-head {
+  display: grid;
+  grid-template-columns: minmax(0, 4fr) minmax(0, 8fr);
+  gap: 12px clamp(24px, 4vw, 56px);
+  margin-bottom: clamp(28px, 4vw, 44px);
+}
+
+.section-head h2 {
+  font-size: clamp(1.4rem, 1.1rem + 1vw, 1.75rem);
+  line-height: 1.2;
+  letter-spacing: -0.025em;
+}
+
+.section-head p {
+  max-width: 62ch;
+  color: var(--fg-2);
+}
+
+.surface {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+/* Small monospace caption used for field names and table-style headings. */
+.label {
+  color: var(--fg-3);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+/* CJK headings: no negative tracking. The selector has to outrank the
+   per-component heading rules that set the Latin tracking. */
+html:lang(zh) :is(h1, h2, h3) {
+  letter-spacing: 0;
+}
+
+/* The nav is not sticky from here down, so nothing needs to clear it. */
+@media (max-width: 860px) {
+  :root {
+    --nav-h: 0px;
+  }
+}
+
+@media (max-width: 760px) {
+  .section-head {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
 }

@@ -1,0 +1,289 @@
+.toolspec {
+  display: grid;
+  grid-template-columns: 300px minmax(0, 1fr);
+}
+
+/* ── Tool list ──────────────────────────────────────────────── */
+
+.tool-list {
+  position: sticky;
+  top: calc(var(--nav-h) + 8px);
+  display: flex;
+  flex-direction: column;
+  align-self: start;
+  padding: 8px;
+}
+
+.tool-list [role='tab'] {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 40px;
+  padding: 6px 10px 6px 14px;
+  border-radius: 4px;
+  color: var(--fg-2);
+  text-align: left;
+  transition:
+    background-color 0.12s,
+    color 0.12s;
+}
+
+.tool-list [role='tab'] code {
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+
+.tool-list [role='tab']:hover {
+  color: var(--fg);
+}
+
+.tool-list [role='tab'][aria-selected='true'] {
+  background: var(--inset);
+  color: var(--fg);
+}
+
+.tool-list [role='tab'][aria-selected='true']::before {
+  content: '';
+  position: absolute;
+  inset: 9px auto 9px 4px;
+  width: 2px;
+  border-radius: 1px;
+  background: var(--green-strong);
+}
+
+.tool-kind {
+  flex: none;
+  padding: 2px 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: 3px;
+  color: var(--fg-2);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+/* Tools that click, type or send are filled; read-only ones are outlined. */
+.tool-kind[data-kind='action'] {
+  border-color: var(--fg);
+  background: var(--fg);
+  color: var(--bg);
+}
+
+/* ── Tool detail ────────────────────────────────────────────── */
+
+.tool-detail {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+  padding: clamp(16px, 2.4vw, 26px);
+  border-left: 1px solid var(--line);
+  align-content: start;
+}
+
+.tool-summary {
+  max-width: 70ch;
+  color: var(--fg-2);
+  font-size: 15px;
+  line-height: 1.6;
+}
+
+.tool-hints {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin-top: -4px;
+}
+
+.tool-hints code {
+  padding: 0;
+  background: none;
+  color: var(--fg-3);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.tool-detail h3 {
+  margin-top: 6px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+
+.params {
+  border-top: 1px solid var(--line);
+}
+
+.params li {
+  display: grid;
+  grid-template-columns: minmax(0, 300px) minmax(0, 1fr);
+  gap: 4px 20px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.param-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+}
+
+.param-head code {
+  font-size: 12.5px;
+}
+
+.param-name {
+  font-weight: 600;
+}
+
+.param-type,
+.param-default {
+  color: var(--fg-3);
+}
+
+.param-required {
+  color: var(--green-text);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.params p,
+.tool-note {
+  color: var(--fg-2);
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+.tool-examples {
+  display: grid;
+  gap: 10px;
+  margin-top: 6px;
+}
+
+/* ── Server facts ───────────────────────────────────────────── */
+
+.server-facts {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 20px clamp(24px, 3vw, 40px);
+  margin-top: 28px;
+}
+
+.server-facts dt,
+.skill-rules dt {
+  font-size: 14.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.server-facts dd,
+.skill-rules dd {
+  margin-top: 4px;
+  color: var(--fg-2);
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+/* ── Plugin and skill ───────────────────────────────────────── */
+
+.skill {
+  display: grid;
+  grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+  gap: 28px clamp(28px, 4vw, 56px);
+  margin-top: clamp(40px, 5vw, 60px);
+  padding-top: clamp(32px, 4vw, 44px);
+  border-top: 1px solid var(--line);
+}
+
+.skill-intro {
+  display: grid;
+  gap: 14px;
+  align-content: start;
+}
+
+.skill-intro h3 {
+  font-size: 1.2rem;
+  line-height: 1.3;
+  letter-spacing: -0.02em;
+}
+
+.skill-intro h3 code {
+  padding: 0;
+  background: none;
+  font-size: 0.9em;
+  font-weight: 600;
+}
+
+.skill-intro p {
+  color: var(--fg-2);
+  font-size: 15px;
+  line-height: 1.65;
+}
+
+.skill-rules {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 clamp(24px, 3vw, 40px);
+  align-content: start;
+}
+
+.skill-rules > div {
+  padding: 14px 0 16px;
+  border-top: 1px solid var(--line);
+}
+
+@media (max-width: 900px) {
+  .toolspec {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  /* The list turns into rows that wrap, so every tool stays visible without scrolling. */
+  .tool-list {
+    position: static;
+    flex-flow: row wrap;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .tool-detail {
+    border-left: 0;
+  }
+
+  /* On the narrowest screens the badge drops below the name instead of the name breaking mid-word. */
+  .tool-list [role='tab'] {
+    flex-wrap: wrap;
+    padding-left: 10px;
+  }
+
+  .tool-list [role='tab'] code {
+    overflow-wrap: normal;
+  }
+
+  .tool-list [role='tab'][aria-selected='true']::before {
+    inset: auto 10px 2px;
+    width: auto;
+    height: 2px;
+  }
+
+  .skill {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 760px) {
+  .server-facts {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .params li {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 560px) {
+  .skill-rules {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

@@ -2,11 +2,29 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/WeChat-MCP/vite.svg" />
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>WeChat-MCP</title>
-    <script type="module" crossorigin src="/WeChat-MCP/assets/index-DIws36H1.js"></script>
-    <link rel="stylesheet" crossorigin href="/WeChat-MCP/assets/index-DSrg862e.css">
+    <meta name="color-scheme" content="light dark" />
+    <title>WeChat MCP · MCP server for WeChat 4.x on macOS</title>
+    <meta
+      name="description"
+      content="MCP server that automates WeChat for Mac 4.x through CGWindow capture, Apple Vision OCR and CGEvent input. Five tools, runs locally. macOS, Python 3.12+, MIT."
+    />
+    <script>
+      // Runs before first paint so a dark-mode visitor never sees the light palette.
+      ;(function () {
+        var theme = null
+        try {
+          theme = localStorage.getItem('theme')
+        } catch (e) {}
+        if (theme !== 'light' && theme !== 'dark') {
+          theme = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+        }
+        document.documentElement.dataset.theme = theme
+      })()
+    </script>
+    <script type="module" crossorigin src="/WeChat-MCP/assets/index-kT_OhFMo.js"></script>
+    <link rel="stylesheet" crossorigin href="/WeChat-MCP/assets/index-BWYtU13M.css">
   </head>
   <body>
     <div id="root"></div>

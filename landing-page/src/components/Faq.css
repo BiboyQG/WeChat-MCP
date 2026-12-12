@@ -1,0 +1,86 @@
+.faq {
+  display: grid;
+  grid-template-columns: minmax(0, 4fr) minmax(0, 8fr);
+  gap: 20px clamp(24px, 4vw, 56px);
+  align-items: start;
+}
+
+.faq h2 {
+  font-size: clamp(1.4rem, 1.1rem + 1vw, 1.75rem);
+  line-height: 1.2;
+  letter-spacing: -0.025em;
+}
+
+.faq-item {
+  border-top: 1px solid var(--line);
+}
+
+.faq-item:last-child {
+  border-bottom: 1px solid var(--line);
+}
+
+.faq-item h3 {
+  font-size: 1rem;
+  font-weight: 560;
+  letter-spacing: -0.01em;
+}
+
+.faq-item button {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 20px;
+  width: 100%;
+  padding: 17px 0;
+  font-weight: inherit;
+  letter-spacing: inherit;
+  line-height: 1.45;
+  text-align: left;
+}
+
+.faq-item button svg {
+  flex: none;
+  margin-top: 5px;
+  color: var(--fg-3);
+  transition:
+    transform 0.2s ease,
+    color 0.12s;
+}
+
+.faq-item button:hover svg {
+  color: var(--fg);
+}
+
+.faq-item[data-open] button svg {
+  transform: rotate(45deg);
+}
+
+/* 0fr → 1fr animates to the content's own height without measuring it. */
+.faq-panel {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 0.22s ease;
+}
+
+.faq-item[data-open] .faq-panel {
+  grid-template-rows: 1fr;
+}
+
+.faq-panel > div {
+  min-height: 0;
+  overflow: hidden;
+}
+
+.faq-panel p {
+  max-width: 68ch;
+  padding-bottom: 20px;
+  color: var(--fg-2);
+  font-size: 15px;
+  line-height: 1.7;
+}
+
+@media (max-width: 760px) {
+  .faq {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

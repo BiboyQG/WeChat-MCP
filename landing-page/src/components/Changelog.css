@@ -1,0 +1,141 @@
+.changelog {
+  padding-block: clamp(36px, 5vw, 64px) clamp(56px, 7vw, 88px);
+}
+
+.changelog-head {
+  padding-bottom: clamp(28px, 4vw, 44px);
+}
+
+.changelog-head h1 {
+  font-size: clamp(1.85rem, 1.15rem + 2.2vw, 2.5rem);
+  line-height: 1.12;
+  letter-spacing: -0.03em;
+}
+
+.changelog-head p {
+  max-width: 62ch;
+  margin-top: 12px;
+  color: var(--fg-2);
+}
+
+/* Version and date on the left, notes on the right. */
+.release {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 9fr);
+  gap: 20px clamp(24px, 4vw, 56px);
+  padding-block: clamp(28px, 4vw, 44px);
+  border-top: 1px solid var(--line);
+}
+
+.release-meta {
+  position: sticky;
+  top: calc(var(--nav-h) + 28px);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  align-self: start;
+  gap: 8px;
+}
+
+.release-meta h2 {
+  font-family: var(--font-mono);
+  font-size: 1.5rem;
+  font-weight: 560;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+}
+
+.release-latest {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px 2px 7px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.release-meta time {
+  color: var(--fg-3);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+
+.release-meta a {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--fg-2);
+  font-size: 13.5px;
+  text-decoration: none;
+  transition: color 0.12s;
+}
+
+.release-meta a:hover {
+  color: var(--fg);
+  text-decoration: underline;
+}
+
+.release-body {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+  max-width: 800px;
+}
+
+.release-title {
+  font-size: 1.3rem;
+  line-height: 1.3;
+  letter-spacing: -0.02em;
+}
+
+.release-summary {
+  color: var(--fg-2);
+  line-height: 1.65;
+}
+
+.release-group {
+  margin-top: 8px;
+}
+
+.release-group h4 {
+  margin: 0 0 4px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--line);
+  font-size: 14.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.release-group li {
+  position: relative;
+  padding: 7px 0 7px 18px;
+  color: var(--fg-2);
+  font-size: 14.5px;
+  line-height: 1.65;
+}
+
+.release-group li::before {
+  content: '';
+  position: absolute;
+  top: 1.2em;
+  left: 2px;
+  width: 6px;
+  height: 1px;
+  background: var(--fg-3);
+}
+
+@media (max-width: 760px) {
+  .release {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .release-meta {
+    position: static;
+    flex-flow: row wrap;
+    align-items: center;
+    gap: 6px 14px;
+  }
+}

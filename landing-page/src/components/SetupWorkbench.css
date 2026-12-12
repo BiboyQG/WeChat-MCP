@@ -1,0 +1,78 @@
+.setup {
+  min-width: 0;
+}
+
+/* Wraps instead of scrolling: a hidden scroller left tabs unreachable with a mouse wheel. */
+.setup-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  padding: 0 6px;
+  border-bottom: 1px solid var(--line);
+}
+
+.setup-tabs [role='tab'] {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: baseline;
+  gap: 7px;
+  height: 44px;
+  padding: 0 10px;
+  color: var(--fg-2);
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 44px;
+  white-space: nowrap;
+  transition: color 0.12s;
+}
+
+.setup-tabs [role='tab']:hover {
+  color: var(--fg);
+}
+
+.setup-tabs [role='tab'][aria-selected='true'] {
+  color: var(--fg);
+}
+
+.setup-tabs [role='tab'][aria-selected='true']::after {
+  content: '';
+  position: absolute;
+  inset: auto 10px 0;
+  height: 2px;
+  background: var(--green-strong);
+}
+
+.setup-tabs [role='tab']:focus-visible {
+  outline-offset: -3px;
+}
+
+.setup-badge {
+  color: var(--fg-3);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 400;
+}
+
+.setup-panel {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+}
+
+.setup-lead {
+  color: var(--fg-2);
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+.setup-note {
+  color: var(--fg-3);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+@media (max-width: 520px) {
+  .setup-panel {
+    padding: 14px 12px;
+  }
+}
