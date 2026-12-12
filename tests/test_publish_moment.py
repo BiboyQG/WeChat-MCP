@@ -1,19 +1,17 @@
 from __future__ import annotations
 
-from wechat_mcp.publish_moment_utils import publish_moment_without_media
+from wechat_mcp.publish_moment_utils import publish_moment
 
 
 def main() -> None:
     """
-    Manual invocation helper for publish_moment_without_media.
+    Manual invocation helper for publish_moment.
 
     Run via:
-        uv run python -m tests.test_publish_moment_test
+        uv run python -m tests.test_publish_moment
     """
     content = "今天吃了好吃的午餐！🍜🍣🍰 "
-    # Set publish=True to actually post the moment; use publish=False
-    # when testing without sending.
-    result = publish_moment_without_media(content, publish=False)
+    result = publish_moment(content=content, media_paths=None, publish=False)
     print(result)
 
 

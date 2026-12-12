@@ -14,9 +14,7 @@ from .add_contact_by_wechat_id_utils import (
 )
 from .fetch_messages_by_chat_utils import fetch_messages_page
 from .logging_config import logger
-from .publish_moment_utils import (
-    publish_moment_without_media as _publish_moment_without_media,
-)
+from .publish_moment_utils import publish_moment as _publish_moment
 from .reply_to_messages_by_chat_utils import send_messages
 from .wechat_accessibility import (
     get_current_chat_name,
@@ -383,28 +381,46 @@ def add_contact_by_wechat_id(
 
 
 @mcp.tool(annotations=_ACTION_ANNOTATIONS)
-def publish_moment_without_media(
-    content: str,
+def publish_moment(
+    content: str = "",
+    media_paths: list[str] | None = None,
     publish: bool = True,
 ) -> dict[str, Any]:
     """
-    Publish a text-only WeChat Moments post (or prepare an unposted draft when `publish=False`).
+    Publish a WeChat Moments post with text, local images/video, or both.
+
+    Args:
+    - `content`: Text caption for the Moment (required when `media_paths` is empty;
+      optional when `media_paths` is provided).
+    - `media_paths`: Optional list of local file paths — either 1..9 image files
+      (`.jpg`, `.jpeg`, `.png`, `.gif`, `.webp`, `.heic`, `.bmp`, `.tiff`) attached in
+      exact list order, OR 1 video file (`.mp4`, `.mov`, `.m4v`).
+    - `publish`: If `True` (default), clicks "Post" to publish immediately; if `False`,
+      populates the Moments composer and leaves the draft open for user review.
+
+    Returns a dict with `ok`, `content`, `media_paths`, `media_count`, and `posted`.
     """
     with _WECHAT_GUI_LOCK:
         logger.info(
-            "Tool publish_moment_without_media called (content_length=%d, publish=%s)",
+            "Tool publish_moment called (content_length=%d, media_count=%d, publish=%s)",
             len(content) if isinstance(content, str) else -1,
+            len(media_paths) if isinstance(media_paths, list) else 0,
             publish,
         )
         try:
-            return _publish_moment_without_media(content=content, publish=publish)
+            return _publish_moment(
+                content=content,
+                media_paths=media_paths,
+                publish=publish,
+            )
         except Exception as exc:
-            logger.exception("Error in publish_moment_without_media: %s", exc)
+            logger.exception("Error in publish_moment: %s", exc)
             return {
                 "ok": False,
                 "error_code": "unexpected_error",
                 "error": str(exc),
                 "content": content,
+                "media_paths": media_paths or [],
             }
 
 

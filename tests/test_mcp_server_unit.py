@@ -66,12 +66,14 @@ def test_mcp_v2_tools_annotations_schemas_and_ergonomics(
             assert client.instructions and "offset=next_offset" in client.instructions
             tools_res = await client.list_tools()
             by_name = {t.name: t for t in tools_res.tools}
-            assert {
+            assert set(by_name.keys()) == {
                 "list_recent_chats",
                 "fetch_messages_by_chat",
                 "reply_to_messages_by_chat",
                 "add_contact_by_wechat_id",
-            }.issubset(by_name.keys())
+                "publish_moment",
+            }
+            assert "media_paths" in by_name["publish_moment"].input_schema["properties"]
 
             # Read-only vs external-action annotations
             assert by_name["list_recent_chats"].annotations.read_only_hint is True

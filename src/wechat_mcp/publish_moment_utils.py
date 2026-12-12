@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import os
+from pathlib import Path
+import re
+import shutil
 import time
 from typing import Any
 
@@ -8,13 +12,19 @@ from ApplicationServices import (
     AXUIElementPerformAction,
     AXUIElementSetAttributeValue,
     kAXChildrenAttribute,
+    kAXEnabledAttribute,
+    kAXHeaderAttribute,
+    kAXIdentifierAttribute,
     kAXMainAttribute,
     kAXMenuBarAttribute,
     kAXPositionAttribute,
     kAXPressAction,
     kAXRaiseAction,
+    kAXRowsAttribute,
+    kAXSelectedRowsAttribute,
     kAXSizeAttribute,
     kAXTitleAttribute,
+    kAXValueAttribute,
     kAXWindowsAttribute,
 )
 from PIL import Image
@@ -30,6 +40,7 @@ from .wechat_accessibility import (
     get_wechat_ax_app,
     long_press_screen_point,
     paste_text,
+    press_escape,
     send_key_with_modifiers,
 )
 from .wechat_vision import (
@@ -42,6 +53,400 @@ from .wechat_vision import (
     list_wechat_windows,
     ocr_region,
 )
+
+SUPPORTED_IMAGE_EXTENSIONS = frozenset(
+    {".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".bmp", ".tiff", ".tif"}
+)
+SUPPORTED_VIDEO_EXTENSIONS = frozenset({".mp4", ".mov", ".m4v"})
+MAX_MOMENT_IMAGES = 9
+
+
+def validate_moment_inputs(
+    content: str,
+    media_paths: list[str] | str | None = None,
+) -> tuple[str, list[Path], dict[str, Any] | None]:
+    """
+    Validate Moments text `content` and optional `media_paths` upfront before any GUI action.
+
+    WeChat Moments rules:
+    - Text-only posts require non-empty `content`.
+    - Media posts allow optional `content` (including empty string) plus either
+      1..9 image files OR 1 video file (mixing images and videos is not supported).
+    """
+    if not isinstance(content, str):
+        return "", [], {
+            "ok": False,
+            "error_code": "invalid_argument",
+            "error": "content must be a string",
+            "content": content,
+            "stage": "validate_input",
+        }
+
+    if media_paths is None:
+        raw_list: list[str] = []
+    elif isinstance(media_paths, str):
+        raw_list = [media_paths] if media_paths.strip() else []
+    elif isinstance(media_paths, list):
+        if len(media_paths) == 0:
+            raw_list = []
+        elif all(isinstance(p, str) and p.strip() for p in media_paths):
+            raw_list = [p.strip() for p in media_paths]
+        else:
+            return content, [], {
+                "ok": False,
+                "error_code": "invalid_argument",
+                "error": "Each item in media_paths must be a non-empty file path string",
+                "content": content,
+                "stage": "validate_input",
+            }
+    else:
+        return content, [], {
+            "ok": False,
+            "error_code": "invalid_argument",
+            "error": "media_paths must be a list of file path strings or None",
+            "content": content,
+            "stage": "validate_input",
+        }
+
+    if not raw_list and not content.strip():
+        return content, [], {
+            "ok": False,
+            "error_code": "invalid_argument",
+            "error": "Provide non-empty content, media_paths (up to 9 images or 1 video), or both.",
+            "content": content,
+            "stage": "validate_input",
+        }
+
+    resolved: list[Path] = []
+    image_count = 0
+    video_count = 0
+
+    for raw_path in raw_list:
+        p = Path(raw_path).expanduser().resolve()
+        if not p.exists() or not p.is_file():
+            return content, [], {
+                "ok": False,
+                "error_code": "file_not_found",
+                "error": f"Media file does not exist: {raw_path}",
+                "content": content,
+                "stage": "validate_input",
+            }
+        if p.stat().st_size <= 0:
+            return content, [], {
+                "ok": False,
+                "error_code": "invalid_media",
+                "error": f"Media file is empty (0 bytes): {raw_path}",
+                "content": content,
+                "stage": "validate_input",
+            }
+        ext = p.suffix.lower()
+        if ext in SUPPORTED_IMAGE_EXTENSIONS:
+            image_count += 1
+        elif ext in SUPPORTED_VIDEO_EXTENSIONS:
+            video_count += 1
+        else:
+            supported = sorted(SUPPORTED_IMAGE_EXTENSIONS | SUPPORTED_VIDEO_EXTENSIONS)
+            return content, [], {
+                "ok": False,
+                "error_code": "invalid_media",
+                "error": (
+                    f"Unsupported media file extension {ext!r} for {raw_path}. "
+                    f"Supported: {', '.join(supported)}"
+                ),
+                "content": content,
+                "stage": "validate_input",
+            }
+        resolved.append(p)
+
+    if image_count > 0 and video_count > 0:
+        return content, [], {
+            "ok": False,
+            "error_code": "invalid_media",
+            "error": "WeChat Moments allows either up to 9 images or 1 video per post, not mixed images and video.",
+            "content": content,
+            "stage": "validate_input",
+        }
+    if image_count > MAX_MOMENT_IMAGES:
+        return content, [], {
+            "ok": False,
+            "error_code": "invalid_media",
+            "error": f"WeChat Moments allows at most {MAX_MOMENT_IMAGES} images per post (got {image_count}).",
+            "content": content,
+            "stage": "validate_input",
+        }
+    if video_count > 1:
+        return content, [], {
+            "ok": False,
+            "error_code": "invalid_media",
+            "error": f"WeChat Moments allows at most 1 video per post (got {video_count}).",
+            "content": content,
+            "stage": "validate_input",
+        }
+
+    return content, resolved, None
+
+
+def _stage_media_files(
+    media_files: list[Path],
+    staging_root: Path | None = None,
+) -> Path:
+    """
+    Stage `media_files` into a clean numbered directory (`01_media.ext`, `02_media.ext`, ...)
+    so macOS NSOpenPanel ListView can select all files in exact caller order in one pass,
+    while keeping staged files persistent on disk for async thumbnail/draft use.
+    """
+    root = staging_root or (
+        Path.home() / "Library" / "Caches" / "wechat_mcp" / "moments_staging"
+    )
+    root.mkdir(parents=True, exist_ok=True)
+
+    now = time.time()
+    for child in root.iterdir():
+        try:
+            if child.is_dir() and child.name.startswith("batch_"):
+                if now - child.stat().st_mtime > 3600.0:
+                    shutil.rmtree(child, ignore_errors=True)
+        except OSError:
+            pass
+
+    batch_dir = root / f"batch_{time.time_ns()}"
+    batch_dir.mkdir(parents=True, exist_ok=True)
+
+    for idx, src in enumerate(media_files, start=1):
+        dst = batch_dir / f"{idx:02d}_media{src.suffix.lower()}"
+        try:
+            os.link(src, dst)
+        except OSError:
+            shutil.copy2(src, dst)
+
+    return batch_dir
+
+
+def _find_ax_by_identifier(
+    root: Any, target_id: str, max_depth: int = 9
+) -> Any | None:
+    if root is None or max_depth < 0:
+        return None
+    if ax_get(root, kAXIdentifierAttribute) == target_id:
+        return root
+    for child in ax_get(root, kAXChildrenAttribute) or []:
+        hit = _find_ax_by_identifier(child, target_id, max_depth - 1)
+        if hit is not None:
+            return hit
+    return None
+
+
+def _wait_for_open_panel(timeout: float = 3.2) -> Any | None:
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            ax_app = get_wechat_ax_app()
+            panel = _find_ax_by_identifier(ax_app, "open-panel")
+            if panel is not None:
+                return panel
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(0.12)
+    return None
+
+
+def _close_open_panel_if_present() -> None:
+    try:
+        ax_app = get_wechat_ax_app()
+        panel = _find_ax_by_identifier(ax_app, "open-panel")
+        if panel is None:
+            return
+        goto_win = _find_ax_by_identifier(panel, "GoToWindow")
+        if goto_win is not None:
+            press_escape()
+            time.sleep(0.2)
+        cancel_btn = _find_ax_by_identifier(panel, "CancelButton")
+        if cancel_btn is not None:
+            AXUIElementPerformAction(cancel_btn, kAXPressAction)
+        else:
+            press_escape()
+        time.sleep(0.3)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+_STAGED_MEDIA_ROW_RE = re.compile(r"^(\d{2})_media(?:\.|$)")
+
+
+def _list_view_media_rows(list_view: Any) -> list[tuple[Any, int]]:
+    """
+    Return `(row_element, staged_1_based_index)` for staged media rows in `ListView`,
+    matching both visible extensions (`01_media.png`) and hidden extensions (`01_media`)
+    while skipping non-file group header rows.
+    """
+    matched: list[tuple[Any, int]] = []
+    for row in ax_get(list_view, kAXRowsAttribute) or []:
+        found_idx: int | None = None
+        for cell in ax_get(row, kAXChildrenAttribute) or []:
+            for gc in ax_get(cell, kAXChildrenAttribute) or []:
+                val = ax_get(gc, kAXValueAttribute)
+                if isinstance(val, str):
+                    m = _STAGED_MEDIA_ROW_RE.match(val.strip())
+                    if m is not None:
+                        found_idx = int(m.group(1))
+                        break
+            if found_idx is not None:
+                break
+        if found_idx is not None:
+            matched.append((row, found_idx))
+    return matched
+
+
+def _select_staged_files_in_open_panel(
+    open_panel: Any, staged_dir: Path, expected_count: int
+) -> None:
+    """
+    Drive macOS's native AppKit `NSOpenPanel` (`id='open-panel'`) to `staged_dir`,
+    ensure strict ascending filename sort (`01..expected_count`) in ListView, select
+    all staged media files, confirm `OKButton`, and verify the panel closes.
+    """
+    completed = False
+    try:
+        # Switch NSOpenPanel to ListView (Cmd+2 = keycode 19) so deep directory trees
+        # never push file columns horizontally off-screen.
+        send_key_with_modifiers(19, Quartz.kCGEventFlagMaskCommand)
+        time.sleep(0.25)
+
+        goto_win = _find_ax_by_identifier(open_panel, "GoToWindow")
+        if goto_win is None:
+            send_key_with_modifiers(
+                5, Quartz.kCGEventFlagMaskCommand | Quartz.kCGEventFlagMaskShift
+            )
+            end_gtf = time.time() + 1.8
+            while time.time() < end_gtf:
+                goto_win = _find_ax_by_identifier(open_panel, "GoToWindow")
+                if goto_win is not None:
+                    break
+                time.sleep(0.1)
+
+        if goto_win is None:
+            raise RuntimeError("Could not open 'Go to Folder' sheet in Select File panel")
+
+        path_tf = _find_ax_by_identifier(goto_win, "PathTextField")
+        if path_tf is None:
+            raise RuntimeError("Could not locate PathTextField in Go to Folder sheet")
+
+        tf_pos = axvalue_to_point(ax_get(path_tf, kAXPositionAttribute))
+        tf_sz = axvalue_to_size(ax_get(path_tf, kAXSizeAttribute))
+        if tf_pos is not None and tf_sz is not None:
+            click_screen_point(tf_pos[0] + tf_sz[0] * 0.5, tf_pos[1] + tf_sz[1] * 0.5)
+            time.sleep(0.12)
+
+        paste_text(str(staged_dir), select_all=True)
+        time.sleep(0.42)
+        send_key_with_modifiers(36, 0)  # Return navigates into staged_dir
+
+        end_nav = time.time() + 2.2
+        while time.time() < end_nav:
+            if _find_ax_by_identifier(open_panel, "GoToWindow") is None:
+                break
+            time.sleep(0.12)
+
+        if _find_ax_by_identifier(open_panel, "GoToWindow") is not None:
+            raise RuntimeError(
+                f"NSOpenPanel Go to Folder sheet did not navigate to {staged_dir}"
+            )
+        time.sleep(0.25)
+
+        list_view = _find_ax_by_identifier(open_panel, "ListView")
+        if list_view is None:
+            send_key_with_modifiers(19, Quartz.kCGEventFlagMaskCommand)
+            time.sleep(0.25)
+            list_view = _find_ax_by_identifier(open_panel, "ListView")
+
+        media_rows: list[tuple[Any, int]] = []
+        if list_view is not None:
+            end_rows = time.time() + 1.8
+            while time.time() < end_rows:
+                media_rows = _list_view_media_rows(list_view)
+                if len(media_rows) >= expected_count:
+                    break
+                time.sleep(0.12)
+
+        if expected_count > 1 and list_view is not None:
+            expected_indices = list(range(1, expected_count + 1))
+            hdr = ax_get(list_view, kAXHeaderAttribute)
+            name_btn = _find_ax_by_identifier(hdr, "name")
+            if name_btn is None:
+                hdr_children = ax_get(hdr, kAXChildrenAttribute) or []
+                name_btn = hdr_children[0] if hdr_children else None
+            for attempt in range(3):
+                media_rows = _list_view_media_rows(list_view)
+                if [idx for _, idx in media_rows] == expected_indices:
+                    break
+                if attempt < 2 and name_btn is not None:
+                    AXUIElementPerformAction(name_btn, kAXPressAction)
+                    time.sleep(0.22)
+            else:
+                raise RuntimeError(
+                    f"Could not sort staged media files into exact order 1..{expected_count} "
+                    f"(observed {[idx for _, idx in media_rows]})"
+                )
+
+        first_row_clicked = False
+        if media_rows:
+            target_row = media_rows[0][0]
+            r_pos = axvalue_to_point(ax_get(target_row, kAXPositionAttribute))
+            r_sz = axvalue_to_size(ax_get(target_row, kAXSizeAttribute))
+            if r_pos is not None and r_sz is not None:
+                click_screen_point(
+                    r_pos[0] + min(80.0, r_sz[0] * 0.25),
+                    r_pos[1] + r_sz[1] * 0.5,
+                )
+                first_row_clicked = True
+
+        if not first_row_clicked:
+            p_pos = axvalue_to_point(ax_get(open_panel, kAXPositionAttribute))
+            p_sz = axvalue_to_size(ax_get(open_panel, kAXSizeAttribute))
+            if p_pos is None or p_sz is None:
+                raise RuntimeError("Could not determine Select File panel screen bounds")
+            click_screen_point(p_pos[0] + p_sz[0] * 0.42, p_pos[1] + 108.0)
+
+        time.sleep(0.16)
+        if expected_count > 1:
+            send_key_with_modifiers(0, Quartz.kCGEventFlagMaskCommand)  # Cmd+A
+            time.sleep(0.24)
+            if list_view is not None:
+                selected_rows = ax_get(list_view, kAXSelectedRowsAttribute)
+                if isinstance(selected_rows, (list, tuple)) and len(selected_rows) not in (
+                    0,
+                    expected_count,
+                ):
+                    raise RuntimeError(
+                        f"Expected {expected_count} selected media files in Select File panel, "
+                        f"got {len(selected_rows)}"
+                    )
+
+        ok_btn = _find_ax_by_identifier(open_panel, "OKButton")
+        if ok_btn is None:
+            raise RuntimeError("Could not locate Open (OKButton) in Select File panel")
+        if ax_get(ok_btn, kAXEnabledAttribute) is False:
+            raise RuntimeError(
+                "Select File panel 'Open' button is disabled (file unsupported by WeChat Moments or unselected)"
+            )
+        err = AXUIElementPerformAction(ok_btn, kAXPressAction)
+        if err != 0:
+            send_key_with_modifiers(36, 0)
+
+        end_close = time.time() + 2.2
+        panel_closed = False
+        while time.time() < end_close:
+            if _find_ax_by_identifier(get_wechat_ax_app(), "open-panel") is None:
+                panel_closed = True
+                break
+            time.sleep(0.12)
+        if not panel_closed:
+            raise RuntimeError("Select File panel remained open after confirming OKButton")
+
+        completed = True
+    finally:
+        if not completed:
+            _close_open_panel_if_present()
 
 
 def _raise_wechat_window(pid: int, win_info: dict[str, Any]) -> bool:
@@ -89,11 +494,11 @@ def _raise_wechat_window(pid: int, win_info: dict[str, Any]) -> bool:
 
 def is_moments_composer_boxes(bounds: Rect, boxes: list[OCRTextBox]) -> bool:
     """
-    Identify the compact text-only Moments composer dialog (~360x400, titled 'Moments')
-    by its dimensions and bottom 'Cancel' + 'Post' action row, distinguishing it from
-    a full standalone Moments timeline window (also titled 'Moments').
+    Identify the Moments composer dialog (~360x400..720, titled 'Moments') by its
+    dimensions and bottom 'Cancel' + 'Post' action row, distinguishing it from a
+    full standalone Moments timeline window (also titled 'Moments').
     """
-    if not (240.0 <= bounds.width <= 560.0 and 240.0 <= bounds.height <= 620.0):
+    if not (240.0 <= bounds.width <= 560.0 and 240.0 <= bounds.height <= 820.0):
         return False
     bottom_cutoff = bounds.height * 0.62
     bottom_labels = {
@@ -114,8 +519,7 @@ def _is_post_button_enabled(
 ) -> bool:
     """
     Check whether the bottom 'Post' button has turned active WeChat green (indicating
-    non-empty content is present in the composer, even if the user literally typed
-    'Say something...' or pure emojis).
+    non-empty text or attached media is present in the composer).
     """
     post_boxes = [
         b
@@ -149,7 +553,7 @@ def compute_moments_text_input_point(
 ) -> tuple[float, float]:
     """
     Compute a safe window-local click point inside the Moments composer text area,
-    staying above the emoji button (~y=108) and metadata rows ('Mention', 'Visible To').
+    staying above the emoji button (~y=108), media grid, and metadata rows.
     """
     for box in boxes:
         if box.rect.y <= 110.0 and box.text.strip().lower().startswith(
@@ -179,9 +583,6 @@ def locate_moments_camera_button(
     - Embedded Moments view inside the main 'Weixin' window (4 right-aligned icons:
       Refresh ~W-168, Bell ~W-124, Camera ~W-80, Pop-out ~W-31), or
     - Standalone 'Moments' timeline window (Camera ~W-32 when 3 icons, or ~W-80 when 4).
-
-    Falls back to deterministic right-anchored toolbar coordinates when a bright
-    cover photo reduces white-icon contrast.
     """
     rgb = image_1x.convert("RGB")
     w, h = rgb.size
@@ -235,8 +636,6 @@ def locate_moments_camera_button(
             found_clusters.append((x0, x1, (x0 + x1) / 2.0, cy))
         return found_clusters
 
-    # Check whether the topbar background itself is predominantly neutral-bright (>= 185),
-    # in which case icons are dark strokes and running dark_icons=False would slice background gaps.
     neutral_bright_bg = 0
     bg_samples = 0
     lum_samples: list[int] = []
@@ -273,8 +672,6 @@ def locate_moments_camera_button(
             )
         return (float(w) - 80.0, 28.0)
 
-    # Standalone Moments window: distinguish 4-icon toolbar (with dock/pop-in button)
-    # from 3-icon toolbar (Refresh, Bell, Camera at rightmost slot) without false-matching title text.
     if len(clusters) >= 4:
         c4, c3, c2, c1 = clusters[-4], clusters[-3], clusters[-2], clusters[-1]
         d1, d2, d3, d4 = w - c1[2], w - c2[2], w - c3[2], w - c4[2]
@@ -326,7 +723,7 @@ def _find_open_composer_and_timeline(
         if win["title"] != "Moments":
             continue
         b: Rect = win["bounds"]
-        if 240.0 <= b.width <= 560.0 and 240.0 <= b.height <= 620.0:
+        if 240.0 <= b.width <= 560.0 and 240.0 <= b.height <= 820.0:
             snap = capture_window(win)
             boxes = ocr_region(snap)
             if is_moments_composer_boxes(b, boxes):
@@ -338,6 +735,64 @@ def _find_open_composer_and_timeline(
     return composer, standalone_timeline
 
 
+def _dismiss_save_draft_dialog_if_present(pid: int) -> bool:
+    """If WeChat's 'Save this draft?' modal is open, click 'Discard' and return True."""
+    for win in list_wechat_windows(pid):
+        if win["title"] != "":
+            continue
+        b: Rect = win["bounds"]
+        if not (180.0 <= b.width <= 380.0 and 100.0 <= b.height <= 240.0):
+            continue
+        snap = capture_window(win)
+        for box in ocr_region(snap):
+            if box.text.strip().lower() in ("discard", "don't save", "不保留"):
+                click_screen_point(*snap.rect_to_screen_center(box.rect))
+                time.sleep(0.35)
+                return True
+    return False
+
+
+def _discard_existing_composer(
+    pid: int, composer: tuple[WindowSnapshot, list[OCRTextBox]]
+) -> None:
+    """Close an already-open Moments composer without saving a stale draft, verifying closure."""
+    snap, boxes = composer
+    wid = snap.window_id
+
+    for attempt in range(2):
+        comp_win = _find_window_by_id(pid, wid)
+        if comp_win is None:
+            _dismiss_save_draft_dialog_if_present(pid)
+            return
+
+        _raise_wechat_window(pid, comp_win)
+        if attempt > 0:
+            snap = capture_window(comp_win)
+            boxes = ocr_region(snap)
+
+        cancel_candidates = [
+            b
+            for b in boxes
+            if b.text.strip().lower() == "cancel" and b.rect.y >= snap.bounds.height * 0.62
+        ]
+        if cancel_candidates:
+            cancel_box = max(cancel_candidates, key=lambda b: b.rect.y)
+            click_screen_point(*snap.rect_to_screen_center(cancel_box.rect))
+        else:
+            press_escape()
+
+        end_wait = time.time() + 1.4
+        while time.time() < end_wait:
+            time.sleep(0.18)
+            _dismiss_save_draft_dialog_if_present(pid)
+            if _find_window_by_id(pid, wid) is None:
+                return
+
+    raise RuntimeError(
+        f"Could not close existing Moments composer draft window (wid={wid})"
+    )
+
+
 def _is_discover_row_selected(
     image_1x: Image.Image,
     row_rect: Rect,
@@ -345,8 +800,7 @@ def _is_discover_row_selected(
 ) -> bool:
     """
     Check whether a row in WeChat 4.2's 'Discover' sidebar is already highlighted
-    with WeChat's green selection background (clicking an already-selected row
-    in WeChat 4.2 deselects it into a blank right pane).
+    with WeChat's green selection background.
     """
     rgb = image_1x.convert("RGB")
     w, h = rgb.size
@@ -408,11 +862,8 @@ def _open_moments_timeline(pid: int) -> tuple[dict[str, Any], bool, bool]:
     main_snap = capture_window(main_win)
     sb_x, sb_w = _discover_sidebar_span(main_snap.image_1x)
     top_sidebar = ocr_region(main_snap, Rect(sb_x, 0.0, sb_w, 56.0))
-    was_discover = any(
-        _is_discover_header_text(b.text) for b in top_sidebar
-    )
+    was_discover = any(_is_discover_header_text(b.text) for b in top_sidebar)
 
-    # Switch to Moments (Cmd+4 = virtual keycode 21; menu fallback if needed)
     send_key_with_modifiers(21, Quartz.kCGEventFlagMaskCommand)
     time.sleep(0.45)
 
@@ -427,9 +878,7 @@ def _open_moments_timeline(pid: int) -> tuple[dict[str, Any], bool, bool]:
         main_snap,
         Rect(sb_x, 0.0, sb_w, min(380.0, main_snap.bounds.height)),
     )
-    has_discover = any(
-        _is_discover_header_text(b.text) for b in sidebar_boxes
-    )
+    has_discover = any(_is_discover_header_text(b.text) for b in sidebar_boxes)
     if not has_discover:
         if _trigger_window_moments_menu():
             time.sleep(0.45)
@@ -443,9 +892,7 @@ def _open_moments_timeline(pid: int) -> tuple[dict[str, Any], bool, bool]:
                 main_snap,
                 Rect(sb_x, 0.0, sb_w, min(380.0, main_snap.bounds.height)),
             )
-            has_discover = any(
-                _is_discover_header_text(b.text) for b in sidebar_boxes
-            )
+            has_discover = any(_is_discover_header_text(b.text) for b in sidebar_boxes)
 
     moments_row = next(
         (
@@ -460,8 +907,6 @@ def _open_moments_timeline(pid: int) -> tuple[dict[str, Any], bool, bool]:
             "Could not open WeChat Moments view (neither standalone window nor Discover sidebar appeared)"
         )
 
-    # In collapsed narrow windows (e.g. 500x444, sidebar_w ~ 76pt), the 'Moments' label is
-    # elided in the first Discover row (y=56..94) while 'Disc...' confirms Discover mode.
     target_row_rect = (
         moments_row.rect
         if moments_row is not None
@@ -480,14 +925,14 @@ def _open_moments_timeline(pid: int) -> tuple[dict[str, Any], bool, bool]:
 
 
 def _wait_for_composer_window(
-    pid: int, before_wids: set[int], timeout: float = 4.0
+    pid: int, before_wids: set[int], timeout: float = 4.5
 ) -> tuple[WindowSnapshot, list[OCRTextBox]] | None:
     end = time.time() + timeout
     while time.time() < end:
         for win in list_wechat_windows(pid):
-            if win["window_id"] not in before_wids or win["title"] == "Moments":
+            if win["window_id"] not in before_wids:
                 b: Rect = win["bounds"]
-                if not (240.0 <= b.width <= 560.0 and 240.0 <= b.height <= 620.0):
+                if not (240.0 <= b.width <= 560.0 and 240.0 <= b.height <= 820.0):
                     continue
                 snap = capture_window(win)
                 boxes = ocr_region(snap)
@@ -497,19 +942,44 @@ def _wait_for_composer_window(
     return None
 
 
-def _open_or_reuse_moments_composer(
+def _fallback_camera_local_x(
+    pid: int,
+    timeline_win: dict[str, Any],
+    tl_snap: WindowSnapshot,
+    cam_x: float,
+    is_standalone: bool,
+) -> tuple[WindowSnapshot, float]:
+    retry_snap = tl_snap
+    if is_standalone:
+        still_standalone = _find_window_by_id(pid, timeline_win["window_id"])
+        if still_standalone is None:
+            retry_snap = capture_window(find_main_wechat_window(pid))
+            return retry_snap, retry_snap.bounds.width - 80.0
+        tried_rightmost = abs((tl_snap.bounds.width - cam_x) - 32.0) <= 18.0
+        return retry_snap, tl_snap.bounds.width - (80.0 if tried_rightmost else 32.0)
+    return retry_snap, tl_snap.bounds.width - 80.0
+
+
+def _open_or_reuse_text_composer(
     pid: int, timeout: float = 4.5
 ) -> tuple[WindowSnapshot, list[OCRTextBox], bool]:
+    _close_open_panel_if_present()
+    _dismiss_save_draft_dialog_if_present(pid)
+
     existing, _ = _find_open_composer_and_timeline(pid)
     if existing is not None:
-        comp_win = _find_window_by_id(pid, existing[0].window_id)
-        if comp_win is not None:
-            _raise_wechat_window(pid, comp_win)
-        logger.info(
-            "Reusing already-open Moments composer window (wid=%d)",
-            existing[0].window_id,
-        )
-        return existing[0], existing[1], False
+        # Only reuse an existing composer when it is a compact text-only composer (<=430pt tall);
+        # discard any media composer so stale photos/videos never leak into a text-only post.
+        if existing[0].bounds.height <= 430.0:
+            comp_win = _find_window_by_id(pid, existing[0].window_id)
+            if comp_win is not None:
+                _raise_wechat_window(pid, comp_win)
+            logger.info(
+                "Reusing already-open Moments composer window (wid=%d)",
+                existing[0].window_id,
+            )
+            return existing[0], existing[1], False
+        _discard_existing_composer(pid, existing)
 
     timeline_win, is_standalone, switched_tab = _open_moments_timeline(pid)
     before_wids = {w["window_id"] for w in list_wechat_windows(pid)}
@@ -533,20 +1003,9 @@ def _open_or_reuse_moments_composer(
     if found is not None:
         return found[0], found[1], switched_tab
 
-    # Retry once at deterministic right-anchored offset in case cover photo obscured icon cluster
-    retry_snap = tl_snap
-    if is_standalone:
-        still_standalone = _find_window_by_id(pid, timeline_win["window_id"])
-        if still_standalone is None:
-            # First press hit dock-in button and merged Moments back into main Weixin window
-            retry_snap = capture_window(find_main_wechat_window(pid))
-            fallback_x = retry_snap.bounds.width - 80.0
-        else:
-            tried_rightmost = abs((tl_snap.bounds.width - cam_x) - 32.0) <= 18.0
-            fallback_x = tl_snap.bounds.width - (80.0 if tried_rightmost else 32.0)
-    else:
-        fallback_x = tl_snap.bounds.width - 80.0
-
+    retry_snap, fallback_x = _fallback_camera_local_x(
+        pid, timeline_win, tl_snap, cam_x, is_standalone
+    )
     if (
         retry_snap.window_id != tl_snap.window_id
         or abs(fallback_x - cam_x) > 6.0
@@ -572,6 +1031,101 @@ def _open_or_reuse_moments_composer(
     )
 
 
+def _open_media_composer(
+    pid: int, media_files: list[Path], timeout: float = 6.0
+) -> tuple[WindowSnapshot, list[OCRTextBox], bool]:
+    """
+    Open a fresh Moments media composer by short-clicking the Moments camera button
+    and selecting all staged `media_files` in exact list order via native NSOpenPanel.
+    """
+    _close_open_panel_if_present()
+    _dismiss_save_draft_dialog_if_present(pid)
+
+    existing, _ = _find_open_composer_and_timeline(pid)
+    if existing is not None:
+        _discard_existing_composer(pid, existing)
+
+    staged_dir = _stage_media_files(media_files)
+    timeline_win, is_standalone, switched_tab = _open_moments_timeline(pid)
+    before_wids = {w["window_id"] for w in list_wechat_windows(pid)}
+
+    tl_snap = capture_window(timeline_win)
+    cam_x, cam_y = locate_moments_camera_button(
+        tl_snap.image_1x, is_standalone=is_standalone
+    )
+    sx, sy = tl_snap.to_screen_point(cam_x, cam_y)
+    logger.info(
+        "Clicking Moments camera button for %d media file(s) at local=(%.1f, %.1f)",
+        len(media_files),
+        cam_x,
+        cam_y,
+    )
+    click_screen_point(sx, sy)
+    open_panel = _wait_for_open_panel(timeout=3.0)
+
+    if open_panel is None:
+        # If WeChat had a previously saved media draft, short-clicking the camera button
+        # restores that saved draft composer instead of opening Select File; discard it and re-click.
+        restored_draft, _ = _find_open_composer_and_timeline(pid)
+        if restored_draft is not None:
+            logger.info(
+                "Discarding previously saved Moments draft (wid=%d) before opening Select File",
+                restored_draft[0].window_id,
+            )
+            _discard_existing_composer(pid, restored_draft)
+            before_wids = {w["window_id"] for w in list_wechat_windows(pid)}
+            click_screen_point(sx, sy)
+            open_panel = _wait_for_open_panel(timeout=3.0)
+
+    if open_panel is None:
+        retry_snap, fallback_x = _fallback_camera_local_x(
+            pid, timeline_win, tl_snap, cam_x, is_standalone
+        )
+        if (
+            retry_snap.window_id != tl_snap.window_id
+            or abs(fallback_x - cam_x) > 6.0
+            or abs(28.0 - cam_y) > 5.0
+        ):
+            fsx, fsy = retry_snap.to_screen_point(fallback_x, 28.0)
+            click_screen_point(fsx, fsy)
+            open_panel = _wait_for_open_panel(timeout=2.5)
+
+    if open_panel is None:
+        _close_open_panel_if_present()
+        if switched_tab:
+            send_key_with_modifiers(18, Quartz.kCGEventFlagMaskCommand)
+            time.sleep(0.2)
+        raise RuntimeError(
+            "Timed out waiting for macOS Select File panel after clicking Moments camera button"
+        )
+
+    try:
+        _select_staged_files_in_open_panel(
+            open_panel=open_panel,
+            staged_dir=staged_dir,
+            expected_count=len(media_files),
+        )
+    except Exception:
+        _close_open_panel_if_present()
+        if switched_tab:
+            send_key_with_modifiers(18, Quartz.kCGEventFlagMaskCommand)
+            time.sleep(0.2)
+        raise
+
+    time.sleep(0.6)
+    found = _wait_for_composer_window(pid, before_wids, timeout=timeout)
+    if found is not None:
+        return found[0], found[1], switched_tab
+
+    _close_open_panel_if_present()
+    if switched_tab:
+        send_key_with_modifiers(18, Quartz.kCGEventFlagMaskCommand)
+        time.sleep(0.2)
+    raise RuntimeError(
+        "Timed out waiting for Moments composer dialog after confirming media files"
+    )
+
+
 def _find_window_by_id(pid: int, window_id: int) -> dict[str, Any] | None:
     for win in list_wechat_windows(pid):
         if win["window_id"] == window_id:
@@ -579,136 +1133,156 @@ def _find_window_by_id(pid: int, window_id: int) -> dict[str, Any] | None:
     return None
 
 
-def publish_moment_without_media(
-    content: str, publish: bool = True
+def publish_moment(
+    content: str = "",
+    media_paths: list[str] | str | None = None,
+    publish: bool = True,
 ) -> dict[str, Any]:
     """
-    Publish a Moments post containing only text (no media) via Vision OCR.
-
-    High-level flow:
-    - Activate WeChat and open the Moments view (standalone 'Moments' window or
-      embedded WeChat 4.2+ Discover -> Moments view via Cmd+4).
-    - Long-press the top-right camera ('Post') button for 1.4s to open the
-      text-only Moments composer window.
-    - Focus the composer text area and paste `content` via clipboard.
-    - If `publish` is False, leave the composer open with the draft and return
-      `{"content": content, "posted": False}`.
-    - If `publish` is True, click 'Post' in the composer, verify the composer
-      closes, and return `{"content": content, "posted": True}`.
+    Publish (or stage as draft when `publish=False`) a WeChat Moments post with
+    text only, media only (1..9 images or 1 video), or both text and media.
     """
-    if not isinstance(content, str) or not content.strip():
-        return {
-            "ok": False,
-            "error_code": "invalid_argument",
-            "error": "content must be a non-empty string",
-            "content": content,
-            "stage": "validate_input",
-        }
+    clean_content, resolved_media, validation_error = validate_moment_inputs(
+        content=content, media_paths=media_paths
+    )
+    if validation_error is not None:
+        return validation_error
+
+    has_media = bool(resolved_media)
+    has_text = bool(clean_content.strip())
+    media_str_list = [str(p) for p in resolved_media]
 
     logger.info(
-        "Starting publish_moment_without_media (content_length=%d, publish=%s)",
-        len(content),
+        "Starting publish_moment (content_length=%d, media_count=%d, publish=%s)",
+        len(clean_content),
+        len(resolved_media),
         publish,
     )
 
     try:
         pid = activate_wechat()
-        composer_snap, composer_boxes, switched_tab = _open_or_reuse_moments_composer(pid)
+        if has_media:
+            composer_snap, composer_boxes, switched_tab = _open_media_composer(
+                pid, resolved_media
+            )
+        else:
+            composer_snap, composer_boxes, switched_tab = _open_or_reuse_text_composer(
+                pid
+            )
         composer_wid = composer_snap.window_id
 
-        had_existing_draft = _is_post_button_enabled(
-            composer_snap.image_1x, composer_boxes, composer_snap.bounds
-        )
-        text_pt = compute_moments_text_input_point(
-            composer_snap.bounds, composer_boxes
-        )
-        click_screen_point(*composer_snap.to_screen_point(*text_pt))
-        time.sleep(0.15)
+        if has_text:
+            had_existing_draft = (not has_media) and _is_post_button_enabled(
+                composer_snap.image_1x, composer_boxes, composer_snap.bounds
+            )
+            text_pt = compute_moments_text_input_point(
+                composer_snap.bounds, composer_boxes
+            )
+            click_screen_point(*composer_snap.to_screen_point(*text_pt))
+            time.sleep(0.15)
 
-        if had_existing_draft:
-            # Explicitly clear prior draft so 'Post' transitions to disabled gray first,
-            # guaranteeing an unfocused paste can never accidentally post stale draft text.
-            for _ in range(2):
-                send_key_with_modifiers(0, Quartz.kCGEventFlagMaskCommand)
-                time.sleep(0.06)
-                send_key_with_modifiers(51, 0)
-                time.sleep(0.16)
-                chk_win = _find_window_by_id(pid, composer_wid)
-                if chk_win is None:
+            if had_existing_draft:
+                for _ in range(2):
+                    send_key_with_modifiers(0, Quartz.kCGEventFlagMaskCommand)
+                    time.sleep(0.06)
+                    send_key_with_modifiers(51, 0)
+                    time.sleep(0.16)
+                    chk_win = _find_window_by_id(pid, composer_wid)
+                    if chk_win is None:
+                        return {
+                            "ok": False,
+                            "error_code": "ui_step_failed",
+                            "error": "Moments composer window closed unexpectedly while clearing existing draft",
+                            "content": clean_content,
+                            "media_paths": media_str_list,
+                            "stage": "set_text",
+                        }
+                    chk_snap = capture_window(chk_win)
+                    chk_boxes = ocr_region(chk_snap)
+                    if not _is_post_button_enabled(
+                        chk_snap.image_1x, chk_boxes, chk_snap.bounds
+                    ):
+                        break
+                    retry_clear_pt = compute_moments_text_input_point(
+                        chk_snap.bounds, chk_boxes
+                    )
+                    click_screen_point(*chk_snap.to_screen_point(*retry_clear_pt))
+                    time.sleep(0.15)
+                else:
                     return {
                         "ok": False,
                         "error_code": "ui_step_failed",
-                        "error": "Moments composer window closed unexpectedly while clearing existing draft",
-                        "content": content,
+                        "error": "Could not clear existing draft in Moments composer before updating text",
+                        "content": clean_content,
+                        "media_paths": media_str_list,
                         "stage": "set_text",
                     }
-                chk_snap = capture_window(chk_win)
-                chk_boxes = ocr_region(chk_snap)
-                if not _is_post_button_enabled(
-                    chk_snap.image_1x, chk_boxes, chk_snap.bounds
-                ):
-                    break
-                retry_clear_pt = compute_moments_text_input_point(
-                    chk_snap.bounds, chk_boxes
-                )
-                click_screen_point(*chk_snap.to_screen_point(*retry_clear_pt))
-                time.sleep(0.15)
-            else:
-                return {
-                    "ok": False,
-                    "error_code": "ui_step_failed",
-                    "error": "Could not clear existing draft in Moments composer before updating text",
-                    "content": content,
-                    "stage": "set_text",
-                }
 
-        paste_text(content, select_all=not had_existing_draft)
-        time.sleep(0.25)
+            paste_text(clean_content, select_all=not had_existing_draft)
+            time.sleep(0.25)
 
         refreshed_win = _find_window_by_id(pid, composer_wid)
         if refreshed_win is None:
             return {
                 "ok": False,
                 "error_code": "ui_step_failed",
-                "error": "Moments composer window closed unexpectedly while entering text",
-                "content": content,
+                "error": "Moments composer window closed unexpectedly before finalizing post",
+                "content": clean_content,
+                "media_paths": media_str_list,
                 "stage": "set_text",
             }
 
         refreshed_snap = capture_window(refreshed_win)
         refreshed_boxes = ocr_region(refreshed_snap)
-        if not _is_post_button_enabled(
+        expects_placeholder_gone = (
+            has_text
+            and not clean_content.strip().lower().startswith("say something")
+        )
+        post_ready = _is_post_button_enabled(
             refreshed_snap.image_1x, refreshed_boxes, refreshed_snap.bounds
-        ):
-            # Retry focus + paste once if first click only activated the dialog
+        ) and (
+            not expects_placeholder_gone
+            or not _has_say_something_placeholder(refreshed_boxes)
+        )
+
+        if has_text and not post_ready:
             retry_pt = compute_moments_text_input_point(
                 refreshed_snap.bounds, refreshed_boxes
             )
             click_screen_point(*refreshed_snap.to_screen_point(*retry_pt))
             time.sleep(0.15)
-            paste_text(content, select_all=True)
+            paste_text(clean_content, select_all=True)
             time.sleep(0.25)
             refreshed_win = _find_window_by_id(pid, composer_wid) or refreshed_win
             refreshed_snap = capture_window(refreshed_win)
             refreshed_boxes = ocr_region(refreshed_snap)
-            if not _is_post_button_enabled(
+            post_ready = _is_post_button_enabled(
                 refreshed_snap.image_1x, refreshed_boxes, refreshed_snap.bounds
-            ):
-                return {
-                    "ok": False,
-                    "error_code": "ui_step_failed",
-                    "error": "Failed to populate text into Moments composer ('Post' remained disabled)",
-                    "content": content,
-                    "stage": "set_text",
-                }
+            ) and (
+                not expects_placeholder_gone
+                or not _has_say_something_placeholder(refreshed_boxes)
+            )
+
+        if not post_ready:
+            return {
+                "ok": False,
+                "error_code": "ui_step_failed",
+                "error": "Moments composer is not ready to post (text or media failed to populate)",
+                "content": clean_content,
+                "media_paths": media_str_list,
+                "stage": "set_text",
+            }
 
         if not publish:
             logger.info(
-                "Moments composer text updated; publish=False so leaving draft open"
+                "Moments composer ready (media_count=%d); publish=False so leaving draft open",
+                len(resolved_media),
             )
             return {
                 "ok": True,
-                "content": content,
+                "content": clean_content,
+                "media_paths": media_str_list,
+                "media_count": len(resolved_media),
                 "posted": False,
             }
 
@@ -725,7 +1299,8 @@ def publish_moment_without_media(
                 "ok": False,
                 "error_code": "ui_step_failed",
                 "error": error_msg,
-                "content": content,
+                "content": clean_content,
+                "media_paths": media_str_list,
                 "stage": "post_button",
             }
 
@@ -733,38 +1308,41 @@ def publish_moment_without_media(
         logger.info("Clicking 'Post' button in Moments composer at %s", post_box.rect)
         click_screen_point(*refreshed_snap.rect_to_screen_center(post_box.rect))
 
-        close_deadline = time.time() + 3.5
+        close_deadline = time.time() + (8.0 if has_media else 3.5)
         while time.time() < close_deadline:
             if _find_window_by_id(pid, composer_wid) is None:
                 break
-            time.sleep(0.15)
+            time.sleep(0.18)
 
         if _find_window_by_id(pid, composer_wid) is not None:
             return {
                 "ok": False,
                 "error_code": "ui_step_failed",
                 "error": "Moments composer window remained open after clicking 'Post'",
-                "content": content,
+                "content": clean_content,
+                "media_paths": media_str_list,
                 "stage": "post_button",
             }
 
         if switched_tab:
-            # Restore main window back to Chats tab (Cmd+1 = keycode 18)
             send_key_with_modifiers(18, Quartz.kCGEventFlagMaskCommand)
             time.sleep(0.2)
 
         logger.info("Moments post submitted successfully")
         return {
             "ok": True,
-            "content": content,
+            "content": clean_content,
+            "media_paths": media_str_list,
+            "media_count": len(resolved_media),
             "posted": True,
         }
     except Exception as exc:  # noqa: BLE001
-        logger.exception("Error while publishing moment without media: %s", exc)
+        logger.exception("Error while publishing moment: %s", exc)
         return {
             "ok": False,
             "error_code": "unexpected_error",
             "error": str(exc),
-            "content": content,
+            "content": clean_content,
+            "media_paths": media_str_list,
             "stage": "unexpected_error",
         }

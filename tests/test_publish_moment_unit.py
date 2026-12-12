@@ -4,10 +4,12 @@ from PIL import Image, ImageDraw
 
 from wechat_mcp.publish_moment_utils import (
     _is_discover_row_selected,
+    _stage_media_files,
     compute_moments_text_input_point,
     is_moments_composer_boxes,
     locate_moments_camera_button,
-    publish_moment_without_media,
+    publish_moment,
+    validate_moment_inputs,
 )
 from wechat_mcp.wechat_vision import OCRTextBox, Rect, WindowSnapshot
 
@@ -22,6 +24,15 @@ def test_is_moments_composer_distinguishes_dialog_from_standalone_timeline() -> 
         OCRTextBox("Post", Rect(226.0, 347.0, 31.0, 13.0), 0.99),
     ]
     assert is_moments_composer_boxes(composer_bounds, composer_boxes) is True
+
+    # 9-image media composer (~360x680) must ALSO be recognized as composer
+    nine_img_bounds = Rect(2280.0, 180.0, 360.0, 680.0)
+    nine_img_boxes = [
+        OCRTextBox("Say something...", Rect(30.0, 35.0, 116.0, 18.0), 0.99),
+        OCRTextBox("Cancel", Rect(97.0, 625.0, 47.0, 13.0), 0.99),
+        OCRTextBox("Post", Rect(226.0, 625.0, 31.0, 13.0), 0.99),
+    ]
+    assert is_moments_composer_boxes(nine_img_bounds, nine_img_boxes) is True
 
     # Full standalone timeline window titled 'Moments' (e.g. 560x880) must NOT match composer
     timeline_bounds = Rect(1200.0, 100.0, 560.0, 880.0)
@@ -106,12 +117,39 @@ def test_compute_moments_text_input_point_stays_above_emoji_and_mention() -> Non
     assert 35.0 <= ty2 <= 75.0
 
 
-def test_publish_moment_without_media_draft_and_post_flows(monkeypatch) -> None:
+def test_publish_moment_draft_post_and_media_flows(monkeypatch, tmp_path) -> None:
     import wechat_mcp.publish_moment_utils as mod
 
-    assert publish_moment_without_media("   ")["stage"] == "validate_input"
+    assert publish_moment("   ")["stage"] == "validate_input"
+    assert publish_moment("", media_paths=[])["error_code"] == "invalid_argument"
+
+    # Validate media constraints upfront
+    img1 = tmp_path / "b_first.png"
+    img2 = tmp_path / "a_second.jpg"
+    vid1 = tmp_path / "clip.mp4"
+    vid2 = tmp_path / "clip2.mov"
+    empty_f = tmp_path / "zero.png"
+    bad_ext = tmp_path / "doc.pdf"
+    for p in (img1, img2, vid1, vid2, bad_ext):
+        p.write_bytes(b"nonempty_media_payload")
+    empty_f.write_bytes(b"")
+
+    assert validate_moment_inputs("", [str(tmp_path / "missing.png")])[2]["error_code"] == "file_not_found"  # type: ignore[index]
+    assert validate_moment_inputs("", [str(empty_f)])[2]["error_code"] == "invalid_media"  # type: ignore[index]
+    assert validate_moment_inputs("", [str(bad_ext)])[2]["error_code"] == "invalid_media"  # type: ignore[index]
+    assert validate_moment_inputs("", [str(img1), str(vid1)])[2]["error_code"] == "invalid_media"  # type: ignore[index]
+    assert validate_moment_inputs("", [str(vid1), str(vid2)])[2]["error_code"] == "invalid_media"  # type: ignore[index]
+    assert validate_moment_inputs("", [str(img1)] * 10)[2]["error_code"] == "invalid_media"  # type: ignore[index]
+    # Blank element inside media_paths list must NOT be silently dropped into a text-only post!
+    assert validate_moment_inputs("Caption meant for photo", [""])[2]["error_code"] == "invalid_argument"  # type: ignore[index]
+    assert validate_moment_inputs("Caption", [str(img1), "   "])[2]["error_code"] == "invalid_argument"  # type: ignore[index]
+
+    # Staging numbers files in exact caller order 01_media.png, 02_media.jpg
+    staged = _stage_media_files([img1, img2], staging_root=tmp_path / "staging")
+    assert sorted(p.name for p in staged.iterdir()) == ["01_media.png", "02_media.jpg"]
 
     composer_open = False
+    composer_has_media = False
     composer_focused = False
     raised_wids: list[int] = []
     draft_text = ""
@@ -120,20 +158,25 @@ def test_publish_moment_without_media_draft_and_post_flows(monkeypatch) -> None:
 
     main_bounds = Rect(1920.0, -367.0, 1080.0, 1879.0)
     comp_bounds = Rect(2280.0, 372.0, 360.0, 400.0)
+    media_comp_bounds = Rect(2280.0, 220.0, 360.0, 480.0)
 
     monkeypatch.setattr(mod, "activate_wechat", lambda: 2399)
     monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(mod, "_close_open_panel_if_present", lambda: None)
     monkeypatch.setattr(
         mod,
         "_raise_wechat_window",
         lambda _pid, w: (raised_wids.append(w["window_id"]) or True),
     )
 
+    def active_comp_bounds() -> Rect:
+        return media_comp_bounds if composer_has_media else comp_bounds
+
     def fake_list_wins(_pid: int):
         wins = [{"window_id": 1, "title": "Weixin", "bounds": main_bounds, "layer": 0}]
         if composer_open:
             wins.append(
-                {"window_id": 2, "title": "Moments", "bounds": comp_bounds, "layer": 0}
+                {"window_id": 2, "title": "Moments", "bounds": active_comp_bounds(), "layer": 0}
             )
         return wins
 
@@ -151,9 +194,9 @@ def test_publish_moment_without_media_draft_and_post_flows(monkeypatch) -> None:
             for off in (168, 124, 80, 31):
                 cx = w - off
                 draw.rectangle((cx - 7, 21, cx + 7, 35), outline=(235, 235, 235), width=2)
-        elif win["window_id"] == 2 and draft_text:
-            # Green enabled Post button whenever draft_text is non-empty
-            draw.rectangle((190, 336, 292, 368), fill=(7, 193, 96))
+        elif win["window_id"] == 2 and (draft_text or composer_has_media):
+            post_y = h - 55
+            draw.rectangle((190, post_y - 8, 292, post_y + 22), fill=(7, 193, 96))
         return WindowSnapshot(
             window_id=win["window_id"],
             title=win["title"],
@@ -165,16 +208,17 @@ def test_publish_moment_without_media_draft_and_post_flows(monkeypatch) -> None:
     def fake_ocr(snap: WindowSnapshot, region: Rect | None = None):
         if snap.window_id == 1:
             if region is not None and region.height <= 60.0:
-                return []  # Started in Chats, not Discover
+                return []
             return [
                 OCRTextBox("Discover", Rect(76.0, 21.5, 61.0, 14.0), 0.99),
                 OCRTextBox("Moments", Rect(104.0, 69.7, 63.0, 14.4), 0.99),
             ]
+        btn_y = snap.bounds.height - 53.0
         boxes = [
-            OCRTextBox("Mention", Rect(62.9, 207.6, 55.3, 12.9), 0.99),
-            OCRTextBox("Visible To", Rect(64.0, 259.7, 65.1, 12.5), 0.99),
-            OCRTextBox("Cancel", Rect(97.0, 346.9, 47.1, 13.2), 0.99),
-            OCRTextBox("Post", Rect(226.0, 347.0, 31.0, 13.0), 0.99),
+            OCRTextBox("Mention", Rect(62.9, btn_y - 140.0, 55.3, 12.9), 0.99),
+            OCRTextBox("Visible To", Rect(64.0, btn_y - 88.0, 65.1, 12.5), 0.99),
+            OCRTextBox("Cancel", Rect(97.0, btn_y, 47.1, 13.2), 0.99),
+            OCRTextBox("Post", Rect(226.0, btn_y, 31.0, 13.0), 0.99),
         ]
         if not draft_text:
             boxes.insert(
@@ -185,10 +229,11 @@ def test_publish_moment_without_media_draft_and_post_flows(monkeypatch) -> None:
         return boxes
 
     def fake_long_press(sx: float, sy: float, hold_seconds: float = 1.4):
-        nonlocal composer_open, composer_focused
+        nonlocal composer_open, composer_has_media, composer_focused
         _ = hold_seconds
         long_presses.append((sx, sy))
         composer_open = True
+        composer_has_media = False
         composer_focused = True
 
     def fake_paste(txt: str, select_all: bool = False):
@@ -205,15 +250,15 @@ def test_publish_moment_without_media_draft_and_post_flows(monkeypatch) -> None:
 
     def fake_click(sx: float, sy: float):
         nonlocal composer_open, composer_focused
-        if (
-            composer_open
-            and abs(sx - (comp_bounds.x + 241.5)) <= 16.0
-            and abs(sy - (comp_bounds.y + 353.5)) <= 16.0
-        ):
+        cb = active_comp_bounds()
+        btn_cy = cb.y + cb.height - 46.5
+        if composer_open and abs(sx - (cb.x + 241.5)) <= 16.0 and abs(sy - btn_cy) <= 16.0:
             composer_open = False
             return
-        # Simulate unfocused reused window requiring 1st click to activate window and 2nd click to focus input
-        if composer_open and comp_bounds.contains_point(sx, sy):
+        if composer_open and abs(sx - (cb.x + 120.5)) <= 20.0 and abs(sy - btn_cy) <= 16.0:
+            composer_open = False
+            return
+        if composer_open and cb.contains_point(sx, sy):
             if not composer_focused:
                 composer_focused = "activating"  # type: ignore[assignment]
             elif composer_focused == "activating":
@@ -228,11 +273,13 @@ def test_publish_moment_without_media_draft_and_post_flows(monkeypatch) -> None:
     monkeypatch.setattr(mod, "click_screen_point", fake_click)
     monkeypatch.setattr(mod, "send_key_with_modifiers", fake_send_key)
 
-    # 1. Draft mode (publish=False) leaves composer open with text populated
-    res_draft = publish_moment_without_media("今天吃了好吃的午餐！🍜", publish=False)
+    # 1. Text-only draft mode (publish=False) leaves composer open with text populated
+    res_draft = publish_moment("今天吃了好吃的午餐！🍜", publish=False)
     assert res_draft == {
         "ok": True,
         "content": "今天吃了好吃的午餐！🍜",
+        "media_paths": [],
+        "media_count": 0,
         "posted": False,
     }
     assert composer_open is True
@@ -242,16 +289,44 @@ def test_publish_moment_without_media_draft_and_post_flows(monkeypatch) -> None:
     # Simulate user clicking Weixin main window so Moments draft loses input focus before next call
     composer_focused = False
 
-    # 2. Subsequent publish=True raises composer, clears old draft (verifying gray Post), pastes new text, and posts
-    res_post = publish_moment_without_media("Final moment text", publish=True)
+    # 2. Subsequent publish=True raises text composer, clears old draft, pastes new text, and posts
+    res_post = publish_moment("Final moment text", publish=True)
     assert res_post == {
         "ok": True,
         "content": "Final moment text",
+        "media_paths": [],
+        "media_count": 0,
         "posted": True,
     }
     assert 2 in raised_wids
     assert composer_open is False
     assert draft_text == "Final moment text"
+
+    # 3. Media-only and Media+Caption posts via _open_media_composer
+    def fake_open_media(_pid: int, files: list):
+        nonlocal composer_open, composer_has_media, composer_focused, draft_text
+        composer_open = True
+        composer_has_media = True
+        composer_focused = True
+        draft_text = ""
+        win = {"window_id": 2, "title": "Moments", "bounds": media_comp_bounds}
+        snap = fake_capture(win)
+        return snap, fake_ocr(snap), True
+
+    monkeypatch.setattr(mod, "_open_media_composer", fake_open_media)
+    res_media_only = publish_moment(
+        content="", media_paths=[str(img1), str(img2)], publish=False
+    )
+    assert res_media_only["ok"] is True
+    assert res_media_only["media_count"] == 2
+    assert res_media_only["posted"] is False
+
+    # 4. Calling text-only publish_moment while a stale media composer (>430pt tall) is open
+    # must discard the stale media composer first instead of reusing old images!
+    res_after_media = publish_moment("Fresh text without old photos", publish=True)
+    assert res_after_media["ok"] is True
+    assert res_after_media["media_count"] == 0
+    assert composer_has_media is False
 
 
 def test_is_discover_row_selected_avoids_deselecting_green_active_row() -> None:
@@ -303,5 +378,133 @@ def test_is_discover_row_selected_avoids_deselecting_green_active_row() -> None:
         OCRTextBox("Post", Rect(226.0, 347.0, 31.0, 13.0), 0.99),
     ]
     assert _is_post_button_enabled(comp_img, comp_boxes, Rect(0, 0, 360, 400)) is True
+
+
+def test_open_panel_hidden_extension_full_order_sort_and_disabled_ok_cleanup(
+    monkeypatch, tmp_path
+) -> None:
+    from ApplicationServices import (
+        kAXChildrenAttribute,
+        kAXEnabledAttribute,
+        kAXHeaderAttribute,
+        kAXIdentifierAttribute,
+        kAXPositionAttribute,
+        kAXRowsAttribute,
+        kAXSizeAttribute,
+        kAXValueAttribute,
+    )
+    import wechat_mcp.publish_moment_utils as mod
+
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(mod, "paste_text", lambda _t, select_all=False: None)
+
+    # Fake AX tree supporting hidden extensions ("01_media", "03_media", "02_media"),
+    # a leading group header row, 'name' column sort press, and OKButton close/disable states.
+    state = {
+        "goto_open": True,
+        "panel_open": True,
+        "ok_enabled": True,
+        "row_names": ["Today", "01_media", "03_media", "02_media"],
+        "name_presses": 0,
+        "cleanup_called": 0,
+        "clicked_points": [],
+    }
+
+    def make_row(label: str, y: float) -> dict:
+        leaf = {kAXValueAttribute: label}
+        cell = {kAXChildrenAttribute: [leaf]}
+        return {
+            kAXChildrenAttribute: [cell],
+            kAXPositionAttribute: ("pt", (2200.0, y)),
+            kAXSizeAttribute: ("sz", (300.0, 22.0)),
+        }
+
+    name_btn = {kAXIdentifierAttribute: "name", "_kind": "name_btn"}
+    header = {kAXChildrenAttribute: [name_btn]}
+    list_view = {kAXIdentifierAttribute: "ListView", kAXHeaderAttribute: header}
+    path_tf = {
+        kAXIdentifierAttribute: "PathTextField",
+        kAXPositionAttribute: ("pt", (2280.0, 350.0)),
+        kAXSizeAttribute: ("sz", (340.0, 22.0)),
+    }
+    goto_win = {kAXIdentifierAttribute: "GoToWindow", kAXChildrenAttribute: [path_tf]}
+    ok_btn = {kAXIdentifierAttribute: "OKButton", "_kind": "ok_btn"}
+    open_panel = {kAXIdentifierAttribute: "open-panel", "_kind": "panel"}
+    ax_app = {"_kind": "app"}
+
+    def fake_ax_get(el, attr):
+        if not isinstance(el, dict):
+            return None
+        if el.get("_kind") == "app" and attr == kAXChildrenAttribute:
+            return [open_panel] if state["panel_open"] else []
+        if el.get("_kind") == "panel" and attr == kAXChildrenAttribute:
+            chs = [list_view, ok_btn]
+            if state["goto_open"]:
+                chs.append(goto_win)
+            return chs
+        if el is list_view and attr == kAXRowsAttribute:
+            return [
+                make_row(lbl, 210.0 + idx * 24.0)
+                for idx, lbl in enumerate(state["row_names"])
+            ]
+        if el is ok_btn and attr == kAXEnabledAttribute:
+            return state["ok_enabled"]
+        return el.get(attr)
+
+    def fake_perform_action(el, _action):
+        if isinstance(el, dict) and el.get("_kind") == "name_btn":
+            state["name_presses"] += 1
+            if state["name_presses"] == 1:
+                state["row_names"] = ["Today", "01_media", "02_media", "03_media"]
+            else:
+                state["row_names"] = ["Today", "03_media", "02_media", "01_media"]
+            return 0
+        if isinstance(el, dict) and el.get("_kind") == "ok_btn":
+            if state["ok_enabled"]:
+                state["panel_open"] = False
+            return 0
+        return 0
+
+    def fake_send_key(keycode: int, flags: int):
+        if keycode == 36 and flags == 0 and state["goto_open"]:
+            state["goto_open"] = False
+
+    monkeypatch.setattr(mod, "ax_get", fake_ax_get)
+    monkeypatch.setattr(mod, "axvalue_to_point", lambda v: v[1] if isinstance(v, tuple) and v[0] == "pt" else None)
+    monkeypatch.setattr(mod, "axvalue_to_size", lambda v: v[1] if isinstance(v, tuple) and v[0] == "sz" else None)
+    monkeypatch.setattr(mod, "AXUIElementPerformAction", fake_perform_action)
+    monkeypatch.setattr(mod, "send_key_with_modifiers", fake_send_key)
+    monkeypatch.setattr(mod, "get_wechat_ax_app", lambda: ax_app)
+    monkeypatch.setattr(
+        mod,
+        "click_screen_point",
+        lambda x, y: state["clicked_points"].append((x, y)),
+    )
+    monkeypatch.setattr(
+        mod,
+        "_close_open_panel_if_present",
+        lambda: state.__setitem__("cleanup_called", state["cleanup_called"] + 1),
+    )
+
+    # 1. Partial-order hidden-extension list ['Today', '01_media', '03_media', '02_media']
+    # must press 'name' header ONCE (not 0 times and not 2 times!) and click '01_media' (row 1, y=234..256), NOT 'Today' (y=210..232)
+    mod._select_staged_files_in_open_panel(open_panel, tmp_path, expected_count=3)
+    assert state["name_presses"] == 1
+    assert state["panel_open"] is False
+    assert state["cleanup_called"] == 0
+    # Second click (after PathTextField click) targeted '01_media' row center y = 234 + 11 = 245.0
+    assert state["clicked_points"][-1][1] == 245.0
+
+    # 2. Disabled OKButton raises RuntimeError AND triggers finally cleanup
+    state["goto_open"] = True
+    state["panel_open"] = True
+    state["ok_enabled"] = False
+    try:
+        mod._select_staged_files_in_open_panel(open_panel, tmp_path, expected_count=1)
+        raise AssertionError("Expected RuntimeError when OKButton is disabled")
+    except RuntimeError:
+        pass
+    assert state["cleanup_called"] == 1
+
 
 
