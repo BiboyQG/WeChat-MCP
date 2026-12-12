@@ -564,10 +564,10 @@ def test_ocr_region_disables_language_correction_on_auxiliary_english_request(
     import Quartz
     import wechat_mcp.wechat_vision as wv
 
-    def make_obs(text: str, conf: float = 0.80) -> object:
+    def make_obs(text: str, conf: float = 0.80, y: float = 0.2) -> object:
         cand = SimpleNamespace(string=lambda: text, confidence=lambda: conf)
         bb = SimpleNamespace(
-            origin=SimpleNamespace(x=0.1, y=0.2),
+            origin=SimpleNamespace(x=0.1, y=y),
             size=SimpleNamespace(width=0.6, height=0.2),
         )
         return SimpleNamespace(topCandidates_=lambda _n: [cand], boundingBox=lambda: bb)
@@ -667,6 +667,25 @@ def test_ocr_region_disables_language_correction_on_auxiliary_english_request(
     performed_batches.clear()
     scenario["primary"] = []
     assert wv.ocr_region(snap, uses_language_correction=True) == []
+    assert len(created_requests) == 1
+    assert len(performed_batches) == 1
+
+    # 4. Standalone fullwidth punctuation box ("…") runs stage-2 en_request and refines to "..."
+    created_requests.clear()
+    performed_batches.clear()
+    scenario["primary"] = [make_obs("你好", 0.96, y=0.6), make_obs("…", 0.60, y=0.2)]
+    scenario["en"] = [make_obs("...", 0.99, y=0.2)]
+    boxes_ellipsis = wv.ocr_region(snap, uses_language_correction=True)
+    assert [b.text for b in boxes_ellipsis] == ["你好", "..."]
+    assert len(created_requests) == 2
+    assert len(performed_batches) == 2
+
+    # 5. Pure-Chinese sentences with fullwidth punctuation ("你好？", "备注：无") skip en_request
+    created_requests.clear()
+    performed_batches.clear()
+    scenario["primary"] = [make_obs("你好？", 0.96, y=0.6), make_obs("备注：无", 0.95, y=0.2)]
+    boxes_punct_cjk = wv.ocr_region(snap, uses_language_correction=True)
+    assert [b.text for b in boxes_punct_cjk] == ["你好？", "备注：无"]
     assert len(created_requests) == 1
     assert len(performed_batches) == 1
 
@@ -1009,6 +1028,45 @@ def test_estimate_vertical_shift_1d_to_2d_narrow_bubble_and_cross_side_card_alia
         )
         == 420
     )
+
+
+def test_compute_region_signature_isolates_adjacent_panes_and_needs_english_refinement() -> None:
+    from wechat_mcp.wechat_vision import _needs_english_ocr_refinement
+
+    # 1. Tall composer_area (258pt high in 900x800): mutating message_area immediately above
+    # (and up to the 4px top inset border) must yield exact byte-for-byte signature equality.
+    tall_composer = Rect(300.0, 542.0, 600.0, 258.0)
+    win_a = Image.new("RGB", (900, 800), (30, 30, 31))
+    win_b = win_a.copy()
+    draw_b = ImageDraw.Draw(win_b)
+    draw_b.rectangle((300, 52, 899, 545), fill=(245, 250, 255))
+    draw_b.rectangle((0, 0, 299, 799), fill=(255, 40, 40))
+    sig_tall_a = compute_region_signature(win_a, tall_composer, grid_size=(64, 24), insets=(6, 4, 6, 6))
+    sig_tall_b = compute_region_signature(win_b, tall_composer, grid_size=(64, 24), insets=(6, 4, 6, 6))
+    assert len(sig_tall_a) == 64 * 24 * 3
+    assert sig_tall_a == sig_tall_b
+
+    # 2. Wide composer_area (1200pt wide in 1500x900 RGBA): mutating sidebar_list immediately to
+    # the left (and up to the 6px left inset border) + message_area above yields exact byte equality.
+    wide_composer = Rect(300.0, 722.0, 1200.0, 178.0)
+    wide_a = Image.new("RGBA", (1500, 900), (245, 245, 247, 255))
+    wide_b = wide_a.copy()
+    draw_wb = ImageDraw.Draw(wide_b)
+    draw_wb.rectangle((0, 0, 305, 899), fill=(12, 18, 240, 255))
+    draw_wb.rectangle((300, 0, 1499, 725), fill=(20, 220, 90, 255))
+    sig_wide_a = compute_region_signature(wide_a, wide_composer, grid_size=(64, 24), insets=(6, 4, 6, 6))
+    sig_wide_b = compute_region_signature(wide_b, wide_composer, grid_size=(64, 24), insets=(6, 4, 6, 6))
+    assert len(sig_wide_a) == 64 * 24 * 3
+    assert sig_wide_a == sig_wide_b
+
+    # 3. _needs_english_ocr_refinement matches Stage 1 + Stage 2 triggers exactly
+    r = Rect(10.0, 10.0, 80.0, 16.0)
+    for punct in ("…", "···", "——", "（）", "！", "＝"):
+        assert _needs_english_ocr_refinement([OCRTextBox("你好", r, 0.9), OCRTextBox(punct, r, 0.8)]) is True
+    assert _needs_english_ocr_refinement([OCRTextBox("请看 https：／／docs．qq.com/doc/Aob1", r, 0.8)]) is True
+    assert _needs_english_ocr_refinement([OCRTextBox("   ", r, 0.8), OCRTextBox("你好？", r, 0.9)]) is False
+    assert _needs_english_ocr_refinement([OCRTextBox("备注：无", r, 0.9), OCRTextBox("消息免打扰", r, 0.9)]) is False
+
 
 
 

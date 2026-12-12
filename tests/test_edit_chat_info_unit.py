@@ -584,11 +584,9 @@ def test_open_chat_info_drawer_captures_main_window_once_and_reuses_turn_cache(
     monkeypatch.setattr(eci, "list_wechat_overlay_windows", fake_overlays)
     monkeypatch.setattr(eci, "ocr_region", lambda _snap, _reg=None: drawer_boxes)
 
-    # (a.1) Cold call: _open_chat_info_drawer captures main_win ONCE (not twice)
-    # and runs detect_main_window_layout ONCE (chat_pane_x skips layout in detect_embedded_drawer_rect).
-    snap, d_rect, boxes, is_ov, more_pt = eci._open_chat_info_drawer(
-        123, pre_overlay_ids={900}
-    )
+    # (a.1) Cold call: _open_chat_info_drawer captures main_win ONCE (not twice), skips
+    # EXCLUDED_MAIN_WINDOW_TITLES ('Moments'), and runs detect_main_window_layout ONCE.
+    snap, d_rect, boxes, is_ov, more_pt = eci._open_chat_info_drawer(123)
     assert snap is open_snap
     assert abs(d_rect.x - 760.0) <= 3.0
     assert len(boxes) == 2
@@ -638,7 +636,7 @@ def test_open_chat_info_drawer_captures_main_window_once_and_reuses_turn_cache(
         assert counts["capture"] == 1
         assert counts["layout"] == 1
 
-        opened_snap, _, _, _, _ = eci._open_chat_info_drawer(123, pre_overlay_ids={900})
+        opened_snap, _, _, _, _ = eci._open_chat_info_drawer(123)
         assert opened_snap is open_snap
         assert counts["capture"] == 2  # 0 pre-click re-captures + 1 post-click poll capture
         assert counts["layout"] == 1  # 0 extra layout passes across initial check + poll
@@ -807,3 +805,126 @@ def test_close_drawer_returns_closed_snapshot_for_header_readback_reuse(
     assert ui["post_close_captures"] == 0
     # 1 initial closed check + 1 opened poll + 1 post-edit error check + 1 close verification = 4 total captures
     assert ui["captures"] == 4
+
+
+def test_edit_group_chat_info_reuses_preexisting_overlay_drawer_without_toggling_more(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import wechat_mcp.wechat_accessibility as wx_ax
+
+    closed_main = _make_embedded_drawer_snapshot(drawer_open=False)
+    overlay_win = {
+        "window_id": 500,
+        "title": "",
+        "layer": 3,
+        "bounds": Rect(760.0, 50.0, 285.0, 700.0),
+    }
+    overlay_snap = WindowSnapshot(
+        500,
+        "",
+        overlay_win["bounds"],
+        None,
+        Image.new("RGB", (285, 700), (42, 42, 44)),
+    )
+    moments_aux = {
+        "window_id": 900,
+        "title": "Moments",
+        "layer": 0,
+        "bounds": Rect(120.0, 80.0, 560.0, 880.0),
+    }
+    overlay_boxes = [
+        OCRTextBox("聊天信息 (16)", Rect(92.0, 16.0, 96.0, 18.0), 0.99),
+        OCRTextBox("群聊名称", Rect(20.0, 210.0, 64.0, 16.0), 0.99),
+        OCRTextBox("ProjectGroup", Rect(20.0, 232.0, 110.0, 16.0), 0.98),
+        OCRTextBox("备注", Rect(20.0, 330.0, 36.0, 16.0), 0.99),
+        OCRTextBox("群聊的备注仅自己可见", Rect(20.0, 352.0, 150.0, 16.0), 0.96),
+    ]
+    ui = {
+        "overlay_open": True,
+        "title": "ProjectGroup",
+        "more_clicks": 0,
+        "aux_captures": 0,
+        "field_clicks": 0,
+    }
+
+    def fake_find_main(_pid: int) -> dict:
+        return {"window_id": 1, "title": "Weixin", "bounds": closed_main.bounds}
+
+    def fake_overlays(_pid: int, **kw):
+        excl = kw.get("exclude_window_ids", set())
+        out = []
+        if 900 not in excl:
+            out.append(moments_aux)
+        if ui["overlay_open"] and 500 not in excl:
+            out.append(overlay_win)
+        return out
+
+    def fake_capture(win: dict) -> WindowSnapshot:
+        wid = win["window_id"]
+        if wid == 900:
+            ui["aux_captures"] += 1
+            raise AssertionError("Moments auxiliary window must not be captured")
+        if wid == 500:
+            return overlay_snap
+        return closed_main
+
+    def fake_click(sx: float, sy: float) -> None:
+        # Clicking top-right '...' on main window toggles the overlay drawer closed!
+        if sx >= 1000.0 and sy <= 52.0:
+            ui["more_clicks"] += 1
+            ui["overlay_open"] = not ui["overlay_open"]
+        elif overlay_win["bounds"].contains_point(sx, sy):
+            ui["field_clicks"] += 1
+
+    for mod in (eci, wx_ax):
+        monkeypatch.setattr(mod, "find_main_wechat_window", fake_find_main)
+        monkeypatch.setattr(mod, "capture_window", fake_capture)
+    monkeypatch.setattr(eci, "activate_wechat", lambda: 123)
+    monkeypatch.setattr(wx_ax, "activate_wechat", lambda: 123)
+    monkeypatch.setattr(
+        wx_ax,
+        "ocr_region",
+        lambda _s, _r=None: [OCRTextBox(ui["title"], Rect(320.0, 18.0, 110.0, 16.0), 0.99)],
+    )
+    monkeypatch.setattr(
+        eci,
+        "ocr_region",
+        lambda snap, _reg=None: overlay_boxes if snap.window_id == 500 else [],
+    )
+    monkeypatch.setattr(eci, "list_wechat_overlay_windows", fake_overlays)
+    monkeypatch.setattr(eci, "click_screen_point", fake_click)
+    monkeypatch.setattr(
+        eci,
+        "paste_text",
+        lambda txt, select_all=False: ui.__setitem__("title", txt),
+    )
+    monkeypatch.setattr(eci, "press_return", lambda: None)
+    monkeypatch.setattr(
+        eci,
+        "press_escape",
+        lambda: ui.__setitem__("overlay_open", False),
+    )
+    monkeypatch.setattr(
+        eci,
+        "extract_chat_title_from_header",
+        lambda _snap, _hdr: ui["title"],
+    )
+    monkeypatch.setattr(eci.time, "sleep", lambda _s: None)
+
+    with wx_ax.wechat_turn_cache():
+        res = eci.edit_group_chat_info("ProjectGroup", group_remark="NewRemark")
+
+    assert res == {
+        "ok": True,
+        "chat_type": "group",
+        "previous_chat_name": "ProjectGroup",
+        "chat_name": "NewRemark",
+        "display_name_changed": True,
+        "updated_fields": ["group_remark"],
+        "group_remark": "NewRemark",
+        "my_alias_in_group": None,
+    }
+    assert ui["more_clicks"] == 0
+    assert ui["aux_captures"] == 0
+    assert ui["field_clicks"] == 1
+    assert ui["overlay_open"] is False

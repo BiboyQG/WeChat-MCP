@@ -271,8 +271,7 @@ def compute_region_signature(
 ) -> bytes:
     """
     Compute a downsampled 1x RGB pixel signature for `rect` after clamping to
-    `image_1x` and applying `(left, top, right, bottom)` insets, passing `box=`
-    directly to `Image.resize` without an intermediate `.crop()` copy.
+    `image_1x` and applying `(left, top, right, bottom)` insets.
     """
     w, h = image_1x.size
     if w <= 0 or h <= 0 or grid_size[0] <= 0 or grid_size[1] <= 0:
@@ -285,10 +284,9 @@ def compute_region_signature(
     y1 = min(h, int(clamped.bottom) - pad_b)
     if x1 <= x0 or y1 <= y0:
         return b""
-    rgb = image_1x if image_1x.mode == "RGB" else image_1x.convert("RGB")
-    return rgb.resize(
-        grid_size, Image.Resampling.BILINEAR, box=(x0, y0, x1, y1)
-    ).tobytes()
+    crop = image_1x.crop((x0, y0, x1, y1))
+    rgb = crop if crop.mode == "RGB" else crop.convert("RGB")
+    return rgb.resize(grid_size, Image.Resampling.BILINEAR).tobytes()
 
 
 def signatures_match(
@@ -1412,20 +1410,16 @@ def refine_ascii_boxes_with_english(
     return refined
 
 
-_EN_REFINEMENT_FULLWIDTH_CHARS = frozenset("？．：／")
-
-
 def _needs_english_ocr_refinement(boxes: list[OCRTextBox]) -> bool:
     """
-    Return True when `boxes` contains at least one non-whitespace ASCII glyph or
-    fullwidth URL delimiter (`"？．：／"`) that `refine_ascii_boxes_with_english`
-    could refine.
+    Return True when `boxes` contains at least one pure-ASCII/fullwidth-punctuation
+    box or URL candidate that `refine_ascii_boxes_with_english` could refine.
     """
-    for box in boxes:
-        for ch in box.text:
-            if (ch.isascii() and not ch.isspace()) or ch in _EN_REFINEMENT_FULLWIDTH_CHARS:
-                return True
-    return False
+    return any(
+        (bool(b.text.strip()) and _is_ascii_or_fullwidth_punct(b.text))
+        or URL_CANDIDATE_RE.search(b.text) is not None
+        for b in boxes
+    )
 
 
 def ocr_region(

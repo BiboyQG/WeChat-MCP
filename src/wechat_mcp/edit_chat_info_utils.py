@@ -30,6 +30,7 @@ from .wechat_accessibility import (
     press_return,
 )
 from .wechat_vision import (
+    EXCLUDED_MAIN_WINDOW_TITLES,
     OCRTextBox,
     Rect,
     WindowSnapshot,
@@ -785,6 +786,8 @@ def _capture_open_drawer(
     for ov in sorted(
         overlays, key=lambda w: w["bounds"].width * w["bounds"].height, reverse=True
     ):
+        if ov.get("title") in EXCLUDED_MAIN_WINDOW_TITLES:
+            continue
         ov_snap = capture_window(ov)
         ov_boxes = ocr_region(ov_snap)
         if classify_drawer_chat_type(ov_boxes) != "unknown":
@@ -820,7 +823,6 @@ def _capture_open_drawer(
 
 def _open_chat_info_drawer(
     pid: int,
-    pre_overlay_ids: set[int] | None = None,
 ) -> tuple[WindowSnapshot, Rect, list[OCRTextBox], bool, tuple[float, float]]:
     """Ensure WeChat's right-side `Chat Info` (`...`) drawer is open and return its state."""
     _, main_snap, layout = get_or_capture_main_window(
@@ -831,7 +833,7 @@ def _open_chat_info_drawer(
     )
     existing = _capture_open_drawer(
         pid,
-        pre_overlay_ids=pre_overlay_ids or set(),
+        pre_overlay_ids=set(),
         main_snap=main_snap,
         chat_pane_x=layout.chat_pane.x,
     )
@@ -1254,9 +1256,7 @@ def _ensure_matching_drawer_kind(
     Open `Chat Info` and verify its type matches `expected_kind`. If a same-named
     sidebar row opened the wrong kind, retry once via global search with `expected_kind`.
     """
-    snap, d_rect, d_boxes, is_ov, more_pt = _open_chat_info_drawer(
-        pid, pre_overlay_ids=baseline_overlay_ids
-    )
+    snap, d_rect, d_boxes, is_ov, more_pt = _open_chat_info_drawer(pid)
     if is_ov:
         baseline_overlay_ids.discard(snap.window_id)
     detected = classify_drawer_chat_type(d_boxes)
@@ -1275,9 +1275,7 @@ def _ensure_matching_drawer_kind(
     if isinstance(retry, dict) and retry.get("error"):
         _raise_chat_type_mismatch(requested_name, detected, expected_kind)
 
-    snap, d_rect, d_boxes, is_ov, more_pt = _open_chat_info_drawer(
-        pid, pre_overlay_ids=baseline_overlay_ids
-    )
+    snap, d_rect, d_boxes, is_ov, more_pt = _open_chat_info_drawer(pid)
     if is_ov:
         baseline_overlay_ids.discard(snap.window_id)
     detected2 = classify_drawer_chat_type(d_boxes)
