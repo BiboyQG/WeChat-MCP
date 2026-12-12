@@ -728,7 +728,344 @@ def test_fetch_messages_page_recovers_top_clipped_bubble_without_duplicate_ocr(
     # OCR runs once at bottom and once upon first reaching top — NOT repeated on stationary at_top
     assert counts["ocr"] == 2
     assert counts["layout"] == 1
-    assert counts["capture"] == 6
+    assert counts["capture"] == 8
+    assert scroll_pos["p"] == 140
+
+
+def test_pixel_scroll_overlay_noise_tolerance_and_deep_history_bottom_restore(
+    monkeypatch,
+) -> None:
+    import wechat_mcp.fetch_messages_by_chat_utils as fmu
+    import wechat_mcp.wechat_accessibility as wa
+    from wechat_mcp.wechat_vision import WindowSnapshot
+
+    # 1. Verify post_scroll dispatches kCGScrollEventUnitPixel scaled by _PIXEL_SCROLL_UNIT_PX
+    recorded_events: list[tuple[int, int, tuple[float, float]]] = []
+
+    def fake_create_wheel(_src, unit: int, wheel_count: int, delta: int):
+        assert wheel_count == 1
+        return {"unit": unit, "delta": delta, "loc": (0.0, 0.0)}
+
+    def fake_set_loc(ev, pt):
+        ev["loc"] = (float(pt.x), float(pt.y))
+
+    def fake_post(_tap, ev):
+        recorded_events.append((ev["unit"], ev["delta"], ev["loc"]))
+
+    monkeypatch.setattr(wa, "CGEventCreateScrollWheelEvent", fake_create_wheel)
+    monkeypatch.setattr(wa, "CGEventSetLocation", fake_set_loc)
+    monkeypatch.setattr(wa, "CGEventPost", fake_post)
+
+    wa.post_scroll((420.5, 310.0), 25)
+    assert recorded_events == [
+        (wa.kCGScrollEventUnitPixel, 25 * wa._PIXEL_SCROLL_UNIT_PX, (420.5, 310.0))
+    ]
+
+    # 2. Stationary bottom viewport with right-edge scrollbar fade & subtle compositor noise
+    # must exit scroll_to_bottom in 1 burst (2 captures total), not spin for 18-30 rounds.
+    w, h = 964, 741
+    win_bounds = Rect(0.0, 0.0, float(w), float(h))
+    monkeypatch.setattr(wa, "_CACHED_UPWARD_SCROLL_SIGN", 1)
+    monkeypatch.setattr(wa, "_CACHED_PX_PER_LINE", 20.0)
+    monkeypatch.setattr(fmu.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        fmu,
+        "find_main_wechat_window",
+        lambda _pid: {"window_id": 1, "bounds": win_bounds},
+    )
+
+    frame_idx = {"n": 0}
+
+    def noisy_stationary_capture(_win):
+        idx = frame_idx["n"]
+        frame_idx["n"] += 1
+        img = Image.new("RGB", (w, h), (30, 30, 31))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle((0, 0, 59, h - 1), fill=(69, 69, 71))
+        draw.rectangle((60, 0, 299, h - 1), fill=(47, 47, 48))
+        draw.line((300, 0, 300, h - 1), fill=(32, 32, 33))
+        draw.line((301, 51, w - 1, 51), fill=(37, 37, 38))
+        draw.line((301, 540, w - 1, 540), fill=(41, 41, 42))
+        draw.rectangle((690, 460, 892, 504), fill=(68, 207, 141))
+        # Fading overlay scrollbar on the right edge (x = w - 14..w - 6) + subtle +-3 interior jitter
+        sb_shade = 40 + (idx * 55) % 140
+        draw.rectangle((w - 14, 180, w - 6, 360), fill=(sb_shade, sb_shade, sb_shade))
+        jitter = (idx % 3) * 2
+        draw.rectangle((500, 70, 520, 82), fill=(30 + jitter, 30 + jitter, 31 + jitter))
+        return WindowSnapshot(1, "Weixin", win_bounds, None, img)
+
+    monkeypatch.setattr(fmu, "capture_window", noisy_stationary_capture)
+    monkeypatch.setattr(fmu, "post_scroll", lambda _c, _d: None)
+    _, detected_ma, sign = fmu.scroll_to_bottom(1234)
+    assert sign == 1
+    assert frame_idx["n"] == 2
+
+    # Yet a single small shifted bubble on a sparse tall frame MUST not be treated as stationary
+    tall_ma = Rect(300.0, 52.0, 780.0, 1627.0)
+    sparse_a = Image.new("RGB", (1080, 1879), (30, 30, 31))
+    ImageDraw.Draw(sparse_a).rectangle((880, 700, 940, 736), fill=(68, 207, 141))
+    sparse_b = Image.new("RGB", (1080, 1879), (30, 30, 31))
+    ImageDraw.Draw(sparse_b).rectangle((880, 716, 940, 752), fill=(68, 207, 141))
+    assert not fmu._signatures_match(
+        fmu._message_area_signature(sparse_a, tall_ma),
+        fmu._message_area_signature(sparse_b, tall_ma),
+    )
+
+    # 3. Deep 12-step upward history scan with per-event scroll clamping must still park
+    # all the way back at bottom_pos=2400 via finally:_scroll_down_until_bottom.
+    bottom_pos = 2400
+    deep_pos = {"p": bottom_pos}
+    distinct_phrases = [
+        "Morning check-in on benchmark labels",
+        "Uploaded the schema draft to repo",
+        "Domain shift baseline finished running",
+        "Format adaptation module looks promising",
+        "Let us sync after the seminar today",
+        "Table three needs error bar numbers",
+        "Fixed the tokenization edge case",
+        "Pushed clean ablation configs tonight",
+        "Reviewer two asked about latency overhead",
+        "Measured wall-clock throughput on Mac mini",
+        "Dataset split script is deterministic now",
+        "Added cross-format evaluation harness",
+        "Check section four motivation paragraph",
+        "Updated related work citations list",
+        "Figure two layout fits single column",
+        "Verified zero overlap across folds",
+        "Running final sanity pass before freeze",
+        "Shared slides link in the group thread",
+        "Confirmed cluster job finished cleanly",
+        "Will send camera-ready checklist soon",
+        "Merged parser cleanup into main branch",
+        "Double checked macro F1 calculation",
+        "Ready to wrap up the experiment log",
+        "Newest note at bottom of chat thread",
+    ]
+    world_msgs = [(80 + i * 115, txt) for i, txt in enumerate(distinct_phrases)]
+
+    def build_deep_frame(pos: int) -> tuple[WindowSnapshot, list[OCRTextBox]]:
+        img = Image.new("RGB", (w, h), (30, 30, 31))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle((0, 0, 59, h - 1), fill=(69, 69, 71))
+        draw.rectangle((60, 0, 299, h - 1), fill=(47, 47, 48))
+        draw.line((300, 0, 300, h - 1), fill=(32, 32, 33))
+        draw.line((301, 51, w - 1, 51), fill=(37, 37, 38))
+        draw.line((301, 540, w - 1, 540), fill=(41, 41, 42))
+        boxes: list[OCRTextBox] = []
+        for idx, (wy, txt) in enumerate(world_msgs):
+            sy0 = 52 + wy - pos
+            sy1 = sy0 + 42
+            if sy1 <= 53 or sy0 >= 539:
+                continue
+            cy0, cy1 = max(52, sy0), min(539, sy1)
+            if cy1 - cy0 >= 24:
+                is_me = idx % 2 == 1
+                bx0, bx1 = (680, 892) if is_me else (368, 620)
+                col = (68, 207, 141) if is_me else (47, 47, 48)
+                if not is_me:
+                    draw.rectangle((318, cy0, 354, min(539, cy0 + 36)), fill=(90, 130, 180))
+                draw.rectangle((bx0, cy0, bx1, cy1), fill=col)
+                if cy0 + 24 <= cy1:
+                    boxes.append(OCRTextBox(txt, Rect(float(bx0 + 12), float(cy0 + 10), 150.0, 14.0), 0.98))
+        return WindowSnapshot(1, "Weixin", win_bounds, None, img), boxes
+
+    def clamped_scroll(_center, delta_units: int):
+        # Simulate bounded per-event pixel displacement (max 220pt per single wheel event)
+        step = max(-220, min(220, int(delta_units * 20)))
+        deep_pos["p"] = max(0, min(bottom_pos, deep_pos["p"] - step))
+
+    ocr_heights: list[float] = []
+
+    def cropped_fake_ocr(_snap, region: Rect):
+        ocr_heights.append(region.height)
+        all_boxes = build_deep_frame(deep_pos["p"])[1]
+        return [
+            b
+            for b in all_boxes
+            if region.y <= b.rect.center[1] <= region.bottom
+        ]
+
+    monkeypatch.setattr(fmu, "activate_wechat", lambda: 1234)
+    monkeypatch.setattr(fmu, "capture_window", lambda _w: build_deep_frame(deep_pos["p"])[0])
+    monkeypatch.setattr(fmu, "ocr_region", cropped_fake_ocr)
+    monkeypatch.setattr(fmu, "post_scroll", clamped_scroll)
+
+    res = fmu.fetch_messages_page(limit=24, offset=0)
+    assert res["returned_count"] == 24
+    assert [m["text"] for m in res["messages"]] == distinct_phrases
+    assert any(rh < detected_ma.height - 64.0 for rh in ocr_heights)
+    assert deep_pos["p"] == bottom_pos
+
+
+def test_incremental_ocr_edge_cases_and_signature_bounds(monkeypatch) -> None:
+    import pytest
+    import wechat_mcp.fetch_messages_by_chat_utils as fmu
+    import wechat_mcp.wechat_accessibility as wa
+    from wechat_mcp.wechat_vision import WindowSnapshot
+
+    # 1. Narrow/edge message_area must never crash Pillow resize(..., box=...)
+    narrow_img = Image.new("RGB", (705, 500), (30, 30, 31))
+    sig_narrow = fmu._message_area_signature(
+        narrow_img, Rect(700.0, 52.0, 5.0, 448.0)
+    )
+    assert isinstance(sig_narrow, bytes) and len(sig_narrow) > 0
+    assert fmu._message_area_signature(narrow_img, Rect(704.0, 495.0, 1.0, 5.0)) == b""
+
+    # 2. Light Mode (250,250,250) white card (255,255,255) 99px scroll on 1080x1879
+    # must NOT be misclassified as stationary by _signatures_match.
+    tall_ma = Rect(300.0, 52.0, 780.0, 1627.0)
+    lm_a = Image.new("RGB", (1080, 1879), (250, 250, 250))
+    ImageDraw.Draw(lm_a).rectangle((370, 400, 680, 510), fill=(255, 255, 255))
+    lm_b = Image.new("RGB", (1080, 1879), (250, 250, 250))
+    ImageDraw.Draw(lm_b).rectangle((370, 499, 680, 609), fill=(255, 255, 255))
+    assert not fmu._signatures_match(
+        fmu._message_area_signature(lm_a, tall_ma),
+        fmu._message_area_signature(lm_b, tall_ma),
+    )
+
+    # 3. <22pt top-clipped 3-line bubble + 230px/350px tall bubbles must never drop lines or vanish
+    w, h = 964, 741
+    win_bounds = Rect(0.0, 0.0, float(w), float(h))
+    monkeypatch.setattr(wa, "_CACHED_UPWARD_SCROLL_SIGN", 1)
+    monkeypatch.setattr(wa, "_CACHED_PX_PER_LINE", 20.0)
+    monkeypatch.setattr(fmu.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(fmu, "activate_wechat", lambda: 1234)
+    monkeypatch.setattr(
+        fmu,
+        "find_main_wechat_window",
+        lambda _pid: {"window_id": 1, "bounds": win_bounds},
+    )
+
+    # World items: (wy, bh, lines)
+    # At initial bottom pos=580:
+    # - item 1 (wy=528, bh=72): sy0=52+528-580=0 -> cy0=52..72 (20pt < 22pt, omitted from prev_bubbles!)
+    # - item 0 (wy=150, bh=340): tall 340px card above it
+    tall_items = [
+        (150, 340, ["Tall card title", "Tall card body paragraph", "Tall card footer"]),
+        (528, 72, ["Victim line one", "Victim line two", "Victim final line three"]),
+        (640, 46, ["Mid reply alpha"]),
+        (740, 230, ["Medium block header", "Medium block detail"]),
+        (1000, 44, ["Bottom anchor newest"]),
+    ]
+    pos_state = {"p": 580}
+
+    def render_tall_chat(pos: int) -> tuple[WindowSnapshot, list[OCRTextBox]]:
+        img = Image.new("RGB", (w, h), (30, 30, 31))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle((0, 0, 59, h - 1), fill=(69, 69, 71))
+        draw.rectangle((60, 0, 299, h - 1), fill=(47, 47, 48))
+        draw.line((300, 0, 300, h - 1), fill=(32, 32, 33))
+        draw.line((301, 51, w - 1, 51), fill=(37, 37, 38))
+        draw.line((301, 540, w - 1, 540), fill=(41, 41, 42))
+        boxes: list[OCRTextBox] = []
+        for idx, (wy, bh, lines) in enumerate(tall_items):
+            sy0 = 52 + wy - pos
+            sy1 = sy0 + bh
+            if sy1 <= 53 or sy0 >= 539:
+                continue
+            cy0, cy1 = max(52, sy0), min(539, sy1)
+            is_me = idx % 2 == 1
+            bx0, bx1 = (650, 892) if is_me else (368, 630)
+            col = (68, 207, 141) if is_me else (47, 47, 48)
+            if not is_me and cy1 - cy0 >= 16:
+                draw.rectangle((318, cy0, 354, min(539, cy0 + 36)), fill=(90, 130, 180))
+            draw.rectangle((bx0, cy0, bx1, cy1), fill=col)
+            for l_idx, line_txt in enumerate(lines):
+                ly = sy0 + 10 + l_idx * 20
+                if 52 <= ly and ly + 14 <= 539:
+                    # Paint visible glyph bar so 1x overlap strip reflects real text pixels
+                    draw.rectangle(
+                        (bx0 + 12, ly + 3, bx0 + 12 + len(line_txt) * 6, ly + 11),
+                        fill=(220, 220, 225) if not is_me else (20, 45, 30),
+                    )
+                    boxes.append(
+                        OCRTextBox(
+                            line_txt,
+                            Rect(float(bx0 + 12), float(ly), 180.0, 14.0),
+                            0.99,
+                        )
+                    )
+        return WindowSnapshot(1, "Weixin", win_bounds, None, img), boxes
+
+    def strict_region_ocr(_snap, region: Rect):
+        _, boxes = render_tall_chat(pos_state["p"])
+        return [
+            b
+            for b in boxes
+            if region.y <= b.rect.y and b.rect.bottom <= region.bottom
+        ]
+
+    monkeypatch.setattr(fmu, "capture_window", lambda _w: render_tall_chat(pos_state["p"])[0])
+    monkeypatch.setattr(fmu, "ocr_region", strict_region_ocr)
+    monkeypatch.setattr(
+        fmu,
+        "post_scroll",
+        lambda _c, d: pos_state.__setitem__("p", max(0, min(580, pos_state["p"] - d * 20))),
+    )
+
+    out = fmu.fetch_messages_page(limit=20, offset=0)
+    assert [m["text"] for m in out["messages"]] == [
+        "\n".join(lines) for _, _, lines in tall_items
+    ]
+    assert pos_state["p"] == 580
+
+    # 4. If ocr_region raises mid-scan and WeChat window later vanishes in finally:,
+    # the original RuntimeError must propagate without being masked by cleanup.
+    pos_state["p"] = 580
+    fail_state = {"scrolled": False}
+
+    def boom_ocr(_snap, _region):
+        if fail_state["scrolled"]:
+            raise RuntimeError("synthetic vision failure")
+        return strict_region_ocr(_snap, _region)
+
+    def scroll_and_arm(_c, d):
+        if d > 0:
+            fail_state["scrolled"] = True
+        pos_state["p"] = max(0, min(580, pos_state["p"] - d * 20))
+
+    def vanishing_find_win(_pid):
+        if fail_state["scrolled"] and pos_state["p"] < 580:
+            raise RuntimeError("No visible WeChat windows found")
+        return {"window_id": 1, "bounds": win_bounds}
+
+    # Allow first upward capture before boom_ocr, then fail find_main_wechat_window in finally:
+    calls_after_scroll = {"n": 0}
+
+    def find_win_once_then_vanish(_pid):
+        if fail_state["scrolled"]:
+            calls_after_scroll["n"] += 1
+            if calls_after_scroll["n"] >= 2:
+                return vanishing_find_win(_pid)
+        return {"window_id": 1, "bounds": win_bounds}
+
+    monkeypatch.setattr(fmu, "ocr_region", boom_ocr)
+    monkeypatch.setattr(fmu, "post_scroll", scroll_and_arm)
+    monkeypatch.setattr(fmu, "find_main_wechat_window", find_win_once_then_vanish)
+
+    with pytest.raises(RuntimeError, match="synthetic vision failure"):
+        fmu.fetch_messages_page(limit=20, offset=0)
+
+    # 5. _compute_upward_step_units never overshoots max_shift on 80pt viewports or 80px/unit Mos
+    monkeypatch.setattr(wa, "_CACHED_PX_PER_LINE", 14.0)
+    assert fmu._compute_upward_step_units(Rect(136.0, 52.0, 364.0, 80.0)) == 1
+    monkeypatch.setattr(wa, "_CACHED_PX_PER_LINE", 80.0)
+    assert fmu._compute_upward_step_units(Rect(136.0, 52.0, 364.0, 193.0)) == 1
+
+    # 6. _overlap_strip_matches rejects aliased periodic cards differing by a single glyph block
+    card_prev = Image.new("RGB", (964, 741), (30, 30, 31))
+    card_cur = Image.new("RGB", (964, 741), (30, 30, 31))
+    ma_rect = Rect(300.0, 52.0, 664.0, 488.0)
+    d_prev, d_cur = ImageDraw.Draw(card_prev), ImageDraw.Draw(card_cur)
+    d_prev.rectangle((368, 220, 613, 298), fill=(255, 255, 255))
+    d_cur.rectangle((368, 320, 613, 398), fill=(255, 255, 255))
+    # Identical card shell shifted by +100, except a 6x10 single-digit glyph block differs
+    d_prev.rectangle((386, 240, 480, 250), fill=(30, 30, 30))
+    d_cur.rectangle((386, 340, 480, 350), fill=(30, 30, 30))
+    d_cur.rectangle((484, 340, 490, 350), fill=(30, 30, 30))
+    assert not fmu._overlap_strip_matches(card_prev, card_cur, ma_rect, 300.0, 100)
+    d_prev.rectangle((484, 240, 490, 250), fill=(30, 30, 30))
+    assert fmu._overlap_strip_matches(card_prev, card_cur, ma_rect, 300.0, 100)
 
 
 

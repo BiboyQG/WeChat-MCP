@@ -360,7 +360,10 @@ def compute_row_profile(
 
 
 def estimate_vertical_shift(
-    profile_before: list[Any], profile_after: list[Any]
+    profile_before: list[Any],
+    profile_after: list[Any],
+    *,
+    max_shift_ratio: float = 0.5,
 ) -> int:
     """
     Estimate vertical pixel displacement dy such that profile_after[y + dy] ~= profile_before[y]
@@ -428,7 +431,8 @@ def estimate_vertical_shift(
     if r0 >= 0.985 and zero_mae < 2.0:
         return 0
 
-    max_shift = min(900, n // 2)
+    clamped_ratio = max(0.25, min(0.75, max_shift_ratio))
+    max_shift = min(1100, max(1, min(n - 40, int(n * clamped_ratio))))
     threshold = max(0.72, min(r0 + 0.03, 0.5 * (r0 + 1.0)))
     step = 1 if n <= 520 else 2
 

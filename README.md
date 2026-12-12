@@ -64,7 +64,7 @@ mkdir -p ~/.agents/skills/wechat && curl -fsSL https://raw.githubusercontent.com
 
 ```bash
 # Register the global MCP server + install the wechat skill
-agy mcp add wechat-mcp uvx --from git+https://github.com/BiboyQG/WeChat-MCP wechat-mcp
+agy mcp add wechat-mcp -- uvx --from git+https://github.com/BiboyQG/WeChat-MCP wechat-mcp
 mkdir -p ~/.gemini/config/skills/wechat && curl -fsSL https://raw.githubusercontent.com/BiboyQG/WeChat-MCP/master/plugins/wechat-mcp/skills/wechat/SKILL.md -o ~/.gemini/config/skills/wechat/SKILL.md
 
 # (Or if you cloned this repository locally, install the bundled plugin in one step:)

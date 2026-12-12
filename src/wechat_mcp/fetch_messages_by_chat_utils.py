@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from difflib import SequenceMatcher
+from operator import sub
 import re
 import time
 from typing import Any, Literal
@@ -13,7 +14,6 @@ from .logging_config import logger
 from .wechat_accessibility import (
     _cluster_and_merge_lines,
     activate_wechat,
-    compute_scroll_lines,
     get_upward_scroll_sign,
     post_scroll,
 )
@@ -335,6 +335,7 @@ def fuse_bubbles_and_ocr(
     message_area: Rect,
     drop_top_clipped: bool = False,
     drop_bottom_clipped: bool = False,
+    bottom_clip_max_height: float | None = None,
 ) -> list[ChatMessage]:
     """
     Assign OCR text lines into detected 2D message bubbles so multi-line messages
@@ -352,11 +353,16 @@ def fuse_bubbles_and_ocr(
     ):
         candidate_bubbles = candidate_bubbles[1:]
 
+    max_bottom_drop_h = (
+        bottom_clip_max_height
+        if bottom_clip_max_height is not None
+        else message_area.height * 0.48
+    )
     if (
         drop_bottom_clipped
         and candidate_bubbles
         and candidate_bubbles[-1].rect.bottom >= message_area.bottom - 4.0
-        and candidate_bubbles[-1].rect.height < message_area.height * 0.60
+        and candidate_bubbles[-1].rect.height < max_bottom_drop_h
     ):
         candidate_bubbles = candidate_bubbles[:-1]
 
@@ -384,16 +390,179 @@ def fuse_bubbles_and_ocr(
     return messages
 
 
+def _safe_inner_box(
+    width: int, height: int, area: Rect
+) -> tuple[int, int, int, int] | None:
+    """Clamp `area` safely within `(width, height)`, excluding scrollbar margins when wide enough."""
+    if width <= 1 or height <= 1:
+        return None
+    clamped = area.clamp(float(width), float(height))
+    if clamped.width <= 1.0 or clamped.height <= 1.0:
+        return None
+    pad_l = 10 if clamped.width >= 40.0 else 0
+    pad_r = 24 if clamped.width >= 40.0 else 0
+    pad_y = 10 if clamped.height >= 28.0 else 0
+    x0 = min(width - 1, max(0, int(clamped.x) + pad_l))
+    y0 = min(height - 1, max(0, int(clamped.y) + pad_y))
+    x1 = min(width, max(x0 + 1, int(clamped.right) - pad_r))
+    y1 = min(height, max(y0 + 1, int(clamped.bottom) - pad_y))
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return (x0, y0, x1, y1)
+
+
 def _message_area_signature(image_1x: Image.Image, message_area: Rect) -> bytes:
-    """Fast raw-pixel digest of message_area (excluding scrollbar edge) to detect scroll movement."""
-    clamped = message_area.clamp(float(image_1x.width), float(image_1x.height))
-    x0 = max(0, int(clamped.x) + 8)
-    y0 = max(0, int(clamped.y) + 8)
-    x1 = max(x0 + 1, min(image_1x.width, int(clamped.right) - 18))
-    y1 = max(y0 + 1, min(image_1x.height, int(clamped.bottom) - 8))
-    return image_1x.resize(
-        (96, 96), Image.Resampling.NEAREST, box=(x0, y0, x1, y1)
+    """
+    Downsampled 1x RGB signature of `message_area` (excluding the right-hand overlay
+    scrollbar strip) used to detect when scrolling has reached a boundary and settled.
+    """
+    box = _safe_inner_box(image_1x.width, image_1x.height, message_area)
+    if box is None:
+        return b""
+    return image_1x.resize((96, 96), Image.Resampling.BILINEAR, box=box).tobytes()
+
+
+def _signatures_match(
+    sig_a: bytes,
+    sig_b: bytes | None,
+    max_mae: float = 0.018,
+    max_channel_diff: int = 4,
+) -> bool:
+    """
+    Compare two `_message_area_signature` buffers while tolerating minor stationary
+    compositor jitter (`<= 4` per-cell channel diff and `<= 0.018` MAE) without
+    misclassifying low-contrast Light Mode white-card or small bubble scrolls.
+    """
+    if sig_b is None:
+        return False
+    if sig_a == sig_b:
+        return True
+    if len(sig_a) != len(sig_b) or not sig_a:
+        return False
+    diffs = list(map(abs, map(sub, sig_a, sig_b)))
+    if max(diffs) > max_channel_diff:
+        return False
+    return (sum(diffs) / len(diffs)) <= max_mae
+
+
+def _overlap_strip_matches(
+    prev_image_1x: Image.Image,
+    cur_image_1x: Image.Image,
+    message_area: Rect,
+    fresh_bottom_y: float,
+    shift_dy: int,
+) -> bool:
+    """
+    Verify that `[fresh_bottom_y, message_area.bottom)` in `cur_image_1x` genuinely matches
+    the `+shift_dy`-translated strip from `prev_image_1x` before reusing shifted OCR boxes,
+    guarding against periodic bubble aliasing or non-linear scroll overshoot.
+    """
+    if prev_image_1x.size != cur_image_1x.size or shift_dy <= 0:
+        return False
+    w, h = cur_image_1x.size
+    box = _safe_inner_box(w, h, message_area)
+    if box is None:
+        return False
+    x0, _, x1, y_bot = box
+    cur_y0 = max(0, int(round(fresh_bottom_y)))
+    cur_y1 = min(h, y_bot)
+    prev_y0 = cur_y0 - shift_dy
+    prev_y1 = cur_y1 - shift_dy
+    if cur_y1 - cur_y0 < 40 or prev_y0 < 0 or prev_y1 > h or x1 - x0 < 16:
+        return False
+    grid_w = max(16, (x1 - x0) // 3)
+    grid_h = max(16, (cur_y1 - cur_y0) // 3)
+    cur_sig = cur_image_1x.resize(
+        (grid_w, grid_h),
+        Image.Resampling.BILINEAR,
+        box=(float(x0), float(cur_y0), float(x1), float(cur_y1)),
     ).tobytes()
+    for dy_off in (0.0, -0.5, 0.5, -1.0, 1.0):
+        p_y0 = float(cur_y0 - shift_dy) + dy_off
+        p_y1 = float(cur_y1 - shift_dy) + dy_off
+        if p_y0 < 0.0 or p_y1 > float(h):
+            continue
+        prev_sig = prev_image_1x.resize(
+            (grid_w, grid_h),
+            Image.Resampling.BILINEAR,
+            box=(float(x0), p_y0, float(x1), p_y1),
+        ).tobytes()
+        diffs = list(map(abs, map(sub, cur_sig, prev_sig)))
+        if max(diffs) <= 18 and (sum(diffs) / len(diffs)) <= 1.2:
+            return True
+    return False
+
+
+def _compute_upward_step_units(message_area: Rect) -> int:
+    """
+    Convert `_compute_upward_step_px(message_area)` into integer `post_scroll` units via
+    floor division (`min_lines=1`) so short 80..110pt viewports and high-gain smooth
+    scrolling on 500x444 compact windows never round up past `max_shift`.
+    """
+    target_px = _compute_upward_step_px(message_area)
+    px_per_unit = max(6.0, _wx_ax._CACHED_PX_PER_LINE)
+    return max(1, min(72, int(target_px / px_per_unit)))
+
+
+def _compute_upward_step_px(message_area: Rect) -> float:
+    """
+    Compute a safe upward target displacement (<= 44% of `message_area.height` and <= 78%
+    of `estimate_vertical_shift`'s `max_shift` window) so medium/tall bubbles are never
+    double-clipped across consecutive frames and short windows never overshoot `max_shift`.
+    """
+    n_prof = max(1.0, message_area.height - 16.0)
+    max_est_shift = max(
+        20.0, min(1100.0, max(1.0, min(n_prof - 40.0, n_prof * 0.72)))
+    )
+    desired = max(24.0, message_area.height * 0.44 - 12.0)
+    return min(680.0, max_est_shift * 0.78, desired)
+
+
+def _scroll_down_until_bottom(
+    pid: int,
+    snapshot: WindowSnapshot,
+    message_area: Rect,
+    downward_sign: int,
+    max_rounds: int = 18,
+) -> tuple[WindowSnapshot, Rect]:
+    """
+    Drive the active chat viewport all the way to the newest messages at the bottom using
+    multi-event downward pixel-wheel bursts and verify visual stationary convergence.
+    """
+    cur_size = snapshot.image_1x.size
+    last_sig = _message_area_signature(snapshot.image_1x, message_area)
+    moved_any = False
+    stable = 0
+
+    for _ in range(max_rounds):
+        center = snapshot.rect_to_screen_center(message_area)
+        for burst_idx in range(3):
+            post_scroll(center, downward_sign * 90)
+            if burst_idx < 2:
+                time.sleep(0.015)
+        time.sleep(0.11)
+        main_win = find_main_wechat_window(pid)
+        snapshot = capture_window(main_win)
+        if snapshot.image_1x.size != cur_size:
+            cur_size = snapshot.image_1x.size
+            refreshed_layout = detect_main_window_layout(snapshot.image_1x)
+            if refreshed_layout.message_area is not None:
+                message_area = refreshed_layout.message_area
+            last_sig = _message_area_signature(snapshot.image_1x, message_area)
+            moved_any = True
+            stable = 0
+            continue
+        sig = _message_area_signature(snapshot.image_1x, message_area)
+        if _signatures_match(sig, last_sig):
+            stable += 1
+            if not moved_any or stable >= 2:
+                break
+        else:
+            moved_any = True
+            last_sig = sig
+            stable = 0
+
+    return snapshot, message_area
 
 
 def scroll_to_bottom(pid: int) -> tuple[WindowSnapshot, Rect, int]:
@@ -415,29 +584,18 @@ def scroll_to_bottom(pid: int) -> tuple[WindowSnapshot, Rect, int]:
     if not was_calibrated:
         main_win = find_main_wechat_window(pid)
         snapshot = capture_window(main_win)
-    center = snapshot.rect_to_screen_center(layout.message_area)
-    last_sig = _message_area_signature(snapshot.image_1x, layout.message_area)
-    stable = 0
 
-    for _ in range(30):
-        post_scroll(center, downward_sign * 400)
-        time.sleep(0.22)
-        main_win = find_main_wechat_window(pid)
-        snapshot = capture_window(main_win)
-        sig = _message_area_signature(snapshot.image_1x, layout.message_area)
-        if sig == last_sig:
-            stable += 1
-            if stable >= 2:
-                break
-        else:
-            last_sig = sig
-            stable = 0
-
+    message_area = layout.message_area
     if snapshot.image_1x.size != layout.window_size:
         layout = detect_main_window_layout(snapshot.image_1x)
         if layout.message_area is None:
-            raise RuntimeError("Lost WeChat chat message area after scrolling to bottom")
-    return snapshot, layout.message_area, upward_sign
+            raise RuntimeError("Lost WeChat chat message area after scroll calibration")
+        message_area = layout.message_area
+
+    snapshot, message_area = _scroll_down_until_bottom(
+        pid, snapshot, message_area, downward_sign, max_rounds=18
+    )
+    return snapshot, message_area, upward_sign
 
 
 _NORM_WS_RE = re.compile(r"\s+")
@@ -584,117 +742,229 @@ def _collect_recent_messages_raw(
     center = snapshot.rect_to_screen_center(message_area)
     last_window_size = snapshot.image_1x.size
 
-    # Scale upward scroll step to ~34% of message_area height using the calibrated
-    # pixels-per-line gain so both 193pt compact viewports and 1600pt tall viewports
-    # preserve >60% inter-frame overlap.
-    upward_lines = compute_scroll_lines(
-        min(460.0, message_area.height * 0.34), min_lines=1, max_lines=32
-    )
+    upward_lines = _compute_upward_step_units(message_area)
 
     messages: list[ChatMessage] = []
     last_sig: bytes | None = None
     prev_profile: list[Any] | None = None
+    cached_image_1x: Image.Image | None = None
     cached_bubbles: list[DetectedBubble] = []
     cached_ocr_boxes: list[OCRTextBox] = []
     cached_message_area: Rect = message_area
     cached_drop_bottom: bool = False
+    cached_bottom_clip_max_h: float | None = None
     unchanged_scrolls = 0
     no_new_counter = 0
     empty_moving_scrolls = 0
     scrolls = 0
+    snapshot_stale = False
     exhausted = False
 
-    while True:
-        cur_sig = _message_area_signature(snapshot.image_1x, message_area)
-        same_frame = last_sig is not None and cur_sig == last_sig
-        if same_frame:
-            unchanged_scrolls += 1
-            cur_profile = prev_profile
-        else:
-            unchanged_scrolls = 0
-            cur_profile = compute_row_profile(snapshot.image_1x, message_area)
-
-        moved_up = (
-            prev_profile is not None
-            and not same_frame
-            and cur_profile is not None
-            and estimate_vertical_shift(prev_profile, cur_profile) > 2
-        )
-        at_top = same_frame and unchanged_scrolls >= 2
-
-        if last_sig is None or not same_frame:
-            cached_bubbles = detect_message_bubbles(snapshot.image_1x, message_area)
-            cached_ocr_boxes = (
-                ocr_region(snapshot, message_area) if cached_bubbles else []
-            )
-            cached_message_area = message_area
-            cached_drop_bottom = scrolls > 0
-            visible = fuse_bubbles_and_ocr(
-                cached_bubbles,
-                cached_ocr_boxes,
-                message_area,
-                drop_top_clipped=not (at_top or max_scrolls == 0),
-                drop_bottom_clipped=cached_drop_bottom,
-            )
-
-            messages, added = merge_older_messages(visible, messages)
-            if added:
-                no_new_counter = 0
-                empty_moving_scrolls = 0
-            elif moved_up:
-                empty_moving_scrolls += 1
+    try:
+        while True:
+            cur_sig = _message_area_signature(snapshot.image_1x, message_area)
+            same_frame = _signatures_match(cur_sig, last_sig)
+            if same_frame:
+                unchanged_scrolls += 1
+                cur_profile = prev_profile
             else:
-                no_new_counter += 1
-        elif at_top:
-            if (
-                len(cached_bubbles) >= 2
-                and cached_bubbles[0].rect.y <= cached_message_area.y + 4.0
-            ):
+                unchanged_scrolls = 0
+                cur_profile = compute_row_profile(snapshot.image_1x, message_area)
+
+            shift_dy = (
+                estimate_vertical_shift(
+                    prev_profile, cur_profile, max_shift_ratio=0.72
+                )
+                if (
+                    prev_profile is not None
+                    and not same_frame
+                    and cur_profile is not None
+                )
+                else 0
+            )
+            moved_up = shift_dy > 2
+            at_top = same_frame and unchanged_scrolls >= 2
+
+            if last_sig is None or not same_frame:
+                prev_image_1x = cached_image_1x
+                prev_bubbles = cached_bubbles
+                prev_ocr_boxes = cached_ocr_boxes
+                prev_area = cached_message_area
+                cached_bubbles = detect_message_bubbles(snapshot.image_1x, message_area)
+                if not cached_bubbles:
+                    cached_ocr_boxes = []
+                elif (
+                    shift_dy >= 24
+                    and prev_image_1x is not None
+                    and prev_ocr_boxes
+                    and prev_area == message_area
+                ):
+                    # Re-OCR newly revealed top content (including <22pt fragments omitted
+                    # from prev_bubbles), never slicing through any current or previous
+                    # bubble, and verify 1x overlap pixel match before reusing boxes.
+                    re_ocr_prev_y = message_area.y + 26.0
+                    for pb in prev_bubbles:
+                        if pb.rect.y <= message_area.y + 8.0:
+                            re_ocr_prev_y = max(re_ocr_prev_y, pb.rect.bottom + 8.0)
+                    for pb in prev_bubbles:
+                        if pb.rect.y < re_ocr_prev_y < pb.rect.bottom + 4.0:
+                            re_ocr_prev_y = pb.rect.bottom + 6.0
+                    fresh_bottom_y = min(
+                        message_area.bottom, re_ocr_prev_y + float(shift_dy)
+                    )
+                    for cb in cached_bubbles:
+                        if (
+                            cb.rect.y <= fresh_bottom_y + 4.0
+                            and cb.rect.bottom + 6.0 > fresh_bottom_y
+                        ):
+                            fresh_bottom_y = min(
+                                message_area.bottom, cb.rect.bottom + 6.0
+                            )
+                    if (
+                        message_area.bottom - fresh_bottom_y >= 64.0
+                        and _overlap_strip_matches(
+                            prev_image_1x,
+                            snapshot.image_1x,
+                            message_area,
+                            fresh_bottom_y,
+                            shift_dy,
+                        )
+                    ):
+                        fresh_ocr_bottom = min(
+                            message_area.bottom, fresh_bottom_y + 12.0
+                        )
+                        fresh_region = Rect(
+                            message_area.x,
+                            message_area.y,
+                            message_area.width,
+                            fresh_ocr_bottom - message_area.y,
+                        )
+                        fresh_boxes = [
+                            b
+                            for b in ocr_region(snapshot, fresh_region)
+                            if b.rect.center[1] <= fresh_bottom_y
+                        ]
+                        reused_boxes = [
+                            OCRTextBox(
+                                text=b.text,
+                                rect=Rect(
+                                    b.rect.x,
+                                    b.rect.y + float(shift_dy),
+                                    b.rect.width,
+                                    b.rect.height,
+                                ),
+                                confidence=b.confidence,
+                            )
+                            for b in prev_ocr_boxes
+                            if fresh_bottom_y
+                            < (b.rect.center[1] + float(shift_dy))
+                            <= message_area.bottom
+                        ]
+                        cached_ocr_boxes = fresh_boxes + reused_boxes
+                        cached_ocr_boxes.sort(key=lambda b: (b.rect.y, b.rect.x))
+                    else:
+                        cached_ocr_boxes = ocr_region(snapshot, message_area)
+                else:
+                    cached_ocr_boxes = ocr_region(snapshot, message_area)
+
+                cached_image_1x = snapshot.image_1x
+                cached_message_area = message_area
+                cached_drop_bottom = scrolls > 0
+                cached_bottom_clip_max_h = (
+                    min(
+                        message_area.height * 0.48,
+                        max(24.0, message_area.height - float(shift_dy) - 14.0),
+                    )
+                    if shift_dy > 0
+                    else message_area.height * 0.48
+                )
                 visible = fuse_bubbles_and_ocr(
                     cached_bubbles,
                     cached_ocr_boxes,
-                    cached_message_area,
-                    drop_top_clipped=False,
+                    message_area,
+                    drop_top_clipped=not (at_top or max_scrolls == 0),
                     drop_bottom_clipped=cached_drop_bottom,
+                    bottom_clip_max_height=cached_bottom_clip_max_h,
                 )
+
                 messages, added = merge_older_messages(visible, messages)
-            else:
-                added = False
-            if added:
-                no_new_counter = 0
-                empty_moving_scrolls = 0
-            else:
-                no_new_counter += 1
+                if added:
+                    no_new_counter = 0
+                    empty_moving_scrolls = 0
+                elif moved_up:
+                    empty_moving_scrolls += 1
+                else:
+                    no_new_counter += 1
+            elif at_top:
+                if (
+                    len(cached_bubbles) >= 2
+                    and cached_bubbles[0].rect.y <= cached_message_area.y + 4.0
+                ):
+                    visible = fuse_bubbles_and_ocr(
+                        cached_bubbles,
+                        cached_ocr_boxes,
+                        cached_message_area,
+                        drop_top_clipped=False,
+                        drop_bottom_clipped=cached_drop_bottom,
+                        bottom_clip_max_height=cached_bottom_clip_max_h,
+                    )
+                    messages, added = merge_older_messages(visible, messages)
+                else:
+                    added = False
+                if added:
+                    no_new_counter = 0
+                    empty_moving_scrolls = 0
+                else:
+                    no_new_counter += 1
 
-        if at_top or no_new_counter >= 4 or empty_moving_scrolls >= 20:
-            exhausted = True
-            break
-        if len(messages) >= stop_count:
-            break
-        if max_scrolls is not None and scrolls >= max_scrolls:
-            break
+            if at_top or no_new_counter >= 4 or empty_moving_scrolls >= 20:
+                exhausted = True
+                break
+            if len(messages) >= stop_count:
+                break
+            if max_scrolls is not None and scrolls >= max_scrolls:
+                break
 
-        last_sig = cur_sig
-        prev_profile = cur_profile
+            last_sig = cur_sig
+            prev_profile = cur_profile
 
-        post_scroll(center, upward_sign * upward_lines)
-        time.sleep(0.32)
-        scrolls += 1
+            snapshot_stale = True
+            post_scroll(center, upward_sign * upward_lines)
+            time.sleep(0.18)
+            scrolls += 1
 
-        main_win = find_main_wechat_window(pid)
-        snapshot = capture_window(main_win)
-        if snapshot.image_1x.size != last_window_size:
-            layout = detect_main_window_layout(snapshot.image_1x)
-            last_window_size = snapshot.image_1x.size
-            if layout.message_area is not None:
-                message_area = layout.message_area
-        center = snapshot.rect_to_screen_center(message_area)
-
-    if scrolls > 0:
-        # Park the user's open chat viewport back at the bottom after history upward scan.
-        for _ in range(min(scrolls + 1, 6)):
-            post_scroll(center, -upward_sign * 600)
-            time.sleep(0.04)
+            main_win = find_main_wechat_window(pid)
+            snapshot = capture_window(main_win)
+            snapshot_stale = False
+            if snapshot.image_1x.size != last_window_size:
+                layout = detect_main_window_layout(snapshot.image_1x)
+                last_window_size = snapshot.image_1x.size
+                if layout.message_area is not None:
+                    message_area = layout.message_area
+                    upward_lines = _compute_upward_step_units(message_area)
+            center = snapshot.rect_to_screen_center(message_area)
+    finally:
+        if scrolls > 0:
+            try:
+                if snapshot_stale:
+                    main_win = find_main_wechat_window(pid)
+                    snapshot = capture_window(main_win)
+                    if snapshot.image_1x.size != last_window_size:
+                        layout = detect_main_window_layout(snapshot.image_1x)
+                        if layout.message_area is not None:
+                            message_area = layout.message_area
+                _scroll_down_until_bottom(
+                    pid,
+                    snapshot,
+                    message_area,
+                    -upward_sign,
+                    max_rounds=max(18, scrolls + 4),
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Best-effort bottom viewport restore failed after upward scan: %s",
+                    exc,
+                )
 
     return messages, exhausted
 

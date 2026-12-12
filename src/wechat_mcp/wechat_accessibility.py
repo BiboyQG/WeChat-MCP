@@ -31,7 +31,7 @@ from Quartz import (
     kCGEventLeftMouseUp,
     kCGHIDEventTap,
     kCGMouseEventClickState,
-    kCGScrollEventUnitLine,
+    kCGScrollEventUnitPixel,
 )
 
 from .logging_config import logger
@@ -1466,14 +1466,15 @@ def get_list_center(target: dict[str, Any] | Rect) -> tuple[float, float]:
 
 _CACHED_UPWARD_SCROLL_SIGN: int | None = None
 _CACHED_PX_PER_LINE: float = 14.0
+_PIXEL_SCROLL_UNIT_PX: int = 14
 
 
 def compute_scroll_lines(
-    target_pixels: float, min_lines: int = 2, max_lines: int = 35
+    target_pixels: float, min_lines: int = 2, max_lines: int = 64
 ) -> int:
     """
-    Convert a desired logical-pixel scroll step into CGEvent line units using the
-    empirically calibrated pixels-per-line gain (adapting to smooth-scroll tools like Mos).
+    Convert a desired logical-pixel scroll step into `post_scroll` units using the
+    empirically calibrated pixels-per-unit gain (adapting to smooth-scroll tools like Mos).
     """
     px_per_line = max(6.0, _CACHED_PX_PER_LINE)
     return max(min_lines, min(max_lines, int(round(target_pixels / px_per_line))))
@@ -1505,13 +1506,13 @@ def get_upward_scroll_sign(
     # with smooth-scroll tools (probe=1 -> 2 lines total ~45px << max_shift=88px),
     # rejects periodic bubble aliasing via dy1 + dy2 ~= dy_total, and restores viewport.
     probe = max(1, min(4, len(prof0) // 220))
-    max_measurable = min(900, len(prof0) // 2)
+    max_measurable = min(1100, max(1, min(len(prof0) - 40, len(prof0) // 2)))
     boundary_fallback_sign: int | None = None
     boundary_fallback_gain: float | None = None
 
     for trial_delta in (probe, -probe):
         post_scroll(center, trial_delta)
-        time.sleep(0.28)
+        time.sleep(0.20)
         snap1 = capture_window(window_info)
         prof1 = compute_row_profile(snap1.image_1x, scroll_area)
         dy1 = estimate_vertical_shift(prof0, prof1)
@@ -1520,7 +1521,7 @@ def get_upward_scroll_sign(
             continue
 
         post_scroll(center, trial_delta)
-        time.sleep(0.28)
+        time.sleep(0.20)
         snap2 = capture_window(window_info)
         prof2 = compute_row_profile(snap2.image_1x, scroll_area)
         dy2 = estimate_vertical_shift(prof1, prof2)
@@ -1530,15 +1531,15 @@ def get_upward_scroll_sign(
         prof_mid: list[Any] | None = None
         if stepped_restore:
             post_scroll(center, -trial_delta)
-            time.sleep(0.28)
+            time.sleep(0.20)
             prof_mid = compute_row_profile(
                 capture_window(window_info).image_1x, scroll_area
             )
             post_scroll(center, -trial_delta)
-            time.sleep(0.28)
+            time.sleep(0.20)
         else:
             post_scroll(center, -2 * trial_delta)
-            time.sleep(0.30)
+            time.sleep(0.22)
         prof_restored: list[Any] | None = None
 
         same_dir_two_step = dy2 != 0 and (dy1 > 0) == (dy2 > 0)
@@ -1626,15 +1627,18 @@ def get_upward_scroll_sign(
 
 def post_scroll(center: tuple[float, float], delta_lines: int) -> None:
     """
-    Post a scroll-wheel event at the given global screen position.
+    Post a pixel-unit scroll-wheel event at the given global screen position.
 
-    - Positive delta_lines scrolls upwards towards older content.
-    - Negative delta_lines scrolls downwards towards newer content.
+    WeChat 4.2 clamps discrete `kCGScrollEventUnitLine` events to a fixed ~90pt notch
+    regardless of magnitude, whereas `kCGScrollEventUnitPixel` scrolls smoothly by the
+    requested pixel distance. Scaling `delta_lines` by `_PIXEL_SCROLL_UNIT_PX` preserves
+    unit semantics while enabling multi-bubble half-page steps and fast bottom parking.
     """
     invalidate_main_window_cache()
     cx, cy = center
+    pixel_delta = int(round(delta_lines * _PIXEL_SCROLL_UNIT_PX))
     event = CGEventCreateScrollWheelEvent(
-        None, kCGScrollEventUnitLine, 1, int(delta_lines)
+        None, kCGScrollEventUnitPixel, 1, pixel_delta
     )
     CGEventSetLocation(event, CGPoint(float(cx), float(cy)))
     CGEventPost(kCGHIDEventTap, event)

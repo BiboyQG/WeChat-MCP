@@ -64,7 +64,7 @@ mkdir -p ~/.agents/skills/wechat && curl -fsSL https://raw.githubusercontent.com
 
 ```bash
 # 全局注册 MCP 服务 + 安装 wechat 技能
-agy mcp add wechat-mcp uvx --from git+https://github.com/BiboyQG/WeChat-MCP wechat-mcp
+agy mcp add wechat-mcp -- uvx --from git+https://github.com/BiboyQG/WeChat-MCP wechat-mcp
 mkdir -p ~/.gemini/config/skills/wechat && curl -fsSL https://raw.githubusercontent.com/BiboyQG/WeChat-MCP/master/plugins/wechat-mcp/skills/wechat/SKILL.md -o ~/.gemini/config/skills/wechat/SKILL.md
 
 # （若已将本仓库克隆到本地，也可直接一键安装完整 Plugin：）
