@@ -164,7 +164,7 @@ Implements multi-screen chat history extraction:
 Contains the helpers used by `reply_to_messages_by_chat`:
 
 - `compute_composer_input_point(composer_area)` / `find_input_field()` / `send_messages(messages)` - Focus the composer text zone, paste single or multi-bubble messages via `NSPasteboard`, and synthesize `Return`.
-- `send_quoted_messages(...)` / `score_quote_candidate(...)` / `compute_safe_bubble_right_click_point(...)` / `find_quote_menu_item(...)` - Scroll to locate target bubbles, synthesize safe non-URL right-clicks, click `Quote` / `引用`, verify composer quote attachment, and restore viewport state on abort.
+- `send_quoted_messages(...)` / `detect_composer_quote_chip(...)` / `score_quote_candidate(...)` / `compute_safe_bubble_right_click_point(...)` / `find_quote_menu_item(...)` - Dismiss stale composer quote pills, scroll to locate target bubbles, synthesize safe non-URL right-clicks, click `Quote` / `引用`, verify post-`Return` send completion (with single upper-line focus recovery), and clean up unsent quote state on abort.
 
 #### `src/wechat_mcp/edit_chat_info_utils.py`
 

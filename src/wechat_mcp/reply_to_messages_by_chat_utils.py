@@ -1,9 +1,12 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from difflib import SequenceMatcher
+import math
 import re
 import time
+
+from PIL import Image
 
 from .fetch_messages_by_chat_utils import (
     LocatedChatMessage,
@@ -18,23 +21,24 @@ from .fetch_messages_by_chat_utils import (
 )
 from .logging_config import logger
 from .wechat_accessibility import (
-    KEY_DELETE,
     activate_wechat,
+    clear_focused_text,
     click_screen_point,
     compute_scroll_lines,
     get_or_capture_main_window,
     matches_menu_label,
     paste_text,
+    poll_until,
     post_scroll,
     press_escape,
     press_return,
     right_click_screen_point,
-    send_key_with_modifiers,
 )
 from .wechat_vision import (
     OCRTextBox,
     Rect,
     URL_CANDIDATE_RE,
+    WindowSnapshot,
     capture_window,
     compute_region_signature,
     compute_row_profile,
@@ -100,14 +104,15 @@ class QuoteReplyError(RuntimeError):
 
 def compute_composer_input_point(composer_area: Rect) -> tuple[float, float]:
     """
-    Compute a safe local click coordinate inside the composer text entry box.
+    Compute a safe local click coordinate inside line 1 of the composer text entry box.
 
-    In WeChat 4.x, action icons sit along a strip while the text editor occupies
-    the main upper-middle region right below the message divider.
+    In WeChat 4.x, action icons sit along the bottom ~44pt strip while `QTextEdit`
+    starts at the top of `composer_area` right below the message divider (and any
+    attached quote preview pill sits immediately beneath `QTextEdit`).
     """
     local_x = composer_area.x + min(120.0, max(24.0, composer_area.width * 0.25))
     usable_text_height = max(20.0, composer_area.height - 48.0)
-    local_y = composer_area.y + min(32.0, max(16.0, usable_text_height * 0.35))
+    local_y = composer_area.y + min(20.0, max(14.0, usable_text_height * 0.25))
     return (local_x, local_y)
 
 
@@ -123,39 +128,588 @@ def _is_composer_toolbar_box(box: OCRTextBox, composer_area: Rect) -> bool:
     return box.rect.center[1] > composer_area.bottom - 38.0
 
 
+def _estimate_composer_background(
+    rgb: Image.Image, clamped: Rect
+) -> tuple[int, int, int]:
+    """Estimate composer background RGB from top and right inner margins outside pills/icons."""
+    w, h = rgb.size
+    px = rgb.load()
+    if px is None:
+        return (30, 30, 31)
+
+    cx0 = max(0, int(clamped.x))
+    cy0 = max(0, int(clamped.y))
+    cx1 = min(w, int(clamped.right))
+    cy1 = min(h, int(clamped.bottom))
+
+    rs: list[int] = []
+    gs: list[int] = []
+    bs: list[int] = []
+
+    rx0 = max(cx0 + 4, cx1 - 24)
+    rx1 = max(rx0 + 1, cx1 - 4)
+    ry0 = min(cy1 - 1, cy0 + 6)
+    ry1 = max(ry0 + 1, min(cy1 - 4, cy1 - 46))
+    ry_step = max(2, (ry1 - ry0) // 16)
+    for sy in range(ry0, ry1, ry_step):
+        for sx in range(rx0, min(w, rx1), max(1, (rx1 - rx0) // 4)):
+            r, g, b = px[sx, sy]
+            rs.append(r)
+            gs.append(g)
+            bs.append(b)
+
+    tx0 = min(w - 1, cx0 + 8)
+    tx1 = max(tx0 + 1, cx1 - 8)
+    tx_step = max(4, (tx1 - tx0) // 20)
+    for sy in (min(h - 1, cy0 + 5), min(h - 1, cy0 + 7)):
+        if sy < cy1 - 4:
+            for sx in range(tx0, min(w, tx1), tx_step):
+                r, g, b = px[sx, sy]
+                rs.append(r)
+                gs.append(g)
+                bs.append(b)
+
+    if not rs:
+        return (30, 30, 31)
+    rs.sort()
+    gs.sort()
+    bs.sort()
+    mid = len(rs) // 2
+    return (rs[mid], gs[mid], bs[mid])
+
+
+def detect_composer_quote_chip(
+    image_1x: Image.Image, composer_area: Rect
+) -> Rect | None:
+    """
+    Detect an attached WeChat 4.x quote preview pill inside `composer_area` in `<1ms`
+    without OCR across both Dark Mode and Light Mode.
+
+    The quote preview is rendered as a left-aligned neutral-gray rounded pill
+    (`width >= 36pt`, `height 16..54pt`) sitting beneath `QTextEdit` and above the
+    bottom ~40..44pt toolbar strip, with uniform neutral-gray top/bottom inner padding.
+    """
+    w, h = image_1x.size
+    if w <= 16 or h <= 16:
+        return None
+    clamped = composer_area.clamp(float(w), float(h))
+    x_min = max(0, int(clamped.x) + 4)
+    x_max = min(w, int(clamped.right) - 4)
+    y_min = max(0, int(clamped.y) + 5)
+    y_max = min(h - 4, max(y_min + 18, int(clamped.bottom) - 40))
+    cw = x_max - x_min
+    ch = y_max - y_min
+    if cw < 40 or ch < 16:
+        return None
+
+    rgb = image_1x if image_1x.mode == "RGB" else image_1x.convert("RGB")
+    bg_r, bg_g, bg_b = _estimate_composer_background(rgb, clamped)
+    bg_sum = bg_r + bg_g + bg_b
+    is_light = bg_sum >= 420
+    non_bg_thresh = 7 if is_light else 8
+    surf_min = 18 if is_light else 21
+    surf_max = 204 if is_light else 216
+
+    crop = rgb.crop((x_min, y_min, x_max, y_max))
+    raw = crop.tobytes()
+    stride = cw * 3
+
+    # Per-row candidate: (ry, lx, rx, run_w, non_bg_hits, surf_hits)
+    row_hits: list[tuple[int, int, int, int, int, int] | None] = [None] * ch
+    for ry in range(ch):
+        roff = ry * stride
+        best_run: tuple[int, int, int, int, int, int] | None = None
+        run_start = -1
+        last_hit = -1
+        non_bg_hits = 0
+        surf_hits = 0
+
+        for rx_i in range(cw):
+            off = roff + rx_i * 3
+            r = raw[off]
+            g = raw[off + 1]
+            b = raw[off + 2]
+            is_nb = (
+                abs(r - bg_r) >= non_bg_thresh
+                or abs(g - bg_g) >= non_bg_thresh
+                or abs(b - bg_b) >= non_bg_thresh
+            )
+            if is_nb:
+                if run_start < 0:
+                    run_start = rx_i
+                    non_bg_hits = 0
+                    surf_hits = 0
+                last_hit = rx_i
+                non_bg_hits += 1
+                px_sum = r + g + b
+                delta = (bg_sum - px_sum) if is_light else (px_sum - bg_sum)
+                if surf_min <= delta <= surf_max and (
+                    max(r, g, b) - min(r, g, b)
+                ) <= 22:
+                    surf_hits += 1
+            elif run_start >= 0 and (rx_i - last_hit) > 6:
+                rw = last_hit - run_start + 1
+                if (
+                    run_start <= 56
+                    and rw >= 36
+                    and (non_bg_hits / rw) >= 0.85
+                    and surf_hits >= 6
+                ):
+                    if best_run is None or rw > best_run[3]:
+                        best_run = (
+                            ry,
+                            run_start,
+                            last_hit,
+                            rw,
+                            non_bg_hits,
+                            surf_hits,
+                        )
+                run_start = -1
+
+        if run_start >= 0:
+            rw = last_hit - run_start + 1
+            if (
+                run_start <= 56
+                and rw >= 36
+                and (non_bg_hits / rw) >= 0.85
+                and surf_hits >= 6
+            ):
+                if best_run is None or rw > best_run[3]:
+                    best_run = (ry, run_start, last_hit, rw, non_bg_hits, surf_hits)
+        row_hits[ry] = best_run
+
+    matched_pill: Rect | None = None
+    ry = 0
+    while ry < ch:
+        if row_hits[ry] is None:
+            ry += 1
+            continue
+        band: list[tuple[int, int, int, int, int, int]] = []
+        while ry < ch and row_hits[ry] is not None:
+            band.append(row_hits[ry])  # type: ignore[arg-type]
+            ry += 1
+
+        band_h = len(band)
+        if not (16 <= band_h <= 54):
+            continue
+        mid = band[2:-2] if band_h > 6 else band
+        min_mid_lx = min(item[1] for item in mid)
+        max_mid_lx = max(item[1] for item in mid)
+        min_mid_rx = min(item[2] for item in mid)
+        max_mid_rx = max(item[2] for item in mid)
+        if (max_mid_lx - min_mid_lx) > 8 or (max_mid_rx - min_mid_rx) > 14:
+            continue
+
+        tot_w = sum(item[3] for item in band)
+        tot_surf = sum(item[5] for item in band)
+        padding_rows = sum(1 for item in band if (item[5] / item[3]) >= 0.70)
+        if tot_w > 0 and (tot_surf / tot_w) >= 0.28 and padding_rows >= 2:
+            pill_lx = min(item[1] for item in band)
+            pill_rx = max(item[2] for item in band)
+            matched_pill = Rect(
+                float(x_min + pill_lx),
+                float(y_min + band[0][0]),
+                float(pill_rx - pill_lx + 1),
+                float(band[-1][0] - band[0][0] + 1),
+            )
+    return matched_pill
+
+
+def _is_single_vertical_caret_cluster(
+    cols: list[tuple[int, int, int, int, list[int], int, int]],
+) -> bool:
+    """
+    Return True when contiguous active columns `cols`
+    (`(cx, y0, y1, peak, diffs, side, peak_y)`) form a single unbroken vertical
+    text caret `|` (`1..3pt` logical width, including `1.5x/2x/3x` Retina
+    `BILINEAR` fringes and macOS blink-fade intermediate states) rather than
+    narrow glyphs such as `'1'`, `'!'`, `'.'`, `'i'`, `'l'`, or `'I'`.
+    """
+    if not cols or len(cols) > 6:
+        return False
+    if cols[-1][0] - cols[0][0] + 1 != len(cols):
+        return False
+
+    max_peak = max(c[3] for c in cols)
+    core_thresh = max(18, int(max_peak * 0.45))
+    core = [c for c in cols if c[3] >= core_thresh]
+    if not (1 <= len(core) <= 4) or (core[-1][0] - core[0][0] + 1 != len(core)):
+        return False
+
+    core_hys: list[tuple[int, int]] = []
+    has_strong_shaft = False
+    for _, _, _, peak, diffs, _, _ in core:
+        half_t = max(9, int(peak * 0.5))
+        hy = [y for y, d in enumerate(diffs) if d >= half_t]
+        if not hy or not (13 <= (hy[-1] - hy[0] + 1) <= 28):
+            return False
+        iy0, iy1 = hy[0] + 1, hy[-1] - 1
+        if iy1 >= iy0:
+            min_in = min(diffs[iy0 : iy1 + 1])
+            if min_in < int(peak * 0.45):
+                return False
+            if min_in >= int(peak * 0.72):
+                has_strong_shaft = True
+        else:
+            has_strong_shaft = True
+        core_hys.append((hy[0], hy[-1]))
+
+    if not has_strong_shaft:
+        return False
+
+    cy0_min = min(a for a, _ in core_hys)
+    cy0_max = max(a for a, _ in core_hys)
+    cy1_min = min(b for _, b in core_hys)
+    cy1_max = max(b for _, b in core_hys)
+    if (cy0_max - cy0_min) > 1 or (cy1_max - cy1_min) > 1:
+        return False
+
+    core_xs = {c[0] for c in core}
+    for cx, _, _, peak, diffs, _, _ in cols:
+        if cx in core_xs:
+            continue
+        if cx < core[0][0] - 1 or cx > core[-1][0] + 1:
+            return False
+        half_t = max(9, int(peak * 0.5))
+        hy = [y for y, d in enumerate(diffs) if d >= half_t]
+        if not hy or not (12 <= (hy[-1] - hy[0] + 1) <= 29):
+            return False
+        if abs(hy[0] - cy0_min) > 2 or abs(hy[-1] - cy1_max) > 2:
+            return False
+        iy0, iy1 = hy[0] + 1, hy[-1] - 1
+        if iy1 >= iy0 and min(diffs[iy0 : iy1 + 1]) < int(peak * 0.45):
+            return False
+    return True
+
+
+def _composer_editor_crop_bounds(
+    w: int, h: int, clamped: Rect
+) -> tuple[int, int, int, int]:
+    x0 = max(0, int(clamped.x) + 4)
+    x1 = min(w, int(clamped.right) - 16)
+    y0 = max(0, int(clamped.y) + 6)
+    y1 = min(h - 4, max(y0 + 12, int(clamped.bottom) - 48))
+    return (x0, y0, x1, y1)
+
+
+def _local_exclusion_boxes(
+    exclude_rects: tuple[Rect, ...], x0: int, y0: int
+) -> list[tuple[int, int, int, int]]:
+    return [
+        (
+            int(r.x) - x0,
+            int(r.y) - y0,
+            int(math.ceil(r.right)) - x0,
+            int(math.ceil(r.bottom)) - y0,
+        )
+        for r in exclude_rects
+    ]
+
+
+def composer_has_unsent_content(
+    image_1x: Image.Image,
+    composer_area: Rect,
+    *,
+    exclude_rect: Rect | None = None,
+) -> bool:
+    """
+    Return True when the composer text/quote zone above the bottom 48pt toolbar
+    contains unsent foreground text (including narrow single-char replies like
+    `'1'`, `'!'`, `'.'`) or an attached quote pill, while ignoring a focused
+    `1..3pt` blinking vertical cursor `|`.
+    """
+    w, h = image_1x.size
+    if w <= 16 or h <= 16:
+        return False
+    clamped = composer_area.clamp(float(w), float(h))
+    x0, y0, x1, y1 = _composer_editor_crop_bounds(w, h, clamped)
+    cw = x1 - x0
+    ch = y1 - y0
+    if cw < 12 or ch < 8:
+        return False
+
+    rgb = image_1x if image_1x.mode == "RGB" else image_1x.convert("RGB")
+    bg_r, bg_g, bg_b = _estimate_composer_background(rgb, clamped)
+    raw = rgb.crop((x0, y0, x1, y1)).tobytes()
+    stride = cw * 3
+    ex_boxes = (
+        _local_exclusion_boxes((exclude_rect,), x0, y0)
+        if exclude_rect is not None
+        else []
+    )
+
+    cols: list[tuple[int, int, int, int, list[int], int, int]] = []
+    for cx_i in range(cw):
+        col_off = cx_i * 3
+        active_ex = [
+            (ey0, ey1) for ex0, ey0, ex1, ey1 in ex_boxes if ex0 <= cx_i < ex1
+        ]
+        diffs = [0] * ch
+        cy_min = -1
+        cy_max = -1
+        peak = 0
+        peak_y = 0
+        for cy_i in range(ch):
+            if active_ex and any(ey0 <= cy_i < ey1 for ey0, ey1 in active_ex):
+                continue
+            off = cy_i * stride + col_off
+            d = max(
+                abs(raw[off] - bg_r),
+                abs(raw[off + 1] - bg_g),
+                abs(raw[off + 2] - bg_b),
+            )
+            diffs[cy_i] = d
+            if d >= 18:
+                if cy_min < 0:
+                    cy_min = cy_i
+                cy_max = cy_i
+                if d > peak:
+                    peak = d
+                    peak_y = cy_i
+        if cy_min >= 0:
+            cols.append((cx_i, cy_min, cy_max, peak, diffs, 1, peak_y))
+            if len(cols) > 6 or (cols[-1][0] - cols[0][0] + 1) > 6:
+                return True
+
+    if not cols:
+        return False
+    return not _is_single_vertical_caret_cluster(cols)
+
+
+def _composer_changed_beyond_caret(
+    before_1x: Image.Image,
+    after_1x: Image.Image,
+    composer_area: Rect,
+    *,
+    exclude_rects: tuple[Rect, ...] = (),
+) -> bool:
+    """
+    Compare `before_1x` and `after_1x` at native 1x logical resolution inside the
+    composer editor zone (excluding `exclude_rects`) and return True iff pixels
+    changed by anything other than a blinking/repositioned vertical caret `|`.
+    """
+    if before_1x.size != after_1x.size:
+        return True
+    w, h = after_1x.size
+    if w <= 16 or h <= 16:
+        return False
+    clamped = composer_area.clamp(float(w), float(h))
+    x0, y0, x1, y1 = _composer_editor_crop_bounds(w, h, clamped)
+    cw = x1 - x0
+    ch = y1 - y0
+    if cw < 12 or ch < 8:
+        return False
+
+    rgb_a = before_1x if before_1x.mode == "RGB" else before_1x.convert("RGB")
+    rgb_b = after_1x if after_1x.mode == "RGB" else after_1x.convert("RGB")
+    bg_r, bg_g, bg_b = _estimate_composer_background(rgb_b, clamped)
+    raw_a = rgb_a.crop((x0, y0, x1, y1)).tobytes()
+    raw_b = rgb_b.crop((x0, y0, x1, y1)).tobytes()
+    stride = cw * 3
+    ex_boxes = _local_exclusion_boxes(exclude_rects, x0, y0)
+
+    cols: list[tuple[int, int, int, int, list[int], int, int]] = []
+    for cx_i in range(cw):
+        col_off = cx_i * 3
+        active_ex = [
+            (ey0, ey1) for ex0, ey0, ex1, ey1 in ex_boxes if ex0 <= cx_i < ex1
+        ]
+        diffs = [0] * ch
+        cy_min = -1
+        cy_max = -1
+        peak = 0
+        peak_y = 0
+        for cy_i in range(ch):
+            if active_ex and any(ey0 <= cy_i < ey1 for ey0, ey1 in active_ex):
+                continue
+            off = cy_i * stride + col_off
+            d = max(
+                abs(raw_b[off] - raw_a[off]),
+                abs(raw_b[off + 1] - raw_a[off + 1]),
+                abs(raw_b[off + 2] - raw_a[off + 2]),
+            )
+            diffs[cy_i] = d
+            if d >= 18:
+                if cy_min < 0:
+                    cy_min = cy_i
+                cy_max = cy_i
+                if d > peak:
+                    peak = d
+                    peak_y = cy_i
+        if cy_min >= 0:
+            poff = peak_y * stride + col_off
+            da_bg = max(
+                abs(raw_a[poff] - bg_r),
+                abs(raw_a[poff + 1] - bg_g),
+                abs(raw_a[poff + 2] - bg_b),
+            )
+            db_bg = max(
+                abs(raw_b[poff] - bg_r),
+                abs(raw_b[poff + 1] - bg_g),
+                abs(raw_b[poff + 2] - bg_b),
+            )
+            side = 1 if db_bg > da_bg + 12 else (-1 if da_bg > db_bg + 12 else 0)
+            cols.append((cx_i, cy_min, cy_max, peak, diffs, side, peak_y))
+            if len(cols) > 12:
+                return True
+
+    if not cols:
+        return False
+
+    def _is_unoccluded_caret(
+        cl: list[tuple[int, int, int, int, list[int], int, int]],
+    ) -> bool:
+        if not _is_single_vertical_caret_cluster(cl):
+            return False
+        max_p = max(c[3] for c in cl)
+        core_t = max(18, int(max_p * 0.45))
+        core_xs = {c[0] for c in cl if c[3] >= core_t}
+        for cx_i, _, _, _, _, side, peak_y in cl:
+            if side == 0 or cx_i not in core_xs:
+                continue
+            col_off = cx_i * 3
+            active_ex = [
+                (ey0, ey1) for ex0, ey0, ex1, ey1 in ex_boxes if ex0 <= cx_i < ex1
+            ]
+            poff = peak_y * stride + col_off
+            src_raw = raw_a if side == -1 else raw_b
+            opp_raw = raw_b if side == -1 else raw_a
+            opp_peak_bg = max(
+                abs(opp_raw[poff] - bg_r),
+                abs(opp_raw[poff + 1] - bg_g),
+                abs(opp_raw[poff + 2] - bg_b),
+            )
+            top = bot = peak_y
+            while top > 0:
+                if active_ex and any(ey0 <= top - 1 < ey1 for ey0, ey1 in active_ex):
+                    break
+                off = (top - 1) * stride + col_off
+                if (
+                    max(
+                        abs(src_raw[off] - bg_r),
+                        abs(src_raw[off + 1] - bg_g),
+                        abs(src_raw[off + 2] - bg_b),
+                    )
+                    < 18
+                ):
+                    break
+                top -= 1
+            while bot + 1 < ch:
+                if active_ex and any(ey0 <= bot + 1 < ey1 for ey0, ey1 in active_ex):
+                    break
+                off = (bot + 1) * stride + col_off
+                if (
+                    max(
+                        abs(src_raw[off] - bg_r),
+                        abs(src_raw[off + 1] - bg_g),
+                        abs(src_raw[off + 2] - bg_b),
+                    )
+                    < 18
+                ):
+                    break
+                bot += 1
+            for y_i in range(top, bot + 1):
+                off = y_i * stride + col_off
+                if (
+                    max(
+                        abs(opp_raw[off] - bg_r),
+                        abs(opp_raw[off + 1] - bg_g),
+                        abs(opp_raw[off + 2] - bg_b),
+                    )
+                    > opp_peak_bg + 22
+                ):
+                    return False
+        return True
+
+    clusters: list[list[tuple[int, int, int, int, list[int], int, int]]] = [[cols[0]]]
+    for col in cols[1:]:
+        if col[0] - clusters[-1][-1][0] == 1:
+            clusters[-1].append(col)
+        else:
+            clusters.append([col])
+
+    if len(clusters) == 1:
+        return not _is_unoccluded_caret(clusters[0])
+    if len(clusters) == 2 and all(_is_unoccluded_caret(cl) for cl in clusters):
+        def _core_sides(
+            cl: list[tuple[int, int, int, int, list[int], int, int]],
+        ) -> set[int]:
+            mp = max(c[3] for c in cl)
+            ct = max(18, int(mp * 0.45))
+            return {c[5] for c in cl if c[3] >= ct}
+
+        sides_0 = _core_sides(clusters[0])
+        sides_1 = _core_sides(clusters[1])
+        if (sides_0 == {-1} and sides_1 == {1}) or (
+            sides_0 == {1} and sides_1 == {-1}
+        ):
+            return False
+    return True
+
+
+def compute_quote_chip_close_point(
+    chip_rect: Rect, *, secondary_inset: bool = False
+) -> tuple[float, float]:
+    """Return window-local `(x, y)` of the trailing `×` close icon inside `chip_rect`."""
+    inset = (
+        min(18.0, max(12.0, chip_rect.height * 0.65))
+        if secondary_inset
+        else min(13.0, max(8.0, chip_rect.height * 0.45))
+    )
+    close_x = max(chip_rect.x + 6.0, chip_rect.right - inset)
+    return (close_x, chip_rect.center[1])
+
+
 def compute_composer_input_point_avoiding_quote(
-    composer_area: Rect, composer_boxes: list[OCRTextBox]
+    composer_area: Rect,
+    composer_boxes: list[OCRTextBox],
+    quote_rect: Rect | None = None,
 ) -> tuple[float, float]:
     """
     Compute a composer text-entry click coordinate that avoids any attached
     quote preview chip (and its trailing `×` close button) as well as the
     bottom `44..48pt` action/Send toolbar strip.
+
+    In WeChat 4.x's top-aligned composer `QVBoxLayout`, `QTextEdit` always sits
+    above `QuoteChip`, so whenever `pill_top - composer_area.y >= 14pt` we click
+    strictly above the pill inside `QTextEdit` line 1.
     """
     base_x, base_y = compute_composer_input_point(composer_area)
-    quote_boxes = [
-        b
-        for b in composer_boxes
-        if composer_area.y + 4.0 <= b.rect.center[1] <= composer_area.bottom - 38.0
-        and not _is_composer_toolbar_box(b, composer_area)
-    ]
-    if not quote_boxes:
-        return (base_x, base_y)
-
-    q_top = min(b.rect.y for b in quote_boxes)
-    q_bot = max(b.rect.bottom for b in quote_boxes)
-    q_cy = (q_top + q_bot) * 0.5
-    usable_h = max(24.0, composer_area.height - 46.0)
-    max_safe_y = max(composer_area.y + 14.0, composer_area.bottom - 48.0)
-    above_room = q_top - (composer_area.y + 8.0)
-    below_room = max_safe_y - q_bot
-    if above_room >= 8.0 and (
-        below_room < 8.0 or q_cy >= composer_area.y + usable_h * 0.45
-    ):
-        safe_y = max(composer_area.y + 8.0, min(base_y, q_top - 6.0))
-    elif below_room >= 4.0:
-        safe_y = min(max_safe_y, max(base_y, q_bot + 4.0))
+    if quote_rect is not None:
+        pill_top = quote_rect.y
+        pill_bot = quote_rect.bottom
     else:
-        safe_y = max(composer_area.y + 8.0, q_top - 4.0)
+        quote_boxes = sorted(
+            (
+                b
+                for b in composer_boxes
+                if composer_area.y + 4.0
+                <= b.rect.center[1]
+                <= composer_area.bottom - 38.0
+                and not _is_composer_toolbar_box(b, composer_area)
+            ),
+            key=lambda b: b.rect.center[1],
+        )
+        if not quote_boxes:
+            return (base_x, base_y)
+        clusters: list[list[OCRTextBox]] = [[quote_boxes[0]]]
+        for box in quote_boxes[1:]:
+            prev_bot = max(item.rect.bottom for item in clusters[-1])
+            if box.rect.y - prev_bot <= 10.0:
+                clusters[-1].append(box)
+            else:
+                clusters.append([box])
+        lowest = clusters[-1]
+        pill_top = min(b.rect.y for b in lowest) - 4.0
+        pill_bot = max(b.rect.bottom for b in lowest) + 4.0
+
+    max_safe_y = max(composer_area.y + 14.0, composer_area.bottom - 48.0)
+    if pill_top - composer_area.y >= 14.0:
+        safe_y = max(composer_area.y + 8.0, min(base_y, pill_top - 4.0))
+    elif max_safe_y - pill_bot >= 4.0:
+        safe_y = min(max_safe_y, max(base_y, pill_bot + 4.0))
+    else:
+        safe_y = max(composer_area.y + 8.0, pill_top - 4.0)
     return (base_x, safe_y)
 
 
@@ -466,35 +1020,121 @@ def _capture_quote_menu_target(
     return (None, saw_menu)
 
 
-def _clear_dangling_quote_chip(pid: int, pre_composer_sig: bytes) -> None:
-    """Best-effort removal of an unsent quote chip if sending aborted after attachment."""
+def _composer_signature(image_1x: Image.Image, composer_area: Rect) -> bytes:
+    return compute_region_signature(
+        image_1x,
+        composer_area,
+        grid_size=(64, 24),
+        insets=(6, 4, 6, 6),
+    )
+
+
+def _dismiss_quote_chip_on_snapshot(
+    pid: int,
+    snapshot: WindowSnapshot,
+    composer_area: Rect,
+    chip_rect: Rect,
+) -> WindowSnapshot | None:
+    """
+    Click the trailing `×` close button of `chip_rect` and poll until the quote
+    pill disappears from `composer_area`, returning the clean `WindowSnapshot`
+    (or `None` if the pill remained present).
+    """
+    cur_snap = snapshot
+    cur_comp = composer_area
+    cur_chip: Rect | None = chip_rect
+
+    for secondary in (False, True):
+        if cur_chip is None:
+            return cur_snap
+        close_lx, close_ly = compute_quote_chip_close_point(
+            cur_chip, secondary_inset=secondary
+        )
+        close_sx, close_sy = cur_snap.to_screen_point(close_lx, close_ly)
+        click_screen_point(close_sx, close_sy)
+
+        latest: dict[str, object] = {}
+
+        def _probe_gone() -> WindowSnapshot | None:
+            snap = capture_window(find_main_wechat_window(pid))
+            comp = cur_comp
+            if snap.image_1x.size == cur_snap.image_1x.size:
+                chip = detect_composer_quote_chip(snap.image_1x, comp)
+                if chip is not None:
+                    layout = detect_main_window_layout(snap.image_1x)
+                    if layout.composer_area is not None and layout.composer_area != comp:
+                        comp = layout.composer_area
+                        chip = detect_composer_quote_chip(snap.image_1x, comp)
+            else:
+                layout = detect_main_window_layout(snap.image_1x)
+                if layout.composer_area is not None:
+                    comp = layout.composer_area
+                chip = detect_composer_quote_chip(snap.image_1x, comp)
+            latest["snap"] = snap
+            latest["comp"] = comp
+            latest["chip"] = chip
+            return snap if chip is None else None
+
+        cleared_snap = poll_until(
+            _probe_gone,
+            timeout=0.32 if not secondary else 0.24,
+            interval=0.08,
+            sleep_first=True,
+        )
+        if cleared_snap is not None:
+            return cleared_snap
+        if "snap" in latest:
+            cur_snap = latest["snap"]  # type: ignore[assignment]
+            cur_comp = latest["comp"]  # type: ignore[assignment]
+            cur_chip = latest["chip"]  # type: ignore[assignment]
+
+    return None
+
+
+def _cleanup_unsent_quote_composer(
+    pid: int,
+    *,
+    pre_overlays: set[int],
+    clear_pasted_text: bool,
+) -> None:
+    """
+    Best-effort cleanup when `send_quoted_messages` aborts before confirming the
+    quoted send: dismisses new overlays, removes any attached quote pill via its
+    `×` button, and clears newly pasted text without touching pre-existing drafts.
+    """
     try:
-        main_win = find_main_wechat_window(pid)
-        snap = capture_window(main_win)
+        new_overlays = list_wechat_overlay_windows(
+            pid,
+            min_width=40.0,
+            min_height=24.0,
+            exclude_window_ids=pre_overlays,
+        )
+        if new_overlays:
+            press_escape()
+            time.sleep(0.08)
+
+        snap = capture_window(find_main_wechat_window(pid))
         layout = detect_main_window_layout(snap.image_1x)
         if layout.composer_area is None:
             return
-        cur_sig = compute_region_signature(
-            snap.image_1x,
-            layout.composer_area,
-            grid_size=(64, 24),
-            insets=(6, 4, 6, 6),
-        )
-        if signatures_match(cur_sig, pre_composer_sig):
-            return
-        c_boxes = ocr_region(snap, layout.composer_area)
-        lx, ly = compute_composer_input_point_avoiding_quote(
-            layout.composer_area, c_boxes
-        )
-        sx, sy = snap.to_screen_point(lx, ly)
-        click_screen_point(sx, sy)
-        time.sleep(0.06)
-        send_key_with_modifiers(KEY_DELETE, 0)
-        time.sleep(0.06)
-        send_key_with_modifiers(KEY_DELETE, 0)
-        time.sleep(0.08)
+        comp = layout.composer_area
+        chip = detect_composer_quote_chip(snap.image_1x, comp)
+        if chip is not None:
+            cleared = _dismiss_quote_chip_on_snapshot(pid, snap, comp, chip)
+            if cleared is not None:
+                snap = cleared
+                refreshed = detect_main_window_layout(snap.image_1x)
+                if refreshed.composer_area is not None:
+                    comp = refreshed.composer_area
+
+        if clear_pasted_text and composer_has_unsent_content(snap.image_1x, comp):
+            lx, ly = compute_composer_input_point(comp)
+            sx, sy = snap.to_screen_point(lx, ly)
+            click_screen_point(sx, sy)
+            time.sleep(0.06)
+            clear_focused_text()
     except Exception as exc:
-        logger.debug("Cleanup of dangling quote chip skipped: %s", exc)
+        logger.debug("Cleanup of unsent quote composer skipped: %s", exc)
 
 
 @dataclass
@@ -504,12 +1144,26 @@ class _QuoteSessionState:
     snapshot: object
     message_area: Rect
     pre_composer_sig: bytes
+    had_initial_draft: bool = False
+    pre_overlays: set[int] = field(default_factory=set)
     viewport_moved: bool = False
     at_bottom: bool = True
     at_top: bool = False
     menu_may_be_open: bool = False
     quote_attached: bool = False
+    pasted_first: bool = False
     sent_first: bool = False
+
+
+@dataclass(frozen=True)
+class _AttachedQuoteContext:
+    """Post-attachment snapshot and composer geometry returned by `_nudge_and_attach_quote`."""
+
+    target_hit: LocatedChatMessage
+    snapshot: WindowSnapshot
+    composer_area: Rect
+    composer_sig: bytes
+    quote_chip: Rect | None
 
 
 def _infer_composer_area(image_1x: object, message_area: Rect) -> Rect:
@@ -717,17 +1371,17 @@ def _find_quote_target_in_history(
 def _nudge_and_attach_quote(
     pid: int,
     upward_sign: int,
-    initial_image_1x: object,
+    initial_image_1x: Image.Image,
     initial_composer_area: Rect,
     target_hit: LocatedChatMessage,
     norm_q: str,
     quote_sender: SenderLabel | None,
     state: _QuoteSessionState,
-) -> tuple[LocatedChatMessage, tuple[float, float]]:
+) -> _AttachedQuoteContext:
     """
     Nudge the viewport if `target_hit` is edge-clipped, open its context menu to
-    click `'Quote'` / `'引用'`, verify quote chip attachment on `composer_area`,
-    and return `(final_target_hit, (composer_click_sx, composer_click_sy))`.
+    click `'Quote'` / `'引用'`, verify quote chip attachment on `composer_area`
+    without redundant happy-path OCR, and return `_AttachedQuoteContext`.
     """
     downward_sign = -upward_sign
     for _ in range(2):
@@ -801,6 +1455,7 @@ def _nudge_and_attach_quote(
         w["window_id"]
         for w in list_wechat_overlay_windows(pid, min_width=40.0, min_height=24.0)
     }
+    state.pre_overlays = pre_overlays
     rc_lx, rc_ly = compute_safe_bubble_right_click_point(
         target_hit, state.message_area
     )
@@ -844,46 +1499,124 @@ def _nudge_and_attach_quote(
 
     if (
         after_layout.composer_area != initial_composer_area
-        and getattr(initial_image_1x, "size", None) == after_snap.image_1x.size
+        and initial_image_1x.size == after_snap.image_1x.size
     ):
-        state.pre_composer_sig = compute_region_signature(
-            initial_image_1x,  # type: ignore[arg-type]
-            after_layout.composer_area,
-            grid_size=(64, 24),
-            insets=(6, 4, 6, 6),
+        state.pre_composer_sig = _composer_signature(
+            initial_image_1x, after_layout.composer_area
         )
 
-    after_comp_sig = compute_region_signature(
-        after_snap.image_1x,
-        after_layout.composer_area,
-        grid_size=(64, 24),
-        insets=(6, 4, 6, 6),
+    attached_chip = detect_composer_quote_chip(
+        after_snap.image_1x, after_layout.composer_area
     )
-    if signatures_match(after_comp_sig, state.pre_composer_sig):
-        toast_scan_region = Rect(
-            after_layout.chat_pane.x,
-            max(0.0, after_layout.chat_pane.y),
-            after_layout.chat_pane.width,
-            after_snap.bounds.height,
-        )
-        pane_boxes = ocr_region(after_snap, toast_scan_region)
-        unavailable_msg = find_unavailable_quote_notice(pane_boxes)
-        if unavailable_msg is not None:
-            raise QuoteReplyError(
-                "quoted_content_unavailable",
-                f"WeChat reported quoted message unavailable: {unavailable_msg}",
+    after_comp_sig = _composer_signature(
+        after_snap.image_1x, after_layout.composer_area
+    )
+    if attached_chip is None:
+        if initial_image_1x.size == after_snap.image_1x.size:
+            composer_changed = _composer_changed_beyond_caret(
+                initial_image_1x,
+                after_snap.image_1x,
+                after_layout.composer_area,
             )
-        raise QuoteReplyError(
-            "quote_attach_failed",
-            "Composer did not attach quote preview after clicking 'Quote'/'引用'; aborted without sending.",
-        )
+        else:
+            composer_changed = (
+                state.had_initial_draft
+                or composer_has_unsent_content(
+                    after_snap.image_1x, after_layout.composer_area
+                )
+            ) and not signatures_match(
+                after_comp_sig,
+                state.pre_composer_sig,
+                max_mean_diff=0.45,
+                max_channel_diff=96,
+            )
+        if not composer_changed:
+            toast_scan_region = Rect(
+                after_layout.chat_pane.x,
+                max(0.0, after_layout.chat_pane.y),
+                after_layout.chat_pane.width,
+                after_snap.bounds.height,
+            )
+            pane_boxes = ocr_region(after_snap, toast_scan_region)
+            unavailable_msg = find_unavailable_quote_notice(pane_boxes)
+            if unavailable_msg is not None:
+                raise QuoteReplyError(
+                    "quoted_content_unavailable",
+                    f"WeChat reported quoted message unavailable: {unavailable_msg}",
+                )
+            raise QuoteReplyError(
+                "quote_attach_failed",
+                "Composer did not attach quote preview after clicking 'Quote'/'引用'; aborted without sending.",
+            )
 
     state.quote_attached = True
-    comp_boxes = ocr_region(after_snap, after_layout.composer_area)
-    in_lx, in_ly = compute_composer_input_point_avoiding_quote(
-        after_layout.composer_area, comp_boxes
+    return _AttachedQuoteContext(
+        target_hit=target_hit,
+        snapshot=after_snap,
+        composer_area=after_layout.composer_area,
+        composer_sig=after_comp_sig,
+        quote_chip=attached_chip,
     )
-    return target_hit, after_snap.to_screen_point(in_lx, in_ly)
+
+
+def _wait_for_quoted_send_completion(
+    pid: int,
+    expected_window_size: tuple[int, int],
+    expected_composer_area: Rect,
+    require_sig_reset: bool,
+    initial_image_1x: Image.Image,
+    pre_composer_sig: bytes,
+) -> tuple[bool, WindowSnapshot | None, Rect, Rect | None]:
+    """
+    Poll briefly after `press_return()` to confirm the attached quote pill and
+    unsent text were consumed by WeChat (ignoring a focused `1..3pt` blinking caret).
+    """
+    last_snap: WindowSnapshot | None = None
+    last_comp = expected_composer_area
+    last_chip: Rect | None = None
+
+    def _probe_sent() -> bool | None:
+        nonlocal last_snap, last_comp, last_chip
+        snap = capture_window(find_main_wechat_window(pid))
+        comp = expected_composer_area
+        if snap.image_1x.size == expected_window_size:
+            chip = detect_composer_quote_chip(snap.image_1x, comp)
+            has_content = composer_has_unsent_content(snap.image_1x, comp)
+            if chip is not None or has_content:
+                layout = detect_main_window_layout(snap.image_1x)
+                if layout.composer_area is not None and layout.composer_area != comp:
+                    comp = layout.composer_area
+                    chip = detect_composer_quote_chip(snap.image_1x, comp)
+                    has_content = composer_has_unsent_content(snap.image_1x, comp)
+        else:
+            layout = detect_main_window_layout(snap.image_1x)
+            if layout.composer_area is not None:
+                comp = layout.composer_area
+            chip = detect_composer_quote_chip(snap.image_1x, comp)
+            has_content = composer_has_unsent_content(snap.image_1x, comp)
+
+        last_snap = snap
+        last_comp = comp
+        last_chip = chip
+        if chip is not None or has_content:
+            return None
+        if require_sig_reset:
+            if snap.image_1x.size == initial_image_1x.size:
+                if _composer_changed_beyond_caret(
+                    initial_image_1x, snap.image_1x, comp
+                ):
+                    return None
+            elif not signatures_match(
+                _composer_signature(snap.image_1x, comp),
+                pre_composer_sig,
+                max_mean_diff=0.45,
+                max_channel_diff=96,
+            ):
+                return None
+        return True
+
+    ok = poll_until(_probe_sent, timeout=0.55, interval=0.09, sleep_first=True)
+    return (bool(ok), last_snap, last_comp, last_chip)
 
 
 def send_quoted_messages(
@@ -894,8 +1627,8 @@ def send_quoted_messages(
 ) -> tuple[list[str], dict[str, str]]:
     """
     Locate the `quote_occurrence`-th newest message matching `quote_message` (and
-    optional `quote_sender`), attach it via right-click -> `Quote`/`引用`, send
-    `messages[0]` with the quote, and send `messages[1:]` as follow-up bubbles.
+    optional `quote_sender`), attach it via right-click -> `Quote`/`引用`, verify
+    `messages[0]` is sent with the quote, and send `messages[1:]` as follow-ups.
     """
     cleaned = [m for m in messages if isinstance(m, str) and m.strip()]
     if not cleaned:
@@ -918,16 +1651,41 @@ def send_quoted_messages(
     downward_sign = -upward_sign
     initial_image_1x = snapshot.image_1x
     initial_composer_area = _infer_composer_area(initial_image_1x, message_area)
-    pre_composer_sig = compute_region_signature(
-        initial_image_1x,
-        initial_composer_area,
-        grid_size=(64, 24),
-        insets=(6, 4, 6, 6),
+
+    stale_chip = detect_composer_quote_chip(initial_image_1x, initial_composer_area)
+    if stale_chip is not None:
+        logger.info(
+            "Dismissing pre-existing stale quote chip (%s) before attaching new quote",
+            stale_chip,
+        )
+        cleared_snap = _dismiss_quote_chip_on_snapshot(
+            pid, snapshot, initial_composer_area, stale_chip
+        )
+        if cleared_snap is None:
+            raise QuoteReplyError(
+                "quote_attach_failed",
+                "Could not dismiss pre-existing quote preview in composer before attaching new quote.",
+            )
+        snapshot = cleared_snap
+        refreshed_layout = detect_main_window_layout(snapshot.image_1x)
+        if refreshed_layout.message_area is not None:
+            message_area = refreshed_layout.message_area
+        initial_image_1x = snapshot.image_1x
+        initial_composer_area = (
+            refreshed_layout.composer_area
+            if refreshed_layout.composer_area is not None
+            else _infer_composer_area(initial_image_1x, message_area)
+        )
+
+    had_initial_draft = composer_has_unsent_content(
+        initial_image_1x, initial_composer_area
     )
+    pre_composer_sig = _composer_signature(initial_image_1x, initial_composer_area)
     state = _QuoteSessionState(
         snapshot=snapshot,
         message_area=message_area,
         pre_composer_sig=pre_composer_sig,
+        had_initial_draft=had_initial_draft,
     )
 
     try:
@@ -940,7 +1698,7 @@ def send_quoted_messages(
             quote_occurrence,
             state,
         )
-        target_hit, (in_sx, in_sy) = _nudge_and_attach_quote(
+        attached = _nudge_and_attach_quote(
             pid,
             upward_sign,
             initial_image_1x,
@@ -950,11 +1708,128 @@ def send_quoted_messages(
             quote_sender,
             state,
         )
+        target_hit = attached.target_hit
+        require_sig_reset = attached.quote_chip is None and not had_initial_draft
 
-        click_screen_point(in_sx, in_sy)
+        # Clicking 'Quote'/'引用' in WeChat 4.x's context menu auto-focuses QTextEdit;
+        # paste and press Return directly on the primary path to avoid misclicking the pill.
+        logger.info(
+            "Sending quoted/follow-up message 1/%d (%d chars)",
+            len(cleaned),
+            len(cleaned[0]),
+        )
+        paste_text(cleaned[0], select_all=False)
+        state.pasted_first = True
         time.sleep(0.08)
+        press_return()
 
-        for idx, text in enumerate(cleaned):
+        sent_ok, last_snap, last_comp, last_chip = _wait_for_quoted_send_completion(
+            pid,
+            attached.snapshot.image_1x.size,
+            attached.composer_area,
+            require_sig_reset,
+            initial_image_1x,
+            state.pre_composer_sig,
+        )
+
+        if not sent_ok and last_snap is not None and last_chip is not None:
+            padded_last_chip = Rect(
+                max(0.0, last_chip.x - 3.0),
+                max(0.0, last_chip.y - 3.0),
+                last_chip.width + 6.0,
+                last_chip.height + 6.0,
+            )
+            chip_exclusions: tuple[Rect, ...] = (padded_last_chip,)
+            if (
+                attached.quote_chip is not None
+                and abs(last_chip.y - attached.quote_chip.y) <= 6.0
+            ):
+                chip_exclusions = (
+                    padded_last_chip,
+                    Rect(
+                        max(0.0, attached.quote_chip.x - 3.0),
+                        max(0.0, attached.quote_chip.y - 3.0),
+                        attached.quote_chip.width + 6.0,
+                        attached.quote_chip.height + 6.0,
+                    ),
+                )
+            if (
+                last_snap.image_1x.size == attached.snapshot.image_1x.size
+                and last_comp == attached.composer_area
+            ):
+                paste_was_noop = not _composer_changed_beyond_caret(
+                    attached.snapshot.image_1x,
+                    last_snap.image_1x,
+                    last_comp,
+                    exclude_rects=chip_exclusions,
+                )
+            elif not had_initial_draft:
+                paste_was_noop = not composer_has_unsent_content(
+                    last_snap.image_1x,
+                    last_comp,
+                    exclude_rect=padded_last_chip,
+                )
+            else:
+                paste_was_noop = False
+
+            if paste_was_noop:
+                logger.info(
+                    "Primary post-Quote paste did not reach QTextEdit; clicking safe upper input line and retrying once"
+                )
+                state.pasted_first = False
+                new_overlays = list_wechat_overlay_windows(
+                    pid,
+                    min_width=40.0,
+                    min_height=24.0,
+                    exclude_window_ids=state.pre_overlays,
+                )
+                if new_overlays:
+                    press_escape()
+                    time.sleep(0.08)
+
+                in_lx, in_ly = compute_composer_input_point_avoiding_quote(
+                    last_comp, [], quote_rect=last_chip
+                )
+                in_sx, in_sy = last_snap.to_screen_point(in_lx, in_ly)
+                click_screen_point(in_sx, in_sy)
+                time.sleep(0.08)
+
+                focus_snap = capture_window(find_main_wechat_window(pid))
+                if (
+                    detect_composer_quote_chip(focus_snap.image_1x, last_comp)
+                    is None
+                ):
+                    state.quote_attached = False
+                    raise QuoteReplyError(
+                        "quote_send_failed",
+                        "Quote preview disappeared while focusing composer input; aborted without sending unquoted text.",
+                    )
+
+                paste_text(cleaned[0], select_all=False)
+                state.pasted_first = True
+                time.sleep(0.08)
+                press_return()
+                sent_ok, _, _, _ = _wait_for_quoted_send_completion(
+                    pid,
+                    focus_snap.image_1x.size,
+                    last_comp,
+                    require_sig_reset,
+                    initial_image_1x,
+                    state.pre_composer_sig,
+                )
+
+        if not sent_ok:
+            raise QuoteReplyError(
+                "quote_send_failed",
+                "Quoted reply remained unsent in WeChat composer after pressing Return; aborted and cleaned up draft.",
+            )
+
+        state.sent_first = True
+        state.quote_attached = False
+        state.pasted_first = False
+
+        for idx, text in enumerate(cleaned[1:], start=1):
+            time.sleep(0.24)
             logger.info(
                 "Sending quoted/follow-up message %d/%d (%d chars)",
                 idx + 1,
@@ -964,11 +1839,6 @@ def send_quoted_messages(
             paste_text(text, select_all=False)
             time.sleep(0.08)
             press_return()
-            if idx == 0:
-                state.sent_first = True
-                state.quote_attached = False
-            if idx + 1 < len(cleaned):
-                time.sleep(0.24)
 
         return cleaned, {"sender": target_hit.sender, "text": target_hit.text}
     finally:
@@ -978,8 +1848,12 @@ def send_quoted_messages(
                 time.sleep(0.10)
             except Exception:
                 pass
-        if state.quote_attached and not state.sent_first:
-            _clear_dangling_quote_chip(pid, state.pre_composer_sig)
+        if (state.quote_attached or state.pasted_first) and not state.sent_first:
+            _cleanup_unsent_quote_composer(
+                pid,
+                pre_overlays=state.pre_overlays,
+                clear_pasted_text=(state.pasted_first and not state.had_initial_draft),
+            )
         if state.viewport_moved and not state.sent_first:
             try:
                 cur_snap = capture_window(find_main_wechat_window(pid))
