@@ -12,6 +12,8 @@
 
 一个基于 macOS 原生 Apple Vision OCR、动态二维窗口布局/气泡视觉分割与 Quartz/辅助功能事件注入的 MCP 服务器，专门适配隐藏了内部无障碍控件树（AX tree）的微信 Mac 4.x+，让 LLM 能够以编程方式稳定操控微信。
 
+> **平台要求**：**仅支持 macOS**（依赖 Apple Vision、Quartz 单窗口截图与辅助功能 API），需安装 **微信 Mac 版 `4.x+`** 及 **Python 3.12+**（或 `uv`）；不支持 Windows 与 Linux。
+
 ## 功能特性
 
 - 📨 获取任何聊天（联系人或群组）的历史消息，支持基于 `limit` / `offset` 的无重复向上翻页

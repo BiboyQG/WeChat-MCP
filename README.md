@@ -12,6 +12,8 @@
 
 An MCP server that automates WeChat 4.x+ on macOS using native Apple Vision OCR, dynamic 2D window layout/bubble detection, and Accessibility/Quartz input synthesis — working even though WeChat 4.x hides its internal Accessibility widget tree.
 
+> **Platform requirement**: **macOS only** (Apple Vision + Quartz `CGWindow` + Accessibility APIs) with **WeChat for Mac `4.x+`** and **Python 3.12+** (or `uv`). Windows and Linux are not supported.
+
 ## Features
 
 - 📨 Fetch recent messages from any chat (contact or group) with non-overlapping `limit`/`offset` pagination
