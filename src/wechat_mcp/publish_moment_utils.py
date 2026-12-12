@@ -49,6 +49,7 @@ from .wechat_accessibility import (
     get_wechat_ax_app,
     long_press_screen_point,
     paste_text,
+    poll_until,
     press_escape,
     send_key_with_modifiers,
 )
@@ -260,19 +261,19 @@ def _find_ax_by_identifier(
 
 
 def _wait_for_open_panel(timeout: float = 3.2) -> Any | None:
-    end = time.time() + timeout
     ax_app: Any | None = None
-    while time.time() < end:
+
+    def _probe() -> Any | None:
+        nonlocal ax_app
         try:
             if ax_app is None:
                 ax_app = get_wechat_ax_app()
-            panel = _find_ax_by_identifier(ax_app, "open-panel")
-            if panel is not None:
-                return panel
+            return _find_ax_by_identifier(ax_app, "open-panel")
         except Exception:  # noqa: BLE001
             ax_app = None
-        time.sleep(0.12)
-    return None
+            return None
+
+    return poll_until(_probe, timeout=timeout, interval=0.12)
 
 
 def _close_open_panel_if_present() -> None:
@@ -342,12 +343,11 @@ def _select_staged_files_in_open_panel(
             send_key_with_modifiers(
                 KEY_G, Quartz.kCGEventFlagMaskCommand | Quartz.kCGEventFlagMaskShift
             )
-            end_gtf = time.time() + 1.8
-            while time.time() < end_gtf:
-                goto_win = _find_ax_by_identifier(open_panel, "GoToWindow")
-                if goto_win is not None:
-                    break
-                time.sleep(0.1)
+            goto_win = poll_until(
+                lambda: _find_ax_by_identifier(open_panel, "GoToWindow"),
+                timeout=1.8,
+                interval=0.1,
+            )
 
         if goto_win is None:
             raise RuntimeError("Could not open 'Go to Folder' sheet in Select File panel")
@@ -366,13 +366,14 @@ def _select_staged_files_in_open_panel(
         time.sleep(0.42)
         send_key_with_modifiers(KEY_RETURN, 0)  # Return navigates into staged_dir
 
-        end_nav = time.time() + 2.2
-        while time.time() < end_nav:
-            if _find_ax_by_identifier(open_panel, "GoToWindow") is None:
-                break
-            time.sleep(0.12)
-
-        if _find_ax_by_identifier(open_panel, "GoToWindow") is not None:
+        nav_done = poll_until(
+            lambda: True
+            if _find_ax_by_identifier(open_panel, "GoToWindow") is None
+            else None,
+            timeout=2.2,
+            interval=0.12,
+        )
+        if not nav_done:
             raise RuntimeError(
                 f"NSOpenPanel Go to Folder sheet did not navigate to {staged_dir}"
             )
@@ -386,12 +387,14 @@ def _select_staged_files_in_open_panel(
 
         media_rows: list[tuple[Any, int]] = []
         if list_view is not None:
-            end_rows = time.time() + 1.8
-            while time.time() < end_rows:
-                media_rows = _list_view_media_rows(list_view)
-                if len(media_rows) >= expected_count:
-                    break
-                time.sleep(0.12)
+            lv = list_view
+
+            def _probe_rows() -> list[tuple[Any, int]] | None:
+                nonlocal media_rows
+                media_rows = _list_view_media_rows(lv)
+                return media_rows if len(media_rows) >= expected_count else None
+
+            poll_until(_probe_rows, timeout=1.8, interval=0.12)
 
         if expected_count > 1 and list_view is not None:
             expected_indices = list(range(1, expected_count + 1))
@@ -458,14 +461,14 @@ def _select_staged_files_in_open_panel(
         if err != 0:
             send_key_with_modifiers(KEY_RETURN, 0)
 
-        end_close = time.time() + 2.2
-        panel_closed = False
         ax_app = get_wechat_ax_app()
-        while time.time() < end_close:
-            if _find_ax_by_identifier(ax_app, "open-panel") is None:
-                panel_closed = True
-                break
-            time.sleep(0.12)
+        panel_closed = poll_until(
+            lambda: True
+            if _find_ax_by_identifier(ax_app, "open-panel") is None
+            else None,
+            timeout=2.2,
+            interval=0.12,
+        )
         if not panel_closed:
             raise RuntimeError("Select File panel remained open after confirming OKButton")
 
@@ -806,12 +809,12 @@ def _discard_existing_composer(
         else:
             press_escape()
 
-        end_wait = time.time() + 1.4
-        while time.time() < end_wait:
-            time.sleep(0.18)
+        def _probe_discarded() -> bool | None:
             _dismiss_save_draft_dialog_if_present(pid)
-            if _find_window_by_id(pid, wid) is None:
-                return
+            return True if _find_window_by_id(pid, wid) is None else None
+
+        if poll_until(_probe_discarded, timeout=1.4, interval=0.18, sleep_first=True):
+            return
 
     raise RuntimeError(
         f"Could not close existing Moments composer draft window (wid={wid})"
@@ -970,11 +973,27 @@ def _open_moments_timeline(
     return main_win, main_snap, False, not was_discover
 
 
+def _restore_chats_tab_if_switched(switched_tab: bool) -> None:
+    if switched_tab:
+        send_key_with_modifiers(KEY_1, Quartz.kCGEventFlagMaskCommand)
+        time.sleep(0.2)
+
+
+def _capture_composer_ready_state(
+    win: dict[str, Any], expects_placeholder_gone: bool
+) -> tuple[WindowSnapshot, list[OCRTextBox], bool]:
+    snap = capture_window(win)
+    boxes = ocr_region(snap)
+    ready = _is_post_button_enabled(snap.image_1x, boxes, snap.bounds) and (
+        not expects_placeholder_gone or not _has_say_something_placeholder(boxes)
+    )
+    return snap, boxes, ready
+
+
 def _wait_for_composer_window(
     pid: int, before_wids: set[int], timeout: float = 4.5
 ) -> tuple[WindowSnapshot, list[OCRTextBox]] | None:
-    end = time.time() + timeout
-    while time.time() < end:
+    def _probe() -> tuple[WindowSnapshot, list[OCRTextBox]] | None:
         for win in list_wechat_windows(pid):
             if win["window_id"] not in before_wids:
                 b: Rect = win["bounds"]
@@ -984,8 +1003,9 @@ def _wait_for_composer_window(
                 boxes = ocr_region(snap)
                 if is_moments_composer_boxes(b, boxes):
                     return snap, boxes
-        time.sleep(0.2)
-    return None
+        return None
+
+    return poll_until(_probe, timeout=timeout, interval=0.2)
 
 
 def _fallback_camera_local_x(
@@ -1071,9 +1091,7 @@ def _open_or_reuse_text_composer(
         if found is not None:
             return found[0], found[1], switched_tab
 
-    if switched_tab:
-        send_key_with_modifiers(KEY_1, Quartz.kCGEventFlagMaskCommand)
-        time.sleep(0.2)
+    _restore_chats_tab_if_switched(switched_tab)
 
     raise RuntimeError(
         "Timed out waiting for Moments text composer dialog after long-pressing camera button"
@@ -1144,9 +1162,7 @@ def _open_media_composer(
 
     if open_panel is None:
         _close_open_panel_if_present()
-        if switched_tab:
-            send_key_with_modifiers(KEY_1, Quartz.kCGEventFlagMaskCommand)
-            time.sleep(0.2)
+        _restore_chats_tab_if_switched(switched_tab)
         raise RuntimeError(
             "Timed out waiting for macOS Select File panel after clicking Moments camera button"
         )
@@ -1159,9 +1175,7 @@ def _open_media_composer(
         )
     except Exception:
         _close_open_panel_if_present()
-        if switched_tab:
-            send_key_with_modifiers(KEY_1, Quartz.kCGEventFlagMaskCommand)
-            time.sleep(0.2)
+        _restore_chats_tab_if_switched(switched_tab)
         raise
 
     time.sleep(0.15)
@@ -1170,9 +1184,7 @@ def _open_media_composer(
         return found[0], found[1], switched_tab
 
     _close_open_panel_if_present()
-    if switched_tab:
-        send_key_with_modifiers(KEY_1, Quartz.kCGEventFlagMaskCommand)
-        time.sleep(0.2)
+    _restore_chats_tab_if_switched(switched_tab)
     raise RuntimeError(
         "Timed out waiting for Moments composer dialog after confirming media files"
     )
@@ -1295,13 +1307,8 @@ def publish_moment(
             refreshed_boxes = composer_boxes
             post_ready = True
         else:
-            refreshed_snap = capture_window(refreshed_win)
-            refreshed_boxes = ocr_region(refreshed_snap)
-            post_ready = _is_post_button_enabled(
-                refreshed_snap.image_1x, refreshed_boxes, refreshed_snap.bounds
-            ) and (
-                not expects_placeholder_gone
-                or not _has_say_something_placeholder(refreshed_boxes)
+            refreshed_snap, refreshed_boxes, post_ready = _capture_composer_ready_state(
+                refreshed_win, expects_placeholder_gone
             )
 
         if has_text and not post_ready:
@@ -1313,13 +1320,8 @@ def publish_moment(
             paste_text(clean_content, select_all=True)
             time.sleep(0.25)
             refreshed_win = _find_window_by_id(pid, composer_wid) or refreshed_win
-            refreshed_snap = capture_window(refreshed_win)
-            refreshed_boxes = ocr_region(refreshed_snap)
-            post_ready = _is_post_button_enabled(
-                refreshed_snap.image_1x, refreshed_boxes, refreshed_snap.bounds
-            ) and (
-                not expects_placeholder_gone
-                or not _has_say_something_placeholder(refreshed_boxes)
+            refreshed_snap, refreshed_boxes, post_ready = _capture_composer_ready_state(
+                refreshed_win, expects_placeholder_gone
             )
 
         if not post_ready:
@@ -1363,13 +1365,12 @@ def publish_moment(
         logger.info("Clicking 'Post' button in Moments composer at %s", post_box.rect)
         click_screen_point(*refreshed_snap.rect_to_screen_center(post_box.rect))
 
-        close_deadline = time.time() + (8.0 if has_media else 3.5)
-        while time.time() < close_deadline:
-            if _find_window_by_id(pid, composer_wid) is None:
-                break
-            time.sleep(0.18)
-
-        if _find_window_by_id(pid, composer_wid) is not None:
+        closed = poll_until(
+            lambda: True if _find_window_by_id(pid, composer_wid) is None else None,
+            timeout=8.0 if has_media else 3.5,
+            interval=0.18,
+        )
+        if not closed:
             return {
                 "ok": False,
                 "error_code": "ui_step_failed",
@@ -1379,9 +1380,7 @@ def publish_moment(
                 "stage": "post_button",
             }
 
-        if switched_tab:
-            send_key_with_modifiers(KEY_1, Quartz.kCGEventFlagMaskCommand)
-            time.sleep(0.2)
+        _restore_chats_tab_if_switched(switched_tab)
 
         logger.info("Moments post submitted successfully")
         return {

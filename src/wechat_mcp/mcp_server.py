@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from importlib.metadata import PackageNotFoundError, version
 import logging
 import threading
-from typing import Any, Iterator, Literal
+from typing import Any, Callable, Iterator, Literal
 
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
@@ -27,9 +27,9 @@ from .reply_to_messages_by_chat_utils import (
     send_quoted_messages,
 )
 from .wechat_accessibility import (
-    FILE_TRANSFER_NAMES,
     get_current_chat_name,
     inspect_recent_chats,
+    is_same_chat_name,
     open_chat_for_contact,
     wechat_turn_cache,
 )
@@ -98,27 +98,60 @@ def _run_serialized() -> Iterator[None]:
         yield
 
 
+def _error_payload(error_code: str, error: str, **extra: Any) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "error_code": error_code,
+        "error": error,
+        **extra,
+    }
+
+
 def _reply_failure(
     chat_name: Any,
     error_code: str,
     error: str,
     extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    payload: dict[str, Any] = {}
-    if extra:
-        payload.update(extra)
-    payload.update(
-        {
-            "ok": False,
-            "error_code": error_code,
-            "error": error,
-            "chat_name": chat_name,
-            "sent": False,
-            "sent_count": 0,
-            "sent_messages": [],
-        }
-    )
-    return payload
+    merged_extra = {
+        **(extra or {}),
+        "chat_name": chat_name,
+        "sent": False,
+        "sent_count": 0,
+        "sent_messages": [],
+    }
+    merged_extra.pop("ok", None)
+    merged_extra.pop("error_code", None)
+    merged_extra.pop("error", None)
+    return _error_payload(error_code, error, **merged_extra)
+
+
+def _run_chat_info_edit(
+    tool_name: str,
+    chat_name: str,
+    action: Callable[[str], dict[str, Any]],
+) -> dict[str, Any]:
+    try:
+        if not isinstance(chat_name, str) or not chat_name.strip():
+            return _error_payload(
+                "invalid_argument",
+                "chat_name must be a non-empty string",
+                chat_name=chat_name,
+            )
+        return action(chat_name)
+    except ChatInfoEditError as c_exc:
+        logger.warning(
+            "%s failed for chat=%r (%s): %s",
+            tool_name,
+            chat_name,
+            c_exc.error_code,
+            c_exc.message,
+        )
+        extra = {"chat_name": chat_name, **(c_exc.extra or {})}
+        return _error_payload(c_exc.error_code, c_exc.message, **extra)
+    except Exception as exc:
+        logger.exception("Error in %s for chat=%r: %s", tool_name, chat_name, exc)
+        return _error_payload("unexpected_error", str(exc), chat_name=chat_name)
 
 
 def _resolve_or_open_chat(target_name: str) -> tuple[str | None, dict[str, Any] | None]:
@@ -128,21 +161,14 @@ def _resolve_or_open_chat(target_name: str) -> tuple[str | None, dict[str, Any] 
     """
     cleaned = target_name.strip()
     if not cleaned:
-        return None, {
-            "ok": False,
-            "error_code": "invalid_argument",
-            "error": "chat_name must be a non-empty string",
-            "chat_name": target_name,
-        }
+        return None, _error_payload(
+            "invalid_argument",
+            "chat_name must be a non-empty string",
+            chat_name=target_name,
+        )
 
     current_chat = get_current_chat_name()
-    same_chat = current_chat is not None and (
-        current_chat.casefold() == cleaned.casefold()
-        or (
-            current_chat.casefold() in FILE_TRANSFER_NAMES
-            and cleaned.casefold() in FILE_TRANSFER_NAMES
-        )
-    )
+    same_chat = is_same_chat_name(current_chat, cleaned)
     logger.info(
         "Current chat title=%r, target=%r, same_chat=%s",
         current_chat,
@@ -155,16 +181,15 @@ def _resolve_or_open_chat(target_name: str) -> tuple[str | None, dict[str, Any] 
     open_result = open_chat_for_contact(cleaned)
     if isinstance(open_result, dict) and open_result.get("error"):
         candidates = open_result.get("candidates", {"contacts": [], "group_chats": []})
-        return None, {
-            "ok": False,
-            "error_code": "chat_not_found",
-            "error": (
+        return None, _error_payload(
+            "chat_not_found",
+            (
                 f"No exact chat match for {cleaned!r}. "
                 "Select an exact display name from `candidates` (or ask the user to clarify) and retry."
             ),
-            "chat_name": cleaned,
-            "candidates": candidates,
-        }
+            chat_name=cleaned,
+            candidates=candidates,
+        )
 
     if isinstance(open_result, dict) and open_result.get("chat_name"):
         resolved = str(open_result["chat_name"])
@@ -197,11 +222,7 @@ def list_recent_chats() -> dict[str, Any]:
             return {"ok": True, **info}
         except Exception as exc:
             logger.exception("Error in list_recent_chats: %s", exc)
-            return {
-                "ok": False,
-                "error_code": "unexpected_error",
-                "error": str(exc),
-            }
+            return _error_payload("unexpected_error", str(exc))
 
 
 @mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
@@ -240,41 +261,37 @@ def fetch_messages_by_chat(
                 offset,
             )
             if not isinstance(limit, int) or isinstance(limit, bool) or not (1 <= limit <= 200):
-                return {
-                    "ok": False,
-                    "error_code": "invalid_argument",
-                    "error": "limit must be an integer between 1 and 200",
-                    "chat_name": chat_name,
-                }
+                return _error_payload(
+                    "invalid_argument",
+                    "limit must be an integer between 1 and 200",
+                    chat_name=chat_name,
+                )
             if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
-                return {
-                    "ok": False,
-                    "error_code": "invalid_argument",
-                    "error": "offset must be a non-negative integer",
-                    "chat_name": chat_name,
-                }
+                return _error_payload(
+                    "invalid_argument",
+                    "offset must be a non-negative integer",
+                    chat_name=chat_name,
+                )
 
             if chat_name is None:
                 resolved_chat = get_current_chat_name()
                 if resolved_chat is None:
-                    return {
-                        "ok": False,
-                        "error_code": "no_active_chat",
-                        "error": (
+                    return _error_payload(
+                        "no_active_chat",
+                        (
                             "No chat is currently open in WeChat. Pass `chat_name` or "
                             "call `list_recent_chats` to inspect available sessions."
                         ),
-                        "chat_name": None,
-                    }
+                        chat_name=None,
+                    )
             else:
                 resolved_chat, err_payload = _resolve_or_open_chat(chat_name)
                 if err_payload is not None or resolved_chat is None:
-                    return err_payload or {
-                        "ok": False,
-                        "error_code": "chat_not_found",
-                        "error": f"Could not open chat {chat_name!r}",
-                        "chat_name": chat_name,
-                    }
+                    return err_payload or _error_payload(
+                        "chat_not_found",
+                        f"Could not open chat {chat_name!r}",
+                        chat_name=chat_name,
+                    )
 
             page = fetch_messages_page(limit=limit, offset=offset)
             return {
@@ -288,12 +305,7 @@ def fetch_messages_by_chat(
                 chat_name,
                 exc,
             )
-            return {
-                "ok": False,
-                "error_code": "unexpected_error",
-                "error": str(exc),
-                "chat_name": chat_name,
-            }
+            return _error_payload("unexpected_error", str(exc), chat_name=chat_name)
 
 
 @mcp.tool(annotations=_ACTION_ANNOTATIONS)
@@ -470,43 +482,15 @@ def edit_contact_info(
             remark is not None,
             description is not None,
         )
-        try:
-            if not isinstance(chat_name, str) or not chat_name.strip():
-                return {
-                    "ok": False,
-                    "error_code": "invalid_argument",
-                    "error": "chat_name must be a non-empty string",
-                    "chat_name": chat_name,
-                }
-            return _edit_contact_info(
-                chat_name=chat_name,
+        return _run_chat_info_edit(
+            "edit_contact_info",
+            chat_name,
+            lambda name: _edit_contact_info(
+                chat_name=name,
                 remark=remark,
                 description=description,
-            )
-        except ChatInfoEditError as c_exc:
-            logger.warning(
-                "edit_contact_info failed for chat=%r (%s): %s",
-                chat_name,
-                c_exc.error_code,
-                c_exc.message,
-            )
-            payload: dict[str, Any] = {
-                "ok": False,
-                "error_code": c_exc.error_code,
-                "error": c_exc.message,
-                "chat_name": chat_name,
-            }
-            if c_exc.extra:
-                payload.update(c_exc.extra)
-            return payload
-        except Exception as exc:
-            logger.exception("Error in edit_contact_info for chat=%r: %s", chat_name, exc)
-            return {
-                "ok": False,
-                "error_code": "unexpected_error",
-                "error": str(exc),
-                "chat_name": chat_name,
-            }
+            ),
+        )
 
 
 @mcp.tool(annotations=_GROUP_EDIT_ANNOTATIONS)
@@ -537,45 +521,15 @@ def edit_group_chat_info(
             group_remark is not None,
             my_alias_in_group is not None,
         )
-        try:
-            if not isinstance(chat_name, str) or not chat_name.strip():
-                return {
-                    "ok": False,
-                    "error_code": "invalid_argument",
-                    "error": "chat_name must be a non-empty string",
-                    "chat_name": chat_name,
-                }
-            return _edit_group_chat_info(
-                chat_name=chat_name,
+        return _run_chat_info_edit(
+            "edit_group_chat_info",
+            chat_name,
+            lambda name: _edit_group_chat_info(
+                chat_name=name,
                 group_remark=group_remark,
                 my_alias_in_group=my_alias_in_group,
-            )
-        except ChatInfoEditError as g_exc:
-            logger.warning(
-                "edit_group_chat_info failed for chat=%r (%s): %s",
-                chat_name,
-                g_exc.error_code,
-                g_exc.message,
-            )
-            payload: dict[str, Any] = {
-                "ok": False,
-                "error_code": g_exc.error_code,
-                "error": g_exc.message,
-                "chat_name": chat_name,
-            }
-            if g_exc.extra:
-                payload.update(g_exc.extra)
-            return payload
-        except Exception as exc:
-            logger.exception(
-                "Error in edit_group_chat_info for chat=%r: %s", chat_name, exc
-            )
-            return {
-                "ok": False,
-                "error_code": "unexpected_error",
-                "error": str(exc),
-                "chat_name": chat_name,
-            }
+            ),
+        )
 
 
 @mcp.tool(annotations=_ACTION_ANNOTATIONS)
@@ -626,12 +580,7 @@ def add_contact_by_wechat_id(
                 wechat_id,
                 exc,
             )
-            return {
-                "ok": False,
-                "error_code": "unexpected_error",
-                "error": str(exc),
-                "wechat_id": wechat_id,
-            }
+            return _error_payload("unexpected_error", str(exc), wechat_id=wechat_id)
 
 
 @mcp.tool(annotations=_ACTION_ANNOTATIONS)
@@ -669,13 +618,12 @@ def publish_moment(
             )
         except Exception as exc:
             logger.exception("Error in publish_moment: %s", exc)
-            return {
-                "ok": False,
-                "error_code": "unexpected_error",
-                "error": str(exc),
-                "content": content,
-                "media_paths": media_paths or [],
-            }
+            return _error_payload(
+                "unexpected_error",
+                str(exc),
+                content=content,
+                media_paths=media_paths or [],
+            )
 
 
 def main() -> None:

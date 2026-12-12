@@ -3,11 +3,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 import time
-from typing import Any, Literal
+from typing import Any, Literal, NoReturn
 
 from PIL import Image
 
-from .logging_config import logger
 from .wechat_accessibility import (
     FILE_TRANSFER_NAMES,
     _cluster_and_merge_lines,
@@ -18,10 +17,14 @@ from .wechat_accessibility import (
     extract_chat_title_from_header,
     find_bottom_action_box,
     get_current_chat_name,
+    get_or_capture_main_window,
     get_upward_scroll_sign,
+    is_same_chat_name,
     locate_chat_header_more_button,
+    matches_menu_label,
     open_chat_for_contact,
     paste_text,
+    poll_until,
     post_scroll,
     press_escape,
     press_return,
@@ -31,13 +34,16 @@ from .wechat_vision import (
     Rect,
     WindowSnapshot,
     capture_window,
+    compute_region_signature,
     detect_main_window_layout,
+    find_box_matching_phrases,
     find_main_wechat_window,
     list_wechat_overlay_windows,
     ocr_region,
 )
 
 ChatKind = Literal["contact", "group"]
+OpenedDrawer = tuple[WindowSnapshot, Rect, list[OCRTextBox], bool]
 
 _CHAT_INFO_HEADER_LABELS = frozenset({"chat info", "聊天信息"})
 _CHAT_INFO_GROUP_HEADER_RE = re.compile(
@@ -313,19 +319,11 @@ def normalize_optional_edit_value(
 
 def contains_forbidden_group_name_prompt(boxes: list[OCRTextBox]) -> bool:
     """Return True if any OCR box indicates the public 'Edit group name?' modal."""
-    for box in boxes:
-        low = box.text.strip().casefold()
-        if any(phrase in low for phrase in _FORBIDDEN_GROUP_DIALOG_PHRASES):
-            return True
-    return False
+    return find_box_matching_phrases(boxes, _FORBIDDEN_GROUP_DIALOG_PHRASES) is not None
 
 
 def find_save_error_notice(boxes: list[OCRTextBox]) -> str | None:
-    for box in boxes:
-        low = box.text.strip().casefold()
-        if any(phrase in low for phrase in _SAVE_ERROR_PHRASES):
-            return box.text.strip()
-    return None
+    return find_box_matching_phrases(boxes, _SAVE_ERROR_PHRASES)
 
 
 def _clean_label_text(text: str) -> str:
@@ -385,7 +383,11 @@ def classify_drawer_chat_type(
 
 
 def detect_embedded_drawer_rect(
-    image_1x: Image.Image, main_bounds: Rect, right_boxes: list[OCRTextBox]
+    image_1x: Image.Image,
+    main_bounds: Rect,
+    right_boxes: list[OCRTextBox],
+    *,
+    chat_pane_x: float | None = None,
 ) -> Rect | None:
     """
     Detect an open right-side `Chat Info` drawer rendered inside WeChat's main
@@ -412,7 +414,11 @@ def detect_embedded_drawer_rect(
 
     w, h = image_1x.size
     try:
-        pane_x = float(detect_main_window_layout(image_1x).chat_pane.x)
+        pane_x = (
+            float(chat_pane_x)
+            if chat_pane_x is not None
+            else float(detect_main_window_layout(image_1x).chat_pane.x)
+        )
         if pane_x > w * 0.42:
             pane_x = w * 0.28
         min_after_sidebar = int(pane_x) + 16
@@ -423,21 +429,26 @@ def detect_embedded_drawer_rect(
     x_lo = max(40, min_after_sidebar, w - max_drawer_w)
     x_hi = max(x_lo, w - min_drawer_w)
     y0 = min(h - 10, 56)
-    y1 = max(y0 + 20, h - 24)
+    y1 = min(h, max(y0 + 20, h - 24))
 
-    rgb = image_1x if image_1x.mode == "RGB" else image_1x.convert("RGB")
-    px = rgb.load()
     best_x: int | None = None
     best_score = 0.0
-    if px is not None and y1 > y0 + 20 and x_hi > x_lo + 2:
-        sample_rows = range(y0, y1, max(3, (y1 - y0) // 48))
+    x_stop = min(w - 2, x_hi)
+    if y1 > y0 + 20 and x_hi > x_lo + 2 and x_stop > x_lo:
+        strip_x0 = x_lo - 1
+        strip_x1 = x_stop + 1
+        raw = image_1x.crop((strip_x0, y0, strip_x1, y1)).convert("RGB").tobytes()
+        stride = (strip_x1 - strip_x0) * 3
+        sample_rows = range(0, y1 - y0, max(3, (y1 - y0) // 48))
         n_rows = max(1, len(sample_rows))
-        for x in range(x_lo, min(w - 2, x_hi)):
+        for x in range(x_lo, x_stop):
+            col_off = (x - x_lo) * 3
             hits = 0
-            for y in sample_rows:
-                r0, g0, b0 = px[x - 1, y]
-                r1, g1, b1 = px[x, y]
-                r2, g2, b2 = px[x + 1, y]
+            for ry in sample_rows:
+                off = ry * stride + col_off
+                r0, g0, b0 = raw[off], raw[off + 1], raw[off + 2]
+                r1, g1, b1 = raw[off + 3], raw[off + 4], raw[off + 5]
+                r2, g2, b2 = raw[off + 6], raw[off + 7], raw[off + 8]
                 step = max(
                     abs(r1 - r0) + abs(g1 - g0) + abs(b1 - b0),
                     abs(r2 - r1) + abs(g2 - g1) + abs(b2 - b1),
@@ -535,6 +546,22 @@ def _clamp_container_x(container_rect: Rect, x: float, right_pad: float = 34.0) 
     return min(max(lo, x), max(lo, container_rect.right - 14.0), hi)
 
 
+def _same_row_right_value_boxes(
+    boxes: list[OCRTextBox], anchor: OCRTextBox
+) -> list[OCRTextBox]:
+    tol_y = max(8.0, anchor.rect.height * 0.7)
+    min_x = anchor.rect.right + 4.0
+    anchor_cy = anchor.rect.center[1]
+    return [
+        ob
+        for ob in boxes
+        if ob is not anchor
+        and bool(ob.text.strip().rstrip(">＞›").strip())
+        and abs(ob.rect.center[1] - anchor_cy) <= tol_y
+        and ob.rect.x >= min_x
+    ]
+
+
 def locate_drawer_field_value_target(
     boxes: list[OCRTextBox],
     container_rect: Rect,
@@ -571,14 +598,7 @@ def locate_drawer_field_value_target(
             )
             has_same_row_val = _split_inline_label_value(
                 b.text, _FORBIDDEN_GROUP_FIELD_LABELS, allow_space=True
-            ) is not None or any(
-                ob is not b
-                and bool(ob.text.strip().rstrip(">＞›").strip())
-                and abs(ob.rect.center[1] - b.rect.center[1])
-                <= max(8.0, b.rect.height * 0.7)
-                and ob.rect.x >= b.rect.right + 4.0
-                for ob in boxes
-            )
+            ) is not None or bool(_same_row_right_value_boxes(boxes, b))
             min_next_y = b.rect.bottom + (
                 2.0 if has_same_row_val else (10.0 if is_notice else 26.0)
             )
@@ -638,15 +658,7 @@ def locate_drawer_field_value_target(
         return None
 
     # Check if there is a same-row right-aligned value box vs a stacked value row below.
-    same_row_right = [
-        b
-        for b in boxes
-        if b is not label_box
-        and bool(b.text.strip().rstrip(">＞›").strip())
-        and abs(b.rect.center[1] - label_box.rect.center[1])
-        <= max(8.0, label_box.rect.height * 0.7)
-        and b.rect.x >= label_box.rect.right + 4.0
-    ]
+    same_row_right = _same_row_right_value_boxes(boxes, label_box)
     below_boxes = sorted(
         [
             b
@@ -744,25 +756,21 @@ def locate_drawer_field_value_target(
     return ((click_x, click_y), label_box, "")
 
 
-def _area_signature(image_1x: Image.Image, rect: Rect) -> bytes:
-    clamped = rect.clamp(float(image_1x.width), float(image_1x.height))
-    x0 = max(0, int(clamped.x) + 6)
-    y0 = max(0, int(clamped.y) + 6)
-    x1 = min(image_1x.width, int(clamped.right) - 18)
-    y1 = min(image_1x.height, int(clamped.bottom) - 6)
-    if x1 <= x0 or y1 <= y0:
-        return b""
-    return (
-        image_1x.crop((x0, y0, x1, y1))
-        .convert("RGB")
-        .resize((48, 64), Image.Resampling.BILINEAR)
-        .tobytes()
-    )
+def _snapshot_overlay_ids(
+    pid: int, min_width: float = 80.0, min_height: float = 48.0
+) -> set[int]:
+    wins = list_wechat_overlay_windows(pid, min_width=min_width, min_height=min_height)
+    return {w["window_id"] for w in wins}
 
 
 def _capture_open_drawer(
-    pid: int, pre_overlay_ids: set[int]
-) -> tuple[WindowSnapshot, Rect, list[OCRTextBox], bool] | None:
+    pid: int,
+    pre_overlay_ids: set[int],
+    *,
+    main_snap: WindowSnapshot | None = None,
+    chat_pane_x: float | None = None,
+    captured_main_out: list[WindowSnapshot] | None = None,
+) -> OpenedDrawer | None:
     """
     Capture an open `Chat Info` drawer, returning `(snapshot, drawer_local_rect,
     drawer_boxes, is_overlay_window)` or `None` if not open.
@@ -783,8 +791,11 @@ def _capture_open_drawer(
             full_rect = Rect(0.0, 0.0, ov_snap.bounds.width, ov_snap.bounds.height)
             return (ov_snap, full_rect, ov_boxes, True)
 
-    main_win = find_main_wechat_window(pid)
-    main_snap = capture_window(main_win)
+    if main_snap is None:
+        main_win = find_main_wechat_window(pid)
+        main_snap = capture_window(main_win)
+    if captured_main_out is not None:
+        captured_main_out.append(main_snap)
     probe_w = min(350.0, max(210.0, main_snap.bounds.width * 0.58))
     probe_rect = Rect(
         max(0.0, main_snap.bounds.width - probe_w),
@@ -794,7 +805,10 @@ def _capture_open_drawer(
     )
     right_boxes = ocr_region(main_snap, probe_rect)
     drawer_rect = detect_embedded_drawer_rect(
-        main_snap.image_1x, main_snap.bounds, right_boxes
+        main_snap.image_1x,
+        main_snap.bounds,
+        right_boxes,
+        chat_pane_x=chat_pane_x,
     )
     if drawer_rect is None:
         return None
@@ -806,12 +820,21 @@ def _capture_open_drawer(
 
 def _open_chat_info_drawer(
     pid: int,
+    pre_overlay_ids: set[int] | None = None,
 ) -> tuple[WindowSnapshot, Rect, list[OCRTextBox], bool, tuple[float, float]]:
     """Ensure WeChat's right-side `Chat Info` (`...`) drawer is open and return its state."""
-    main_win = find_main_wechat_window(pid)
-    main_snap = capture_window(main_win)
-    layout = detect_main_window_layout(main_snap.image_1x)
-    existing = _capture_open_drawer(pid, pre_overlay_ids=set())
+    _, main_snap, layout = get_or_capture_main_window(
+        activate_fn=lambda: pid,
+        find_window_fn=find_main_wechat_window,
+        capture_fn=capture_window,
+        layout_fn=detect_main_window_layout,
+    )
+    existing = _capture_open_drawer(
+        pid,
+        pre_overlay_ids=pre_overlay_ids or set(),
+        main_snap=main_snap,
+        chat_pane_x=layout.chat_pane.x,
+    )
     if existing is not None:
         if layout.chat_header is not None:
             more_lx, more_ly = locate_chat_header_more_button(
@@ -834,19 +857,20 @@ def _open_chat_info_drawer(
     )
     more_screen = main_snap.to_screen_point(more_lx, more_ly)
 
-    pre_overlays = {
-        w["window_id"]
-        for w in list_wechat_overlay_windows(pid, min_width=120.0, min_height=80.0)
-    }
+    pre_overlays = _snapshot_overlay_ids(pid, min_width=120.0, min_height=80.0)
     click_screen_point(more_screen[0], more_screen[1])
-    deadline = time.monotonic() + 1.8
-    for _ in range(12):
-        time.sleep(0.16)
-        opened = _capture_open_drawer(pid, pre_overlay_ids=pre_overlays)
-        if opened is not None:
-            return (*opened, more_screen)
-        if time.monotonic() >= deadline:
-            break
+    opened = poll_until(
+        lambda: _capture_open_drawer(
+            pid,
+            pre_overlay_ids=pre_overlays,
+            chat_pane_x=layout.chat_pane.x,
+        ),
+        timeout=1.8,
+        interval=0.16,
+        sleep_first=True,
+    )
+    if opened is not None:
+        return (*opened, more_screen)
 
     raise ChatInfoEditError(
         "drawer_open_failed",
@@ -855,9 +879,17 @@ def _open_chat_info_drawer(
 
 
 def _close_drawer_and_overlays(
-    pid: int, baseline_overlay_ids: set[int], more_screen: tuple[float, float]
-) -> None:
-    """Dismiss any open modal/profile popover and close the `Chat Info` drawer."""
+    pid: int,
+    baseline_overlay_ids: set[int],
+    more_screen: tuple[float, float],
+    *,
+    known_open_drawer: OpenedDrawer | None = None,
+) -> WindowSnapshot | None:
+    """
+    Dismiss any open modal/profile popover and close the `Chat Info` drawer,
+    returning the verified drawer-closed main-window snapshot when available.
+    """
+    dismissed_extra = False
     for _ in range(3):
         extra = list_wechat_overlay_windows(
             pid,
@@ -869,12 +901,23 @@ def _close_drawer_and_overlays(
         if not extra:
             break
         press_escape()
+        dismissed_extra = True
         time.sleep(0.15)
 
     for attempt in range(2):
-        opened = _capture_open_drawer(pid, pre_overlay_ids=baseline_overlay_ids)
+        probed_main: list[WindowSnapshot] = []
+        if (
+            attempt == 0
+            and known_open_drawer is not None
+            and not (dismissed_extra and known_open_drawer[3])
+        ):
+            opened: OpenedDrawer | None = known_open_drawer
+        else:
+            opened = _capture_open_drawer(
+                pid, pre_overlay_ids=baseline_overlay_ids, captured_main_out=probed_main
+            )
         if opened is None:
-            return
+            return probed_main[-1] if probed_main else None
         snap, drawer_rect, _, is_ov = opened
         if is_ov:
             press_escape()
@@ -895,6 +938,7 @@ def _close_drawer_and_overlays(
         else:
             click_screen_point(more_screen[0], more_screen[1])
         time.sleep(0.20)
+    return None
 
 
 def _scroll_container_to_field(
@@ -903,10 +947,16 @@ def _scroll_container_to_field(
     target_labels: frozenset[str],
     placeholder_phrases: tuple[str, ...],
     forbid_group_fields: bool,
+    *,
+    initial_opened: OpenedDrawer | None = None,
 ) -> tuple[WindowSnapshot, Rect, list[OCRTextBox], tuple[float, float], str | None]:
     """Scroll an open `Chat Info` drawer downward if needed until the target field is visible."""
+    opened = (
+        initial_opened
+        if initial_opened is not None
+        else _capture_open_drawer(pid, pre_overlay_ids=baseline_overlay_ids)
+    )
     for step in range(8):
-        opened = _capture_open_drawer(pid, pre_overlay_ids=baseline_overlay_ids)
         if opened is None:
             raise ChatInfoEditError(
                 "drawer_closed_unexpectedly",
@@ -921,7 +971,7 @@ def _scroll_container_to_field(
             forbid_group_fields=forbid_group_fields,
         )
         if found is not None:
-            (lx, ly), anchor_box, cur_val = found
+            (lx, ly), _, cur_val = found
             if ly <= d_rect.bottom - 34.0 or step >= 6:
                 return (snap, d_rect, d_boxes, (lx, ly), cur_val)
 
@@ -936,7 +986,9 @@ def _scroll_container_to_field(
         )
         up_sign = get_upward_scroll_sign(win_info, d_rect)
         down_sign = -up_sign
-        prev_sig = _area_signature(snap.image_1x, d_rect)
+        prev_sig = compute_region_signature(
+            snap.image_1x, d_rect, grid_size=(48, 64), insets=(6, 6, 18, 6)
+        )
         nudge_px = 72.0 if found is not None else d_rect.height * 0.42
         units = compute_scroll_lines(nudge_px, min_lines=2, max_lines=24)
         scroll_pt = snap.to_screen_point(
@@ -947,12 +999,18 @@ def _scroll_container_to_field(
 
         after_opened = _capture_open_drawer(pid, pre_overlay_ids=baseline_overlay_ids)
         if after_opened is not None:
-            after_sig = _area_signature(after_opened[0].image_1x, after_opened[1])
+            after_sig = compute_region_signature(
+                after_opened[0].image_1x,
+                after_opened[1],
+                grid_size=(48, 64),
+                insets=(6, 6, 18, 6),
+            )
             if after_sig == prev_sig and found is not None:
                 (lx, ly), _, cur_val = found
                 return (after_opened[0], after_opened[1], after_opened[2], (lx, ly), cur_val)
             if after_sig == prev_sig and step >= 1:
                 break
+        opened = after_opened
 
     raise ChatInfoEditError(
         "field_not_found",
@@ -1075,16 +1133,10 @@ def _edit_field_at_point(
     Click a field value target and edit it seamlessly across both WeChat 4.x Qt widget
     modes: modal dialog (`OK`/`确定`) and inline `QLineEdit`/`QTextEdit` (`Return`/blur).
     """
-    pre_ids = {
-        w["window_id"]
-        for w in list_wechat_overlay_windows(pid, min_width=80.0, min_height=48.0)
-    }
+    pre_ids = _snapshot_overlay_ids(pid)
     click_screen_point(click_sx, click_sy)
 
-    modal_win: dict[str, Any] | None = None
-    deadline = time.monotonic() + 0.55
-    for _ in range(5):
-        time.sleep(0.11)
+    def _probe_modal() -> dict[str, Any] | None:
         new_wins = list_wechat_overlay_windows(
             pid,
             min_width=140.0,
@@ -1092,14 +1144,11 @@ def _edit_field_at_point(
             include_aux_layer0=True,
             exclude_window_ids=pre_ids,
         )
-        if new_wins:
-            modal_win = max(
-                new_wins, key=lambda w: w["bounds"].width * w["bounds"].height
-            )
-            break
-        if time.monotonic() >= deadline:
-            break
+        if not new_wins:
+            return None
+        return max(new_wins, key=lambda w: w["bounds"].width * w["bounds"].height)
 
+    modal_win = poll_until(_probe_modal, timeout=0.55, interval=0.11, sleep_first=True)
     if modal_win is not None:
         _handle_new_modal_dialog(
             pid,
@@ -1120,10 +1169,7 @@ def _edit_field_at_point(
             click_screen_point(neutral_blur_screen_pt[0], neutral_blur_screen_pt[1])
             time.sleep(0.16)
     else:
-        post_edit_ids = {
-            w["window_id"]
-            for w in list_wechat_overlay_windows(pid, min_width=80.0, min_height=48.0)
-        }
+        post_edit_ids = _snapshot_overlay_ids(pid)
         press_return()
         time.sleep(0.22)
         # Check for secondary confirmation modal (e.g., "Members will be notified of the change.")
@@ -1162,7 +1208,7 @@ def _open_target_chat_with_kind(
 
     pid = activate_wechat()
     current = get_current_chat_name()
-    if current is not None and current.casefold() == cleaned.casefold():
+    if current is not None and is_same_chat_name(current, cleaned):
         return (pid, current)
 
     res = open_chat_for_contact(cleaned, expected_kind=expected_kind)
@@ -1184,6 +1230,20 @@ def _open_target_chat_with_kind(
     return (pid, resolved)
 
 
+def _raise_chat_type_mismatch(
+    requested_name: str, detected: str, expected_kind: ChatKind
+) -> NoReturn:
+    actual = "group" if detected == "group" else "contact"
+    wrong_tool = (
+        "edit_group_chat_info" if actual == "group" else "edit_contact_info"
+    )
+    raise ChatInfoEditError(
+        "chat_type_mismatch",
+        f"Chat {requested_name!r} is a {actual}, not a {expected_kind}. Use `{wrong_tool}` instead.",
+        extra={"actual_chat_type": actual, "expected_chat_type": expected_kind},
+    )
+
+
 def _ensure_matching_drawer_kind(
     pid: int,
     requested_name: str,
@@ -1194,44 +1254,65 @@ def _ensure_matching_drawer_kind(
     Open `Chat Info` and verify its type matches `expected_kind`. If a same-named
     sidebar row opened the wrong kind, retry once via global search with `expected_kind`.
     """
-    snap, d_rect, d_boxes, is_ov, more_pt = _open_chat_info_drawer(pid)
+    snap, d_rect, d_boxes, is_ov, more_pt = _open_chat_info_drawer(
+        pid, pre_overlay_ids=baseline_overlay_ids
+    )
     if is_ov:
         baseline_overlay_ids.discard(snap.window_id)
     detected = classify_drawer_chat_type(d_boxes)
     if detected == expected_kind:
         return (snap, d_rect, d_boxes, is_ov, more_pt)
 
-    _close_drawer_and_overlays(pid, baseline_overlay_ids, more_pt)
+    _close_drawer_and_overlays(
+        pid,
+        baseline_overlay_ids,
+        more_pt,
+        known_open_drawer=(snap, d_rect, d_boxes, is_ov),
+    )
     retry = open_chat_for_contact(
         requested_name.strip(), expected_kind=expected_kind, force_search=True
     )
     if isinstance(retry, dict) and retry.get("error"):
-        actual = "group" if detected == "group" else "contact"
-        wrong_tool = (
-            "edit_group_chat_info" if actual == "group" else "edit_contact_info"
-        )
-        raise ChatInfoEditError(
-            "chat_type_mismatch",
-            f"Chat {requested_name!r} is a {actual}, not a {expected_kind}. Use `{wrong_tool}` instead.",
-            extra={"actual_chat_type": actual, "expected_chat_type": expected_kind},
-        )
+        _raise_chat_type_mismatch(requested_name, detected, expected_kind)
 
-    snap, d_rect, d_boxes, is_ov, more_pt = _open_chat_info_drawer(pid)
+    snap, d_rect, d_boxes, is_ov, more_pt = _open_chat_info_drawer(
+        pid, pre_overlay_ids=baseline_overlay_ids
+    )
     if is_ov:
         baseline_overlay_ids.discard(snap.window_id)
     detected2 = classify_drawer_chat_type(d_boxes)
     if detected2 != expected_kind:
-        _close_drawer_and_overlays(pid, baseline_overlay_ids, more_pt)
-        actual = "group" if detected2 == "group" else "contact"
-        wrong_tool = (
-            "edit_group_chat_info" if actual == "group" else "edit_contact_info"
+        _close_drawer_and_overlays(
+            pid,
+            baseline_overlay_ids,
+            more_pt,
+            known_open_drawer=(snap, d_rect, d_boxes, is_ov),
         )
-        raise ChatInfoEditError(
-            "chat_type_mismatch",
-            f"Chat {requested_name!r} is a {actual}, not a {expected_kind}. Use `{wrong_tool}` instead.",
-            extra={"actual_chat_type": actual, "expected_chat_type": expected_kind},
-        )
+        _raise_chat_type_mismatch(requested_name, detected2, expected_kind)
     return (snap, d_rect, d_boxes, is_ov, more_pt)
+
+
+def _inspect_contact_form_state(
+    snap: WindowSnapshot, boxes: list[OCRTextBox]
+) -> tuple[Rect, bool, bool, bool]:
+    rect = Rect(0.0, 0.0, snap.bounds.width, snap.bounds.height)
+    has_remark = (
+        locate_drawer_field_value_target(
+            boxes, rect, _CONTACT_REMARK_LABELS, _CONTACT_REMARK_PLACEHOLDERS
+        )
+        is not None
+    )
+    has_desc = (
+        locate_drawer_field_value_target(
+            boxes, rect, _CONTACT_DESC_LABELS, _CONTACT_DESC_PLACEHOLDERS
+        )
+        is not None
+    )
+    is_modal_form = (
+        find_bottom_action_box(boxes, _CONFIRM_LABELS, min_y=rect.height * 0.55)
+        is not None
+    )
+    return (rect, has_remark, has_desc, is_modal_form)
 
 
 def _open_contact_profile_or_edit_form(
@@ -1254,11 +1335,7 @@ def _open_contact_profile_or_edit_form(
     av_sx, av_sy = drawer_snap.to_screen_point(av_lx, av_ly)
     click_screen_point(av_sx, av_sy)
 
-    card_snap: WindowSnapshot | None = None
-    card_boxes: list[OCRTextBox] = []
-    deadline = time.monotonic() + 1.6
-    for _ in range(11):
-        time.sleep(0.15)
+    def _probe_profile_card() -> tuple[WindowSnapshot, list[OCRTextBox]] | None:
         wins = list_wechat_overlay_windows(
             pid,
             min_width=180.0,
@@ -1266,68 +1343,41 @@ def _open_contact_profile_or_edit_form(
             include_aux_layer0=True,
             exclude_window_ids=pre_profile_ids,
         )
-        if wins:
-            best = max(wins, key=lambda w: w["bounds"].width * w["bounds"].height)
-            s = capture_window(best)
-            b = ocr_region(s)
-            if any(
-                any(k in box.text.strip().casefold() for k in _CONTACT_PROFILE_KEYWORDS)
-                for box in b
-            ) or len(b) >= 2:
-                card_snap = s
-                card_boxes = b
-                break
-        if time.monotonic() >= deadline:
-            break
+        if not wins:
+            return None
+        best = max(wins, key=lambda w: w["bounds"].width * w["bounds"].height)
+        s = capture_window(best)
+        b = ocr_region(s)
+        if (
+            find_box_matching_phrases(b, _CONTACT_PROFILE_KEYWORDS) is not None
+            or len(b) >= 2
+        ):
+            return (s, b)
+        return None
 
-    if card_snap is None:
+    card_found = poll_until(
+        _probe_profile_card, timeout=1.6, interval=0.15, sleep_first=True
+    )
+    if card_found is None:
         raise ChatInfoEditError(
             "profile_card_not_found",
             "Clicked contact avatar in Chat Info drawer, but Contact Profile card did not appear.",
         )
-
-    card_rect = Rect(0.0, 0.0, card_snap.bounds.width, card_snap.bounds.height)
-    has_remark = (
-        locate_drawer_field_value_target(
-            card_boxes,
-            card_rect,
-            _CONTACT_REMARK_LABELS,
-            _CONTACT_REMARK_PLACEHOLDERS,
-        )
-        is not None
-    )
-    has_desc = (
-        locate_drawer_field_value_target(
-            card_boxes,
-            card_rect,
-            _CONTACT_DESC_LABELS,
-            _CONTACT_DESC_PLACEHOLDERS,
-        )
-        is not None
-    )
-    is_modal_form = (
-        find_bottom_action_box(
-            card_boxes, _CONFIRM_LABELS, min_y=card_rect.height * 0.55
-        )
-        is not None
+    card_snap, card_boxes = card_found
+    card_rect, has_remark, has_desc, is_modal_form = _inspect_contact_form_state(
+        card_snap, card_boxes
     )
     if (not need_remark or has_remark) and (not need_description or has_desc):
         return (card_snap, card_rect, card_boxes, is_modal_form)
 
     # Open top-right '...' menu on the Profile Card -> 'Edit Contact' / '设置备注和标签'
-    pre_menu_ids = {
-        w["window_id"]
-        for w in list_wechat_overlay_windows(pid, min_width=40.0, min_height=24.0)
-    }
+    pre_menu_ids = _snapshot_overlay_ids(pid, min_width=40.0, min_height=24.0)
     top_strip = Rect(0.0, 0.0, card_rect.width, min(56.0, card_rect.height * 0.25))
     more_lx, more_ly = locate_chat_header_more_button(card_snap.image_1x, top_strip)
     more_sx, more_sy = card_snap.to_screen_point(more_lx, more_ly)
     click_screen_point(more_sx, more_sy)
 
-    edit_menu_pt: tuple[float, float] | None = None
-    menu_deadline = time.monotonic() + 1.2
-    for _ in range(10):
-        time.sleep(0.12)
+    def _probe_edit_menu() -> tuple[float, float] | None:
         menus = list_wechat_overlay_windows(
             pid,
             min_width=64.0,
@@ -1338,21 +1388,13 @@ def _open_contact_profile_or_edit_form(
         for m_win in menus:
             m_snap = capture_window(m_win)
             for box in ocr_region(m_snap):
-                raw_m = box.text.strip().strip("….").strip()
-                stripped_m = re.sub(
-                    r"^(?:[^\w\s]{1,3}|[A-Za-z0-9]{1,2})\s+", "", raw_m
-                ).strip("….").strip()
-                if (
-                    raw_m.casefold() in _EDIT_CONTACT_MENU_LABELS
-                    or stripped_m.casefold() in _EDIT_CONTACT_MENU_LABELS
-                ):
-                    edit_menu_pt = m_snap.rect_to_screen_center(box.rect)
-                    break
-            if edit_menu_pt is not None:
-                break
-        if edit_menu_pt is not None or time.monotonic() >= menu_deadline:
-            break
+                if matches_menu_label(box.text, _EDIT_CONTACT_MENU_LABELS):
+                    return m_snap.rect_to_screen_center(box.rect)
+        return None
 
+    edit_menu_pt = poll_until(
+        _probe_edit_menu, timeout=1.2, interval=0.12, sleep_first=True
+    )
     if edit_menu_pt is None:
         raise ChatInfoEditError(
             "edit_contact_entry_not_found",
@@ -1361,9 +1403,7 @@ def _open_contact_profile_or_edit_form(
 
     click_screen_point(edit_menu_pt[0], edit_menu_pt[1])
 
-    form_deadline = time.monotonic() + 1.5
-    for _ in range(10):
-        time.sleep(0.15)
+    def _probe_edit_form() -> tuple[WindowSnapshot, Rect, list[OCRTextBox], bool] | None:
         forms = list_wechat_overlay_windows(
             pid,
             min_width=180.0,
@@ -1378,40 +1418,111 @@ def _open_contact_profile_or_edit_form(
         ):
             f_snap = capture_window(f_win)
             f_boxes = ocr_region(f_snap)
-            f_rect = Rect(0.0, 0.0, f_snap.bounds.width, f_snap.bounds.height)
-            has_r = (
-                locate_drawer_field_value_target(
-                    f_boxes,
-                    f_rect,
-                    _CONTACT_REMARK_LABELS,
-                    _CONTACT_REMARK_PLACEHOLDERS,
-                )
-                is not None
-            )
-            has_d = (
-                locate_drawer_field_value_target(
-                    f_boxes,
-                    f_rect,
-                    _CONTACT_DESC_LABELS,
-                    _CONTACT_DESC_PLACEHOLDERS,
-                )
-                is not None
+            f_rect, has_r, has_d, has_confirm = _inspect_contact_form_state(
+                f_snap, f_boxes
             )
             if (not need_remark or has_r) and (not need_description or has_d):
-                has_confirm = (
-                    find_bottom_action_box(
-                        f_boxes, _CONFIRM_LABELS, min_y=f_rect.height * 0.55
-                    )
-                    is not None
-                )
                 return (f_snap, f_rect, f_boxes, has_confirm)
-        if time.monotonic() >= form_deadline:
-            break
+        return None
+
+    form_found = poll_until(
+        _probe_edit_form, timeout=1.5, interval=0.15, sleep_first=True
+    )
+    if form_found is not None:
+        return form_found
 
     raise ChatInfoEditError(
         "edit_contact_form_not_found",
         "Clicked 'Edit Contact' / '设置备注和标签', but the edit form did not appear.",
     )
+
+
+def _edit_contact_card_field(
+    pid: int,
+    card_snap: WindowSnapshot,
+    card_rect: Rect,
+    card_boxes: list[OCRTextBox],
+    value: str,
+    *,
+    is_modal_form: bool,
+    is_multiline: bool,
+    neutral_pt: tuple[float, float],
+    target_labels: frozenset[str],
+    placeholder_phrases: tuple[str, ...],
+    field_display_name: str,
+) -> None:
+    target = locate_drawer_field_value_target(
+        card_boxes, card_rect, target_labels, placeholder_phrases
+    )
+    if target is None:
+        raise ChatInfoEditError(
+            "field_not_found",
+            f"Could not locate {field_display_name} field on Contact Profile / Edit Contact view.",
+        )
+    (lx, ly), _, _ = target
+    sx, sy = card_snap.to_screen_point(lx, ly)
+    if is_modal_form:
+        click_screen_point(sx, sy)
+        time.sleep(0.08)
+        _write_or_clear_input(value)
+        time.sleep(0.08)
+    else:
+        _edit_field_at_point(
+            pid,
+            sx,
+            sy,
+            value,
+            is_multiline=is_multiline,
+            neutral_blur_screen_pt=neutral_pt,
+            target_labels=target_labels,
+            placeholder_phrases=placeholder_phrases,
+        )
+
+
+def _scroll_and_edit_group_field(
+    pid: int,
+    baseline_overlays: set[int],
+    value: str,
+    *,
+    target_labels: frozenset[str],
+    placeholder_phrases: tuple[str, ...],
+    initial_opened: OpenedDrawer | None = None,
+) -> None:
+    f_snap, _, _, (flx, fly), _ = _scroll_container_to_field(
+        pid,
+        baseline_overlays,
+        target_labels=target_labels,
+        placeholder_phrases=placeholder_phrases,
+        forbid_group_fields=True,
+        initial_opened=initial_opened,
+    )
+    fsx, fsy = f_snap.to_screen_point(flx, fly)
+    _edit_field_at_point(
+        pid,
+        fsx,
+        fsy,
+        value,
+        is_multiline=False,
+        forbid_group_name=True,
+        target_labels=target_labels,
+        placeholder_phrases=placeholder_phrases,
+    )
+    time.sleep(0.18)
+
+
+def _read_updated_chat_title(
+    pid: int,
+    prev_title: str,
+    norm_remark: str | None,
+    closed_snap: WindowSnapshot | None = None,
+) -> str:
+    main_snap = closed_snap or capture_window(find_main_wechat_window(pid))
+    main_layout = detect_main_window_layout(main_snap.image_1x)
+    return (
+        extract_chat_title_from_header(main_snap, main_layout.chat_header)
+        if main_layout.chat_header is not None
+        else None
+    ) or (norm_remark if norm_remark else prev_title)
 
 
 def edit_contact_info(
@@ -1432,11 +1543,9 @@ def edit_contact_info(
         )
 
     pid, prev_title = _open_target_chat_with_kind(chat_name, expected_kind="contact")
-    baseline_overlays = {
-        w["window_id"]
-        for w in list_wechat_overlay_windows(pid, min_width=80.0, min_height=48.0)
-    }
+    baseline_overlays = _snapshot_overlay_ids(pid)
     more_pt: tuple[float, float] | None = None
+    closed_snap: WindowSnapshot | None = None
     updated_fields: list[str] = []
 
     try:
@@ -1466,35 +1575,19 @@ def edit_contact_info(
         neutral_pt = card_snap.to_screen_point(24.0, 18.0)
 
         if norm_remark is not None:
-            r_target = locate_drawer_field_value_target(
-                card_boxes,
+            _edit_contact_card_field(
+                pid,
+                card_snap,
                 card_rect,
-                _CONTACT_REMARK_LABELS,
-                _CONTACT_REMARK_PLACEHOLDERS,
+                card_boxes,
+                norm_remark,
+                is_modal_form=is_modal_form,
+                is_multiline=False,
+                neutral_pt=neutral_pt,
+                target_labels=_CONTACT_REMARK_LABELS,
+                placeholder_phrases=_CONTACT_REMARK_PLACEHOLDERS,
+                field_display_name="Remark/备注",
             )
-            if r_target is None:
-                raise ChatInfoEditError(
-                    "field_not_found",
-                    "Could not locate Remark/备注 field on Contact Profile / Edit Contact view.",
-                )
-            (rlx, rly), _, _ = r_target
-            rsx, rsy = card_snap.to_screen_point(rlx, rly)
-            if is_modal_form:
-                click_screen_point(rsx, rsy)
-                time.sleep(0.08)
-                _write_or_clear_input(norm_remark)
-                time.sleep(0.08)
-            else:
-                _edit_field_at_point(
-                    pid,
-                    rsx,
-                    rsy,
-                    norm_remark,
-                    is_multiline=False,
-                    neutral_blur_screen_pt=neutral_pt,
-                    target_labels=_CONTACT_REMARK_LABELS,
-                    placeholder_phrases=_CONTACT_REMARK_PLACEHOLDERS,
-                )
             updated_fields.append("remark")
             if norm_desc is not None:
                 card_snap = capture_window(card_win_info)
@@ -1502,35 +1595,19 @@ def edit_contact_info(
                 card_rect = Rect(0.0, 0.0, card_snap.bounds.width, card_snap.bounds.height)
 
         if norm_desc is not None:
-            d_target = locate_drawer_field_value_target(
-                card_boxes,
+            _edit_contact_card_field(
+                pid,
+                card_snap,
                 card_rect,
-                _CONTACT_DESC_LABELS,
-                _CONTACT_DESC_PLACEHOLDERS,
+                card_boxes,
+                norm_desc,
+                is_modal_form=is_modal_form,
+                is_multiline=True,
+                neutral_pt=neutral_pt,
+                target_labels=_CONTACT_DESC_LABELS,
+                placeholder_phrases=_CONTACT_DESC_PLACEHOLDERS,
+                field_display_name="Description/描述",
             )
-            if d_target is None:
-                raise ChatInfoEditError(
-                    "field_not_found",
-                    "Could not locate Description/描述 field on Contact Profile / Edit Contact view.",
-                )
-            (dlx, dly), _, _ = d_target
-            dsx, dsy = card_snap.to_screen_point(dlx, dly)
-            if is_modal_form:
-                click_screen_point(dsx, dsy)
-                time.sleep(0.08)
-                _write_or_clear_input(norm_desc)
-                time.sleep(0.08)
-            else:
-                _edit_field_at_point(
-                    pid,
-                    dsx,
-                    dsy,
-                    norm_desc,
-                    is_multiline=True,
-                    neutral_blur_screen_pt=neutral_pt,
-                    target_labels=_CONTACT_DESC_LABELS,
-                    placeholder_phrases=_CONTACT_DESC_PLACEHOLDERS,
-                )
             updated_fields.append("description")
 
         if is_modal_form:
@@ -1567,16 +1644,11 @@ def edit_contact_info(
                 pass
     finally:
         if more_pt is not None:
-            _close_drawer_and_overlays(pid, baseline_overlays, more_pt)
+            closed_snap = _close_drawer_and_overlays(pid, baseline_overlays, more_pt)
 
-    main_snap = capture_window(find_main_wechat_window(pid))
-    main_layout = detect_main_window_layout(main_snap.image_1x)
-    new_title = (
-        extract_chat_title_from_header(main_snap, main_layout.chat_header)
-        if main_layout.chat_header is not None
-        else None
-    ) or (norm_remark if norm_remark else prev_title)
-
+    new_title = _read_updated_chat_title(
+        pid, prev_title, norm_remark, closed_snap=closed_snap
+    )
     return {
         "ok": True,
         "chat_type": "contact",
@@ -1610,61 +1682,41 @@ def edit_group_chat_info(
         )
 
     pid, prev_title = _open_target_chat_with_kind(chat_name, expected_kind="group")
-    baseline_overlays = {
-        w["window_id"]
-        for w in list_wechat_overlay_windows(pid, min_width=80.0, min_height=48.0)
-    }
+    baseline_overlays = _snapshot_overlay_ids(pid)
     more_pt: tuple[float, float] | None = None
+    opened_after: OpenedDrawer | None = None
+    closed_snap: WindowSnapshot | None = None
     updated_fields: list[str] = []
 
     try:
-        _, _, _, _, more_pt = _ensure_matching_drawer_kind(
+        d_snap, d_rect, d_boxes, is_ov, more_pt = _ensure_matching_drawer_kind(
             pid, chat_name, "group", baseline_overlays
         )
+        pending_opened: OpenedDrawer | None = (d_snap, d_rect, d_boxes, is_ov)
 
         if norm_remark is not None:
-            r_snap, _, _, (rlx, rly), _ = _scroll_container_to_field(
+            _scroll_and_edit_group_field(
                 pid,
                 baseline_overlays,
-                target_labels=_GROUP_REMARK_LABELS,
-                placeholder_phrases=_GROUP_REMARK_PLACEHOLDERS,
-                forbid_group_fields=True,
-            )
-            rsx, rsy = r_snap.to_screen_point(rlx, rly)
-            _edit_field_at_point(
-                pid,
-                rsx,
-                rsy,
                 norm_remark,
-                is_multiline=False,
-                forbid_group_name=True,
                 target_labels=_GROUP_REMARK_LABELS,
                 placeholder_phrases=_GROUP_REMARK_PLACEHOLDERS,
+                initial_opened=pending_opened,
             )
+            pending_opened = None
             updated_fields.append("group_remark")
-            time.sleep(0.18)
 
         if norm_alias is not None:
-            a_snap, _, _, (alx, aly), _ = _scroll_container_to_field(
+            _scroll_and_edit_group_field(
                 pid,
                 baseline_overlays,
-                target_labels=_GROUP_ALIAS_LABELS,
-                placeholder_phrases=(),
-                forbid_group_fields=True,
-            )
-            asx, asy = a_snap.to_screen_point(alx, aly)
-            _edit_field_at_point(
-                pid,
-                asx,
-                asy,
                 norm_alias,
-                is_multiline=False,
-                forbid_group_name=True,
                 target_labels=_GROUP_ALIAS_LABELS,
                 placeholder_phrases=(),
+                initial_opened=pending_opened,
             )
+            pending_opened = None
             updated_fields.append("my_alias_in_group")
-            time.sleep(0.18)
 
         opened_after = _capture_open_drawer(pid, pre_overlay_ids=baseline_overlays)
         if opened_after is not None:
@@ -1675,16 +1727,16 @@ def edit_group_chat_info(
                 )
     finally:
         if more_pt is not None:
-            _close_drawer_and_overlays(pid, baseline_overlays, more_pt)
+            closed_snap = _close_drawer_and_overlays(
+                pid,
+                baseline_overlays,
+                more_pt,
+                known_open_drawer=opened_after,
+            )
 
-    main_snap = capture_window(find_main_wechat_window(pid))
-    main_layout = detect_main_window_layout(main_snap.image_1x)
-    new_title = (
-        extract_chat_title_from_header(main_snap, main_layout.chat_header)
-        if main_layout.chat_header is not None
-        else None
-    ) or (norm_remark if norm_remark else prev_title)
-
+    new_title = _read_updated_chat_title(
+        pid, prev_title, norm_remark, closed_snap=closed_snap
+    )
     return {
         "ok": True,
         "chat_type": "group",

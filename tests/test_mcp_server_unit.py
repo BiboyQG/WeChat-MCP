@@ -10,9 +10,11 @@ import threading
 
 import anyio
 from mcp import Client, StdioServerParameters
-from PIL import Image, ImageDraw
+from PIL import Image
 import pytest
 
+from conftest import make_dark_wechat_window, make_snapshot, paint_text_box
+from wechat_mcp.edit_chat_info_utils import ChatInfoEditError
 import wechat_mcp.logging_config as log_cfg
 import wechat_mcp.mcp_server as server_mod
 import wechat_mcp.reply_to_messages_by_chat_utils as reply_mod
@@ -214,6 +216,34 @@ def test_mcp_v2_tools_annotations_schemas_and_ergonomics(
             )
             assert r_ft_group["ok"] is False
             assert r_ft_group["error_code"] == "unsupported_chat"
+
+            monkeypatch.setattr(
+                server_mod,
+                "_edit_contact_info",
+                lambda **_kw: (_ for _ in ()).throw(
+                    ChatInfoEditError(
+                        "chat_not_found",
+                        "No exact contact match for 'Ali'.",
+                        extra={
+                            "chat_name": "Ali",
+                            "candidates": {"contacts": ["Alice"], "group_chats": []},
+                        },
+                    )
+                ),
+            )
+            r_miss_contact = _extract_payload(
+                await client.call_tool(
+                    "edit_contact_info",
+                    {"chat_name": "  Ali  ", "remark": "Alice Lab"},
+                )
+            )
+            assert r_miss_contact == {
+                "ok": False,
+                "error_code": "chat_not_found",
+                "error": "No exact contact match for 'Ali'.",
+                "chat_name": "Ali",
+                "candidates": {"contacts": ["Alice"], "group_chats": []},
+            }
 
     anyio.run(_run)
 
@@ -424,12 +454,13 @@ def test_logging_no_root_propagation_and_readonly_cwd_fallback(
 def test_turn_scoped_frame_cache_reuses_unchanged_frame_and_invalidates_on_click(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    img = Image.new("RGB", (964, 741), (30, 30, 31))
-    draw = ImageDraw.Draw(img)
+    img = make_dark_wechat_window(
+        964, 741, nav_x=60, sidebar_x=300, header_y=51, composer_y=540
+    )
     hdr_rect = Rect(316.0, 18.0, 74.0, 16.0)
     sb_rect = Rect(116.0, 68.0, 56.0, 15.0)
-    draw.rectangle((316, 18, 390, 34), fill=(230, 230, 232))
-    draw.rectangle((116, 68, 172, 83), fill=(230, 230, 232))
+    paint_text_box(img, hdr_rect, (230, 230, 232))
+    paint_text_box(img, sb_rect, (230, 230, 232))
 
     bounds = Rect(100.0, 50.0, 964.0, 741.0)
     layout = MainWindowLayout(
@@ -452,11 +483,11 @@ def test_turn_scoped_frame_cache_reuses_unchanged_frame_and_invalidates_on_click
 
     def fake_capture(_win: dict) -> WindowSnapshot:
         counts["capture"] += 1
-        return WindowSnapshot(1, "Weixin", bounds, None, img)
+        return make_snapshot(img, bounds)
 
     def fake_capture_alt(_win: dict) -> WindowSnapshot:
         counts["capture_alt"] += 1
-        return WindowSnapshot(1, "Weixin", bounds, None, img)
+        return make_snapshot(img, bounds)
 
     def fake_layout(_img: Image.Image) -> MainWindowLayout:
         counts["layout"] += 1

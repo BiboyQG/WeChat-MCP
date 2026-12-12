@@ -19,6 +19,7 @@ from .wechat_accessibility import (
     get_search_list,
     is_wechat_green_rgb,
     paste_text,
+    poll_until,
     press_escape,
     scroll_popup_down,
     send_key_with_modifiers,
@@ -28,9 +29,13 @@ from .wechat_vision import (
     Rect,
     WindowSnapshot,
     capture_window,
+    find_box_matching_phrases,
     find_wechat_window_by_title,
+    list_wechat_windows,
     ocr_region,
 )
+
+_default_find_wechat_window_by_title = find_wechat_window_by_title
 
 _ADD_CONTACTS_TITLES = ("Add Contacts", "添加朋友")
 _FRIEND_REQUEST_TITLES = ("Send Friend Request", "申请添加朋友", "发送添加朋友申请")
@@ -115,6 +120,13 @@ _CONFIRM_BUTTON_LABELS = frozenset({"ok", "确定", "发送"})
 def _find_window_by_titles(
     pid: int, titles: tuple[str, ...]
 ) -> dict[str, Any] | None:
+    if find_wechat_window_by_title is _default_find_wechat_window_by_title:
+        windows = list_wechat_windows(pid)
+        for title in titles:
+            for win in windows:
+                if win["title"] == title:
+                    return win
+        return None
     for title in titles:
         win = find_wechat_window_by_title(pid, title)
         if win is not None:
@@ -163,13 +175,11 @@ def _wait_for_titled_window(
     titles = (
         (title_or_titles,) if isinstance(title_or_titles, str) else title_or_titles
     )
-    end = time.time() + timeout
-    while time.time() < end:
-        win = _find_window_by_titles(pid, titles)
-        if win is not None:
-            return win
-        time.sleep(0.2)
-    return None
+    return poll_until(
+        lambda: _find_window_by_titles(pid, titles),
+        timeout=timeout,
+        interval=0.2,
+    )
 
 
 def _matches_search_id_entry(text: str) -> bool:
@@ -285,14 +295,13 @@ def _click_add_to_contacts_button(pid: int, timeout: float = 5.0) -> None:
             time.sleep(0.45)
             return
 
-        for box in boxes:
-            low = box.text.strip().lower()
-            if any(phrase in low for phrase in _NOT_FOUND_PHRASES):
-                _close_window_if_open(pid, _ADD_CONTACTS_TITLES)
-                raise _AddContactStepError(
-                    f"WeChat could not find user ID ({box.text.strip()})",
-                    error_code="user_not_found",
-                )
+        not_found_text = find_box_matching_phrases(boxes, _NOT_FOUND_PHRASES)
+        if not_found_text is not None:
+            _close_window_if_open(pid, _ADD_CONTACTS_TITLES)
+            raise _AddContactStepError(
+                f"WeChat could not find user ID ({not_found_text})",
+                error_code="user_not_found",
+            )
 
         if time.time() - start >= 1.2:
             msg_btn = _find_label_box(
@@ -891,13 +900,14 @@ def add_contact_by_wechat_id(
         logger.info("Clicking 'OK' to send friend request at %s", ok_box.rect)
         click_screen_point(*final_snap.rect_to_screen_center(ok_box.rect))
 
-        dismiss_deadline = time.time() + 3.0
-        while time.time() < dismiss_deadline:
-            if _find_window_by_titles(pid, _FRIEND_REQUEST_TITLES) is None:
-                break
-            time.sleep(0.15)
-
-        if _find_window_by_titles(pid, _FRIEND_REQUEST_TITLES) is not None:
+        dismissed = poll_until(
+            lambda: True
+            if _find_window_by_titles(pid, _FRIEND_REQUEST_TITLES) is None
+            else None,
+            timeout=3.0,
+            interval=0.15,
+        )
+        if not dismissed:
             _cleanup_friend_dialogs(pid)
             return {
                 "ok": False,

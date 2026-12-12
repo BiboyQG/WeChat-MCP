@@ -3,6 +3,7 @@ from __future__ import annotations
 from PIL import Image, ImageDraw
 import pytest
 
+from conftest import make_dark_wechat_window, make_snapshot, paint_text_box
 import wechat_mcp.edit_chat_info_utils as eci
 from wechat_mcp.edit_chat_info_utils import (
     ChatInfoEditError,
@@ -132,16 +133,10 @@ def test_edit_contact_and_group_flows_modal_inline_and_clear(
     escapes: list[int] = []
     header_state = {"title": "Alice"}
 
-    main_img = Image.new("RGB", (1000, 700), (30, 30, 31))
-    d = ImageDraw.Draw(main_img)
-    d.rectangle((0, 0, 59, 699), fill=(69, 69, 71))
-    d.rectangle((60, 0, 279, 699), fill=(47, 47, 48))
-    d.line((280, 0, 280, 699), fill=(32, 32, 33))
-    d.rectangle((72, 16, 235, 39), fill=(69, 69, 71))
-    d.line((281, 51, 999, 51), fill=(37, 37, 38))
-    d.line((281, 540, 999, 540), fill=(41, 41, 42))
-    d.line((281, 686, 999, 686), fill=(41, 41, 42))
-    main_snap = WindowSnapshot(1, "Weixin", Rect(0, 0, 1000, 700), None, main_img)
+    main_img = make_dark_wechat_window(
+        1000, 700, nav_x=60, sidebar_x=280, header_y=51, composer_y=540
+    )
+    main_snap = make_snapshot(main_img)
 
     # 1. Contact modal Edit Contact form: set remark="Alice (UIUC)" and clear description=""
     form_snap = WindowSnapshot(
@@ -311,13 +306,9 @@ def test_round1_review_regressions_edit_chat_info(
         (1045, 300, "大家看下群公告"),
         (600, 250, "我开了消息免打扰"),
     ]:
-        chat_img = Image.new("RGB", (win_w, 600), (30, 30, 31))
-        cd = ImageDraw.Draw(chat_img)
-        cd.rectangle((0, 0, 59, 599), fill=(69, 69, 71))
-        cd.rectangle((60, 0, sb_x - 1, 599), fill=(47, 47, 48))
-        cd.line((sb_x, 0, sb_x, 599), fill=(32, 32, 33))
-        cd.line((sb_x + 1, 51, win_w - 1, 51), fill=(37, 37, 38))
-        cd.line((sb_x + 1, 460, win_w - 1, 460), fill=(41, 41, 42))
+        chat_img = make_dark_wechat_window(
+            win_w, 600, nav_x=60, sidebar_x=sb_x, header_y=51, composer_y=460
+        )
         fake_msg_box = [OCRTextBox(msg_txt, Rect(float(win_w - 180), 220.0, 140.0, 18.0), 0.98)]
         assert (
             detect_embedded_drawer_rect(
@@ -487,11 +478,10 @@ def test_round1_review_regressions_edit_chat_info(
     assert desc_hit is not None and desc_hit[2] == "From UIUC CS lab"
 
     # (c) 500x444 compact window embedded drawer detection (sidebar_x=136, drawer_x=220)
-    w500 = Image.new("RGB", (500, 444), (30, 30, 31))
+    w500 = make_dark_wechat_window(
+        500, 444, nav_x=60, sidebar_x=136, header_y=None, composer_y=None
+    )
     dw = ImageDraw.Draw(w500)
-    dw.rectangle((0, 0, 59, 443), fill=(69, 69, 71))
-    dw.rectangle((60, 0, 135, 443), fill=(47, 47, 48))
-    dw.line((136, 0, 136, 443), fill=(32, 32, 33))
     dw.rectangle((220, 0, 499, 443), fill=(48, 48, 50))
     dw.line((220, 0, 220, 443), fill=(64, 64, 66))
     d500 = detect_embedded_drawer_rect(
@@ -526,3 +516,294 @@ def test_round1_review_regressions_edit_chat_info(
     matched_grp, _ = wx_ax._select_contact_from_search_results("高频项目群", expected_kind="group")
     assert matched_grp == "高频项目群"
     assert clicked_els == ["高频项目群"]
+
+
+def _make_embedded_drawer_snapshot(
+    *,
+    drawer_open: bool,
+    scroll_step: int = 0,
+    window_id: int = 1,
+) -> WindowSnapshot:
+    img = make_dark_wechat_window(
+        1045, 800, nav_x=60, sidebar_x=300, header_y=51, composer_y=640
+    )
+    paint_text_box(img, Rect(320.0, 18.0, 110.0, 16.0), (230, 230, 232))
+    draw = ImageDraw.Draw(img)
+    for dx in (1045 - 28, 1045 - 22, 1045 - 16):
+        draw.rectangle((dx, 25, dx + 2, 27), fill=(195, 195, 198))
+    if drawer_open:
+        draw.rectangle((760, 0, 1044, 799), fill=(42, 42, 44))
+        draw.line((760, 0, 760, 799), fill=(58, 58, 60))
+        draw.line((761, 51, 1044, 51), fill=(52, 52, 54))
+        # Paint step-dependent row stripe inside drawer so region signatures reflect scrolling.
+        band_y = 140 + scroll_step * 90
+        draw.rectangle((780, band_y, 980, band_y + 28), fill=(88, 118, 152))
+    return make_snapshot(img, window_id=window_id)
+
+
+def test_open_chat_info_drawer_captures_main_window_once_and_reuses_turn_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import wechat_mcp.wechat_accessibility as wx_ax
+    from wechat_mcp.wechat_vision import detect_main_window_layout as real_detect_layout
+
+    open_snap = _make_embedded_drawer_snapshot(drawer_open=True)
+    drawer_boxes = [
+        OCRTextBox("聊天信息 (16)", Rect(852.0, 16.0, 96.0, 18.0), 0.99),
+        OCRTextBox("备注", Rect(780.0, 320.0, 36.0, 16.0), 0.99),
+    ]
+    baseline_aux = {
+        "window_id": 900,
+        "title": "Moments",
+        "layer": 0,
+        "bounds": Rect(120, 80, 560, 880),
+    }
+    counts = {"capture": 0, "layout": 0, "aux_capture": 0}
+
+    def fake_find_main(_pid: int) -> dict:
+        return {"window_id": 1, "title": "Weixin", "bounds": open_snap.bounds}
+
+    def fake_capture(win: dict) -> WindowSnapshot:
+        if win["window_id"] == 900:
+            counts["aux_capture"] += 1
+            raise AssertionError("Baseline auxiliary window should be excluded")
+        counts["capture"] += 1
+        return open_snap
+
+    def fake_layout(img: Image.Image):
+        counts["layout"] += 1
+        return real_detect_layout(img)
+
+    def fake_overlays(_pid: int, **kw):
+        excl = kw.get("exclude_window_ids", set())
+        return [] if 900 in excl else [baseline_aux]
+
+    monkeypatch.setattr(eci, "find_main_wechat_window", fake_find_main)
+    monkeypatch.setattr(eci, "capture_window", fake_capture)
+    monkeypatch.setattr(eci, "detect_main_window_layout", fake_layout)
+    monkeypatch.setattr(eci, "list_wechat_overlay_windows", fake_overlays)
+    monkeypatch.setattr(eci, "ocr_region", lambda _snap, _reg=None: drawer_boxes)
+
+    # (a.1) Cold call: _open_chat_info_drawer captures main_win ONCE (not twice)
+    # and runs detect_main_window_layout ONCE (chat_pane_x skips layout in detect_embedded_drawer_rect).
+    snap, d_rect, boxes, is_ov, more_pt = eci._open_chat_info_drawer(
+        123, pre_overlay_ids={900}
+    )
+    assert snap is open_snap
+    assert abs(d_rect.x - 760.0) <= 3.0
+    assert len(boxes) == 2
+    assert is_ov is False
+    assert abs(more_pt[0] - (1045 - 21)) <= 4.0
+    assert counts == {"capture": 1, "layout": 1, "aux_capture": 0}
+
+    # (a.2) Inside wechat_turn_cache(): when get_current_chat_name() already cached the closed
+    # main-window frame, _open_chat_info_drawer reuses it for the initial check (0 extra capture
+    # or layout before clicking '...'), then captures main_win once on poll 1 with 0 extra layouts.
+    closed_snap = _make_embedded_drawer_snapshot(drawer_open=False)
+    ui_state = {"drawer_open": False}
+
+    def fake_capture_stateful(win: dict) -> WindowSnapshot:
+        if win["window_id"] == 900:
+            counts["aux_capture"] += 1
+            raise AssertionError("Baseline auxiliary window should be excluded")
+        counts["capture"] += 1
+        return open_snap if ui_state["drawer_open"] else closed_snap
+
+    for mod in (eci, wx_ax):
+        monkeypatch.setattr(mod, "find_main_wechat_window", fake_find_main)
+        monkeypatch.setattr(mod, "capture_window", fake_capture_stateful)
+        monkeypatch.setattr(mod, "detect_main_window_layout", fake_layout)
+    monkeypatch.setattr(wx_ax, "activate_wechat", lambda: 123)
+    monkeypatch.setattr(
+        wx_ax,
+        "ocr_region",
+        lambda _s, _r=None: [OCRTextBox("598-FinalProj", Rect(320.0, 18.0, 110.0, 16.0), 0.99)],
+    )
+    monkeypatch.setattr(
+        eci,
+        "ocr_region",
+        lambda snap, _reg=None: drawer_boxes if snap is open_snap else [],
+    )
+    monkeypatch.setattr(
+        eci,
+        "click_screen_point",
+        lambda _x, _y: ui_state.__setitem__("drawer_open", True),
+    )
+    monkeypatch.setattr(eci.time, "sleep", lambda _s: None)
+
+    counts["capture"] = 0
+    counts["layout"] = 0
+    with wx_ax.wechat_turn_cache():
+        assert wx_ax.get_current_chat_name() == "598-FinalProj"
+        assert counts["capture"] == 1
+        assert counts["layout"] == 1
+
+        opened_snap, _, _, _, _ = eci._open_chat_info_drawer(123, pre_overlay_ids={900})
+        assert opened_snap is open_snap
+        assert counts["capture"] == 2  # 0 pre-click re-captures + 1 post-click poll capture
+        assert counts["layout"] == 1  # 0 extra layout passes across initial check + poll
+
+
+def test_scroll_container_to_field_reuses_initial_and_post_scroll_frames(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    d_rect = Rect(760.0, 0.0, 285.0, 800.0)
+    frames = [
+        _make_embedded_drawer_snapshot(drawer_open=True, scroll_step=0),
+        _make_embedded_drawer_snapshot(drawer_open=True, scroll_step=1),
+        _make_embedded_drawer_snapshot(drawer_open=True, scroll_step=2),
+    ]
+    boxes_by_step = {
+        0: [
+            OCRTextBox("聊天信息 (16)", Rect(852.0, 16.0, 96.0, 18.0), 0.99),
+            OCRTextBox("群聊名称", Rect(780.0, 210.0, 64.0, 16.0), 0.99),
+            OCRTextBox("备注", Rect(780.0, 330.0, 36.0, 16.0), 0.99),
+            OCRTextBox("群聊的备注仅自己可见", Rect(780.0, 352.0, 150.0, 16.0), 0.96),
+        ],
+        1: [
+            OCRTextBox("群公告", Rect(780.0, 180.0, 48.0, 16.0), 0.99),
+            OCRTextBox("备注", Rect(780.0, 250.0, 36.0, 16.0), 0.99),
+        ],
+        2: [
+            OCRTextBox("备注", Rect(780.0, 170.0, 36.0, 16.0), 0.99),
+            OCRTextBox("我在本群的昵称", Rect(780.0, 260.0, 110.0, 16.0), 0.99),
+            OCRTextBox("Bang", Rect(780.0, 284.0, 44.0, 16.0), 0.99),
+        ],
+    }
+    state = {"step": 0, "captures": 0, "scrolls": 0}
+
+    def fake_capture_open_drawer(_pid: int, pre_overlay_ids: set[int], **_kw):
+        _ = pre_overlay_ids
+        state["captures"] += 1
+        idx = state["step"]
+        return (frames[idx], d_rect, boxes_by_step[idx], False)
+
+    def fake_post_scroll(_pt, _delta: int) -> None:
+        state["scrolls"] += 1
+        state["step"] = min(2, state["step"] + 1)
+
+    monkeypatch.setattr(eci, "_capture_open_drawer", fake_capture_open_drawer)
+    monkeypatch.setattr(
+        eci,
+        "find_main_wechat_window",
+        lambda _pid: {"window_id": 1, "title": "Weixin", "bounds": frames[0].bounds},
+    )
+    monkeypatch.setattr(eci, "get_upward_scroll_sign", lambda _w, _r: 1)
+    monkeypatch.setattr(eci, "post_scroll", fake_post_scroll)
+    monkeypatch.setattr(eci.time, "sleep", lambda _s: None)
+
+    initial_opened = (frames[0], d_rect, boxes_by_step[0], False)
+
+    # (b.1) Already-visible '备注' with initial_opened performs 0 captures and 0 scrolls.
+    got_snap, _, _, (_, ry), r_val = eci._scroll_container_to_field(
+        123,
+        set(),
+        target_labels=eci._GROUP_REMARK_LABELS,
+        placeholder_phrases=eci._GROUP_REMARK_PLACEHOLDERS,
+        forbid_group_fields=True,
+        initial_opened=initial_opened,
+    )
+    assert got_snap is frames[0]
+    assert r_val == ""
+    assert abs(ry - 360.0) <= 4.0
+    assert state["captures"] == 0
+    assert state["scrolls"] == 0
+
+    # (b.2) Off-screen '我在本群的昵称' requiring 2 scroll steps performs exactly 2 captures (1/step, not 5).
+    got_snap2, _, _, (_, ay), a_val = eci._scroll_container_to_field(
+        123,
+        set(),
+        target_labels=eci._GROUP_ALIAS_LABELS,
+        placeholder_phrases=(),
+        forbid_group_fields=True,
+        initial_opened=initial_opened,
+    )
+    assert got_snap2 is frames[2]
+    assert a_val == "Bang"
+    assert abs(ay - 292.0) <= 4.0
+    assert state["scrolls"] == 2
+    assert state["captures"] == 2
+
+
+def test_close_drawer_returns_closed_snapshot_for_header_readback_reuse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import wechat_mcp.wechat_accessibility as wx_ax
+
+    open_snap = _make_embedded_drawer_snapshot(drawer_open=True)
+    closed_snap = _make_embedded_drawer_snapshot(drawer_open=False)
+    d_rect = Rect(760.0, 0.0, 285.0, 800.0)
+    open_boxes = [
+        OCRTextBox("聊天信息 (16)", Rect(852.0, 16.0, 96.0, 18.0), 0.99),
+        OCRTextBox("备注", Rect(780.0, 330.0, 36.0, 16.0), 0.99),
+        OCRTextBox("群聊的备注仅自己可见", Rect(780.0, 352.0, 150.0, 16.0), 0.96),
+    ]
+    ui = {"drawer_open": False, "title": "598-FinalProj", "captures": 0, "post_close_captures": 0}
+
+    def fake_find_main(_pid: int) -> dict:
+        return {"window_id": 1, "title": "Weixin", "bounds": open_snap.bounds}
+
+    def fake_capture(_win: dict) -> WindowSnapshot:
+        ui["captures"] += 1
+        if ui.get("closed_verified"):
+            ui["post_close_captures"] += 1
+        return open_snap if ui["drawer_open"] else closed_snap
+
+    def fake_ocr(snap: WindowSnapshot, _reg: Rect | None = None):
+        return open_boxes if snap is open_snap else []
+
+    def fake_click(sx: float, _sy: float) -> None:
+        if not ui["drawer_open"] and sx >= 1000.0:
+            ui["drawer_open"] = True
+        elif ui["drawer_open"] and sx < 760.0:
+            ui["drawer_open"] = False
+
+    monkeypatch.setattr(eci, "activate_wechat", lambda: 123)
+    monkeypatch.setattr(eci, "get_current_chat_name", lambda: ui["title"])
+    monkeypatch.setattr(eci, "find_main_wechat_window", fake_find_main)
+    monkeypatch.setattr(eci, "capture_window", fake_capture)
+    monkeypatch.setattr(eci, "ocr_region", fake_ocr)
+    monkeypatch.setattr(eci, "list_wechat_overlay_windows", lambda *_a, **_kw: [])
+    monkeypatch.setattr(eci, "click_screen_point", fake_click)
+    monkeypatch.setattr(
+        eci,
+        "paste_text",
+        lambda txt, select_all=False: ui.__setitem__("title", txt),
+    )
+    monkeypatch.setattr(eci, "press_return", lambda: None)
+    monkeypatch.setattr(eci, "press_escape", lambda: None)
+    monkeypatch.setattr(
+        eci,
+        "extract_chat_title_from_header",
+        lambda snap, _hdr: (
+            ui.__setitem__("closed_verified", snap is closed_snap) or ui["title"]
+        ),
+    )
+    monkeypatch.setattr(eci.time, "sleep", lambda _s: None)
+
+    # (c.1) Direct _close_drawer_and_overlays with known_open_drawer reuses attempt-0 frame
+    # and returns the verified drawer-closed main_snap after 1 capture.
+    ui["drawer_open"] = True
+    returned_closed = eci._close_drawer_and_overlays(
+        123,
+        set(),
+        (1024.0, 26.0),
+        known_open_drawer=(open_snap, d_rect, open_boxes, False),
+    )
+    assert ui["drawer_open"] is False
+    assert returned_closed is closed_snap
+    assert ui["captures"] == 1
+
+    # (c.2) End-to-end edit_group_chat_info reuses returned closed_snap for header readback
+    # (0 captures after drawer closure) and 0 extra captures for visible '备注'.
+    ui.update(
+        {"drawer_open": False, "title": "598-FinalProj", "captures": 0, "post_close_captures": 0}
+    )
+    with wx_ax.wechat_turn_cache():
+        res = eci.edit_group_chat_info("598-FinalProj", group_remark="CS598 系统项目群")
+    assert res["ok"] is True
+    assert res["chat_name"] == "CS598 系统项目群"
+    assert ui["closed_verified"] is True
+    assert ui["post_close_captures"] == 0
+    # 1 initial closed check + 1 opened poll + 1 post-edit error check + 1 close verification = 4 total captures
+    assert ui["captures"] == 4
