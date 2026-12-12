@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from conftest import make_dark_wechat_window, make_snapshot
 from PIL import Image, ImageDraw
 
 from wechat_mcp.fetch_messages_by_chat_utils import (
@@ -650,13 +651,8 @@ def test_fetch_messages_page_recovers_top_clipped_bubble_without_duplicate_ocr(
     ]
 
     def build_frame(pos: int) -> tuple[WindowSnapshot, list[OCRTextBox]]:
-        img = Image.new("RGB", (w, h), (30, 30, 31))
+        img = make_dark_wechat_window(w, h, nav_x=60, sidebar_x=300, header_y=51, composer_y=540)
         draw = ImageDraw.Draw(img)
-        draw.rectangle((0, 0, 59, h - 1), fill=(69, 69, 71))
-        draw.rectangle((60, 0, 299, h - 1), fill=(47, 47, 48))
-        draw.line((300, 0, 300, h - 1), fill=(32, 32, 33))
-        draw.line((301, 51, w - 1, 51), fill=(37, 37, 38))
-        draw.line((301, 540, w - 1, 540), fill=(41, 41, 42))
 
         boxes: list[OCRTextBox] = []
         for wy, bx0, bx1, col, txt in world_bubbles:
@@ -779,13 +775,8 @@ def test_pixel_scroll_overlay_noise_tolerance_and_deep_history_bottom_restore(
     def noisy_stationary_capture(_win):
         idx = frame_idx["n"]
         frame_idx["n"] += 1
-        img = Image.new("RGB", (w, h), (30, 30, 31))
+        img = make_dark_wechat_window(w, h, nav_x=60, sidebar_x=300, header_y=51, composer_y=540)
         draw = ImageDraw.Draw(img)
-        draw.rectangle((0, 0, 59, h - 1), fill=(69, 69, 71))
-        draw.rectangle((60, 0, 299, h - 1), fill=(47, 47, 48))
-        draw.line((300, 0, 300, h - 1), fill=(32, 32, 33))
-        draw.line((301, 51, w - 1, 51), fill=(37, 37, 38))
-        draw.line((301, 540, w - 1, 540), fill=(41, 41, 42))
         draw.rectangle((690, 460, 892, 504), fill=(68, 207, 141))
         # Fading overlay scrollbar on the right edge (x = w - 14..w - 6) + subtle +-3 interior jitter
         sb_shade = 40 + (idx * 55) % 140
@@ -844,13 +835,8 @@ def test_pixel_scroll_overlay_noise_tolerance_and_deep_history_bottom_restore(
     world_msgs = [(80 + i * 115, txt) for i, txt in enumerate(distinct_phrases)]
 
     def build_deep_frame(pos: int) -> tuple[WindowSnapshot, list[OCRTextBox]]:
-        img = Image.new("RGB", (w, h), (30, 30, 31))
+        img = make_dark_wechat_window(w, h, nav_x=60, sidebar_x=300, header_y=51, composer_y=540)
         draw = ImageDraw.Draw(img)
-        draw.rectangle((0, 0, 59, h - 1), fill=(69, 69, 71))
-        draw.rectangle((60, 0, 299, h - 1), fill=(47, 47, 48))
-        draw.line((300, 0, 300, h - 1), fill=(32, 32, 33))
-        draw.line((301, 51, w - 1, 51), fill=(37, 37, 38))
-        draw.line((301, 540, w - 1, 540), fill=(41, 41, 42))
         boxes: list[OCRTextBox] = []
         for idx, (wy, txt) in enumerate(world_msgs):
             sy0 = 52 + wy - pos
@@ -950,13 +936,8 @@ def test_incremental_ocr_edge_cases_and_signature_bounds(monkeypatch) -> None:
     pos_state = {"p": 580}
 
     def render_tall_chat(pos: int) -> tuple[WindowSnapshot, list[OCRTextBox]]:
-        img = Image.new("RGB", (w, h), (30, 30, 31))
+        img = make_dark_wechat_window(w, h, nav_x=60, sidebar_x=300, header_y=51, composer_y=540)
         draw = ImageDraw.Draw(img)
-        draw.rectangle((0, 0, 59, h - 1), fill=(69, 69, 71))
-        draw.rectangle((60, 0, 299, h - 1), fill=(47, 47, 48))
-        draw.line((300, 0, 300, h - 1), fill=(32, 32, 33))
-        draw.line((301, 51, w - 1, 51), fill=(37, 37, 38))
-        draw.line((301, 540, w - 1, 540), fill=(41, 41, 42))
         boxes: list[OCRTextBox] = []
         for idx, (wy, bh, lines) in enumerate(tall_items):
             sy0 = 52 + wy - pos
@@ -1250,11 +1231,84 @@ def test_fuse_bubbles_url_unwrap_query_breaks_filenames_and_cjk_lists() -> None:
     ]
 
 
+def test_unwrap_bubble_lines_tainted_ids_and_scroll_to_bottom_turn_cache(
+    monkeypatch,
+) -> None:
+    import wechat_mcp.fetch_messages_by_chat_utils as fmu
+    import wechat_mcp.wechat_accessibility as wa
 
+    ma = Rect(300.0, 52.0, 745.0, 600.0)
+    b_rect = Rect(368.0, 200.0, 310.0, 88.0)
+    assert fmu.unwrap_bubble_lines([], b_rect, ma) == ("", set())
 
+    plain_only = OCRTextBox("Plain note", Rect(380.0, 210.0, 120.0, 16.0), 0.99)
+    assert fmu.unwrap_bubble_lines([plain_only], b_rect, ma) == ("Plain note", set())
 
+    single_url = OCRTextBox("https://a.co/x", Rect(380.0, 210.0, 96.0, 16.0), 0.99)
+    assert fmu.unwrap_bubble_lines([single_url], b_rect, ma) == (
+        "https://a.co/x",
+        {id(single_url)},
+    )
 
+    u1 = OCRTextBox(
+        "https://docs.qq.com/doc/DVnVWa0VjeFd0",
+        Rect(380.0, 210.0, 286.0, 16.0),
+        1.0,
+    )
+    u2 = OCRTextBox(
+        "WGZk?dver=2.1.27849301",
+        Rect(380.0, 232.0, 182.0, 16.0),
+        1.0,
+    )
+    p3 = OCRTextBox("请看上面的实验文档", Rect(380.0, 254.0, 140.0, 16.0), 0.98)
+    merged_text, tainted = fmu.unwrap_bubble_lines([u1, u2, p3], b_rect, ma)
+    assert (
+        merged_text
+        == "https://docs.qq.com/doc/DVnVWa0VjeFd0WGZk?dver=2.1.27849301\n请看上面的实验文档"
+    )
+    assert tainted == {id(u1), id(u2)}
+    assert id(p3) not in tainted
 
+    # Verify scroll_to_bottom reuses pre-warmed wechat_turn_cache() initial frame & layout
+    w, h = 964, 741
+    img = make_dark_wechat_window(w, h, nav_x=60, sidebar_x=300, header_y=51, composer_y=540)
+    ImageDraw.Draw(img).rectangle((690, 460, 892, 504), fill=(68, 207, 141))
+    snap = make_snapshot(img)
 
+    counts = {"capture": 0, "layout": 0}
+    orig_layout = fmu.detect_main_window_layout
+
+    def fake_find(_pid: int):
+        return {"window_id": 1, "title": "Weixin", "bounds": snap.bounds}
+
+    def fake_capture(_win):
+        counts["capture"] += 1
+        return snap
+
+    def spy_layout(im):
+        counts["layout"] += 1
+        return orig_layout(im)
+
+    monkeypatch.setattr(wa, "_CACHED_UPWARD_SCROLL_SIGN", 1)
+    monkeypatch.setattr(wa, "_CACHED_PX_PER_LINE", 14.0)
+    monkeypatch.setattr(fmu, "find_main_wechat_window", fake_find)
+    monkeypatch.setattr(fmu, "capture_window", fake_capture)
+    monkeypatch.setattr(fmu, "detect_main_window_layout", spy_layout)
+    monkeypatch.setattr(fmu, "post_scroll", lambda _c, _d: None)
+    monkeypatch.setattr(fmu.time, "sleep", lambda _s: None)
+
+    with wa.wechat_turn_cache():
+        wa.get_or_capture_main_window(
+            activate_fn=lambda: 1234,
+            find_window_fn=fake_find,
+            capture_fn=fake_capture,
+            layout_fn=spy_layout,
+        )
+        assert counts == {"capture": 1, "layout": 1}
+        _, _, sign = fmu.scroll_to_bottom(1234)
+        assert sign == 1
+        # Reused initial cached capture+layout; only _scroll_down_until_bottom captured 1 verification frame!
+        assert counts["layout"] == 1
+        assert counts["capture"] == 2
 
 

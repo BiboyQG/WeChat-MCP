@@ -4,23 +4,17 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 import re
 import time
-from typing import Any
 
-from PIL import Image
-
-from . import wechat_accessibility as _wx_ax
 from .fetch_messages_by_chat_utils import (
     LocatedChatMessage,
     SenderLabel,
     _compute_upward_step_units,
-    _extract_trailing_unclosed_url,
     _message_area_signature,
     _scroll_down_until_bottom,
-    _signatures_match,
-    _try_unwrap_url_line,
     detect_message_bubbles,
     fuse_bubbles_and_ocr_located,
     scroll_to_bottom,
+    unwrap_bubble_lines,
 )
 from .logging_config import logger
 from .wechat_accessibility import (
@@ -29,6 +23,7 @@ from .wechat_accessibility import (
     click_screen_point,
     compute_scroll_lines,
     get_or_capture_main_window,
+    matches_menu_label,
     paste_text,
     post_scroll,
     press_escape,
@@ -40,20 +35,20 @@ from .wechat_vision import (
     OCRTextBox,
     Rect,
     URL_CANDIDATE_RE,
-    WindowSnapshot,
     capture_window,
+    compute_region_signature,
     compute_row_profile,
     detect_main_window_layout,
     estimate_vertical_shift,
+    find_box_matching_phrases,
     find_main_wechat_window,
     list_wechat_overlay_windows,
     ocr_region,
+    signatures_match,
 )
 
-_WS_RE = re.compile(r"\s+")
 _NESTED_QUOTE_FOOTER_RE = re.compile(r"^[^:：\s][^:：]{0,24}[:：]\s*\S")
 
-_MENU_ICON_PREFIX_RE = re.compile(r"^(?:[^\w\s]{1,3}|[A-Za-z0-9]{1,2})\s+")
 _QUOTE_MENU_LABELS = frozenset({"quote", "引用"})
 _SIBLING_MENU_LABELS = frozenset(
     {
@@ -211,16 +206,8 @@ def send_messages(messages: list[str]) -> list[str]:
     return cleaned
 
 
-def send_message(text: str) -> None:
-    """
-    Send a message in the currently open chat by clicking the dynamically
-    detected composer text region, pasting via NSPasteboard, and pressing Return.
-    """
-    send_messages([text])
-
-
 def normalize_quote_query(text: str) -> str:
-    return _WS_RE.sub(" ", text).strip()
+    return " ".join(text.split())
 
 
 def is_short_quote_query(norm_query: str) -> bool:
@@ -317,50 +304,6 @@ def compute_bubble_nudge_px(
     return 0.0
 
 
-def _identify_url_tainted_line_ids(
-    msg: LocatedChatMessage, message_area: Rect
-) -> set[int]:
-    """
-    Return `id(box)` for every visual line inside `msg.line_boxes` that either
-    starts/contains a URL or is a soft-wrapped continuation of a multi-line URL.
-    """
-    tainted: set[int] = set()
-    non_empty = [(ln, ln.text.strip()) for ln in msg.line_boxes if ln.text.strip()]
-    if not non_empty:
-        return tainted
-
-    prev_box, prev_chunk = non_empty[0]
-    if URL_CANDIDATE_RE.search(prev_chunk):
-        tainted.add(id(prev_box))
-    active_url_tail = _extract_trailing_unclosed_url(prev_chunk)
-
-    for cur_box, cur_text in non_empty[1:]:
-        if active_url_tail is not None:
-            unwrapped = _try_unwrap_url_line(
-                active_url_tail,
-                prev_chunk,
-                prev_box,
-                cur_box,
-                cur_text,
-                msg.bubble_rect,
-                message_area,
-            )
-            if unwrapped is not None:
-                tainted.add(id(cur_box))
-                joined_cur, active_url_tail = unwrapped
-                prev_chunk = prev_chunk + joined_cur
-                prev_box = cur_box
-                continue
-
-        if URL_CANDIDATE_RE.search(cur_text):
-            tainted.add(id(cur_box))
-        prev_chunk = cur_text
-        prev_box = cur_box
-        active_url_tail = _extract_trailing_unclosed_url(cur_text)
-
-    return tainted
-
-
 def compute_safe_bubble_right_click_point(
     msg: LocatedChatMessage, message_area: Rect
 ) -> tuple[float, float]:
@@ -379,7 +322,7 @@ def compute_safe_bubble_right_click_point(
     safe_y1 = vy1 - min(20.0, (vy1 - vy0) * 0.25) if (vy1 - vy0) > 56.0 else vy1
     vis = Rect(vx0, vy0, vx1 - vx0, max(8.0, safe_y1 - vy0))
 
-    url_line_ids = _identify_url_tainted_line_ids(msg, message_area)
+    url_line_ids = unwrap_bubble_lines(msg.line_boxes, msg.bubble_rect, message_area)[1]
     visible_lines = [
         ln
         for ln in msg.line_boxes
@@ -408,16 +351,6 @@ def compute_safe_bubble_right_click_point(
     )
 
 
-def _matches_menu_label(text: str, labels: frozenset[str]) -> bool:
-    cleaned = text.strip().strip("….").strip()
-    if not cleaned:
-        return False
-    if cleaned.casefold() in labels:
-        return True
-    stripped_icon = _MENU_ICON_PREFIX_RE.sub("", cleaned).strip("….").strip()
-    return bool(stripped_icon) and stripped_icon.casefold() in labels
-
-
 def find_quote_menu_item(
     boxes: list[OCRTextBox], from_overlay_window: bool
 ) -> tuple[OCRTextBox | None, bool]:
@@ -430,10 +363,10 @@ def find_quote_menu_item(
     so chat message text containing the word 'Quote'/'引用' is never clicked.
     """
     has_sibling = any(
-        _matches_menu_label(b.text, _SIBLING_MENU_LABELS) for b in boxes
+        matches_menu_label(b.text, _SIBLING_MENU_LABELS) for b in boxes
     )
     q_hit = next(
-        (b for b in boxes if _matches_menu_label(b.text, _QUOTE_MENU_LABELS)),
+        (b for b in boxes if matches_menu_label(b.text, _QUOTE_MENU_LABELS)),
         None,
     )
     menu_detected = (from_overlay_window and (has_sibling or q_hit is not None)) or has_sibling
@@ -443,28 +376,7 @@ def find_quote_menu_item(
 
 
 def find_unavailable_quote_notice(boxes: list[OCRTextBox]) -> str | None:
-    for box in boxes:
-        low = box.text.strip().casefold()
-        for phrase in _UNAVAILABLE_QUOTE_PHRASES:
-            if phrase in low:
-                return box.text.strip()
-    return None
-
-
-def _composer_signature(image_1x: Image.Image, composer_area: Rect) -> bytes:
-    clamped = composer_area.clamp(float(image_1x.width), float(image_1x.height))
-    x0 = max(0, int(clamped.x) + 6)
-    y0 = max(0, int(clamped.y) + 4)
-    x1 = min(image_1x.width, int(clamped.right) - 6)
-    y1 = min(image_1x.height, int(clamped.bottom) - 6)
-    if x1 <= x0 or y1 <= y0:
-        return b""
-    return (
-        image_1x.crop((x0, y0, x1, y1))
-        .convert("RGB")
-        .resize((64, 24), Image.Resampling.BILINEAR)
-        .tobytes()
-    )
+    return find_box_matching_phrases(boxes, _UNAVAILABLE_QUOTE_PHRASES)
 
 
 def _capture_quote_menu_target(
@@ -482,6 +394,8 @@ def _capture_quote_menu_target(
     deadline = time.monotonic() + timeout
     max_polls = max(2, int(timeout / 0.10) + 2)
     saw_menu = False
+    confirmed_overlay_no_quote = False
+    last_negative_crop_sig: bytes | None = None
 
     for _ in range(max_polls):
         overlays = list_wechat_overlay_windows(
@@ -501,6 +415,7 @@ def _capture_quote_menu_target(
                 near_overlays.append((dist, ov))
         near_overlays.sort(key=lambda pair: pair[0])
 
+        saw_overlay_menu = False
         for _, ov in near_overlays:
             ov_snap = capture_window(ov)
             ov_boxes = ocr_region(ov_snap)
@@ -513,8 +428,16 @@ def _capture_quote_menu_target(
             q_box, detected = find_quote_menu_item(ov_boxes, from_overlay_window=True)
             if detected:
                 saw_menu = True
+                saw_overlay_menu = True
             if q_box is not None:
                 return (ov_snap.rect_to_screen_center(q_box.rect), True)
+
+        if saw_overlay_menu:
+            if confirmed_overlay_no_quote or time.monotonic() >= deadline:
+                return (None, True)
+            confirmed_overlay_no_quote = True
+            time.sleep(0.08)
+            continue
 
         main_win = find_main_wechat_window(pid)
         main_snap = capture_window(main_win)
@@ -524,14 +447,17 @@ def _capture_quote_menu_target(
             local_x - 160.0, local_y - 220.0, 320.0, 440.0
         ).clamp(main_snap.bounds.width, main_snap.bounds.height)
         if crop_region.width >= 60.0 and crop_region.height >= 40.0:
-            crop_boxes = ocr_region(main_snap, crop_region)
-            q_box, detected = find_quote_menu_item(
-                crop_boxes, from_overlay_window=False
-            )
-            if detected:
-                saw_menu = True
-            if q_box is not None:
-                return (main_snap.rect_to_screen_center(q_box.rect), True)
+            crop_sig = compute_region_signature(main_snap.image_1x, crop_region)
+            if not signatures_match(crop_sig, last_negative_crop_sig):
+                crop_boxes = ocr_region(main_snap, crop_region)
+                q_box, detected = find_quote_menu_item(
+                    crop_boxes, from_overlay_window=False
+                )
+                if detected:
+                    saw_menu = True
+                if q_box is not None:
+                    return (main_snap.rect_to_screen_center(q_box.rect), True)
+                last_negative_crop_sig = crop_sig
 
         if time.monotonic() >= deadline:
             break
@@ -548,8 +474,13 @@ def _clear_dangling_quote_chip(pid: int, pre_composer_sig: bytes) -> None:
         layout = detect_main_window_layout(snap.image_1x)
         if layout.composer_area is None:
             return
-        cur_sig = _composer_signature(snap.image_1x, layout.composer_area)
-        if _signatures_match(cur_sig, pre_composer_sig):
+        cur_sig = compute_region_signature(
+            snap.image_1x,
+            layout.composer_area,
+            grid_size=(64, 24),
+            insets=(6, 4, 6, 6),
+        )
+        if signatures_match(cur_sig, pre_composer_sig):
             return
         c_boxes = ocr_region(snap, layout.composer_area)
         lx, ly = compute_composer_input_point_avoiding_quote(
@@ -564,6 +495,395 @@ def _clear_dangling_quote_chip(pid: int, pre_composer_sig: bytes) -> None:
         time.sleep(0.08)
     except Exception as exc:
         logger.debug("Cleanup of dangling quote chip skipped: %s", exc)
+
+
+@dataclass
+class _QuoteSessionState:
+    """Mutable session and cleanup state shared across `send_quoted_messages` stages."""
+
+    snapshot: object
+    message_area: Rect
+    pre_composer_sig: bytes
+    viewport_moved: bool = False
+    at_bottom: bool = True
+    at_top: bool = False
+    menu_may_be_open: bool = False
+    quote_attached: bool = False
+    sent_first: bool = False
+
+
+def _infer_composer_area(image_1x: object, message_area: Rect) -> Rect:
+    """
+    Derive `composer_area` directly from `message_area` (`composer_y = message_area.bottom`)
+    without running a duplicate `detect_main_window_layout` pass on the same 1x frame.
+    """
+    height = float(getattr(image_1x, "height", 0))
+    composer_h = height - message_area.bottom
+    if message_area.width <= 0.0 or composer_h < 24.0:
+        raise RuntimeError("Could not detect WeChat chat composer area on screen")
+    return Rect(message_area.x, message_area.bottom, message_area.width, composer_h)
+
+
+def _locate_visible_messages(
+    snapshot: object,
+    message_area: Rect,
+    *,
+    drop_bottom_clipped: bool = False,
+) -> list[LocatedChatMessage]:
+    bubbles = detect_message_bubbles(snapshot.image_1x, message_area)  # type: ignore[attr-defined]
+    if not bubbles:
+        return []
+    ocr_boxes = ocr_region(snapshot, message_area)  # type: ignore[arg-type]
+    return fuse_bubbles_and_ocr_located(
+        bubbles,
+        ocr_boxes,
+        message_area,
+        drop_top_clipped=False,
+        drop_bottom_clipped=drop_bottom_clipped,
+    )
+
+
+def _find_quote_target_in_history(
+    pid: int,
+    upward_sign: int,
+    quote_message: str,
+    norm_q: str,
+    quote_sender: SenderLabel | None,
+    quote_occurrence: int,
+    state: _QuoteSessionState,
+) -> LocatedChatMessage:
+    """
+    Scan upward from the bottom of chat history to locate the `quote_occurrence`-th
+    newest bubble matching `norm_q` (and optional `quote_sender`), falling back to
+    the newest tier-1 nested-footer match when `quote_occurrence == 1`.
+    """
+    downward_sign = -upward_sign
+    max_scrolls = max(
+        8, min(20, int(round(3600.0 / max(120.0, state.message_area.height))))
+    )
+    scrolls = 0
+    seen_physical: list[tuple[SenderLabel, str, float, float]] = []
+    matched_count = 0
+    moved_steps = 0
+    first_tier1_msg: LocatedChatMessage | None = None
+    first_tier1_step: int | None = None
+    target_hit: LocatedChatMessage | None = None
+
+    while True:
+        snapshot = state.snapshot
+        message_area = state.message_area
+        located = _locate_visible_messages(
+            snapshot,
+            message_area,
+            drop_bottom_clipped=state.viewport_moved,
+        )
+
+        can_scroll_more = (not state.at_top) and (scrolls < max_scrolls)
+        skipped_top_clipped = False
+
+        for msg in reversed(located):
+            if can_scroll_more and msg.bubble_rect.y <= message_area.y + 4.0:
+                skipped_top_clipped = True
+                continue
+
+            norm_txt = normalize_quote_query(msg.text).casefold()
+            y_top = msg.bubble_rect.y
+            y_bot = msg.bubble_rect.bottom
+            already_seen = any(
+                s_sender == msg.sender
+                and (min(y_bot, s_bot) - max(y_top, s_top) >= -16.0)
+                and (abs(y_bot - s_bot) <= 22.0 or abs(y_top - s_top) <= 22.0)
+                and (
+                    s_txt == norm_txt
+                    or (
+                        min(len(s_txt), len(norm_txt)) >= 6
+                        and (s_txt in norm_txt or norm_txt in s_txt)
+                    )
+                    or (
+                        min(len(s_txt), len(norm_txt)) >= 8
+                        and SequenceMatcher(None, s_txt, norm_txt).ratio() >= 0.88
+                    )
+                )
+                for s_sender, s_txt, s_top, s_bot in seen_physical
+            )
+            if already_seen:
+                continue
+            seen_physical.append((msg.sender, norm_txt, y_top, y_bot))
+
+            tier = score_quote_candidate(msg, norm_q, quote_sender=quote_sender)
+            if tier >= 3:
+                matched_count += 1
+                if matched_count == quote_occurrence:
+                    target_hit = msg
+                    break
+            elif tier == 1 and quote_occurrence == 1 and first_tier1_msg is None:
+                first_tier1_msg = msg
+                first_tier1_step = moved_steps
+
+        if target_hit is not None or state.at_top or scrolls >= max_scrolls:
+            break
+
+        prev_prof = compute_row_profile(snapshot.image_1x, message_area)  # type: ignore[attr-defined]
+        prev_sig = _message_area_signature(snapshot.image_1x, message_area)  # type: ignore[attr-defined]
+        step_units = _compute_upward_step_units(message_area)
+        center = snapshot.rect_to_screen_center(message_area)  # type: ignore[attr-defined]
+        post_scroll(center, upward_sign * step_units)
+        scrolls += 1
+        time.sleep(0.24)
+
+        next_snap = capture_window(find_main_wechat_window(pid))
+        if next_snap.image_1x.size != (
+            int(snapshot.bounds.width),  # type: ignore[attr-defined]
+            int(snapshot.bounds.height),  # type: ignore[attr-defined]
+        ):
+            new_layout = detect_main_window_layout(next_snap.image_1x)
+            if new_layout.message_area is not None:
+                message_area = new_layout.message_area
+                state.message_area = message_area
+
+        next_prof = compute_row_profile(next_snap.image_1x, message_area)
+        shift_dy = estimate_vertical_shift(
+            prev_prof, next_prof, max_shift_ratio=0.72
+        )
+        next_sig = _message_area_signature(next_snap.image_1x, message_area)
+        if shift_dy <= 0 and signatures_match(next_sig, prev_sig):
+            state.at_top = True
+            state.snapshot = next_snap
+            if not skipped_top_clipped:
+                break
+        else:
+            state.viewport_moved = True
+            moved_steps += 1
+            state.at_bottom = False
+            eff_dy = float(max(0, shift_dy))
+            seen_physical = [
+                (s_sender, s_txt, s_top + eff_dy, s_bot + eff_dy)
+                for s_sender, s_txt, s_top, s_bot in seen_physical
+            ]
+            state.snapshot = next_snap
+
+    if (
+        target_hit is None
+        and quote_occurrence == 1
+        and first_tier1_msg is not None
+        and first_tier1_step is not None
+    ):
+        if moved_steps == first_tier1_step:
+            target_hit = first_tier1_msg
+        else:
+            snap_bot, ma_bot = _scroll_down_until_bottom(
+                pid,
+                state.snapshot,  # type: ignore[arg-type]
+                state.message_area,
+                downward_sign,
+                max_rounds=18,
+            )
+            state.snapshot = snap_bot
+            state.message_area = ma_bot
+            state.viewport_moved = False
+            state.at_bottom = True
+            state.at_top = False
+            for _ in range(first_tier1_step):
+                post_scroll(
+                    state.snapshot.rect_to_screen_center(state.message_area),  # type: ignore[attr-defined]
+                    upward_sign * _compute_upward_step_units(state.message_area),
+                )
+                time.sleep(0.24)
+                state.snapshot = capture_window(find_main_wechat_window(pid))
+                state.viewport_moved = True
+                state.at_bottom = False
+            b_located = _locate_visible_messages(state.snapshot, state.message_area)
+            for b_msg in reversed(b_located):
+                if (
+                    score_quote_candidate(
+                        b_msg, norm_q, quote_sender=quote_sender
+                    )
+                    >= 1
+                ):
+                    target_hit = b_msg
+                    break
+
+    if target_hit is None:
+        sender_hint = f" from {quote_sender}" if quote_sender else ""
+        raise QuoteReplyError(
+            "quote_target_not_found",
+            f"Could not find message matching {quote_message!r}{sender_hint} "
+            f"(occurrence={quote_occurrence}) in recent chat history.",
+        )
+
+    return target_hit
+
+
+def _nudge_and_attach_quote(
+    pid: int,
+    upward_sign: int,
+    initial_image_1x: object,
+    initial_composer_area: Rect,
+    target_hit: LocatedChatMessage,
+    norm_q: str,
+    quote_sender: SenderLabel | None,
+    state: _QuoteSessionState,
+) -> tuple[LocatedChatMessage, tuple[float, float]]:
+    """
+    Nudge the viewport if `target_hit` is edge-clipped, open its context menu to
+    click `'Quote'` / `'引用'`, verify quote chip attachment on `composer_area`,
+    and return `(final_target_hit, (composer_click_sx, composer_click_sy))`.
+    """
+    downward_sign = -upward_sign
+    for _ in range(2):
+        snapshot = state.snapshot
+        message_area = state.message_area
+        nudge_px = compute_bubble_nudge_px(
+            target_hit.bubble_rect,
+            message_area,
+            at_top=state.at_top,
+            at_bottom=state.at_bottom,
+        )
+        if abs(nudge_px) < 4.0:
+            break
+        prev_nudge_prof = compute_row_profile(snapshot.image_1x, message_area)  # type: ignore[attr-defined]
+        prev_nudge_sig = _message_area_signature(snapshot.image_1x, message_area)  # type: ignore[attr-defined]
+        nudge_units = compute_scroll_lines(abs(nudge_px), min_lines=1, max_lines=24)
+        nudge_sign = upward_sign if nudge_px > 0 else downward_sign
+        post_scroll(
+            snapshot.rect_to_screen_center(message_area), nudge_sign * nudge_units  # type: ignore[attr-defined]
+        )
+        time.sleep(0.22)
+        next_snap = capture_window(find_main_wechat_window(pid))
+        next_nudge_sig = _message_area_signature(next_snap.image_1x, message_area)
+        if signatures_match(next_nudge_sig, prev_nudge_sig):
+            state.snapshot = next_snap
+            if nudge_px > 0:
+                state.at_top = True
+            else:
+                state.at_bottom = True
+            break
+
+        state.viewport_moved = True
+        state.at_top = False
+        state.at_bottom = False
+        next_nudge_prof = compute_row_profile(next_snap.image_1x, message_area)
+        measured_dy = float(
+            estimate_vertical_shift(
+                prev_nudge_prof, next_nudge_prof, max_shift_ratio=0.72
+            )
+        )
+        actual_dy = measured_dy if abs(measured_dy) >= 2.0 else nudge_px
+        state.snapshot = next_snap
+        n_located = _locate_visible_messages(next_snap, message_area)
+        best_reloc: LocatedChatMessage | None = None
+        best_dist = float("inf")
+        expected_cy = target_hit.bubble_rect.center[1] + actual_dy
+        max_reloc_dist = max(
+            44.0, target_hit.bubble_rect.height * 0.85 + abs(nudge_px) * 0.6
+        )
+        for cand in n_located:
+            if score_quote_candidate(cand, norm_q, quote_sender=quote_sender) <= 0:
+                continue
+            if (
+                quote_sender is None
+                and target_hit.sender != "UNKNOWN"
+                and cand.sender not in (target_hit.sender, "UNKNOWN")
+            ):
+                continue
+            dist = abs(cand.bubble_rect.center[1] - expected_cy)
+            if dist <= max_reloc_dist and dist < best_dist:
+                best_dist = dist
+                best_reloc = cand
+        if best_reloc is None:
+            raise QuoteReplyError(
+                "quote_target_not_found",
+                "Target bubble moved out of expected range after viewport adjustment.",
+            )
+        target_hit = best_reloc
+
+    pre_overlays = {
+        w["window_id"]
+        for w in list_wechat_overlay_windows(pid, min_width=40.0, min_height=24.0)
+    }
+    rc_lx, rc_ly = compute_safe_bubble_right_click_point(
+        target_hit, state.message_area
+    )
+    rc_sx, rc_sy = state.snapshot.to_screen_point(rc_lx, rc_ly)  # type: ignore[attr-defined]
+    logger.info(
+        "Right-clicking target bubble (%s, %r) at screen=(%.1f, %.1f)",
+        target_hit.sender,
+        target_hit.text[:40],
+        rc_sx,
+        rc_sy,
+    )
+    right_click_screen_point(rc_sx, rc_sy)
+    state.menu_may_be_open = True
+    time.sleep(0.18)
+
+    quote_pt, saw_menu = _capture_quote_menu_target(
+        pid, pre_overlays, rc_sx, rc_sy, timeout=1.1
+    )
+    if quote_pt is None:
+        press_escape()
+        time.sleep(0.10)
+        state.menu_may_be_open = False
+        if saw_menu:
+            raise QuoteReplyError(
+                "message_not_quotable",
+                "Target bubble opened a context menu without a 'Quote'/'引用' action.",
+            )
+        raise QuoteReplyError(
+            "quote_menu_not_found",
+            "Context menu with 'Quote'/'引用' did not appear after right-clicking target bubble.",
+        )
+
+    click_screen_point(quote_pt[0], quote_pt[1])
+    state.menu_may_be_open = False
+    time.sleep(0.22)
+
+    after_snap = capture_window(find_main_wechat_window(pid))
+    after_layout = detect_main_window_layout(after_snap.image_1x)
+    if after_layout.composer_area is None:
+        raise RuntimeError("Lost WeChat composer area after clicking Quote")
+
+    if (
+        after_layout.composer_area != initial_composer_area
+        and getattr(initial_image_1x, "size", None) == after_snap.image_1x.size
+    ):
+        state.pre_composer_sig = compute_region_signature(
+            initial_image_1x,  # type: ignore[arg-type]
+            after_layout.composer_area,
+            grid_size=(64, 24),
+            insets=(6, 4, 6, 6),
+        )
+
+    after_comp_sig = compute_region_signature(
+        after_snap.image_1x,
+        after_layout.composer_area,
+        grid_size=(64, 24),
+        insets=(6, 4, 6, 6),
+    )
+    if signatures_match(after_comp_sig, state.pre_composer_sig):
+        toast_scan_region = Rect(
+            after_layout.chat_pane.x,
+            max(0.0, after_layout.chat_pane.y),
+            after_layout.chat_pane.width,
+            after_snap.bounds.height,
+        )
+        pane_boxes = ocr_region(after_snap, toast_scan_region)
+        unavailable_msg = find_unavailable_quote_notice(pane_boxes)
+        if unavailable_msg is not None:
+            raise QuoteReplyError(
+                "quoted_content_unavailable",
+                f"WeChat reported quoted message unavailable: {unavailable_msg}",
+            )
+        raise QuoteReplyError(
+            "quote_attach_failed",
+            "Composer did not attach quote preview after clicking 'Quote'/'引用'; aborted without sending.",
+        )
+
+    state.quote_attached = True
+    comp_boxes = ocr_region(after_snap, after_layout.composer_area)
+    in_lx, in_ly = compute_composer_input_point_avoiding_quote(
+        after_layout.composer_area, comp_boxes
+    )
+    return target_hit, after_snap.to_screen_point(in_lx, in_ly)
 
 
 def send_quoted_messages(
@@ -596,314 +916,41 @@ def send_quoted_messages(
     pid = activate_wechat()
     snapshot, message_area, upward_sign = scroll_to_bottom(pid)
     downward_sign = -upward_sign
-    layout = detect_main_window_layout(snapshot.image_1x)
-    if layout.composer_area is None:
-        raise RuntimeError("Could not detect WeChat chat composer area on screen")
-
-    pre_composer_sig = _composer_signature(snapshot.image_1x, layout.composer_area)
-    max_scrolls = max(8, min(20, int(round(3600.0 / max(120.0, message_area.height)))))
-    scrolls = 0
-    viewport_moved = False
-    at_bottom = True
-    at_top = False
-    menu_may_be_open = False
-    quote_attached = False
-    sent_first = False
-
-    # Track physical bubbles (sender, norm_txt, y_top, y_bot) across upward scroll frames.
-    seen_physical: list[tuple[SenderLabel, str, float, float]] = []
-    matched_count = 0
-    moved_steps = 0
-    first_tier1_msg: LocatedChatMessage | None = None
-    first_tier1_step: int | None = None
-    target_hit: LocatedChatMessage | None = None
+    initial_image_1x = snapshot.image_1x
+    initial_composer_area = _infer_composer_area(initial_image_1x, message_area)
+    pre_composer_sig = compute_region_signature(
+        initial_image_1x,
+        initial_composer_area,
+        grid_size=(64, 24),
+        insets=(6, 4, 6, 6),
+    )
+    state = _QuoteSessionState(
+        snapshot=snapshot,
+        message_area=message_area,
+        pre_composer_sig=pre_composer_sig,
+    )
 
     try:
-        while True:
-            ocr_boxes = ocr_region(snapshot, message_area)
-            bubbles = detect_message_bubbles(snapshot.image_1x, message_area)
-            located = fuse_bubbles_and_ocr_located(
-                bubbles,
-                ocr_boxes,
-                message_area,
-                drop_top_clipped=False,
-                drop_bottom_clipped=viewport_moved,
-            )
-
-            can_scroll_more = (not at_top) and (scrolls < max_scrolls)
-            skipped_top_clipped = False
-
-            for msg in reversed(located):
-                if can_scroll_more and msg.bubble_rect.y <= message_area.y + 4.0:
-                    skipped_top_clipped = True
-                    continue
-
-                norm_txt = normalize_quote_query(msg.text).casefold()
-                y_top = msg.bubble_rect.y
-                y_bot = msg.bubble_rect.bottom
-                already_seen = any(
-                    s_sender == msg.sender
-                    and (min(y_bot, s_bot) - max(y_top, s_top) >= -16.0)
-                    and (abs(y_bot - s_bot) <= 22.0 or abs(y_top - s_top) <= 22.0)
-                    and (
-                        s_txt == norm_txt
-                        or (
-                            min(len(s_txt), len(norm_txt)) >= 6
-                            and (s_txt in norm_txt or norm_txt in s_txt)
-                        )
-                        or (
-                            min(len(s_txt), len(norm_txt)) >= 8
-                            and SequenceMatcher(None, s_txt, norm_txt).ratio() >= 0.88
-                        )
-                    )
-                    for s_sender, s_txt, s_top, s_bot in seen_physical
-                )
-                if already_seen:
-                    continue
-                seen_physical.append((msg.sender, norm_txt, y_top, y_bot))
-
-                tier = score_quote_candidate(msg, norm_q, quote_sender=quote_sender)
-                if tier >= 3:
-                    matched_count += 1
-                    if matched_count == quote_occurrence:
-                        target_hit = msg
-                        break
-                elif tier == 1 and quote_occurrence == 1 and first_tier1_msg is None:
-                    first_tier1_msg = msg
-                    first_tier1_step = moved_steps
-
-            if target_hit is not None or at_top or scrolls >= max_scrolls:
-                break
-
-            prev_prof = compute_row_profile(snapshot.image_1x, message_area)
-            prev_sig = _message_area_signature(snapshot.image_1x, message_area)
-            step_units = _compute_upward_step_units(message_area)
-            center = snapshot.rect_to_screen_center(message_area)
-            post_scroll(center, upward_sign * step_units)
-            scrolls += 1
-            time.sleep(0.24)
-
-            next_snap = capture_window(find_main_wechat_window(pid))
-            if next_snap.image_1x.size != (
-                int(snapshot.bounds.width),
-                int(snapshot.bounds.height),
-            ):
-                new_layout = detect_main_window_layout(next_snap.image_1x)
-                if new_layout.message_area is not None:
-                    message_area = new_layout.message_area
-
-            next_prof = compute_row_profile(next_snap.image_1x, message_area)
-            shift_dy = estimate_vertical_shift(
-                prev_prof, next_prof, max_shift_ratio=0.72
-            )
-            next_sig = _message_area_signature(next_snap.image_1x, message_area)
-            if shift_dy <= 0 and _signatures_match(next_sig, prev_sig):
-                at_top = True
-                snapshot = next_snap
-                if not skipped_top_clipped:
-                    break
-            else:
-                viewport_moved = True
-                moved_steps += 1
-                at_bottom = False
-                eff_dy = float(max(0, shift_dy))
-                seen_physical = [
-                    (s_sender, s_txt, s_top + eff_dy, s_bot + eff_dy)
-                    for s_sender, s_txt, s_top, s_bot in seen_physical
-                ]
-                snapshot = next_snap
-
-        if (
-            target_hit is None
-            and quote_occurrence == 1
-            and first_tier1_msg is not None
-            and first_tier1_step is not None
-        ):
-            if moved_steps == first_tier1_step:
-                target_hit = first_tier1_msg
-            else:
-                snapshot, message_area = _scroll_down_until_bottom(
-                    pid, snapshot, message_area, downward_sign, max_rounds=18
-                )
-                viewport_moved = False
-                at_bottom = True
-                at_top = False
-                for _ in range(first_tier1_step):
-                    post_scroll(
-                        snapshot.rect_to_screen_center(message_area),
-                        upward_sign * _compute_upward_step_units(message_area),
-                    )
-                    time.sleep(0.24)
-                    snapshot = capture_window(find_main_wechat_window(pid))
-                    viewport_moved = True
-                    at_bottom = False
-                b_boxes = ocr_region(snapshot, message_area)
-                b_bubbles = detect_message_bubbles(snapshot.image_1x, message_area)
-                b_located = fuse_bubbles_and_ocr_located(
-                    b_bubbles, b_boxes, message_area
-                )
-                for b_msg in reversed(b_located):
-                    if (
-                        score_quote_candidate(
-                            b_msg, norm_q, quote_sender=quote_sender
-                        )
-                        >= 1
-                    ):
-                        target_hit = b_msg
-                        break
-
-        if target_hit is None:
-            sender_hint = f" from {quote_sender}" if quote_sender else ""
-            raise QuoteReplyError(
-                "quote_target_not_found",
-                f"Could not find message matching {quote_message!r}{sender_hint} "
-                f"(occurrence={quote_occurrence}) in recent chat history.",
-            )
-
-        # Nudge viewport up to 2 times if the matched bubble is partially clipped at top/bottom.
-        for _ in range(2):
-            nudge_px = compute_bubble_nudge_px(
-                target_hit.bubble_rect,
-                message_area,
-                at_top=at_top,
-                at_bottom=at_bottom,
-            )
-            if abs(nudge_px) < 4.0:
-                break
-            prev_nudge_prof = compute_row_profile(snapshot.image_1x, message_area)
-            prev_nudge_sig = _message_area_signature(snapshot.image_1x, message_area)
-            nudge_units = compute_scroll_lines(abs(nudge_px), min_lines=1, max_lines=24)
-            nudge_sign = upward_sign if nudge_px > 0 else downward_sign
-            post_scroll(
-                snapshot.rect_to_screen_center(message_area), nudge_sign * nudge_units
-            )
-            time.sleep(0.22)
-            next_snap = capture_window(find_main_wechat_window(pid))
-            next_nudge_sig = _message_area_signature(next_snap.image_1x, message_area)
-            if _signatures_match(next_nudge_sig, prev_nudge_sig):
-                snapshot = next_snap
-                if nudge_px > 0:
-                    at_top = True
-                else:
-                    at_bottom = True
-                break
-
-            viewport_moved = True
-            at_top = False
-            at_bottom = False
-            next_nudge_prof = compute_row_profile(next_snap.image_1x, message_area)
-            measured_dy = float(
-                estimate_vertical_shift(
-                    prev_nudge_prof, next_nudge_prof, max_shift_ratio=0.72
-                )
-            )
-            actual_dy = measured_dy if abs(measured_dy) >= 2.0 else nudge_px
-            snapshot = next_snap
-            n_boxes = ocr_region(snapshot, message_area)
-            n_bubbles = detect_message_bubbles(snapshot.image_1x, message_area)
-            n_located = fuse_bubbles_and_ocr_located(n_bubbles, n_boxes, message_area)
-            best_reloc: LocatedChatMessage | None = None
-            best_dist = float("inf")
-            expected_cy = target_hit.bubble_rect.center[1] + actual_dy
-            max_reloc_dist = max(
-                44.0, target_hit.bubble_rect.height * 0.85 + abs(nudge_px) * 0.6
-            )
-            for cand in n_located:
-                if score_quote_candidate(cand, norm_q, quote_sender=quote_sender) <= 0:
-                    continue
-                if (
-                    quote_sender is None
-                    and target_hit.sender != "UNKNOWN"
-                    and cand.sender not in (target_hit.sender, "UNKNOWN")
-                ):
-                    continue
-                dist = abs(cand.bubble_rect.center[1] - expected_cy)
-                if dist <= max_reloc_dist and dist < best_dist:
-                    best_dist = dist
-                    best_reloc = cand
-            if best_reloc is None:
-                raise QuoteReplyError(
-                    "quote_target_not_found",
-                    "Target bubble moved out of expected range after viewport adjustment.",
-                )
-            target_hit = best_reloc
-
-        pre_overlays = {
-            w["window_id"]
-            for w in list_wechat_overlay_windows(pid, min_width=40.0, min_height=24.0)
-        }
-        rc_lx, rc_ly = compute_safe_bubble_right_click_point(target_hit, message_area)
-        rc_sx, rc_sy = snapshot.to_screen_point(rc_lx, rc_ly)
-        logger.info(
-            "Right-clicking target bubble (%s, %r) at screen=(%.1f, %.1f)",
-            target_hit.sender,
-            target_hit.text[:40],
-            rc_sx,
-            rc_sy,
+        target_hit = _find_quote_target_in_history(
+            pid,
+            upward_sign,
+            quote_message,
+            norm_q,
+            quote_sender,
+            quote_occurrence,
+            state,
         )
-        right_click_screen_point(rc_sx, rc_sy)
-        menu_may_be_open = True
-        time.sleep(0.18)
-
-        quote_pt, saw_menu = _capture_quote_menu_target(
-            pid, pre_overlays, rc_sx, rc_sy, timeout=1.1
+        target_hit, (in_sx, in_sy) = _nudge_and_attach_quote(
+            pid,
+            upward_sign,
+            initial_image_1x,
+            initial_composer_area,
+            target_hit,
+            norm_q,
+            quote_sender,
+            state,
         )
-        if quote_pt is None:
-            press_escape()
-            time.sleep(0.10)
-            menu_may_be_open = False
-            if saw_menu:
-                raise QuoteReplyError(
-                    "message_not_quotable",
-                    "Target bubble opened a context menu without a 'Quote'/'引用' action.",
-                )
-            raise QuoteReplyError(
-                "quote_menu_not_found",
-                "Context menu with 'Quote'/'引用' did not appear after right-clicking target bubble.",
-            )
 
-        click_screen_point(quote_pt[0], quote_pt[1])
-        menu_may_be_open = False
-        time.sleep(0.22)
-
-        after_snap = capture_window(find_main_wechat_window(pid))
-        after_layout = detect_main_window_layout(after_snap.image_1x)
-        if after_layout.composer_area is None:
-            raise RuntimeError("Lost WeChat composer area after clicking Quote")
-
-        toast_scan_region = Rect(
-            after_layout.chat_pane.x,
-            max(0.0, after_layout.chat_pane.y),
-            after_layout.chat_pane.width,
-            after_snap.bounds.height,
-        )
-        pane_boxes = ocr_region(after_snap, toast_scan_region)
-        unavailable_msg = find_unavailable_quote_notice(pane_boxes)
-        if unavailable_msg is not None:
-            raise QuoteReplyError(
-                "quoted_content_unavailable",
-                f"WeChat reported quoted message unavailable: {unavailable_msg}",
-            )
-
-        after_comp_sig = _composer_signature(
-            after_snap.image_1x, after_layout.composer_area
-        )
-        comp_boxes = [
-            b
-            for b in pane_boxes
-            if after_layout.composer_area.contains_point(*b.rect.center)
-        ]
-        if _signatures_match(after_comp_sig, pre_composer_sig):
-            raise QuoteReplyError(
-                "quote_attach_failed",
-                "Composer did not attach quote preview after clicking 'Quote'/'引用'; aborted without sending.",
-            )
-        quote_attached = True
-
-        in_lx, in_ly = compute_composer_input_point_avoiding_quote(
-            after_layout.composer_area, comp_boxes
-        )
-        in_sx, in_sy = after_snap.to_screen_point(in_lx, in_ly)
         click_screen_point(in_sx, in_sy)
         time.sleep(0.08)
 
@@ -918,22 +965,22 @@ def send_quoted_messages(
             time.sleep(0.08)
             press_return()
             if idx == 0:
-                sent_first = True
-                quote_attached = False
+                state.sent_first = True
+                state.quote_attached = False
             if idx + 1 < len(cleaned):
                 time.sleep(0.24)
 
         return cleaned, {"sender": target_hit.sender, "text": target_hit.text}
     finally:
-        if menu_may_be_open:
+        if state.menu_may_be_open:
             try:
                 press_escape()
                 time.sleep(0.10)
             except Exception:
                 pass
-        if quote_attached and not sent_first:
-            _clear_dangling_quote_chip(pid, pre_composer_sig)
-        if viewport_moved and not sent_first:
+        if state.quote_attached and not state.sent_first:
+            _clear_dangling_quote_chip(pid, state.pre_composer_sig)
+        if state.viewport_moved and not state.sent_first:
             try:
                 cur_snap = capture_window(find_main_wechat_window(pid))
                 cur_layout = detect_main_window_layout(cur_snap.image_1x)

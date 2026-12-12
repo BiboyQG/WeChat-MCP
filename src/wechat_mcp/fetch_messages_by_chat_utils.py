@@ -1,8 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from difflib import SequenceMatcher
-from operator import sub
 import re
 import time
 from typing import Any, Literal
@@ -14,7 +14,9 @@ from .logging_config import logger
 from .wechat_accessibility import (
     _cluster_and_merge_lines,
     activate_wechat,
+    get_or_capture_main_window,
     get_upward_scroll_sign,
+    is_wechat_green_rgb,
     post_scroll,
 )
 from .wechat_vision import (
@@ -31,6 +33,7 @@ from .wechat_vision import (
     estimate_vertical_shift,
     find_main_wechat_window,
     ocr_region,
+    signatures_match,
     trim_url_span,
 )
 
@@ -168,7 +171,7 @@ def _classify_bubble_sender(
         for sx in range(bx0 + 2, max(bx0 + 3, bx1 - 2), step_x):
             r, g, b = px[sx, sy]
             total += 1
-            if g - r >= 35 and g - b >= 20:
+            if is_wechat_green_rgb(r, g, b):
                 green_hits += 1
 
     if total > 0 and (green_hits / total) >= 0.25:
@@ -572,21 +575,29 @@ def _try_unwrap_url_line(
     return joined_cur, next_tail
 
 
-def _merge_bubble_lines_with_url_unwrap(
-    merged_lines: list[OCRTextBox],
+def unwrap_bubble_lines(
+    merged_lines: Sequence[OCRTextBox],
     bubble_rect: Rect,
     message_area: Rect,
-) -> str:
-    """Join intra-bubble visual lines, omitting `\\n` across soft-wrapped URL breaks."""
+) -> tuple[str, set[int]]:
+    """
+    Join intra-bubble visual lines (omitting `\\n` across soft-wrapped URL breaks)
+    and return `(merged_text, url_tainted_box_ids)` containing `id(box)` for every
+    non-empty line with a URL candidate or unwrapped URL continuation.
+    """
+    tainted: set[int] = set()
     non_empty = [
         (line, line.text.strip()) for line in merged_lines if line.text.strip()
     ]
     if not non_empty:
-        return ""
-    if len(non_empty) == 1:
-        return non_empty[0][1]
+        return "", tainted
 
     first_box, first_text = non_empty[0]
+    if URL_CANDIDATE_RE.search(first_text):
+        tainted.add(id(first_box))
+    if len(non_empty) == 1:
+        return first_text, tainted
+
     chunks: list[str] = [first_text]
     prev_box = first_box
     active_url_tail = _extract_trailing_unclosed_url(first_text)
@@ -603,6 +614,7 @@ def _merge_bubble_lines_with_url_unwrap(
                 message_area,
             )
             if unwrapped is not None:
+                tainted.add(id(cur_box))
                 joined_cur, active_url_tail = unwrapped
                 if chunks[-1] and chunks[-1][-1] in "？．：":
                     chunks[-1] = chunks[-1][:-1] + chunks[-1][-1].translate(
@@ -612,11 +624,13 @@ def _merge_bubble_lines_with_url_unwrap(
                 prev_box = cur_box
                 continue
 
+        if URL_CANDIDATE_RE.search(cur_text):
+            tainted.add(id(cur_box))
         chunks.append(cur_text)
         prev_box = cur_box
         active_url_tail = _extract_trailing_unclosed_url(cur_text)
 
-    return "\n".join(chunks)
+    return "\n".join(chunks), tainted
 
 
 def fuse_bubbles_and_ocr_located(
@@ -672,9 +686,7 @@ def fuse_bubbles_and_ocr_located(
         merged_lines = _cluster_and_merge_lines(
             inside, cy_tolerance=7.0, max_gap=max(24.0, bubble.rect.width)
         )
-        text = _merge_bubble_lines_with_url_unwrap(
-            merged_lines, bubble.rect, message_area
-        )
+        text, _ = unwrap_bubble_lines(merged_lines, bubble.rect, message_area)
         if text:
             located.append(
                 LocatedChatMessage(
@@ -743,30 +755,11 @@ def _message_area_signature(image_1x: Image.Image, message_area: Rect) -> bytes:
     box = _safe_inner_box(image_1x.width, image_1x.height, message_area)
     if box is None:
         return b""
-    return image_1x.resize((96, 96), Image.Resampling.BILINEAR, box=box).tobytes()
+    rgb = image_1x if image_1x.mode == "RGB" else image_1x.convert("RGB")
+    return rgb.resize((96, 96), Image.Resampling.BILINEAR, box=box).tobytes()
 
 
-def _signatures_match(
-    sig_a: bytes,
-    sig_b: bytes | None,
-    max_mae: float = 0.018,
-    max_channel_diff: int = 4,
-) -> bool:
-    """
-    Compare two `_message_area_signature` buffers while tolerating minor stationary
-    compositor jitter (`<= 4` per-cell channel diff and `<= 0.018` MAE) without
-    misclassifying low-contrast Light Mode white-card or small bubble scrolls.
-    """
-    if sig_b is None:
-        return False
-    if sig_a == sig_b:
-        return True
-    if len(sig_a) != len(sig_b) or not sig_a:
-        return False
-    diffs = list(map(abs, map(sub, sig_a, sig_b)))
-    if max(diffs) > max_channel_diff:
-        return False
-    return (sum(diffs) / len(diffs)) <= max_mae
+_signatures_match = signatures_match
 
 
 def _overlap_strip_matches(
@@ -796,7 +789,13 @@ def _overlap_strip_matches(
         return False
     grid_w = max(16, (x1 - x0) // 3)
     grid_h = max(16, (cur_y1 - cur_y0) // 3)
-    cur_sig = cur_image_1x.resize(
+    cur_rgb = (
+        cur_image_1x if cur_image_1x.mode == "RGB" else cur_image_1x.convert("RGB")
+    )
+    prev_rgb = (
+        prev_image_1x if prev_image_1x.mode == "RGB" else prev_image_1x.convert("RGB")
+    )
+    cur_sig = cur_rgb.resize(
         (grid_w, grid_h),
         Image.Resampling.BILINEAR,
         box=(float(x0), float(cur_y0), float(x1), float(cur_y1)),
@@ -806,13 +805,14 @@ def _overlap_strip_matches(
         p_y1 = float(cur_y1 - shift_dy) + dy_off
         if p_y0 < 0.0 or p_y1 > float(h):
             continue
-        prev_sig = prev_image_1x.resize(
+        prev_sig = prev_rgb.resize(
             (grid_w, grid_h),
             Image.Resampling.BILINEAR,
             box=(float(x0), p_y0, float(x1), p_y1),
         ).tobytes()
-        diffs = list(map(abs, map(sub, cur_sig, prev_sig)))
-        if max(diffs) <= 18 and (sum(diffs) / len(diffs)) <= 1.2:
+        if signatures_match(
+            cur_sig, prev_sig, max_mean_diff=1.2, max_channel_diff=18
+        ):
             return True
     return False
 
@@ -895,14 +895,22 @@ def scroll_to_bottom(pid: int) -> tuple[WindowSnapshot, Rect, int]:
     and scroll the active chat history to the bottom (newest messages) using fast 1x pixel
     stabilization instead of repeated OCR passes.
     """
-    main_win = find_main_wechat_window(pid)
-    snapshot = capture_window(main_win)
-    layout = detect_main_window_layout(snapshot.image_1x)
+    _, snapshot, layout = get_or_capture_main_window(
+        activate_fn=lambda: pid,
+        find_window_fn=find_main_wechat_window,
+        capture_fn=capture_window,
+        layout_fn=detect_main_window_layout,
+    )
     if layout.message_area is None:
         raise RuntimeError("Could not detect WeChat chat message area on screen")
 
     was_calibrated = _wx_ax._CACHED_UPWARD_SCROLL_SIGN is not None
-    upward_sign = get_upward_scroll_sign(main_win, layout.message_area)
+    win_info = {
+        "window_id": snapshot.window_id,
+        "title": snapshot.title,
+        "bounds": snapshot.bounds,
+    }
+    upward_sign = get_upward_scroll_sign(win_info, layout.message_area)
     downward_sign = -upward_sign
 
     if not was_calibrated:
@@ -916,17 +924,15 @@ def scroll_to_bottom(pid: int) -> tuple[WindowSnapshot, Rect, int]:
             raise RuntimeError("Lost WeChat chat message area after scroll calibration")
         message_area = layout.message_area
 
+    _wx_ax.invalidate_main_window_cache()
     snapshot, message_area = _scroll_down_until_bottom(
         pid, snapshot, message_area, downward_sign, max_rounds=18
     )
     return snapshot, message_area, upward_sign
 
 
-_NORM_WS_RE = re.compile(r"\s+")
-
-
 def _normalize_for_align(text: str) -> str:
-    return _NORM_WS_RE.sub(" ", text).strip()
+    return " ".join(text.split())
 
 
 def merge_older_messages(

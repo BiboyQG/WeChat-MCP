@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from conftest import make_dark_wechat_window, make_snapshot
 from PIL import Image, ImageDraw
 import pytest
 
@@ -127,16 +128,10 @@ def test_send_quoted_messages_scrolls_attaches_sends_and_restores_on_abort(
     right_clicks: list[tuple[float, float]] = []
 
     def render_frame() -> WindowSnapshot:
-        img = Image.new("RGB", (win_w, win_h), (30, 30, 31))
+        img = make_dark_wechat_window(
+            win_w, win_h, nav_x=60, sidebar_x=250, header_y=51, composer_y=450
+        )
         d = ImageDraw.Draw(img)
-        d.rectangle((0, 0, 59, win_h - 1), fill=(69, 69, 71))
-        d.rectangle((60, 0, 249, win_h - 1), fill=(47, 47, 48))
-        d.line((250, 0, 250, win_h - 1), fill=(32, 32, 33))
-        d.rectangle((72, 16, 205, 39), fill=(69, 69, 71))
-        d.line((251, 51, win_w - 1, 51), fill=(37, 37, 38))
-        d.line((251, 450, win_w - 1, 450), fill=(41, 41, 42))
-        d.line((251, 451, win_w - 1, 451), fill=(43, 43, 44))
-        d.line((251, win_h - 14, win_w - 1, win_h - 14), fill=(41, 41, 42))
 
         # World bubbles at world_y = 90 (older target) and world_y = 420 (newest bottom)
         for wy, text in [(90, "Earlier research proposal"), (420, "Latest ping")]:
@@ -318,20 +313,15 @@ def test_round1_review_regressions_quote_reply(
     attach_ok = {"enabled": False}
 
     def render_one_screen(with_chip: bool) -> WindowSnapshot:
-        img = Image.new("RGB", (win_w, win_h), (30, 30, 31))
+        img = make_dark_wechat_window(
+            win_w, win_h, nav_x=60, sidebar_x=250, header_y=51, composer_y=450
+        )
         d = ImageDraw.Draw(img)
-        d.rectangle((0, 0, 59, win_h - 1), fill=(69, 69, 71))
-        d.rectangle((60, 0, 249, win_h - 1), fill=(47, 47, 48))
-        d.line((250, 0, 250, win_h - 1), fill=(32, 32, 33))
-        d.line((251, 51, win_w - 1, 51), fill=(37, 37, 38))
-        d.line((251, 450, win_w - 1, 450), fill=(41, 41, 42))
-        d.line((251, 451, win_w - 1, 451), fill=(43, 43, 44))
-        d.line((251, win_h - 14, win_w - 1, win_h - 14), fill=(41, 41, 42))
         d.rectangle((268, 220, 304, 256), fill=(90, 130, 180))
         d.rectangle((316, 220, 620, 276), fill=(47, 47, 48))
         if with_chip:
             d.rectangle((270, 520, 560, 544), fill=(58, 58, 60))
-        return WindowSnapshot(10, "Weixin", Rect(0, 0, 800, 600), None, img)
+        return make_snapshot(img, window_id=10)
 
     menu_win = {"window_id": 99, "title": "", "layer": 101, "bounds": Rect(340, 240, 110, 80)}
     st = {"menu": False, "chip": False}
@@ -399,3 +389,288 @@ def test_round1_review_regressions_quote_reply(
     sent, quoted = rmu.send_quoted_messages(["收到"], quote_message="新方法提升 4.2%")
     assert sent == ["收到"]
     assert "新方法提升 4.2%" in quoted["text"]
+
+
+def test_post_quote_ocr_targets_composer_when_attached_and_toast_only_when_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    win_w, win_h = 800, 600
+    ma = Rect(250.0, 52.0, 550.0, 400.0)
+    expected_composer = Rect(250.0, 452.0, 550.0, 148.0)
+    menu_win = {
+        "window_id": 99,
+        "title": "",
+        "layer": 101,
+        "bounds": Rect(340.0, 150.0, 110.0, 80.0),
+    }
+    state = {
+        "menu_open": False,
+        "quote_clicked": False,
+        "mode": "attached",  # "attached" | "toast_unavailable" | "silent_fail"
+        "include_history_false_positive": True,
+    }
+    post_quote_ocr_regions: list[Rect | None] = []
+    layout_calls = {"n": 0}
+    orig_layout = rmu.detect_main_window_layout
+
+    def render_window() -> WindowSnapshot:
+        img = make_dark_wechat_window(
+            win_w, win_h, nav_x=60, sidebar_x=250, header_y=51, composer_y=450
+        )
+        d = ImageDraw.Draw(img)
+        # Target bubble + visible history bubble mentioning "引用内容不存在"
+        d.rectangle((268, 130, 304, 166), fill=(90, 130, 180))
+        d.rectangle((316, 130, 610, 174), fill=(47, 47, 48))
+        if state["include_history_false_positive"]:
+            d.rectangle((268, 230, 304, 266), fill=(90, 130, 180))
+            d.rectangle((316, 230, 640, 274), fill=(47, 47, 48))
+        if state["quote_clicked"] and state["mode"] == "attached":
+            d.rectangle((270, 520, 560, 544), fill=(58, 58, 60))
+        return make_snapshot(img, window_id=10)
+
+    def spy_layout(im: Image.Image):
+        layout_calls["n"] += 1
+        return orig_layout(im)
+
+    def fake_ocr(snap: WindowSnapshot, region: Rect | None = None) -> list[OCRTextBox]:
+        if snap.window_id == 99:
+            return [
+                OCRTextBox("Copy", Rect(10.0, 8.0, 48.0, 16.0), 0.99),
+                OCRTextBox("Quote", Rect(10.0, 32.0, 52.0, 16.0), 0.99),
+            ]
+        if state["quote_clicked"]:
+            post_quote_ocr_regions.append(region)
+        candidates = [
+            OCRTextBox("Please check the draft", Rect(328.0, 144.0, 190.0, 16.0), 0.99),
+            OCRTextBox("发送(S)", Rect(710.0, 552.0, 60.0, 18.0), 0.98),
+        ]
+        if state["include_history_false_positive"]:
+            candidates.append(
+                OCRTextBox(
+                    "上次遇到的报错是引用内容不存在",
+                    Rect(328.0, 244.0, 240.0, 16.0),
+                    0.99,
+                )
+            )
+        if state["quote_clicked"] and state["mode"] == "attached":
+            candidates.append(
+                OCRTextBox(
+                    "Alice: Please check the draft",
+                    Rect(278.0, 524.0, 230.0, 16.0),
+                    0.96,
+                )
+            )
+        if state["quote_clicked"] and state["mode"] == "toast_unavailable":
+            candidates.append(
+                OCRTextBox("引用内容已撤回", Rect(430.0, 310.0, 120.0, 18.0), 0.97)
+            )
+        return [
+            b
+            for b in candidates
+            if region is None or region.contains_point(*b.rect.center)
+        ]
+
+    monkeypatch.setattr(rmu, "activate_wechat", lambda: 123)
+    monkeypatch.setattr(
+        rmu,
+        "find_main_wechat_window",
+        lambda _pid: {"window_id": 10, "bounds": Rect(0.0, 0.0, 800.0, 600.0)},
+    )
+    monkeypatch.setattr(
+        rmu,
+        "capture_window",
+        lambda w: make_snapshot(
+            Image.new("RGB", (110, 80), (45, 45, 45)),
+            bounds=menu_win["bounds"],
+            window_id=99,
+            title="",
+        )
+        if w["window_id"] == 99
+        else render_window(),
+    )
+    monkeypatch.setattr(rmu, "detect_main_window_layout", spy_layout)
+    monkeypatch.setattr(rmu, "ocr_region", fake_ocr)
+    monkeypatch.setattr(rmu, "scroll_to_bottom", lambda _pid: (render_window(), ma, 1))
+    monkeypatch.setattr(rmu, "post_scroll", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        rmu,
+        "list_wechat_overlay_windows",
+        lambda *_a, **kw: (
+            [menu_win]
+            if state["menu_open"] and 99 not in kw.get("exclude_window_ids", set())
+            else []
+        ),
+    )
+    monkeypatch.setattr(
+        rmu, "right_click_screen_point", lambda *_a: state.__setitem__("menu_open", True)
+    )
+
+    def fake_click(sx: float, sy: float) -> None:
+        if state["menu_open"] and menu_win["bounds"].contains_point(sx, sy):
+            state["menu_open"] = False
+            state["quote_clicked"] = True
+
+    monkeypatch.setattr(rmu, "click_screen_point", fake_click)
+    monkeypatch.setattr(rmu, "paste_text", lambda *_a, **_kw: None)
+    monkeypatch.setattr(rmu, "press_return", lambda: None)
+    monkeypatch.setattr(rmu, "press_escape", lambda: state.__setitem__("menu_open", False))
+    monkeypatch.setattr(rmu.time, "sleep", lambda _s: None)
+
+    # 1. Attached quote chip: OCRs composer_area ONLY (ignoring "引用内容不存在" in chat history)
+    #    and runs detect_main_window_layout only once (on after_snap, not at startup).
+    sent, quoted = rmu.send_quoted_messages(
+        ["收到"], quote_message="Please check the draft"
+    )
+    assert sent == ["收到"]
+    assert quoted == {"sender": "OTHER", "text": "Please check the draft"}
+    assert post_quote_ocr_regions == [expected_composer]
+    assert layout_calls["n"] == 1
+
+    # 2. Unchanged composer with toast -> scans toast_scan_region and reports quoted_content_unavailable
+    state.update(
+        {
+            "menu_open": False,
+            "quote_clicked": False,
+            "mode": "toast_unavailable",
+            "include_history_false_positive": False,
+        }
+    )
+    post_quote_ocr_regions.clear()
+    with pytest.raises(QuoteReplyError) as unavail_err:
+        rmu.send_quoted_messages(["收到"], quote_message="Please check the draft")
+    assert unavail_err.value.error_code == "quoted_content_unavailable"
+    assert len(post_quote_ocr_regions) == 1
+    assert post_quote_ocr_regions[0] == Rect(250.0, 0.0, 550.0, 600.0)
+
+    # 3. Unchanged composer without toast -> reports quote_attach_failed
+    state.update({"menu_open": False, "quote_clicked": False, "mode": "silent_fail"})
+    post_quote_ocr_regions.clear()
+    with pytest.raises(QuoteReplyError) as attach_err:
+        rmu.send_quoted_messages(["收到"], quote_message="Please check the draft")
+    assert attach_err.value.error_code == "quote_attach_failed"
+    assert post_quote_ocr_regions == [Rect(250.0, 0.0, 550.0, 600.0)]
+
+
+def test_capture_quote_menu_target_fast_exits_non_quotable_overlay_and_skips_unchanged_crop_ocr(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # (a) Non-quotable overlay menu (detected=True, q_box=None): skips main_win fallback,
+    #     confirms once after 0.08s, and returns (None, True) immediately.
+    ov_win = {
+        "window_id": 77,
+        "title": "",
+        "layer": 101,
+        "bounds": Rect(350.0, 220.0, 110.0, 72.0),
+    }
+    counts = {"ov_ocr": 0, "main_capture": 0, "main_ocr": 0}
+    sleeps: list[float] = []
+
+    monkeypatch.setattr(rmu, "list_wechat_overlay_windows", lambda *_a, **_kw: [ov_win])
+    monkeypatch.setattr(
+        rmu,
+        "find_main_wechat_window",
+        lambda _pid: {"window_id": 10, "bounds": Rect(0.0, 0.0, 800.0, 600.0)},
+    )
+
+    def fake_capture_overlay_case(win_info):
+        if win_info["window_id"] == 77:
+            return make_snapshot(
+                Image.new("RGB", (110, 72), (45, 45, 45)),
+                bounds=ov_win["bounds"],
+                window_id=77,
+                title="",
+            )
+        counts["main_capture"] += 1
+        return make_snapshot(
+            make_dark_wechat_window(800, 600, sidebar_x=250, composer_y=450),
+            window_id=10,
+        )
+
+    def fake_ocr_overlay_case(snap: WindowSnapshot, _region: Rect | None = None):
+        if snap.window_id == 77:
+            counts["ov_ocr"] += 1
+            return [
+                OCRTextBox("Copy", Rect(12.0, 10.0, 44.0, 16.0), 0.99),
+                OCRTextBox("Delete", Rect(12.0, 34.0, 52.0, 16.0), 0.99),
+            ]
+        counts["main_ocr"] += 1
+        return []
+
+    monkeypatch.setattr(rmu, "capture_window", fake_capture_overlay_case)
+    monkeypatch.setattr(rmu, "ocr_region", fake_ocr_overlay_case)
+    monkeypatch.setattr(rmu.time, "sleep", lambda s: sleeps.append(round(float(s), 3)))
+
+    pt, saw_menu = rmu._capture_quote_menu_target(
+        123, set(), 360.0, 230.0, timeout=1.1
+    )
+    assert (pt, saw_menu) == (None, True)
+    assert counts["ov_ocr"] == 2
+    assert counts["main_capture"] == 0
+    assert counts["main_ocr"] == 0
+    assert sleeps == [0.08]
+
+    # (b) Empty near_overlays: skips duplicate main_win crop OCR while crop_sig is unchanged,
+    #     and re-OCRs immediately once an in-window menu alters crop_region pixels.
+    base_main_img = make_dark_wechat_window(800, 600, sidebar_x=250, composer_y=450)
+    menu_main_img = base_main_img.copy()
+    ImageDraw.Draw(menu_main_img).rectangle((370, 220, 480, 310), fill=(242, 242, 245))
+
+    poll_state = {"poll": 0, "show_menu_at": 999, "main_captures": 0, "main_ocrs": 0}
+    clock = {"t": 100.0}
+
+    monkeypatch.setattr(rmu, "list_wechat_overlay_windows", lambda *_a, **_kw: [])
+    monkeypatch.setattr(rmu.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(
+        rmu.time, "sleep", lambda s: clock.__setitem__("t", clock["t"] + float(s))
+    )
+
+    def fake_capture_main_only(_win_info):
+        poll_state["main_captures"] += 1
+        idx = poll_state["poll"]
+        poll_state["poll"] += 1
+        img = menu_main_img if idx >= poll_state["show_menu_at"] else base_main_img
+        return make_snapshot(img, window_id=10)
+
+    def fake_ocr_main_only(_snap: WindowSnapshot, _region: Rect | None = None):
+        poll_state["main_ocrs"] += 1
+        if poll_state["poll"] - 1 >= poll_state["show_menu_at"]:
+            return [
+                OCRTextBox("Copy", Rect(382.0, 232.0, 46.0, 16.0), 0.99),
+                OCRTextBox("Quote", Rect(382.0, 260.0, 50.0, 16.0), 0.99),
+            ]
+        return []
+
+    monkeypatch.setattr(rmu, "capture_window", fake_capture_main_only)
+    monkeypatch.setattr(rmu, "ocr_region", fake_ocr_main_only)
+
+    pt_none, saw_none = rmu._capture_quote_menu_target(
+        123, set(), 390.0, 250.0, timeout=0.45
+    )
+    assert (pt_none, saw_none) == (None, False)
+    assert poll_state["main_captures"] >= 4
+    assert poll_state["main_ocrs"] == 1
+
+    # Now let an in-window context menu appear on poll index 2 (after 2 unchanged negative polls 0 & 1)
+    poll_state.update({"poll": 0, "show_menu_at": 2, "main_captures": 0, "main_ocrs": 0})
+    pt_hit, saw_hit = rmu._capture_quote_menu_target(
+        123, set(), 390.0, 250.0, timeout=0.60
+    )
+    assert saw_hit is True and pt_hit == (407.0, 268.0)
+    assert poll_state["main_captures"] == 3
+    assert poll_state["main_ocrs"] == 2
+
+    # Empty chat canvas without bubbles skips ocr_region during history scan
+    empty_ocr_calls = {"n": 0}
+    monkeypatch.setattr(
+        rmu,
+        "ocr_region",
+        lambda *_a, **_kw: empty_ocr_calls.__setitem__("n", empty_ocr_calls["n"] + 1) or [],
+    )
+    assert (
+        rmu._locate_visible_messages(
+            make_snapshot(base_main_img, window_id=10),
+            Rect(250.0, 52.0, 550.0, 400.0),
+        )
+        == []
+    )
+    assert empty_ocr_calls["n"] == 0
