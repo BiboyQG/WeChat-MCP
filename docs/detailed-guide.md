@@ -81,7 +81,7 @@ The project consists of several key modules:
 
 The main MCP server implementation that:
 
-- Creates a `FastMCP` server instance
+- Creates an `MCPServer` server instance (`mcp 2.x`)
 - Defines the tool functions decorated with `@mcp.tool()`
   - `fetch_messages_by_chat(...)`
   - `reply_to_messages_by_chat(...)`
@@ -152,7 +152,7 @@ Contains the helpers used by `reply_to_messages_by_chat`:
 Configures dual logging:
 
 - File handler: writes to `logs/wechat_mcp.log` (DEBUG level)
-- Console handler: writes to stdout (INFO level)
+- Console handler: writes to stderr (INFO level)
 - Customizable via `WECHAT_MCP_LOG_DIR` environment variable
 
 ## Logging
@@ -160,7 +160,7 @@ Configures dual logging:
 The project has a comprehensive logging setup:
 
 - Logs are written to a file under the `logs/` directory (by default `logs/wechat_mcp.log`)
-- Logs are also sent to the terminal (stdout)
+- Logs are also sent to the terminal (stderr)
 
 You can customize the log directory via:
 
@@ -189,7 +189,7 @@ From `pyproject.toml`:
 pyobjc >= 12.1                          # macOS accessibility bridge
 pyobjc-framework-applicationservices   # Accessibility frameworks
 pillow >= 10.0.0                        # Image processing for sender detection
-mcp[cli] >= 1.0.0                       # MCP server framework
+mcp[cli] >= 2.3.0                       # MCP 2.x server framework & CLI
 ```
 
 ## Supported Transports

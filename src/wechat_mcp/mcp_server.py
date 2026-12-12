@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import argparse
+from importlib.metadata import PackageNotFoundError, version
 import logging
+import threading
 from typing import Any
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 from .logging_config import logger
 from .add_contact_by_wechat_id_utils import (
@@ -17,8 +19,15 @@ from .publish_moment_utils import (
 from .reply_to_messages_by_chat_utils import send_message
 from .wechat_accessibility import get_current_chat_name, open_chat_for_contact
 
+try:
+    _PACKAGE_VERSION = version("wechat-mcp-server")
+except PackageNotFoundError:
+    _PACKAGE_VERSION = "0.2.0"
 
-mcp = FastMCP("WeChat Helper MCP Server")
+mcp = MCPServer("WeChat Helper MCP Server", version=_PACKAGE_VERSION)
+# mcp 2.x dispatches sync tools onto AnyIO worker threads; serialize physical
+# WeChat window/clipboard interactions across concurrent tool invocations.
+_WECHAT_GUI_LOCK = threading.RLock()
 
 
 @mcp.tool()
@@ -35,45 +44,46 @@ def fetch_messages_by_chat(
     - If not found, search for the chat via the search box
     - Once the chat is open, retrieve recent messages from that chat
     """
-    try:
-        logger.info("Tool fetch_messages_by_chat called for chat=%s", chat_name)
-        current_chat = get_current_chat_name()
-        same_chat = current_chat == chat_name if current_chat is not None else False
-        logger.info(
-            "Current chat title=%r, target=%r, same_chat=%s",
-            current_chat,
-            chat_name,
-            same_chat,
-        )
-        if not same_chat:
-            open_result = open_chat_for_contact(chat_name)
-            if isinstance(open_result, dict) and open_result.get("error"):
-                # No exact match; surface candidates instead of forcing a chat.
-                logger.info(
-                    "open_chat_for_contact returned candidates for chat=%s; "
-                    "skipping message fetch",
-                    chat_name,
-                )
-                enriched = dict(open_result)
-                enriched.setdefault("tool", "fetch_messages_by_chat")
-                return [enriched]
+    with _WECHAT_GUI_LOCK:
+        try:
+            logger.info("Tool fetch_messages_by_chat called for chat=%s", chat_name)
+            current_chat = get_current_chat_name()
+            same_chat = current_chat == chat_name if current_chat is not None else False
+            logger.info(
+                "Current chat title=%r, target=%r, same_chat=%s",
+                current_chat,
+                chat_name,
+                same_chat,
+            )
+            if not same_chat:
+                open_result = open_chat_for_contact(chat_name)
+                if isinstance(open_result, dict) and open_result.get("error"):
+                    # No exact match; surface candidates instead of forcing a chat.
+                    logger.info(
+                        "open_chat_for_contact returned candidates for chat=%s; "
+                        "skipping message fetch",
+                        chat_name,
+                    )
+                    enriched = dict(open_result)
+                    enriched.setdefault("tool", "fetch_messages_by_chat")
+                    return [enriched]
 
-        messages: list[ChatMessage] = fetch_recent_messages(last_n=last_n)
-        result = [msg.to_dict() for msg in messages]
-        logger.info("Returning %d messages for chat=%s", len(result), chat_name)
-        return result
-    except Exception as exc:
-        logger.exception(
-            "Error in fetch_messages_by_chat for chat=%s: %s",
-            chat_name,
-            exc,
-        )
-        return [
-            {
-                "error": str(exc),
-                "chat_name": chat_name,
-            }
-        ]
+            messages: list[ChatMessage] = fetch_recent_messages(last_n=last_n)
+            result = [msg.to_dict() for msg in messages]
+            logger.info("Returning %d messages for chat=%s", len(result), chat_name)
+            return result
+        except Exception as exc:
+            logger.exception(
+                "Error in fetch_messages_by_chat for chat=%s: %s",
+                chat_name,
+                exc,
+            )
+            return [
+                {
+                    "error": str(exc),
+                    "chat_name": chat_name,
+                }
+            ]
 
 
 @mcp.tool()
@@ -97,58 +107,59 @@ def reply_to_messages_by_chat(
         chat_name,
         bool(reply_message),
     )
-    try:
-        current_chat = get_current_chat_name()
-        same_chat = current_chat == chat_name if current_chat is not None else False
-        logger.info(
-            "Current chat title=%r, target=%r, same_chat=%s",
-            current_chat,
-            chat_name,
-            same_chat,
-        )
-        if not same_chat:
-            open_result = open_chat_for_contact(chat_name)
-            if isinstance(open_result, dict) and open_result.get("error"):
-                logger.info(
-                    "open_chat_for_contact returned candidates for chat=%s; "
-                    "skipping reply send",
-                    chat_name,
-                )
-                enriched: dict[str, Any] = {
-                    "error": open_result.get("error"),
-                    "chat_name": chat_name,
-                    "candidates": open_result.get("candidates", {}),
-                    "reply_message": reply_message,
-                    "sent": False,
-                    "tool": "reply_to_messages_by_chat",
-                }
-                return enriched
-
-        sent = False
-        if reply_message is not None and reply_message.strip():
-            send_message(reply_message)
-            sent = True
+    with _WECHAT_GUI_LOCK:
+        try:
+            current_chat = get_current_chat_name()
+            same_chat = current_chat == chat_name if current_chat is not None else False
             logger.info(
-                "Reply sent to chat=%s; message length=%d",
+                "Current chat title=%r, target=%r, same_chat=%s",
+                current_chat,
                 chat_name,
-                len(reply_message),
+                same_chat,
             )
+            if not same_chat:
+                open_result = open_chat_for_contact(chat_name)
+                if isinstance(open_result, dict) and open_result.get("error"):
+                    logger.info(
+                        "open_chat_for_contact returned candidates for chat=%s; "
+                        "skipping reply send",
+                        chat_name,
+                    )
+                    enriched: dict[str, Any] = {
+                        "error": open_result.get("error"),
+                        "chat_name": chat_name,
+                        "candidates": open_result.get("candidates", {}),
+                        "reply_message": reply_message,
+                        "sent": False,
+                        "tool": "reply_to_messages_by_chat",
+                    }
+                    return enriched
 
-        return {
-            "chat_name": chat_name,
-            "reply_message": reply_message,
-            "sent": sent,
-        }
-    except Exception as exc:
-        logger.exception(
-            "Error in reply_to_messages_by_chat for chat=%s: %s",
-            chat_name,
-            exc,
-        )
-        return {
-            "error": str(exc),
-            "chat_name": chat_name,
-        }
+            sent = False
+            if reply_message is not None and reply_message.strip():
+                send_message(reply_message)
+                sent = True
+                logger.info(
+                    "Reply sent to chat=%s; message length=%d",
+                    chat_name,
+                    len(reply_message),
+                )
+
+            return {
+                "chat_name": chat_name,
+                "reply_message": reply_message,
+                "sent": sent,
+            }
+        except Exception as exc:
+            logger.exception(
+                "Error in reply_to_messages_by_chat for chat=%s: %s",
+                chat_name,
+                exc,
+            )
+            return {
+                "error": str(exc),
+                "chat_name": chat_name,
+            }
 
 
 @mcp.tool()
@@ -184,27 +195,28 @@ def add_contact_by_wechat_id(
         hide_my_posts,
         hide_their_posts,
     )
-    try:
-        result = _add_contact_by_wechat_id(
-            wechat_id=wechat_id,
-            friending_msg=friending_msg,
-            remark=remark,
-            tags=tags,
-            privacy=privacy,
-            hide_my_posts=hide_my_posts,
-            hide_their_posts=hide_their_posts,
-        )
-        return result
-    except Exception as exc:
-        logger.exception(
-            "Error in add_contact_by_wechat_id for ID=%s: %s",
-            wechat_id,
-            exc,
-        )
-        return {
-            "error": str(exc),
-            "wechat_id": wechat_id,
-        }
+    with _WECHAT_GUI_LOCK:
+        try:
+            result = _add_contact_by_wechat_id(
+                wechat_id=wechat_id,
+                friending_msg=friending_msg,
+                remark=remark,
+                tags=tags,
+                privacy=privacy,
+                hide_my_posts=hide_my_posts,
+                hide_their_posts=hide_their_posts,
+            )
+            return result
+        except Exception as exc:
+            logger.exception(
+                "Error in add_contact_by_wechat_id for ID=%s: %s",
+                wechat_id,
+                exc,
+            )
+            return {
+                "error": str(exc),
+                "wechat_id": wechat_id,
+            }
 
 
 @mcp.tool()
@@ -229,15 +241,16 @@ def publish_moment_without_media(
         len(content) if isinstance(content, str) else -1,
         publish,
     )
-    try:
-        result = _publish_moment_without_media(content=content, publish=publish)
-        return result
-    except Exception as exc:
-        logger.exception("Error in publish_moment_without_media: %s", exc)
-        return {
-            "error": str(exc),
-            "content": content,
-        }
+    with _WECHAT_GUI_LOCK:
+        try:
+            result = _publish_moment_without_media(content=content, publish=publish)
+            return result
+        except Exception as exc:
+            logger.exception("Error in publish_moment_without_media: %s", exc)
+            return {
+                "error": str(exc),
+                "content": content,
+            }
 
 
 def main() -> None:
@@ -256,13 +269,23 @@ def main() -> None:
         default="stdio",
         help="Transport protocol to use (default: stdio)",
     )
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Bind host for streamable-http and sse transports (default: 127.0.0.1)",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8000,
+        help="Bind port for streamable-http and sse transports (default: 8000)",
+    )
 
     args = parser.parse_args()
 
     if args.mcp_debug:
-        logging.getLogger("mcp").setLevel(logging.DEBUG)
-        logging.getLogger("anyio").setLevel(logging.DEBUG)
-        logging.getLogger("httpx").setLevel(logging.DEBUG)
+        for logger_name in ("mcp", "anyio", "httpx", "httpx2"):
+            logging.getLogger(logger_name).setLevel(logging.DEBUG)
         logger.setLevel(logging.DEBUG)
 
         debug_formatter = logging.Formatter(
@@ -279,9 +302,9 @@ def main() -> None:
     if args.transport == "stdio":
         mcp.run()
     elif args.transport == "streamable-http":
-        mcp.run(transport="streamable-http")
+        mcp.run(transport="streamable-http", host=args.host, port=args.port)
     elif args.transport == "sse":
-        mcp.run(transport="sse")
+        mcp.run(transport="sse", host=args.host, port=args.port)
 
 
 if __name__ == "__main__":
