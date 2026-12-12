@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
+from operator import sub
 from typing import Any
 
 import Quartz
@@ -221,15 +223,10 @@ def max_region_brightness(image_1x: Image.Image, rect: Rect) -> int:
     y1 = min(image_1x.height, int(clamped.bottom) + 1)
     if x1 <= x0 or y1 <= y0:
         return 0
-    crop = image_1x.crop((x0, y0, x1, y1)).convert("RGB")
-    best = 0
-    for r, g, b in crop.getdata():
-        m = r if r >= g else g
-        if b > m:
-            m = b
-        if m > best:
-            best = m
-    return best
+    crop = image_1x.crop((x0, y0, x1, y1))
+    if crop.mode != "RGB":
+        crop = crop.convert("RGB")
+    return max(hi for _, hi in crop.getextrema())
 
 
 def min_region_channel(image_1x: Image.Image, rect: Rect) -> int:
@@ -241,15 +238,10 @@ def min_region_channel(image_1x: Image.Image, rect: Rect) -> int:
     y1 = min(image_1x.height, int(clamped.bottom) + 1)
     if x1 <= x0 or y1 <= y0:
         return 255
-    crop = image_1x.crop((x0, y0, x1, y1)).convert("RGB")
-    lowest = 255
-    for r, g, b in crop.getdata():
-        m = r if r <= g else g
-        if b < m:
-            m = b
-        if m < lowest:
-            lowest = m
-    return lowest
+    crop = image_1x.crop((x0, y0, x1, y1))
+    if crop.mode != "RGB":
+        crop = crop.convert("RGB")
+    return min(lo for lo, _ in crop.getextrema())
 
 
 def estimate_surrounding_luminance(image_1x: Image.Image, rect: Rect) -> float:
@@ -267,32 +259,32 @@ def estimate_surrounding_luminance(image_1x: Image.Image, rect: Rect) -> float:
     x1 = min(w, int(clamped.right) + 1)
     y1 = min(h, int(clamped.bottom) + 1)
 
-    rgb = image_1x.convert("RGB")
-    raw = rgb.tobytes()
-    stride = w * 3
+    rgb = image_1x if image_1x.mode == "RGB" else image_1x.convert("RGB")
+    px = rgb.load()
+    if px is None:
+        return 30.0
     lums: list[float] = []
 
     step_x = max(1, (x1 - x0) // 10)
-    sample_xs = range(x0, max(x0 + 1, x1), step_x)
+    sample_xs = range(x0, x1, step_x) if x1 > x0 else range(0)
     for dy in (-4, -2, 2, 4):
         sy = (y0 + dy) if dy < 0 else (y1 - 1 + dy)
         if 0 <= sy < h:
-            roff = sy * stride
             for sx in sample_xs:
-                off = roff + sx * 3
-                lums.append((raw[off] + raw[off + 1] + raw[off + 2]) / 3.0)
+                r, g, b = px[sx, sy]
+                lums.append((r + g + b) / 3.0)
 
     cy = min(h - 1, max(0, int(round(clamped.center[1]))))
-    roff_cy = cy * stride
+    right_limit = max(1, w - 24)
     for dx in (4, 10, 16):
         sx = x1 - 1 + dx
-        if 0 <= sx < max(1, w - 24):
-            off = roff_cy + sx * 3
-            lums.append((raw[off] + raw[off + 1] + raw[off + 2]) / 3.0)
+        if 0 <= sx < right_limit:
+            r, g, b = px[sx, cy]
+            lums.append((r + g + b) / 3.0)
 
     if not lums:
-        off = (h // 2) * stride + (w // 2) * 3
-        return (raw[off] + raw[off + 1] + raw[off + 2]) / 3.0
+        r, g, b = px[w // 2, h // 2]
+        return (r + g + b) / 3.0
 
     lums.sort()
     return lums[len(lums) // 2]
@@ -331,31 +323,39 @@ def compute_row_profile(
     if x1 <= x0 or y1 <= y0:
         return []
 
-    rgb = image_1x.convert("RGB")
-    raw = rgb.tobytes()
-    stride = rgb.width * 3
-    span_w = x1 - x0
-    bands = max(1, min(num_bands, span_w // 8 or 1))
-    band_ranges = [
-        range(
-            x0 + (b * span_w) // bands,
-            max(x0 + (b * span_w) // bands + 1, x0 + ((b + 1) * span_w) // bands),
-            3,
-        )
-        for b in range(bands)
-    ]
+    crop = image_1x.crop((x0, y0, x1, y1))
+    if crop.mode != "RGB":
+        crop = crop.convert("RGB")
+    raw = crop.tobytes()
 
+    span_w = x1 - x0
+    stride = span_w * 3
+    bands = max(1, min(num_bands, span_w // 8 or 1))
+    band_specs: list[tuple[int, int, int, int, int, int, int]] = []
+    for b in range(bands):
+        bx0 = (b * span_w) // bands
+        bx1 = max(bx0 + 1, ((b + 1) * span_w) // bands)
+        last_x = bx0 + ((bx1 - 1 - bx0) // 3) * 3
+        r0 = bx0 * 3
+        r1 = last_x * 3 + 1
+        cnt = (last_x - bx0) // 3 + 1
+        band_specs.append((r0, r1, r0 + 1, r1 + 1, r0 + 2, r1 + 2, cnt))
+
+    n_rows = y1 - y0
     profile: list[tuple[float, ...]] = []
-    for y in range(y0, y1):
-        roff = y * stride
-        row_vals: list[float] = []
-        for xs in band_ranges:
-            total = 0
-            for x in xs:
-                off = roff + x * 3
-                total += raw[off] + raw[off + 1] * 2 + raw[off + 2]
-            row_vals.append(total / len(xs))
-        profile.append(tuple(row_vals))
+    for r_idx in range(n_rows):
+        roff = r_idx * stride
+        profile.append(
+            tuple(
+                (
+                    sum(raw[roff + r0 : roff + r1 : 9])
+                    + 2 * sum(raw[roff + g0 : roff + g1 : 9])
+                    + sum(raw[roff + b0 : roff + b1 : 9])
+                )
+                / cnt
+                for r0, r1, g0, g1, b0, b1, cnt in band_specs
+            )
+        )
     return profile
 
 
@@ -384,7 +384,7 @@ def estimate_vertical_shift(
         flat_b = [float(c) for row in profile_after[:n] for c in row[:k]]
 
     total_cells = n * k
-    zero_mae = sum(abs(flat_b[i] - flat_a[i]) for i in range(total_cells)) / total_cells
+    zero_mae = sum(map(abs, map(sub, flat_b, flat_a))) / total_cells
     if zero_mae < 0.75:
         return 0
 
@@ -392,13 +392,21 @@ def estimate_vertical_shift(
     pref_sq_a = [0.0] * (total_cells + 1)
     pref_b = [0.0] * (total_cells + 1)
     pref_sq_b = [0.0] * (total_cells + 1)
+    sum_a = sum_sq_a = sum_b = sum_sq_b = 0.0
     for i in range(total_cells):
         va = flat_a[i]
         vb = flat_b[i]
-        pref_a[i + 1] = pref_a[i] + va
-        pref_sq_a[i + 1] = pref_sq_a[i] + va * va
-        pref_b[i + 1] = pref_b[i] + vb
-        pref_sq_b[i + 1] = pref_sq_b[i] + vb * vb
+        sum_a += va
+        sum_sq_a += va * va
+        sum_b += vb
+        sum_sq_b += vb * vb
+        pref_a[i + 1] = sum_a
+        pref_sq_a[i + 1] = sum_sq_a
+        pref_b[i + 1] = sum_b
+        pref_sq_b[i + 1] = sum_sq_b
+
+    sumprod = math.sumprod
+    sqrt = math.sqrt
 
     def _corr_at(dy: int) -> float:
         if dy >= 0:
@@ -412,15 +420,9 @@ def estimate_vertical_shift(
         # Require non-trivial structure in both slices so blank background cannot match noise.
         if var_a < count * 1.5 or var_b < count * 1.5:
             return -1.0
-        dot = sum(
-            x * y
-            for x, y in zip(
-                flat_a[a0 : a0 + count],
-                flat_b[b0 : b0 + count],
-            )
-        )
+        dot = sumprod(flat_a[a0 : a0 + count], flat_b[b0 : b0 + count])
         cov = dot - count * mean_a * mean_b
-        return cov / ((var_a * var_b) ** 0.5)
+        return cov / sqrt(var_a * var_b)
 
     r0 = _corr_at(0)
     if r0 >= 0.985 and zero_mae < 2.0:
@@ -505,37 +507,70 @@ def cgimage_to_pil(cg_image: Any) -> Image.Image:
 
     bytes_per_row = Quartz.CGImageGetBytesPerRow(cg_image)
     provider = Quartz.CGImageGetDataProvider(cg_image)
-    raw_data = bytes(Quartz.CGDataProviderCopyData(provider))
+    cf_data = Quartz.CGDataProviderCopyData(provider)
 
     bitmap_info = Quartz.CGImageGetBitmapInfo(cg_image)
     byte_order = bitmap_info & Quartz.kCGBitmapByteOrderMask
     alpha_info = bitmap_info & Quartz.kCGBitmapAlphaInfoMask
+    alpha_first = alpha_info in (
+        Quartz.kCGImageAlphaPremultipliedFirst,
+        Quartz.kCGImageAlphaFirst,
+        Quartz.kCGImageAlphaNoneSkipFirst,
+    )
 
     if byte_order == Quartz.kCGBitmapByteOrder32Little:
-        raw_mode = (
-            "BGRA"
-            if alpha_info
-            in (
-                Quartz.kCGImageAlphaPremultipliedFirst,
-                Quartz.kCGImageAlphaFirst,
-                Quartz.kCGImageAlphaNoneSkipFirst,
-            )
-            else "ABGR"
-        )
+        raw_rgb_mode = "BGRX" if alpha_first else "XBGR"
+        raw_rgba_mode = "BGRA" if alpha_first else "ABGR"
     else:
-        raw_mode = (
-            "ARGB"
-            if alpha_info
-            in (
-                Quartz.kCGImageAlphaPremultipliedFirst,
-                Quartz.kCGImageAlphaFirst,
-                Quartz.kCGImageAlphaNoneSkipFirst,
-            )
-            else "RGBA"
+        raw_rgb_mode = "XRGB" if alpha_first else "RGBX"
+        raw_rgba_mode = "ARGB" if alpha_first else "RGBA"
+
+    bits_per_component = Quartz.CGImageGetBitsPerComponent(cg_image)
+    bits_per_pixel = Quartz.CGImageGetBitsPerPixel(cg_image)
+    is_standard_32bit = (
+        bits_per_component == 8
+        and bits_per_pixel == 32
+        and (bitmap_info & Quartz.kCGBitmapFloatComponents) == 0
+        and byte_order
+        in (
+            Quartz.kCGBitmapByteOrderDefault,
+            Quartz.kCGBitmapByteOrder32Little,
+            Quartz.kCGBitmapByteOrder32Big,
+        )
+    )
+    if is_standard_32bit:
+        return Image.frombytes(
+            "RGB", (width, height), cf_data, "raw", raw_rgb_mode, bytes_per_row, 1
         )
 
+    if (
+        bits_per_component != 8
+        or bits_per_pixel != 32
+        or (bitmap_info & Quartz.kCGBitmapFloatComponents) != 0
+    ):
+        row_bytes = width * 4
+        buf = bytearray(row_bytes * height)
+        cs = Quartz.CGColorSpaceCreateDeviceRGB()
+        ctx = Quartz.CGBitmapContextCreate(
+            buf,
+            width,
+            height,
+            8,
+            row_bytes,
+            cs,
+            Quartz.kCGBitmapByteOrder32Little | Quartz.kCGImageAlphaNoneSkipFirst,
+        )
+        if ctx is not None:
+            Quartz.CGContextDrawImage(
+                ctx, Quartz.CGRectMake(0.0, 0.0, float(width), float(height)), cg_image
+            )
+            return Image.frombytes(
+                "RGB", (width, height), buf, "raw", "BGRX", row_bytes, 1
+            )
+
+    raw_data = bytes(cf_data)
     return Image.frombuffer(
-        "RGBA", (width, height), raw_data, "raw", raw_mode, bytes_per_row, 1
+        "RGBA", (width, height), raw_data, "raw", raw_rgba_mode, bytes_per_row, 1
     ).convert("RGB")
 
 
@@ -738,11 +773,14 @@ def ocr_region(
     return boxes
 
 
-def _max_rgb_diff(raw: bytes, idx_a: int, idx_b: int) -> int:
-    dr = abs(raw[idx_a] - raw[idx_b])
-    dg = abs(raw[idx_a + 1] - raw[idx_b + 1])
-    db = abs(raw[idx_a + 2] - raw[idx_b + 2])
-    return max(dr, dg, db)
+def _min_required_hits(n_samples: int, min_ratio: float) -> int:
+    """Return smallest integer h in [0..n_samples+1] such that (h / n_samples) >= min_ratio."""
+    if min_ratio <= 0.0:
+        return 0
+    hits = int(min_ratio * n_samples)
+    while hits <= n_samples and (hits / n_samples) < min_ratio:
+        hits += 1
+    return hits
 
 
 def _find_vertical_divider(
@@ -764,30 +802,56 @@ def _find_vertical_divider(
 
     stride = width * 3
     n_samples = len(y_samples)
+    row_offsets = [y * stride for y in y_samples]
+    max_misses = n_samples - _min_required_hits(n_samples, min_edge_ratio)
+    if max_misses < 0:
+        return None
+
     best_x: int | None = None
     best_score = -1.0
 
     for x in range(max(1, x_min), min(width - 2, x_max) + 1):
         edge_hits = 0
-        bg_diff_sum = 0
-        x_left = max(0, x - 6)
-        x_right = min(width - 1, x + 6)
-        for y in y_samples:
-            row = y * stride
-            if _max_rgb_diff(raw, row + (x - 1) * 3, row + x * 3) >= min_edge_diff:
+        misses = 0
+        off_prev = (x - 1) * 3
+        off_curr = x * 3
+        for row in row_offsets:
+            ia = row + off_prev
+            ib = row + off_curr
+            if (
+                abs(raw[ia] - raw[ib]) >= min_edge_diff
+                or abs(raw[ia + 1] - raw[ib + 1]) >= min_edge_diff
+                or abs(raw[ia + 2] - raw[ib + 2]) >= min_edge_diff
+            ):
                 edge_hits += 1
-            bg_diff_sum += _max_rgb_diff(raw, row + x_left * 3, row + x_right * 3)
+            else:
+                misses += 1
+                if misses > max_misses:
+                    break
+        else:
+            edge_ratio = edge_hits / n_samples
+            bg_diff_sum = 0
+            off_left = max(0, x - 6) * 3
+            off_right = min(width - 1, x + 6) * 3
+            for row in row_offsets:
+                la = row + off_left
+                ra = row + off_right
+                dr = abs(raw[la] - raw[ra])
+                dg = abs(raw[la + 1] - raw[ra + 1])
+                db = abs(raw[la + 2] - raw[ra + 2])
+                bg_diff_sum += (
+                    dr if (dr >= dg and dr >= db) else (dg if dg >= db else db)
+                )
 
-        edge_ratio = edge_hits / n_samples
-        mean_bg_diff = bg_diff_sum / n_samples
-        if edge_ratio < min_edge_ratio or mean_bg_diff < require_bg_step:
-            continue
+            mean_bg_diff = bg_diff_sum / n_samples
+            if mean_bg_diff < require_bg_step:
+                continue
 
-        score = edge_ratio + min(mean_bg_diff, 30.0) * 0.005
-        # Prefer the right edge of a 1-2px divider border on ties.
-        if score >= best_score - 1e-6:
-            best_score = score
-            best_x = x
+            score = edge_ratio + min(mean_bg_diff, 30.0) * 0.005
+            # Prefer the right edge of a 1-2px divider border on ties.
+            if score >= best_score - 1e-6:
+                best_score = score
+                best_x = x
 
     return best_x
 
@@ -816,51 +880,97 @@ def _find_horizontal_divider(
 
     stride = width * 3
     n_samples = len(x_samples)
+    max_misses = n_samples - _min_required_hits(n_samples, min_edge_ratio)
+    if max_misses < 0:
+        return None
+
+    x_offsets = [x * 3 for x in x_samples]
+    left_offsets = [x * 3 for x in left_margin_xs] if left_margin_xs else None
+    right_offsets = [x * 3 for x in right_margin_xs] if right_margin_xs else None
+    max_left_misses = (
+        len(left_offsets) - _min_required_hits(len(left_offsets), min_margin_ratio)
+        if left_offsets
+        else 0
+    )
+    max_right_misses = (
+        len(right_offsets) - _min_required_hits(len(right_offsets), min_margin_ratio)
+        if right_offsets
+        else 0
+    )
+    if (left_offsets and max_left_misses < 0) or (
+        right_offsets and max_right_misses < 0
+    ):
+        return None
+
     matches: list[tuple[int, float]] = []
+    chosen_y: int | None = None
 
     for y in range(max(1, y_min), y_max + 1):
+        # Group contiguous 1-3px border transitions and stop once past the first border.
+        if pick_first and chosen_y is not None and y > chosen_y + 2:
+            break
+
         prev_row = (y - 1) * stride
         curr_row = y * stride
+
+        if left_offsets:
+            left_misses = 0
+            for off in left_offsets:
+                ia = prev_row + off
+                ib = curr_row + off
+                if not (
+                    abs(raw[ia] - raw[ib]) >= 3
+                    or abs(raw[ia + 1] - raw[ib + 1]) >= 3
+                    or abs(raw[ia + 2] - raw[ib + 2]) >= 3
+                ):
+                    left_misses += 1
+                    if left_misses > max_left_misses:
+                        break
+            if left_misses > max_left_misses:
+                continue
+
+        if right_offsets:
+            right_misses = 0
+            for off in right_offsets:
+                ia = prev_row + off
+                ib = curr_row + off
+                if not (
+                    abs(raw[ia] - raw[ib]) >= 3
+                    or abs(raw[ia + 1] - raw[ib + 1]) >= 3
+                    or abs(raw[ia + 2] - raw[ib + 2]) >= 3
+                ):
+                    right_misses += 1
+                    if right_misses > max_right_misses:
+                        break
+            if right_misses > max_right_misses:
+                continue
+
         edge_hits = 0
-        for x in x_samples:
-            off = x * 3
-            if _max_rgb_diff(raw, prev_row + off, curr_row + off) >= 3:
+        misses = 0
+        for off in x_offsets:
+            ia = prev_row + off
+            ib = curr_row + off
+            if (
+                abs(raw[ia] - raw[ib]) >= 3
+                or abs(raw[ia + 1] - raw[ib + 1]) >= 3
+                or abs(raw[ia + 2] - raw[ib + 2]) >= 3
+            ):
                 edge_hits += 1
-        ratio = edge_hits / n_samples
-        if ratio < min_edge_ratio:
-            continue
-
-        if left_margin_xs:
-            left_hits = sum(
-                1
-                for x in left_margin_xs
-                if _max_rgb_diff(raw, prev_row + x * 3, curr_row + x * 3) >= 3
-            )
-            if left_hits / len(left_margin_xs) < min_margin_ratio:
-                continue
-
-        if right_margin_xs:
-            right_hits = sum(
-                1
-                for x in right_margin_xs
-                if _max_rgb_diff(raw, prev_row + x * 3, curr_row + x * 3) >= 3
-            )
-            if right_hits / len(right_margin_xs) < min_margin_ratio:
-                continue
-
-        matches.append((y, ratio))
+            else:
+                misses += 1
+                if misses > max_misses:
+                    break
+        else:
+            ratio = edge_hits / n_samples
+            matches.append((y, ratio))
+            if pick_first:
+                chosen_y = y
 
     if not matches:
         return None
 
     if pick_first:
-        # Group contiguous 1-3px border transitions and return the bottom of the first border.
-        chosen_y = matches[0][0]
-        for y, _ in matches[1:]:
-            if y <= chosen_y + 2:
-                chosen_y = y
-            else:
-                break
+        assert chosen_y is not None
         return chosen_y
 
     return max(matches, key=lambda item: item[1])[0]
@@ -871,13 +981,13 @@ def detect_main_window_layout(image_1x: Image.Image) -> MainWindowLayout:
     Detect WeChat's dynamic multi-pane geometry directly from a 1x logical-point
     RGB window image, adapting to arbitrary window sizes and splitter positions.
     """
-    rgb = image_1x.convert("RGB")
-    width, height = rgb.size
+    width, height = image_1x.size
     if width < 450 or height < 320:
         raise ValueError(
             f"WeChat main window image too small for 3-pane layout: {width}x{height}"
         )
 
+    rgb = image_1x if image_1x.mode == "RGB" else image_1x.convert("RGB")
     raw = rgb.tobytes()
     y_start = max(56, int(height * 0.08))
     y_end = max(y_start + 40, min(height - 40, int(height * 0.92)))

@@ -7,9 +7,13 @@ from wechat_mcp.wechat_vision import (
     OCRTextBox,
     Rect,
     WindowSnapshot,
+    cgimage_to_pil,
     detect_main_window_layout,
+    estimate_surrounding_luminance,
     find_main_wechat_window,
     is_primary_text_box,
+    max_region_brightness,
+    min_region_channel,
     refine_ascii_boxes_with_english,
 )
 
@@ -352,6 +356,108 @@ def test_is_primary_text_box_and_chinese_window_title_discovery(
         ],
     )
     assert find_main_wechat_window(1234)["window_id"] == 12
+
+
+def test_estimate_surrounding_luminance_and_extrema_handle_rgba_and_out_of_bounds_rects() -> None:
+    rgba_img = Image.new("RGBA", (360, 200), (220, 225, 230, 255))
+    draw = ImageDraw.Draw(rgba_img)
+    box = Rect(80.0, 40.0, 60.0, 16.0)
+    draw.rectangle((85, 44, 120, 52), fill=(18, 42, 240, 255))
+
+    assert max_region_brightness(rgba_img, box) == 240
+    assert min_region_channel(rgba_img, box) == 18
+    assert max_region_brightness(rgba_img, Rect(400.0, 40.0, 20.0, 14.0)) == 0
+    assert min_region_channel(rgba_img, Rect(400.0, 40.0, 20.0, 14.0)) == 255
+
+    # Out-of-bounds rects (rect.x >= width or rect.y >= height) must fall back cleanly without OOB wrap
+    expected_center_lum = (220 + 225 + 230) / 3.0
+    assert estimate_surrounding_luminance(
+        rgba_img, Rect(400.0, 40.0, 25.0, 14.0)
+    ) == pytest.approx(expected_center_lum)
+    assert estimate_surrounding_luminance(
+        rgba_img, Rect(360.0, 199.0, 12.0, 12.0)
+    ) == pytest.approx(expected_center_lum)
+
+
+def test_cgimage_to_pil_decodes_all_32bit_byte_orders_and_row_stride_padding() -> None:
+    import Quartz
+
+    # Two distinct RGB pixels (R1,G1,B1)=(210, 95, 35) and (R2,G2,B2)=(40, 180, 245)
+    p1 = (210, 95, 35)
+    p2 = (40, 180, 245)
+    stride = 24  # 2 pixels * 4 bytes = 8 bytes + 16 bytes row padding
+
+    specs = [
+        (
+            Quartz.kCGBitmapByteOrder32Little | Quartz.kCGImageAlphaNoneSkipFirst,
+            bytes([p1[2], p1[1], p1[0], 255, p2[2], p2[1], p2[0], 255]),
+        ),
+        (
+            Quartz.kCGBitmapByteOrder32Little | Quartz.kCGImageAlphaNoneSkipLast,
+            bytes([255, p1[2], p1[1], p1[0], 255, p2[2], p2[1], p2[0]]),
+        ),
+        (
+            Quartz.kCGBitmapByteOrder32Big | Quartz.kCGImageAlphaNoneSkipFirst,
+            bytes([255, p1[0], p1[1], p1[2], 255, p2[0], p2[1], p2[2]]),
+        ),
+        (
+            Quartz.kCGBitmapByteOrder32Big | Quartz.kCGImageAlphaNoneSkipLast,
+            bytes([p1[0], p1[1], p1[2], 255, p2[0], p2[1], p2[2], 255]),
+        ),
+    ]
+
+    cs = Quartz.CGColorSpaceCreateDeviceRGB()
+    for bitmap_info, row_pixels in specs:
+        padded_buf = (row_pixels + b"\x7f" * (stride - 8)) * 2
+        provider = Quartz.CGDataProviderCreateWithData(
+            None, padded_buf, len(padded_buf), None
+        )
+        cg_img = Quartz.CGImageCreate(
+            2,
+            2,
+            8,
+            32,
+            stride,
+            cs,
+            bitmap_info,
+            provider,
+            None,
+            False,
+            Quartz.kCGRenderingIntentDefault,
+        )
+        pil_img = cgimage_to_pil(cg_img)
+        assert pil_img.mode == "RGB"
+        assert pil_img.size == (2, 2)
+        assert list(pil_img.getdata()) == [p1, p2, p1, p2]
+
+    # Non-standard 16-bpc (64-bpp) CGImage exercises the safe fallback path
+    u16_row = b"".join(
+        int(c * 257).to_bytes(2, "big")
+        for c in (p1[0], p1[1], p1[2], 255, p2[0], p2[1], p2[2], 255)
+    )
+    u16_buf = u16_row * 2
+    u16_provider = Quartz.CGDataProviderCreateWithData(
+        None, u16_buf, len(u16_buf), None
+    )
+    cg_16bpc = Quartz.CGImageCreate(
+        2,
+        2,
+        16,
+        64,
+        16,
+        cs,
+        Quartz.kCGBitmapByteOrder16Big | Quartz.kCGImageAlphaNoneSkipLast,
+        u16_provider,
+        None,
+        False,
+        Quartz.kCGRenderingIntentDefault,
+    )
+    pil_16 = cgimage_to_pil(cg_16bpc)
+    assert pil_16.mode == "RGB"
+    assert pil_16.size == (2, 2)
+    assert list(pil_16.getdata()) == [p1, p2, p1, p2]
+
+
 
 
 

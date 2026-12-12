@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 from PIL import Image
 
+from . import wechat_accessibility as _wx_ax
 from .logging_config import logger
 from .wechat_accessibility import (
     _cluster_and_merge_lines,
@@ -48,6 +49,9 @@ class DetectedBubble:
     sender: SenderLabel
 
 
+_NONZERO_TO_ONE_LUT = [0] + [1] * 255
+
+
 def estimate_canvas_background(
     image_1x: Image.Image, message_area: Rect
 ) -> tuple[int, int, int]:
@@ -66,9 +70,10 @@ def estimate_canvas_background(
     if x1 <= x0 or y1 <= y0:
         return (30, 30, 31)
 
-    rgb = image_1x.convert("RGB")
-    raw = rgb.tobytes()
-    stride = rgb.width * 3
+    rgb = image_1x if image_1x.mode == "RGB" else image_1x.convert("RGB")
+    px = rgb.load()
+    if px is None:
+        return (30, 30, 31)
 
     rs: list[int] = []
     gs: list[int] = []
@@ -76,12 +81,11 @@ def estimate_canvas_background(
     step_x = max(1, (x1 - x0) // 5)
     step_y = max(3, (y1 - y0) // 48)
     for y in range(y0, y1, step_y):
-        row = y * stride
         for x in range(x0, x1, step_x):
-            off = row + x * 3
-            rs.append(raw[off])
-            gs.append(raw[off + 1])
-            bs.append(raw[off + 2])
+            r, g, b = px[x, y]
+            rs.append(r)
+            gs.append(g)
+            bs.append(b)
 
     if not rs:
         return (30, 30, 31)
@@ -93,8 +97,7 @@ def estimate_canvas_background(
 
 
 def _avatar_slot_density(
-    raw: bytes,
-    stride: int,
+    px: Any,
     bg_rgb: tuple[int, int, int],
     x0: int,
     x1: int,
@@ -108,25 +111,20 @@ def _avatar_slot_density(
     hits = 0
     total = 0
     for y in range(y0, y1, 2):
-        row = y * stride
         for x in range(x0, x1, 2):
-            off = row + x * 3
+            r, g, b = px[x, y]
             total += 1
             if (
-                max(
-                    abs(raw[off] - bg_r),
-                    abs(raw[off + 1] - bg_g),
-                    abs(raw[off + 2] - bg_b),
-                )
-                >= av_thresh
+                abs(r - bg_r) >= av_thresh
+                or abs(g - bg_g) >= av_thresh
+                or abs(b - bg_b) >= av_thresh
             ):
                 hits += 1
     return (hits / total) if total > 0 else 0.0
 
 
 def _classify_bubble_sender(
-    raw: bytes,
-    stride: int,
+    px: Any,
     img_width: int,
     bg_rgb: tuple[int, int, int],
     bx0: int,
@@ -152,12 +150,8 @@ def _classify_bubble_sender(
     step_x = max(2, bw // 12)
 
     for sy in range(by0 + 2, max(by0 + 3, by1 - 2), step_y):
-        row = sy * stride
         for sx in range(bx0 + 2, max(bx0 + 3, bx1 - 2), step_x):
-            off = row + sx * 3
-            r = raw[off]
-            g = raw[off + 1]
-            b = raw[off + 2]
+            r, g, b = px[sx, sy]
             total += 1
             if g - r >= 35 and g - b >= 20:
                 green_hits += 1
@@ -168,8 +162,7 @@ def _classify_bubble_sender(
     ay0 = max(y_top, by0 - 10)
     ay1 = min(y_bot, min(by1 + 4, by0 + 34))
     left_av = _avatar_slot_density(
-        raw,
-        stride,
+        px,
         bg_rgb,
         max(0, area_left + 14),
         max(0, min(lane_left - 2, area_left + 50)),
@@ -177,8 +170,7 @@ def _classify_bubble_sender(
         ay1,
     )
     right_av = _avatar_slot_density(
-        raw,
-        stride,
+        px,
         bg_rgb,
         min(img_width, max(lane_right + 8, area_right - 50)),
         min(img_width, area_right - 16),
@@ -211,10 +203,8 @@ def detect_message_bubbles(
     excluding left/right 36pt avatar columns, bare centered timestamps, and
     group-chat sender nickname headers sitting directly on the canvas background.
     """
-    rgb = image_1x.convert("RGB")
+    rgb = image_1x if image_1x.mode == "RGB" else image_1x.convert("RGB")
     bg_r, bg_g, bg_b = estimate_canvas_background(rgb, message_area)
-    raw = rgb.tobytes()
-    stride = rgb.width * 3
 
     clamped = message_area.clamp(float(rgb.width), float(rgb.height))
     avatar_gutter = min(58, max(44, int(clamped.width * 0.08)))
@@ -231,51 +221,51 @@ def detect_message_bubbles(
     # In Light Mode, chat canvas is ~(250,250,250) while OTHER bubbles ~(238,238,240)
     # and white file/link cards (255,255,255) differ by 5..12 RGB levels.
     contrast_thresh = 4 if (bg_r + bg_g + bg_b) >= 540 else 11
-    row_spans: list[tuple[int, int, int] | None] = []
+    lut = [255 if abs(v - bg_r) >= contrast_thresh else 0 for v in range(256)]
+    lut.extend(255 if abs(v - bg_g) >= contrast_thresh else 0 for v in range(256))
+    lut.extend(255 if abs(v - bg_b) >= contrast_thresh else 0 for v in range(256))
 
-    for y in range(y_top, y_bot):
-        row_off = y * stride
-        active = [
-            1
-            if max(
-                abs(raw[row_off + (lane_left + i) * 3] - bg_r),
-                abs(raw[row_off + (lane_left + i) * 3 + 1] - bg_g),
-                abs(raw[row_off + (lane_left + i) * 3 + 2] - bg_b),
-            )
-            >= contrast_thresh
-            else 0
-            for i in range(lane_w)
-        ]
+    lane_crop = rgb.crop((lane_left, y_top, lane_right, y_bot))
+    mask_bytes = (
+        lane_crop.point(lut).convert("L").point(_NONZERO_TO_ONE_LUT).tobytes()
+    )
+
+    row_spans: list[tuple[int, int, int] | None] = []
+    n_lane_rows = y_bot - y_top
+    for r_idx in range(n_lane_rows):
+        row = mask_bytes[r_idx * lane_w : (r_idx + 1) * lane_w]
+        # A span with width >= 24 and fill_ratio >= 0.84 requires at least 21 active pixels.
+        if row.count(1) < 21:
+            row_spans.append(None)
+            continue
 
         spans: list[tuple[int, int]] = []
-        i = 0
-        while i < lane_w:
-            if not active[i]:
-                i += 1
-                continue
+        i = row.find(1)
+        while i != -1:
             j = i
-            while j < lane_w:
-                if active[j]:
-                    j += 1
-                elif j + 1 < lane_w and any(active[j : min(lane_w, j + 8)]):
-                    k = j
-                    while k < min(lane_w, j + 8) and not active[k]:
-                        k += 1
-                    j = k
-                else:
+            while True:
+                z = row.find(0, j)
+                if z == -1:
+                    j = lane_w
                     break
+                nxt = row.find(1, z + 1, min(lane_w, z + 8))
+                if nxt == -1:
+                    j = z
+                    break
+                j = nxt
             span_w = j - i
-            if span_w >= 24:
-                fill_ratio = sum(active[i:j]) / span_w
-                if fill_ratio >= 0.84:
-                    spans.append((lane_left + i, lane_left + j))
-            i = j
+            if span_w >= 24 and (row.count(1, i, j) / span_w) >= 0.84:
+                spans.append((lane_left + i, lane_left + j))
+            i = row.find(1, j)
 
         if spans:
-            row_spans.append((y, min(s[0] for s in spans), max(s[1] for s in spans)))
+            row_spans.append((y_top + r_idx, spans[0][0], spans[-1][1]))
         else:
             row_spans.append(None)
 
+    px = rgb.load()
+    if px is None:
+        return []
     bubbles: list[DetectedBubble] = []
     idx = 0
     n_rows = len(row_spans)
@@ -315,8 +305,7 @@ def detect_message_bubbles(
             continue
 
         sender = _classify_bubble_sender(
-            raw,
-            stride,
+            px,
             rgb.width,
             (bg_r, bg_g, bg_b),
             bx0,
@@ -395,26 +384,6 @@ def fuse_bubbles_and_ocr(
     return messages
 
 
-def extract_visible_messages(
-    snapshot: WindowSnapshot,
-    message_area: Rect,
-    drop_top_clipped: bool = False,
-    drop_bottom_clipped: bool = False,
-) -> list[ChatMessage]:
-    """Detect bubbles and run Apple Vision Accurate OCR on message_area."""
-    bubbles = detect_message_bubbles(snapshot.image_1x, message_area)
-    if not bubbles:
-        return []
-    ocr_boxes = ocr_region(snapshot, message_area)
-    return fuse_bubbles_and_ocr(
-        bubbles,
-        ocr_boxes,
-        message_area,
-        drop_top_clipped=drop_top_clipped,
-        drop_bottom_clipped=drop_bottom_clipped,
-    )
-
-
 def _message_area_signature(image_1x: Image.Image, message_area: Rect) -> bytes:
     """Fast raw-pixel digest of message_area (excluding scrollbar edge) to detect scroll movement."""
     clamped = message_area.clamp(float(image_1x.width), float(image_1x.height))
@@ -422,8 +391,9 @@ def _message_area_signature(image_1x: Image.Image, message_area: Rect) -> bytes:
     y0 = max(0, int(clamped.y) + 8)
     x1 = max(x0 + 1, min(image_1x.width, int(clamped.right) - 18))
     y1 = max(y0 + 1, min(image_1x.height, int(clamped.bottom) - 8))
-    crop = image_1x.crop((x0, y0, x1, y1)).resize((96, 96), Image.Resampling.NEAREST)
-    return crop.tobytes()
+    return image_1x.resize(
+        (96, 96), Image.Resampling.NEAREST, box=(x0, y0, x1, y1)
+    ).tobytes()
 
 
 def scroll_to_bottom(pid: int) -> tuple[WindowSnapshot, Rect, int]:
@@ -438,11 +408,13 @@ def scroll_to_bottom(pid: int) -> tuple[WindowSnapshot, Rect, int]:
     if layout.message_area is None:
         raise RuntimeError("Could not detect WeChat chat message area on screen")
 
+    was_calibrated = _wx_ax._CACHED_UPWARD_SCROLL_SIGN is not None
     upward_sign = get_upward_scroll_sign(main_win, layout.message_area)
     downward_sign = -upward_sign
 
-    main_win = find_main_wechat_window(pid)
-    snapshot = capture_window(main_win)
+    if not was_calibrated:
+        main_win = find_main_wechat_window(pid)
+        snapshot = capture_window(main_win)
     center = snapshot.rect_to_screen_center(layout.message_area)
     last_sig = _message_area_signature(snapshot.image_1x, layout.message_area)
     stable = 0
@@ -461,12 +433,10 @@ def scroll_to_bottom(pid: int) -> tuple[WindowSnapshot, Rect, int]:
             last_sig = sig
             stable = 0
 
-    time.sleep(0.15)
-    main_win = find_main_wechat_window(pid)
-    snapshot = capture_window(main_win)
-    layout = detect_main_window_layout(snapshot.image_1x)
-    if layout.message_area is None:
-        raise RuntimeError("Lost WeChat chat message area after scrolling to bottom")
+    if snapshot.image_1x.size != layout.window_size:
+        layout = detect_main_window_layout(snapshot.image_1x)
+        if layout.message_area is None:
+            raise RuntimeError("Lost WeChat chat message area after scrolling to bottom")
     return snapshot, layout.message_area, upward_sign
 
 
@@ -475,33 +445,6 @@ _NORM_WS_RE = re.compile(r"\s+")
 
 def _normalize_for_align(text: str) -> str:
     return _NORM_WS_RE.sub(" ", text).strip()
-
-
-def _messages_equivalent(a: ChatMessage, b: ChatMessage) -> bool:
-    """
-    Compare two ChatMessage objects across consecutive scroll frames, tolerating
-    minor OCR punctuation/character jitter on longer bubbles.
-    """
-    if a.sender != b.sender:
-        return False
-    if a.text == b.text:
-        return True
-    na = _normalize_for_align(a.text)
-    nb = _normalize_for_align(b.text)
-    if na == nb:
-        return True
-    min_len = min(len(na), len(nb))
-    max_len = max(len(na), len(nb))
-    if min_len >= 10 and (min_len / max_len) >= 0.85:
-        return SequenceMatcher(None, na, nb).ratio() >= 0.88
-    return False
-
-
-def _message_match_score(a: ChatMessage, b: ChatMessage) -> float:
-    if not _messages_equivalent(a, b):
-        return -3.5
-    norm_len = len(_normalize_for_align(a.text))
-    return 2.0 + min(4.0, norm_len / 8.0)
 
 
 def merge_older_messages(
@@ -522,6 +465,35 @@ def merge_older_messages(
     m = len(older_visible)
     p = min(len(accumulated), m + 6)
     gap_penalty = -3.2
+
+    norm_old = [_normalize_for_align(msg.text) for msg in older_visible]
+    norm_acc = [_normalize_for_align(accumulated[j].text) for j in range(p)]
+
+    scores: list[list[float]] = [[-3.5] * p for _ in range(m)]
+    matcher = SequenceMatcher(None, "", "")
+    for j in range(p):
+        b = accumulated[j]
+        nb = norm_acc[j]
+        lb = len(nb)
+        seq2_ready = False
+        for i in range(m):
+            a = older_visible[i]
+            if a.sender != b.sender:
+                continue
+            na = norm_old[i]
+            la = len(na)
+            if a.text == b.text or na == nb:
+                scores[i][j] = 2.0 + min(4.0, la / 8.0)
+                continue
+            min_len = la if la <= lb else lb
+            max_len = lb if la <= lb else la
+            if min_len >= 10 and (min_len / max_len) >= 0.85:
+                if not seq2_ready:
+                    matcher.set_seq2(nb)
+                    seq2_ready = True
+                matcher.set_seq1(na)
+                if matcher.quick_ratio() >= 0.88 and matcher.ratio() >= 0.88:
+                    scores[i][j] = 2.0 + min(4.0, la / 8.0)
 
     # dp[i][j] = (score, start_i0, start_j0) for an active alignment reaching (i, j)
     dp: list[list[tuple[float, int, int] | None]] = [
@@ -558,11 +530,7 @@ def merge_older_messages(
             started = i > i0 or j > j0
 
             if i < m and j < p:
-                nxt = (
-                    score + _message_match_score(older_visible[i], accumulated[j]),
-                    i0,
-                    j0,
-                )
+                nxt = (score + scores[i][j], i0, j0)
                 if _better(nxt, dp[i + 1][j + 1]):
                     dp[i + 1][j + 1] = nxt
 
@@ -614,6 +582,7 @@ def _collect_recent_messages_raw(
     pid = activate_wechat()
     snapshot, message_area, upward_sign = scroll_to_bottom(pid)
     center = snapshot.rect_to_screen_center(message_area)
+    last_window_size = snapshot.image_1x.size
 
     # Scale upward scroll step to ~34% of message_area height using the calibrated
     # pixels-per-line gain so both 193pt compact viewports and 1600pt tall viewports
@@ -625,6 +594,10 @@ def _collect_recent_messages_raw(
     messages: list[ChatMessage] = []
     last_sig: bytes | None = None
     prev_profile: list[Any] | None = None
+    cached_bubbles: list[DetectedBubble] = []
+    cached_ocr_boxes: list[OCRTextBox] = []
+    cached_message_area: Rect = message_area
+    cached_drop_bottom: bool = False
     unchanged_scrolls = 0
     no_new_counter = 0
     empty_moving_scrolls = 0
@@ -633,28 +606,35 @@ def _collect_recent_messages_raw(
 
     while True:
         cur_sig = _message_area_signature(snapshot.image_1x, message_area)
-        cur_profile = compute_row_profile(snapshot.image_1x, message_area)
         same_frame = last_sig is not None and cur_sig == last_sig
         if same_frame:
             unchanged_scrolls += 1
+            cur_profile = prev_profile
         else:
             unchanged_scrolls = 0
+            cur_profile = compute_row_profile(snapshot.image_1x, message_area)
+
         moved_up = (
             prev_profile is not None
             and not same_frame
+            and cur_profile is not None
             and estimate_vertical_shift(prev_profile, cur_profile) > 2
         )
         at_top = same_frame and unchanged_scrolls >= 2
 
-        if last_sig is None or not same_frame or at_top:
-            bubbles = detect_message_bubbles(snapshot.image_1x, message_area)
-            ocr_boxes = ocr_region(snapshot, message_area) if bubbles else []
+        if last_sig is None or not same_frame:
+            cached_bubbles = detect_message_bubbles(snapshot.image_1x, message_area)
+            cached_ocr_boxes = (
+                ocr_region(snapshot, message_area) if cached_bubbles else []
+            )
+            cached_message_area = message_area
+            cached_drop_bottom = scrolls > 0
             visible = fuse_bubbles_and_ocr(
-                bubbles,
-                ocr_boxes,
+                cached_bubbles,
+                cached_ocr_boxes,
                 message_area,
                 drop_top_clipped=not (at_top or max_scrolls == 0),
-                drop_bottom_clipped=(scrolls > 0),
+                drop_bottom_clipped=cached_drop_bottom,
             )
 
             messages, added = merge_older_messages(visible, messages)
@@ -663,6 +643,26 @@ def _collect_recent_messages_raw(
                 empty_moving_scrolls = 0
             elif moved_up:
                 empty_moving_scrolls += 1
+            else:
+                no_new_counter += 1
+        elif at_top:
+            if (
+                len(cached_bubbles) >= 2
+                and cached_bubbles[0].rect.y <= cached_message_area.y + 4.0
+            ):
+                visible = fuse_bubbles_and_ocr(
+                    cached_bubbles,
+                    cached_ocr_boxes,
+                    cached_message_area,
+                    drop_top_clipped=False,
+                    drop_bottom_clipped=cached_drop_bottom,
+                )
+                messages, added = merge_older_messages(visible, messages)
+            else:
+                added = False
+            if added:
+                no_new_counter = 0
+                empty_moving_scrolls = 0
             else:
                 no_new_counter += 1
 
@@ -683,10 +683,12 @@ def _collect_recent_messages_raw(
 
         main_win = find_main_wechat_window(pid)
         snapshot = capture_window(main_win)
-        layout = detect_main_window_layout(snapshot.image_1x)
-        if layout.message_area is not None:
-            message_area = layout.message_area
-            center = snapshot.rect_to_screen_center(message_area)
+        if snapshot.image_1x.size != last_window_size:
+            layout = detect_main_window_layout(snapshot.image_1x)
+            last_window_size = snapshot.image_1x.size
+            if layout.message_area is not None:
+                message_area = layout.message_area
+        center = snapshot.rect_to_screen_center(message_area)
 
     if scrolls > 0:
         # Park the user's open chat viewport back at the bottom after history upward scan.
@@ -769,28 +771,3 @@ def fetch_messages_page(
         page_info["has_more"],
     )
     return page_info
-
-
-def fetch_recent_messages(
-    last_n: int = 100,
-    max_scrolls: int | None = None,
-) -> list[ChatMessage]:
-    """
-    Fetch the true last N messages from the currently open WeChat chat across
-    arbitrary window sizes and multiple screens of scroll history.
-    """
-    if last_n <= 0:
-        return []
-
-    messages, _ = _collect_recent_messages_raw(
-        stop_count=last_n, max_scrolls=max_scrolls
-    )
-    if len(messages) > last_n:
-        messages = messages[-last_n:]
-
-    logger.info(
-        "Fetched %d messages from current chat (requested last_n=%d)",
-        len(messages),
-        last_n,
-    )
-    return messages
