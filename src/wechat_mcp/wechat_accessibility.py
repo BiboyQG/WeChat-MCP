@@ -1,9 +1,11 @@
 from __future__ import annotations
 
-import re
-import time
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Callable
+import re
+import threading
+import time
+from typing import Any, Callable, Iterator
 
 import AppKit
 from ApplicationServices import (
@@ -14,6 +16,7 @@ from ApplicationServices import (
     kAXValueCGPointType,
     kAXValueCGSizeType,
 )
+from PIL import Image
 from Quartz import (
     CGEventCreateKeyboardEvent,
     CGEventCreateMouseEvent,
@@ -33,6 +36,7 @@ from Quartz import (
 
 from .logging_config import logger
 from .wechat_vision import (
+    MainWindowLayout,
     OCRTextBox,
     Rect,
     WindowSnapshot,
@@ -43,11 +47,23 @@ from .wechat_vision import (
     find_main_wechat_window,
     find_search_popup_window,
     is_primary_text_box,
-    max_region_brightness,
     ocr_region,
 )
 
 WECHAT_BUNDLE_ID = "com.tencent.xinWeChat"
+
+# macOS virtual keycodes used across WeChat and NSOpenPanel shortcuts
+KEY_A = 0
+KEY_F = 3
+KEY_G = 5
+KEY_V = 9
+KEY_W = 13
+KEY_1 = 18
+KEY_2 = 19
+KEY_4 = 21
+KEY_RETURN = 36
+KEY_DELETE = 51
+KEY_ESCAPE = 53
 
 FILE_TRANSFER_NAMES = frozenset({"file transfer", "文件传输助手"})
 
@@ -151,6 +167,115 @@ class ScreenTarget:
     text: str = ""
 
 
+_MAIN_WINDOW_CACHE_MAX_AGE_S = 0.25
+_LAST_ACTIVATE_WAS_ALREADY_ACTIVE = False
+_TURN_CACHE = threading.local()
+
+
+@dataclass
+class _MainWindowCacheEntry:
+    pid: int
+    snapshot: WindowSnapshot
+    layout: MainWindowLayout
+    captured_at: float
+    capture_fn: Any
+    layout_fn: Any
+    find_win_fn: Any
+
+
+def invalidate_main_window_cache() -> None:
+    """Invalidate any cached main-window snapshot/layout for the current turn."""
+    _TURN_CACHE.entry = None
+
+
+@contextmanager
+def wechat_turn_cache() -> Iterator[None]:
+    """
+    Enable short-lived (`<=0.25s`) main-window snapshot + layout reuse within a
+    single serialized MCP tool invocation, clearing immediately on synthetic
+    input or context exit.
+    """
+    depth = int(getattr(_TURN_CACHE, "depth", 0))
+    if depth == 0:
+        _TURN_CACHE.entry = None
+    _TURN_CACHE.depth = depth + 1
+    try:
+        yield
+    finally:
+        new_depth = max(0, int(getattr(_TURN_CACHE, "depth", 1)) - 1)
+        _TURN_CACHE.depth = new_depth
+        if new_depth == 0:
+            _TURN_CACHE.entry = None
+
+
+def is_wechat_green_rgb(r: int, g: int, b: int) -> bool:
+    """Return True when an RGB pixel exhibits WeChat's active green fill dominance."""
+    return (g - r) >= 35 and (g - b) >= 20
+
+
+def count_wechat_green_in_rect(
+    image_1x: Image.Image,
+    rect: Rect,
+    step_x: int = 2,
+    step_y: int = 2,
+) -> tuple[int, int]:
+    """
+    Crop `rect` (clamped to `image_1x` bounds) and return `(green_hits, total_sampled)`
+    sampled on a `(step_x, step_y)` grid without copying the full window frame.
+    """
+    w, h = image_1x.size
+    if w <= 0 or h <= 0:
+        return (0, 0)
+    clamped = rect.clamp(float(w), float(h))
+    x0 = max(0, int(clamped.x))
+    y0 = max(0, int(clamped.y))
+    x1 = min(w, int(clamped.right))
+    y1 = min(h, int(clamped.bottom))
+    if x1 <= x0 or y1 <= y0:
+        return (0, 0)
+
+    crop = image_1x.crop((x0, y0, x1, y1))
+    if crop.mode != "RGB":
+        crop = crop.convert("RGB")
+    cw, ch = crop.size
+    raw = crop.tobytes()
+    stride = cw * 3
+    sx_step = max(1, int(step_x))
+    sy_step = max(1, int(step_y))
+
+    green_hits = 0
+    total = 0
+    for y in range(0, ch, sy_step):
+        roff = y * stride
+        for x in range(0, cw, sx_step):
+            off = roff + x * 3
+            total += 1
+            if (raw[off + 1] - raw[off]) >= 35 and (raw[off + 1] - raw[off + 2]) >= 20:
+                green_hits += 1
+    return (green_hits, total)
+
+
+def find_bottom_action_box(
+    boxes: list[OCRTextBox],
+    labels: frozenset[str] | tuple[str, ...],
+    min_y: float,
+) -> OCRTextBox | None:
+    """Return the lowest OCR box at `rect.y >= min_y` whose stripped lowercase text matches `labels`."""
+    label_set = (
+        labels
+        if isinstance(labels, frozenset)
+        else frozenset(lbl.lower() for lbl in labels)
+    )
+    candidates = [
+        b
+        for b in boxes
+        if b.rect.y >= min_y and b.text.strip().lower() in label_set
+    ]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda b: b.rect.y)
+
+
 def ax_get(element: Any, attribute: str) -> Any:
     err, value = AXUIElementCopyAttributeValue(element, attribute, None)
     if err != 0:
@@ -158,19 +283,94 @@ def ax_get(element: Any, attribute: str) -> Any:
     return value
 
 
-def activate_wechat() -> int:
-    """Bring WeChat to the foreground and return its process identifier (PID)."""
+def _get_running_wechat_pid(required: bool = False) -> int | None:
+    """Return the running WeChat process PID, optionally raising if WeChat is not running."""
     apps = AppKit.NSRunningApplication.runningApplicationsWithBundleIdentifier_(
         WECHAT_BUNDLE_ID
     )
     if not apps:
+        if required:
+            raise RuntimeError("WeChat is not running")
+        return None
+    return int(apps[0].processIdentifier())
+
+
+def activate_wechat() -> int:
+    """Bring WeChat to the foreground and return its process identifier (PID)."""
+    global _LAST_ACTIVATE_WAS_ALREADY_ACTIVE
+    apps = AppKit.NSRunningApplication.runningApplicationsWithBundleIdentifier_(
+        WECHAT_BUNDLE_ID
+    )
+    if not apps:
+        _LAST_ACTIVATE_WAS_ALREADY_ACTIVE = False
         raise RuntimeError("WeChat is not running")
 
     app = apps[0]
+    is_active_fn = getattr(app, "isActive", None)
+    was_active = bool(is_active_fn()) if callable(is_active_fn) else False
     app.activateWithOptions_(AppKit.NSApplicationActivateIgnoringOtherApps)
     pid = int(app.processIdentifier())
-    logger.info("Activated WeChat (bundle_id=%s, pid=%s)", WECHAT_BUNDLE_ID, pid)
+    _LAST_ACTIVATE_WAS_ALREADY_ACTIVE = was_active
+    if was_active:
+        logger.debug(
+            "WeChat already active (bundle_id=%s, pid=%s)", WECHAT_BUNDLE_ID, pid
+        )
+    else:
+        logger.info("Activated WeChat (bundle_id=%s, pid=%s)", WECHAT_BUNDLE_ID, pid)
     return pid
+
+
+def get_or_capture_main_window(
+    *,
+    post_activate_sleep: float = 0.0,
+    activate_fn: Callable[[], int] | None = None,
+    find_window_fn: Callable[[int], dict[str, Any]] | None = None,
+    capture_fn: Callable[[dict[str, Any]], WindowSnapshot] | None = None,
+    layout_fn: Callable[[Image.Image], MainWindowLayout] | None = None,
+) -> tuple[int, WindowSnapshot, MainWindowLayout]:
+    """
+    Activate WeChat and capture `(pid, snapshot, layout)` for the main window,
+    reusing an unmutated snapshot within `wechat_turn_cache()` if captured
+    within the last `0.25s` by the identical capture/layout functions.
+    """
+    eff_activate = activate_fn or activate_wechat
+    eff_find_win = find_window_fn or find_main_wechat_window
+    eff_capture = capture_fn or capture_window
+    eff_layout = layout_fn or detect_main_window_layout
+
+    in_turn = int(getattr(_TURN_CACHE, "depth", 0)) > 0
+    if in_turn:
+        cached: _MainWindowCacheEntry | None = getattr(_TURN_CACHE, "entry", None)
+        if (
+            cached is not None
+            and (time.monotonic() - cached.captured_at) <= _MAIN_WINDOW_CACHE_MAX_AGE_S
+            and cached.capture_fn is eff_capture
+            and cached.layout_fn is eff_layout
+            and cached.find_win_fn is eff_find_win
+        ):
+            return cached.pid, cached.snapshot, cached.layout
+
+    pid = eff_activate()
+    was_already_active = (
+        _LAST_ACTIVATE_WAS_ALREADY_ACTIVE if eff_activate is activate_wechat else False
+    )
+    if post_activate_sleep > 0.0 and not was_already_active:
+        time.sleep(post_activate_sleep)
+
+    main_win = eff_find_win(pid)
+    snapshot = eff_capture(main_win)
+    layout = eff_layout(snapshot.image_1x)
+    if in_turn:
+        _TURN_CACHE.entry = _MainWindowCacheEntry(
+            pid=pid,
+            snapshot=snapshot,
+            layout=layout,
+            captured_at=time.monotonic(),
+            capture_fn=eff_capture,
+            layout_fn=eff_layout,
+            find_win_fn=eff_find_win,
+        )
+    return pid, snapshot, layout
 
 
 def get_wechat_ax_app() -> Any:
@@ -254,11 +454,7 @@ def extract_chat_title_from_header(
 
 def get_current_chat_name() -> str | None:
     """Return the display name of the currently open chat via header OCR."""
-    pid = activate_wechat()
-    time.sleep(0.1)
-    main_win = find_main_wechat_window(pid)
-    snapshot = capture_window(main_win)
-    layout = detect_main_window_layout(snapshot.image_1x)
+    _, snapshot, layout = get_or_capture_main_window(post_activate_sleep=0.1)
     if layout.chat_header is None:
         logger.info("No chat header detected in WeChat main window")
         return None
@@ -416,10 +612,7 @@ def extract_sidebar_chat_targets(
 
 def collect_chat_elements() -> dict[str, ScreenTarget]:
     """Collect visible chat targets from the left session list keyed by display name."""
-    pid = activate_wechat()
-    main_win = find_main_wechat_window(pid)
-    snapshot = capture_window(main_win)
-    layout = detect_main_window_layout(snapshot.image_1x)
+    _, snapshot, layout = get_or_capture_main_window()
     return extract_sidebar_chat_targets(snapshot, layout.sidebar_list)
 
 
@@ -429,11 +622,7 @@ def inspect_recent_chats() -> dict[str, Any]:
     currently active chat title and the visible recent session names ordered
     top-to-bottom.
     """
-    pid = activate_wechat()
-    time.sleep(0.08)
-    main_win = find_main_wechat_window(pid)
-    snapshot = capture_window(main_win)
-    layout = detect_main_window_layout(snapshot.image_1x)
+    _, snapshot, layout = get_or_capture_main_window(post_activate_sleep=0.08)
     current_chat = (
         extract_chat_title_from_header(snapshot, layout.chat_header)
         if layout.chat_header is not None
@@ -466,6 +655,7 @@ def find_chat_element_by_name(chat_name: str) -> ScreenTarget | None:
 
 
 def send_key_with_modifiers(keycode: int, flags: int) -> None:
+    invalidate_main_window_cache()
     event_down = CGEventCreateKeyboardEvent(None, keycode, True)
     CGEventSetFlags(event_down, flags)
     event_up = CGEventCreateKeyboardEvent(None, keycode, False)
@@ -508,6 +698,7 @@ def paste_text(text: str, select_all: bool = False) -> None:
     Paste text into the currently focused WeChat input via NSPasteboard + Cmd+V,
     restoring all original pasteboard items (or clearing if originally empty).
     """
+    invalidate_main_window_cache()
     pb = AppKit.NSPasteboard.generalPasteboard()
     saved_items = _snapshot_pasteboard(pb)
     try:
@@ -515,27 +706,29 @@ def paste_text(text: str, select_all: bool = False) -> None:
         pb.setString_forType_(text, AppKit.NSPasteboardTypeString)
         time.sleep(0.06)
         if select_all:
-            send_key_with_modifiers(0, kCGEventFlagMaskCommand)  # Cmd+A
+            send_key_with_modifiers(KEY_A, kCGEventFlagMaskCommand)  # Cmd+A
             time.sleep(0.05)
-        send_key_with_modifiers(9, kCGEventFlagMaskCommand)  # Cmd+V
+        send_key_with_modifiers(KEY_V, kCGEventFlagMaskCommand)  # Cmd+V
         time.sleep(0.12)
     finally:
         _restore_pasteboard(pb, saved_items)
 
 
+def press_return() -> None:
+    """Synthesize a Return key press (keycode 36)."""
+    send_key_with_modifiers(KEY_RETURN, 0)
+
+
 def press_escape() -> None:
     """Synthesize an Escape key press (keycode 53)."""
-    send_key_with_modifiers(53, 0)
+    send_key_with_modifiers(KEY_ESCAPE, 0)
 
 
 def dismiss_search_popup_if_open() -> None:
     """Press Escape only if WeChat's floating search results or collapsed search bar is open."""
-    apps = AppKit.NSRunningApplication.runningApplicationsWithBundleIdentifier_(
-        WECHAT_BUNDLE_ID
-    )
-    if not apps:
+    pid = _get_running_wechat_pid(required=False)
+    if pid is None:
         return
-    pid = int(apps[0].processIdentifier())
     try:
         main_win = find_main_wechat_window(pid)
     except RuntimeError:
@@ -549,6 +742,7 @@ def dismiss_search_popup_if_open() -> None:
 
 def click_screen_point(cx: float, cy: float) -> None:
     """Synthesize a single left mouse click at global macOS screen coordinates (cx, cy)."""
+    invalidate_main_window_cache()
     pt = CGPoint(float(cx), float(cy))
     event_down = CGEventCreateMouseEvent(None, kCGEventLeftMouseDown, pt, 0)
     CGEventSetIntegerValueField(event_down, kCGMouseEventClickState, 1)
@@ -562,6 +756,7 @@ def long_press_screen_point(
     cx: float, cy: float, hold_seconds: float = 2.2
 ) -> None:
     """Synthesize a long left mouse press at global macOS screen coordinates (cx, cy)."""
+    invalidate_main_window_cache()
     pt = CGPoint(float(cx), float(cy))
     event_down = CGEventCreateMouseEvent(None, kCGEventLeftMouseDown, pt, 0)
     CGEventSetIntegerValueField(event_down, kCGMouseEventClickState, 1)
@@ -598,6 +793,19 @@ def _is_empty_search_popup(popup_info: dict[str, Any]) -> bool:
     return False
 
 
+def _click_collapsed_search_bar_if_present(pid: int, main_bounds: Rect) -> None:
+    """Focus the floating top search input pill when WeChat is in collapsed (<550pt) mode."""
+    collapsed_bar = find_search_popup_window(pid, main_bounds, min_height=40.0)
+    if (
+        collapsed_bar is not None
+        and collapsed_bar["bounds"].y <= main_bounds.y + 14.0
+    ):
+        click_screen_point(
+            collapsed_bar["bounds"].x + 110.0, collapsed_bar["bounds"].y + 28.0
+        )
+        time.sleep(0.08)
+
+
 def focus_and_type_search(text: str) -> None:
     """
     Focus WeChat's global search input via Command+F (with direct search-pill click
@@ -605,22 +813,15 @@ def focus_and_type_search(text: str) -> None:
     and paste the query text.
     """
     pid = activate_wechat()
-    time.sleep(0.12)
+    if not _LAST_ACTIVATE_WAS_ALREADY_ACTIVE:
+        time.sleep(0.12)
 
     # Command+F focuses the global search field across all WeChat window sizes
     # (in collapsed <550pt mode it animates open a floating top search bar).
-    send_key_with_modifiers(3, kCGEventFlagMaskCommand)
+    send_key_with_modifiers(KEY_F, kCGEventFlagMaskCommand)
     time.sleep(0.28)
     main_win = find_main_wechat_window(pid)
-    collapsed_bar = find_search_popup_window(pid, main_win["bounds"], min_height=40.0)
-    if (
-        collapsed_bar is not None
-        and collapsed_bar["bounds"].y <= main_win["bounds"].y + 14.0
-    ):
-        click_screen_point(
-            collapsed_bar["bounds"].x + 110.0, collapsed_bar["bounds"].y + 28.0
-        )
-        time.sleep(0.08)
+    _click_collapsed_search_bar_if_present(pid, main_win["bounds"])
     paste_text(text, select_all=True)
     time.sleep(0.38)
 
@@ -639,17 +840,7 @@ def focus_and_type_search(text: str) -> None:
         sx, sy = snap.to_screen_point(pill_x, pill_y)
         click_screen_point(sx, sy)
         time.sleep(0.24)
-        collapsed_bar = find_search_popup_window(
-            pid, main_win["bounds"], min_height=40.0
-        )
-        if (
-            collapsed_bar is not None
-            and collapsed_bar["bounds"].y <= main_win["bounds"].y + 14.0
-        ):
-            click_screen_point(
-                collapsed_bar["bounds"].x + 110.0, collapsed_bar["bounds"].y + 28.0
-            )
-            time.sleep(0.08)
+        _click_collapsed_search_bar_if_present(pid, main_win["bounds"])
         paste_text(text, select_all=True)
         time.sleep(0.42)
 
@@ -785,12 +976,8 @@ def get_search_list(timeout: float = 2.5) -> dict[str, Any]:
     """
     Wait for and return the CGWindow metadata dict for WeChat's global search popover.
     """
-    apps = AppKit.NSRunningApplication.runningApplicationsWithBundleIdentifier_(
-        WECHAT_BUNDLE_ID
-    )
-    if not apps:
-        raise RuntimeError("WeChat is not running")
-    pid = int(apps[0].processIdentifier())
+    pid = _get_running_wechat_pid(required=True)
+    assert pid is not None
     main_win = find_main_wechat_window(pid)
 
     end = time.time() + timeout
@@ -808,11 +995,8 @@ def _collect_search_entries(search_list: dict[str, Any] | WindowSnapshot) -> lis
     if isinstance(search_list, WindowSnapshot):
         popup_snap = search_list
     else:
-        apps = AppKit.NSRunningApplication.runningApplicationsWithBundleIdentifier_(
-            WECHAT_BUNDLE_ID
-        )
-        if apps:
-            pid = int(apps[0].processIdentifier())
+        pid = _get_running_wechat_pid(required=False)
+        if pid is not None:
             main_win = find_main_wechat_window(pid)
             refreshed = find_search_popup_window(pid, main_win["bounds"])
             if refreshed is not None:
@@ -980,18 +1164,6 @@ def _expand_section_in_entries(
     return False
 
 
-def _expand_section_if_needed(
-    search_list: dict[str, Any],
-    section_title: str,
-    default_section: str | None = None,
-) -> bool:
-    """If a 'View All(...)' row exists under section_title, click it to expand."""
-    entries = _collect_search_entries(search_list)
-    return _expand_section_in_entries(
-        entries, section_title, default_section=default_section
-    )
-
-
 def _resolve_frame_sections(
     entries: list[SearchEntry],
     seen_sections: list[str],
@@ -1024,12 +1196,39 @@ def _resolve_frame_sections(
     return top_section, bottom_section
 
 
+def scroll_popup_down(
+    popup_info: dict[str, Any],
+    center: tuple[float, float] | None = None,
+) -> None:
+    """Scroll a floating search results popup downward by ~45% of its height."""
+    popup_bounds: Rect = popup_info["bounds"]
+    target_center = center if center is not None else get_list_center(popup_info)
+    downward_sign = -get_upward_scroll_sign(
+        window_info=popup_info,
+        scroll_area=Rect(0.0, 0.0, popup_bounds.width, popup_bounds.height),
+    )
+    step_lines = compute_scroll_lines(
+        popup_bounds.height * 0.45, min_lines=3, max_lines=16
+    )
+    post_scroll(target_center, downward_sign * step_lines)
+    time.sleep(0.24)
+
+
+def _resolved_element_title(element: Any, fallback_name: str) -> str:
+    raw = str(getattr(element, "text", "") or "").strip()
+    if raw:
+        return _normalize_chat_title(raw) or raw
+    return fallback_name.strip()
+
+
 def _select_contact_from_search_results(
     contact_name: str,
-) -> tuple[bool, dict[str, list[str]]]:
+) -> tuple[str | None, dict[str, list[str]]]:
     """
     Select an exact match from WeChat's global search popover, preferring Contacts
     over Group Chats and preserving section context while scrolling expanded results.
+
+    Returns `(matched_chat_title_or_none, candidates)`.
     """
     search_list = get_search_list()
 
@@ -1051,7 +1250,7 @@ def _select_contact_from_search_results(
                 aggregated_groups.append(name)
 
     entries = _collect_search_entries(search_list)
-    top_sec, _ = _resolve_frame_sections(entries, seen_sections, None)
+    top_sec, bottom_sec = _resolve_frame_sections(entries, seen_sections, None)
     update_candidates(entries, top_sec)
     element = _find_exact_match_in_entries(
         entries, contact_name, default_section=top_sec
@@ -1059,68 +1258,95 @@ def _select_contact_from_search_results(
     if element is not None:
         logger.info("Found exact match for %s in initial search results", contact_name)
         click_element_center(element)
-        return True, {
+        return _resolved_element_title(element, contact_name), {
             "contacts": aggregated_contacts[:15],
             "group_chats": aggregated_groups[:15],
         }
 
-    for sec in ("Contacts", "Group Chats"):
-        if _expand_section_if_needed(search_list, sec, default_section=None):
-            expanded_sections.add(sec)
-
-    # Anchor top-of-scroll default to the topmost known section in case expanding clipped y=0.
+    # Anchor top-of-scroll default to the topmost known section in case expanding clips y=0.
     prev_bottom_section = seen_sections[0] if seen_sections else None
-    search_list = get_search_list()
+    for sec in ("Contacts", "Group Chats"):
+        if sec not in expanded_sections and _expand_section_in_entries(
+            entries, sec, default_section=top_sec
+        ):
+            expanded_sections.add(sec)
+            search_list = get_search_list()
+            entries = _collect_search_entries(search_list)
+            if not entries:
+                break
+            top_sec, bottom_sec = _resolve_frame_sections(
+                entries, seen_sections, prev_bottom_section
+            )
+            update_candidates(entries, top_sec)
+            element = _find_exact_match_in_entries(
+                entries, contact_name, default_section=top_sec
+            )
+            if element is not None:
+                logger.info(
+                    "Found exact match for %s after expanding %s",
+                    contact_name,
+                    sec,
+                )
+                click_element_center(element)
+                return _resolved_element_title(element, contact_name), {
+                    "contacts": aggregated_contacts[:15],
+                    "group_chats": aggregated_groups[:15],
+                }
+
     center = get_list_center(search_list)
     last_signature: tuple[tuple[str, float], ...] | None = None
     stable = 0
 
-    for _ in range(80):
-        entries = _collect_search_entries(search_list)
-        if not entries:
-            break
+    for step in range(80):
+        if step > 0:
+            entries = _collect_search_entries(search_list)
+            if not entries:
+                break
 
-        top_sec, bottom_sec = _resolve_frame_sections(
-            entries, seen_sections, prev_bottom_section
-        )
-        update_candidates(entries, top_sec)
-
-        # If Group Chats (or Contacts) View All scrolled into view later, expand and refresh immediately.
-        expanded_now = False
-        for sec in ("Contacts", "Group Chats"):
-            if sec not in expanded_sections and _expand_section_in_entries(
-                entries, sec, default_section=top_sec
-            ):
-                expanded_sections.add(sec)
-                expanded_now = True
-                search_list = get_search_list()
-                center = get_list_center(search_list)
-                entries = _collect_search_entries(search_list)
-                if not entries:
-                    break
-                top_sec, bottom_sec = _resolve_frame_sections(
-                    entries, seen_sections, prev_bottom_section
-                )
-                update_candidates(entries, top_sec)
-        if not entries:
-            break
-        if expanded_now:
-            last_signature = None
-            stable = 0
-
-        element = _find_exact_match_in_entries(
-            entries, contact_name, default_section=top_sec
-        )
-        if element is not None:
-            logger.info(
-                "Found exact match for %s while scrolling search results",
-                contact_name,
+            top_sec, bottom_sec = _resolve_frame_sections(
+                entries, seen_sections, prev_bottom_section
             )
-            click_element_center(element)
-            return True, {
-                "contacts": aggregated_contacts[:15],
-                "group_chats": aggregated_groups[:15],
-            }
+            update_candidates(entries, top_sec)
+
+            # If Group Chats (or Contacts) View All scrolled into view later, expand and refresh immediately.
+            expanded_now = False
+            for sec in ("Contacts", "Group Chats"):
+                if sec not in expanded_sections and _expand_section_in_entries(
+                    entries, sec, default_section=top_sec
+                ):
+                    expanded_sections.add(sec)
+                    expanded_now = True
+                    search_list = get_search_list()
+                    center = get_list_center(search_list)
+                    entries = _collect_search_entries(search_list)
+                    if not entries:
+                        break
+                    top_sec, bottom_sec = _resolve_frame_sections(
+                        entries, seen_sections, prev_bottom_section
+                    )
+                    update_candidates(entries, top_sec)
+            if not entries:
+                break
+            if expanded_now:
+                last_signature = None
+                stable = 0
+
+            element = _find_exact_match_in_entries(
+                entries, contact_name, default_section=top_sec
+            )
+            if element is not None:
+                logger.info(
+                    "Found exact match for %s while scrolling search results",
+                    contact_name,
+                )
+                click_element_center(element)
+                return _resolved_element_title(element, contact_name), {
+                    "contacts": aggregated_contacts[:15],
+                    "group_chats": aggregated_groups[:15],
+                }
+
+        if not entries:
+            break
 
         sig = tuple((e.text, round(e.y, 0)) for e in entries[-4:])
         if sig == last_signature:
@@ -1132,20 +1358,11 @@ def _select_contact_from_search_results(
             stable = 0
 
         prev_bottom_section = bottom_sec
-        popup_bounds: Rect = search_list["bounds"]
-        downward_sign = -get_upward_scroll_sign(
-            window_info=search_list,
-            scroll_area=Rect(0.0, 0.0, popup_bounds.width, popup_bounds.height),
-        )
-        step_lines = compute_scroll_lines(
-            popup_bounds.height * 0.45, min_lines=3, max_lines=16
-        )
-        post_scroll(center, downward_sign * step_lines)
-        time.sleep(0.24)
+        scroll_popup_down(search_list, center=center)
 
     # Dismiss the search popover only if still open so active chat stays selected.
     dismiss_search_popup_if_open()
-    return False, {
+    return None, {
         "contacts": aggregated_contacts[:15],
         "group_chats": aggregated_groups[:15],
     }
@@ -1157,7 +1374,8 @@ def open_chat_for_contact(chat_name: str) -> dict[str, Any] | None:
 
     First checks the visible left session list sidebar via OCR; if not found,
     opens global search (Cmd+F) and searches Contacts / Group Chats for an
-    exact match, returning structured candidates when no exact match exists.
+    exact match, returning `{"chat_name": matched_title}` on success or
+    structured `{"error": ..., "candidates": ...}` when no exact match exists.
     """
     logger.info("Opening chat for name: %s", chat_name)
 
@@ -1166,14 +1384,14 @@ def open_chat_for_contact(chat_name: str) -> dict[str, Any] | None:
         logger.info("Found chat %r in sidebar, clicking center", chat_name)
         click_element_center(element)
         time.sleep(0.35)
-        return None
+        return {"chat_name": _resolved_element_title(element, chat_name)}
 
     logger.info("Chat %r not visible in sidebar, using global search", chat_name)
     focus_and_type_search(chat_name)
 
     try:
-        found, candidates = _select_contact_from_search_results(chat_name)
-        if not found and chat_name.strip().lower() in FILE_TRANSFER_NAMES:
+        matched_title, candidates = _select_contact_from_search_results(chat_name)
+        if matched_title is None and chat_name.strip().lower() in FILE_TRANSFER_NAMES:
             # In WeChat 4.2 global search, multi-word 'File Transfer' can omit the
             # 'Features' section when group/history matches exist, and localized builds
             # index either 'File' ('Features -> File Transfer') or '文件传输助手'.
@@ -1183,13 +1401,13 @@ def open_chat_for_contact(chat_name: str) -> dict[str, Any] | None:
                 dismiss_search_popup_if_open()
                 time.sleep(0.12)
                 focus_and_type_search(alt_query)
-                found, _ = _select_contact_from_search_results(chat_name)
-                if found:
+                matched_title, _ = _select_contact_from_search_results(chat_name)
+                if matched_title is not None:
                     break
-        if found:
+        if matched_title is not None:
             logger.info("Opened chat for %s via search results", chat_name)
             time.sleep(0.4)
-            return None
+            return {"chat_name": matched_title}
 
         error_msg = (
             "Could not find an exact match for the requested chat name in "
@@ -1413,6 +1631,7 @@ def post_scroll(center: tuple[float, float], delta_lines: int) -> None:
     - Positive delta_lines scrolls upwards towards older content.
     - Negative delta_lines scrolls downwards towards newer content.
     """
+    invalidate_main_window_cache()
     cx, cy = center
     event = CGEventCreateScrollWheelEvent(
         None, kCGScrollEventUnitLine, 1, int(delta_lines)

@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from importlib.metadata import PackageNotFoundError, version
 import logging
 import threading
-from typing import Any, Literal
+from typing import Any, Iterator, Literal
 
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
@@ -21,6 +22,7 @@ from .wechat_accessibility import (
     get_current_chat_name,
     inspect_recent_chats,
     open_chat_for_contact,
+    wechat_turn_cache,
 )
 
 try:
@@ -62,6 +64,36 @@ _ACTION_ANNOTATIONS = ToolAnnotations(
     idempotent_hint=False,
     open_world_hint=True,
 )
+
+
+@contextmanager
+def _run_serialized() -> Iterator[None]:
+    """Serialize physical WeChat GUI operations and enable turn-scoped frame caching."""
+    with _WECHAT_GUI_LOCK, wechat_turn_cache():
+        yield
+
+
+def _reply_failure(
+    chat_name: Any,
+    error_code: str,
+    error: str,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {}
+    if extra:
+        payload.update(extra)
+    payload.update(
+        {
+            "ok": False,
+            "error_code": error_code,
+            "error": error,
+            "chat_name": chat_name,
+            "sent": False,
+            "sent_count": 0,
+            "sent_messages": [],
+        }
+    )
+    return payload
 
 
 def _resolve_or_open_chat(target_name: str) -> tuple[str | None, dict[str, Any] | None]:
@@ -109,7 +141,12 @@ def _resolve_or_open_chat(target_name: str) -> tuple[str | None, dict[str, Any] 
             "candidates": candidates,
         }
 
-    resolved = get_current_chat_name() or cleaned
+    if isinstance(open_result, dict) and open_result.get("chat_name"):
+        resolved = str(open_result["chat_name"])
+    elif isinstance(open_result, str) and open_result.strip():
+        resolved = open_result.strip()
+    else:
+        resolved = get_current_chat_name() or cleaned
     return resolved, None
 
 
@@ -128,7 +165,7 @@ def list_recent_chats() -> dict[str, Any]:
     - `sidebar_collapsed`: True when the window is shrunk to avatar-only sidebar mode (<110pt)
     - `recent_chats`: visible session display names ordered most-recent first (top-to-bottom)
     """
-    with _WECHAT_GUI_LOCK:
+    with _run_serialized():
         try:
             logger.info("Tool list_recent_chats called")
             info = inspect_recent_chats()
@@ -169,7 +206,7 @@ def fetch_messages_by_chat(
     - `next_offset`: integer offset to pass on the next call when `has_more` is True, else None
     - On exact-match miss: `ok=False`, `error_code="chat_not_found"`, and `candidates`.
     """
-    with _WECHAT_GUI_LOCK:
+    with _run_serialized():
         try:
             logger.info(
                 "Tool fetch_messages_by_chat called (chat=%r, limit=%r, offset=%r)",
@@ -254,7 +291,7 @@ def reply_to_messages_by_chat(
     Returns a dict with `ok`, `chat_name`, `sent`, `sent_count`, and `sent_messages`
     (or `ok=False, error_code="chat_not_found", candidates={...}` when no exact match exists).
     """
-    with _WECHAT_GUI_LOCK:
+    with _run_serialized():
         logger.info(
             "Tool reply_to_messages_by_chat called for chat=%r (has_reply=%s)",
             chat_name,
@@ -262,15 +299,11 @@ def reply_to_messages_by_chat(
         )
         try:
             if not isinstance(chat_name, str) or not chat_name.strip():
-                return {
-                    "ok": False,
-                    "error_code": "invalid_argument",
-                    "error": "chat_name must be a non-empty string",
-                    "chat_name": chat_name,
-                    "sent": False,
-                    "sent_count": 0,
-                    "sent_messages": [],
-                }
+                return _reply_failure(
+                    chat_name,
+                    "invalid_argument",
+                    "chat_name must be a non-empty string",
+                )
 
             if reply_message is None:
                 bubbles: list[str] = []
@@ -281,28 +314,21 @@ def reply_to_messages_by_chat(
             ):
                 bubbles = [item for item in reply_message if item.strip()]
             else:
-                return {
-                    "ok": False,
-                    "error_code": "invalid_argument",
-                    "error": "reply_message must be a string, list of strings, or None",
-                    "chat_name": chat_name,
-                    "sent": False,
-                    "sent_count": 0,
-                    "sent_messages": [],
-                }
+                return _reply_failure(
+                    chat_name,
+                    "invalid_argument",
+                    "reply_message must be a string, list of strings, or None",
+                )
 
             resolved_chat, err_payload = _resolve_or_open_chat(chat_name)
             if err_payload is not None or resolved_chat is None:
-                failure = dict(err_payload or {})
-                failure.update(
-                    {
-                        "ok": False,
-                        "sent": False,
-                        "sent_count": 0,
-                        "sent_messages": [],
-                    }
+                err_dict = err_payload or {}
+                return _reply_failure(
+                    err_dict.get("chat_name", chat_name),
+                    str(err_dict.get("error_code", "chat_not_found")),
+                    str(err_dict.get("error", f"Could not open chat {chat_name!r}")),
+                    extra=err_dict,
                 )
-                return failure
 
             sent_messages = send_messages(bubbles) if bubbles else []
             return {
@@ -318,15 +344,7 @@ def reply_to_messages_by_chat(
                 chat_name,
                 exc,
             )
-            return {
-                "ok": False,
-                "error_code": "unexpected_error",
-                "error": str(exc),
-                "chat_name": chat_name,
-                "sent": False,
-                "sent_count": 0,
-                "sent_messages": [],
-            }
+            return _reply_failure(chat_name, "unexpected_error", str(exc))
 
 
 @mcp.tool(annotations=_ACTION_ANNOTATIONS)
@@ -354,7 +372,7 @@ def add_contact_by_wechat_id(
     `{"ok": False, "error_code": "already_contact" | "user_not_found" | "search_entry_not_found" | ...}`
     with `stage` and `error` details.
     """
-    with _WECHAT_GUI_LOCK:
+    with _run_serialized():
         logger.info(
             "Tool add_contact_by_wechat_id called for ID=%r (privacy=%r, hide_my_posts=%s, hide_their_posts=%s)",
             wechat_id,
@@ -405,7 +423,7 @@ def publish_moment(
 
     Returns a dict with `ok`, `content`, `media_paths`, `media_count`, and `posted`.
     """
-    with _WECHAT_GUI_LOCK:
+    with _run_serialized():
         logger.info(
             "Tool publish_moment called (content_length=%d, media_count=%d, publish=%s)",
             len(content) if isinstance(content, str) else -1,
@@ -460,7 +478,8 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.mcp_debug:
-        for logger_name in ("mcp", "anyio", "httpx", "httpx2"):
+        logging.getLogger().setLevel(logging.DEBUG)
+        for logger_name in ("mcp", "anyio", "httpx", "httpcore"):
             logging.getLogger(logger_name).setLevel(logging.DEBUG)
         logger.setLevel(logging.DEBUG)
 
@@ -470,6 +489,12 @@ def main() -> None:
         )
         for handler in logging.getLogger().handlers:
             handler.setFormatter(debug_formatter)
+        for handler in logger.handlers:
+            if isinstance(handler, logging.StreamHandler) and not isinstance(
+                handler, logging.FileHandler
+            ):
+                handler.setLevel(logging.DEBUG)
+                handler.setFormatter(debug_formatter)
 
     logger.info("Starting WeChat Helper MCP Server")
     logger.info("Transport: %s", args.transport)

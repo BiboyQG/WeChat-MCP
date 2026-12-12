@@ -2,32 +2,20 @@ from __future__ import annotations
 
 import time
 
-from Quartz import (
-    CGEventCreateKeyboardEvent,
-    CGEventPost,
-    CGEventSetFlags,
-    kCGHIDEventTap,
-)
-
 from .logging_config import logger
-from .wechat_accessibility import activate_wechat, click_screen_point, paste_text
+from .wechat_accessibility import (
+    activate_wechat,
+    click_screen_point,
+    get_or_capture_main_window,
+    paste_text,
+    press_return,
+)
 from .wechat_vision import (
     Rect,
     capture_window,
     detect_main_window_layout,
     find_main_wechat_window,
 )
-
-
-def press_return() -> None:
-    """Synthesize a Return key press."""
-    keycode_return = 36
-    event_down = CGEventCreateKeyboardEvent(None, keycode_return, True)
-    CGEventSetFlags(event_down, 0)
-    event_up = CGEventCreateKeyboardEvent(None, keycode_return, False)
-    CGEventSetFlags(event_up, 0)
-    CGEventPost(kCGHIDEventTap, event_down)
-    CGEventPost(kCGHIDEventTap, event_up)
 
 
 def compute_composer_input_point(composer_area: Rect) -> tuple[float, float]:
@@ -49,10 +37,12 @@ def find_input_field() -> tuple[float, float]:
     Locate the global screen coordinates of the chat composer input field
     across arbitrary window sizes and display positions.
     """
-    pid = activate_wechat()
-    main_win = find_main_wechat_window(pid)
-    snapshot = capture_window(main_win)
-    layout = detect_main_window_layout(snapshot.image_1x)
+    _, snapshot, layout = get_or_capture_main_window(
+        activate_fn=activate_wechat,
+        find_window_fn=find_main_wechat_window,
+        capture_fn=capture_window,
+        layout_fn=detect_main_window_layout,
+    )
     if layout.composer_area is None:
         raise RuntimeError(
             "Could not detect an open WeChat chat composer area on screen"

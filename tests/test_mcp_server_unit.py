@@ -1,14 +1,23 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
+import logging
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 import sys
-import time
+import threading
 
 import anyio
 from mcp import Client, StdioServerParameters
+from PIL import Image, ImageDraw
 import pytest
 
+import wechat_mcp.logging_config as log_cfg
 import wechat_mcp.mcp_server as server_mod
+import wechat_mcp.reply_to_messages_by_chat_utils as reply_mod
+import wechat_mcp.wechat_accessibility as wx_ax
+from wechat_mcp.wechat_vision import MainWindowLayout, OCRTextBox, Rect, WindowSnapshot
 
 
 def _extract_payload(call_result) -> dict:
@@ -163,6 +172,19 @@ def test_mcp_v2_concurrent_tool_calls_are_serialized(
     active_chat = {"name": None}
     sent_log: list[tuple[str | None, list[str]]] = []
     in_flight = {"count": 0, "max_seen": 0}
+    arrived = {"count": 0}
+    arrived_lock = threading.Lock()
+    both_arrived = threading.Event()
+    orig_run_serialized = server_mod._run_serialized
+
+    @contextmanager
+    def tracked_run_serialized():
+        with arrived_lock:
+            arrived["count"] += 1
+            if arrived["count"] >= 2:
+                both_arrived.set()
+        with orig_run_serialized():
+            yield
 
     def fake_get_current() -> str | None:
         return active_chat["name"]
@@ -170,18 +192,20 @@ def test_mcp_v2_concurrent_tool_calls_are_serialized(
     def fake_open_chat(target: str):
         in_flight["count"] += 1
         in_flight["max_seen"] = max(in_flight["max_seen"], in_flight["count"])
-        time.sleep(0.06)
+        both_arrived.wait(timeout=1.0)
         active_chat["name"] = target
         in_flight["count"] -= 1
-        return target
+        return {"chat_name": target}
 
     def fake_send_messages(msgs: list[str]) -> list[str]:
-        time.sleep(0.04)
         sent_log.append((active_chat["name"], list(msgs)))
         return list(msgs)
 
     def fake_fetch_page(limit: int = 50, offset: int = 0):
-        time.sleep(0.05)
+        in_flight["count"] += 1
+        in_flight["max_seen"] = max(in_flight["max_seen"], in_flight["count"])
+        both_arrived.wait(timeout=1.0)
+        in_flight["count"] -= 1
         return {
             "messages": [{"sender": "OTHER", "text": f"from {active_chat['name']}"}],
             "returned_count": 1,
@@ -191,6 +215,7 @@ def test_mcp_v2_concurrent_tool_calls_are_serialized(
             "next_offset": None,
         }
 
+    monkeypatch.setattr(server_mod, "_run_serialized", tracked_run_serialized)
     monkeypatch.setattr(server_mod, "get_current_chat_name", fake_get_current)
     monkeypatch.setattr(server_mod, "open_chat_for_contact", fake_open_chat)
     monkeypatch.setattr(server_mod, "send_messages", fake_send_messages)
@@ -211,6 +236,7 @@ def test_mcp_v2_concurrent_tool_calls_are_serialized(
                 )
 
     anyio.run(_run)
+    assert both_arrived.is_set()
     assert in_flight["max_seen"] == 1
     assert sent_log == [("Alice", ["Hello Alice"])]
 
@@ -244,6 +270,7 @@ def test_plugin_bundle_and_skill_manifests_stay_consistent() -> None:
     assert claude_manifest["name"] == "wechat-mcp"
     assert agy_manifest["version"] == pkg_version
     assert claude_manifest["version"] == pkg_version
+    assert server_mod._PACKAGE_VERSION == pkg_version
     assert marketplace["plugins"][0]["name"] == "wechat-mcp"
     assert marketplace["plugins"][0]["source"] == "./plugins/wechat-mcp"
     assert "wechat-mcp" in mcp_cfg["mcpServers"]
@@ -259,4 +286,172 @@ def test_plugin_bundle_and_skill_manifests_stay_consistent() -> None:
         "publish_moment",
     ):
         assert tool_name in skill_md
+
+
+def test_logging_no_root_propagation_and_readonly_cwd_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    assert server_mod.logger.propagate is False
+
+    root_logger = logging.getLogger()
+    leaked_records: list[logging.LogRecord] = []
+
+    class _CaptureHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            if record.name.startswith("wechat_mcp"):
+                leaked_records.append(record)
+
+    capture_handler = _CaptureHandler(level=logging.DEBUG)
+    root_logger.addHandler(capture_handler)
+    try:
+        server_mod.logger.debug("debug message stays off root RichHandler")
+        server_mod.logger.info("info message prints once via wechat_mcp handler")
+    finally:
+        root_logger.removeHandler(capture_handler)
+    assert leaked_records == []
+
+    # Simulate macOS GUI MCP host launching with read-only cwd (e.g. '/') and no WECHAT_MCP_LOG_DIR
+    fake_ro_cwd = tmp_path / "readonly_root"
+    fake_home = tmp_path / "home_dir"
+    fake_ro_cwd.mkdir()
+    fake_home.mkdir()
+    monkeypatch.delenv("WECHAT_MCP_LOG_DIR", raising=False)
+    monkeypatch.chdir(fake_ro_cwd)
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: fake_home))
+
+    orig_mkdir = Path.mkdir
+
+    def fake_mkdir(self: Path, *args, **kwargs) -> None:
+        if self == (fake_ro_cwd / "logs").resolve():
+            raise OSError(30, "Read-only file system")
+        orig_mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", fake_mkdir)
+
+    formatter = logging.Formatter("%(message)s")
+    fh, log_file, err = log_cfg._create_file_handler(formatter)
+    try:
+        assert err is None
+        assert isinstance(fh, RotatingFileHandler)
+        assert fh.maxBytes == 5_242_880
+        assert fh.backupCount == 3
+        assert log_file == (
+            fake_home / "Library" / "Logs" / "wechat_mcp" / "wechat_mcp.log"
+        ).resolve()
+    finally:
+        if fh is not None:
+            fh.close()
+
+    # If even the fallback directory is unwritable, _create_file_handler degrades cleanly without raising.
+    def always_ro_mkdir(self: Path, *args, **kwargs) -> None:
+        raise OSError(30, "Read-only file system")
+
+    monkeypatch.setattr(Path, "mkdir", always_ro_mkdir)
+    fh_none, file_none, err_ro = log_cfg._create_file_handler(formatter)
+    assert fh_none is None
+    assert file_none is None
+    assert isinstance(err_ro, OSError)
+
+
+def test_turn_scoped_frame_cache_reuses_unchanged_frame_and_invalidates_on_click(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    img = Image.new("RGB", (964, 741), (30, 30, 31))
+    draw = ImageDraw.Draw(img)
+    hdr_rect = Rect(316.0, 18.0, 74.0, 16.0)
+    sb_rect = Rect(116.0, 68.0, 56.0, 15.0)
+    draw.rectangle((316, 18, 390, 34), fill=(230, 230, 232))
+    draw.rectangle((116, 68, 172, 83), fill=(230, 230, 232))
+
+    bounds = Rect(100.0, 50.0, 964.0, 741.0)
+    layout = MainWindowLayout(
+        window_size=(964, 741),
+        nav_rail=Rect(0.0, 0.0, 60.0, 741.0),
+        sidebar_search_bar=Rect(60.0, 0.0, 240.0, 51.0),
+        sidebar_list=Rect(60.0, 51.0, 240.0, 690.0),
+        chat_pane=Rect(300.0, 0.0, 664.0, 741.0),
+        chat_header=Rect(300.0, 0.0, 664.0, 51.0),
+        message_area=Rect(300.0, 51.0, 664.0, 489.0),
+        composer_area=Rect(300.0, 540.0, 664.0, 201.0),
+    )
+    counts = {"capture": 0, "layout": 0, "capture_alt": 0}
+
+    def fake_activate() -> int:
+        return 4321
+
+    def fake_find_win(_pid: int) -> dict:
+        return {"window_id": 1, "title": "Weixin", "bounds": bounds}
+
+    def fake_capture(_win: dict) -> WindowSnapshot:
+        counts["capture"] += 1
+        return WindowSnapshot(1, "Weixin", bounds, None, img)
+
+    def fake_capture_alt(_win: dict) -> WindowSnapshot:
+        counts["capture_alt"] += 1
+        return WindowSnapshot(1, "Weixin", bounds, None, img)
+
+    def fake_layout(_img: Image.Image) -> MainWindowLayout:
+        counts["layout"] += 1
+        return layout
+
+    def fake_ocr(_snap: WindowSnapshot, region: Rect | None = None):
+        if region is not None and region.y < 10.0:
+            return [OCRTextBox("Alice", hdr_rect, 0.99)]
+        return [OCRTextBox("Bob", sb_rect, 0.99)]
+
+    for target_mod in (wx_ax, reply_mod):
+        monkeypatch.setattr(target_mod, "activate_wechat", fake_activate)
+        monkeypatch.setattr(target_mod, "find_main_wechat_window", fake_find_win)
+        monkeypatch.setattr(target_mod, "capture_window", fake_capture)
+        monkeypatch.setattr(target_mod, "detect_main_window_layout", fake_layout)
+    monkeypatch.setattr(wx_ax, "ocr_region", fake_ocr)
+    monkeypatch.setattr(wx_ax, "CGEventPost", lambda _tap, _ev: None)
+    monkeypatch.setattr(wx_ax.time, "sleep", lambda _s: None)
+
+    with wx_ax.wechat_turn_cache():
+        assert wx_ax.get_current_chat_name() == "Alice"
+        assert list(wx_ax.collect_chat_elements().keys()) == ["Bob"]
+        ix, iy = reply_mod.find_input_field()
+        assert ix > bounds.x + 300.0 and iy > bounds.y + 540.0
+        # All 3 read-only queries shared a single window capture and layout pass!
+        assert counts["capture"] == 1
+        assert counts["layout"] == 1
+
+        # Synthetic click immediately invalidates the turn-scoped frame cache.
+        wx_ax.click_screen_point(ix, iy)
+        reply_mod.find_input_field()
+        assert counts["capture"] == 2
+        assert counts["layout"] == 2
+
+        # Swapping capture_window monkeypatch mid-turn never collides with cached entry.
+        monkeypatch.setattr(wx_ax, "capture_window", fake_capture_alt)
+        assert wx_ax.get_current_chat_name() == "Alice"
+        assert counts["capture_alt"] == 1
+
+    # Outside wechat_turn_cache(), caching is disabled so consecutive reads capture fresh frames.
+    monkeypatch.setattr(wx_ax, "capture_window", fake_capture)
+    before_outside = counts["capture"]
+    assert wx_ax.get_current_chat_name() == "Alice"
+    assert wx_ax.get_current_chat_name() == "Alice"
+    assert counts["capture"] == before_outside + 2
+
+    # When open_chat_for_contact returns {"chat_name": ...}, _resolve_or_open_chat skips a 2nd header OCR.
+    header_calls = 0
+
+    def count_current_chat() -> str:
+        nonlocal header_calls
+        header_calls += 1
+        return "Alice"
+
+    monkeypatch.setattr(server_mod, "get_current_chat_name", count_current_chat)
+    monkeypatch.setattr(
+        server_mod,
+        "open_chat_for_contact",
+        lambda _name: {"chat_name": "文件传输助手"},
+    )
+    resolved_name, err_payload = server_mod._resolve_or_open_chat("File Transfer")
+    assert err_payload is None
+    assert resolved_name == "文件传输助手"
+    assert header_calls == 1
+
 

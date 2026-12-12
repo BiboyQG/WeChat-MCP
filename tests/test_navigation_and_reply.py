@@ -326,15 +326,13 @@ def test_search_scrolling_retains_scrolled_off_sections_and_expands_delayed_grou
         target = wx_ax.ScreenTarget(100.0, y, Rect(79.0, y, 80.0, 14.0), text)
         return wx_ax.SearchEntry(target, text, y, is_header=header, is_view_all=view_all)
 
-    # Frame sequence:
-    # 0 (initial compact): Contacts header + C1 + View All (Group Chats pushed below or after expand)
-    # 1 (expand Contacts check): clicks Contacts View All
-    # 2 (expand Group Chats check before scroll): Group Chats not visible yet!
-    # 3 (scroll iter 0): Contacts header scrolled off top! C10, C11 visible above Group Chats header + G1 + Group Chats View All!
-    # 4 (after clicking Group Chats View All): C11 + Group Chats header + G1, G2
-    # 5 (scroll iter 1): Group Chats header scrolled off top! Target Group + Chat History header + More item named 'More' (not header)
+    # Frame sequence (1-to-1 with real UI changes, zero redundant stagnant re-captures):
+    # 0 (initial compact): Contacts header + C1 + View All (clicks Contacts View All)
+    # 1 (after clicking Contacts View All): Contacts expanded at top; Group Chats not visible yet
+    # 2 (after 1st downward scroll): Contacts header scrolled off top; C10, C11 above Group Chats + View All
+    # 3 (after clicking Group Chats View All): C11 + Group Chats header + G1, G2
+    # 4 (after 2nd downward scroll): Group Chats header scrolled off top; 'More' row + 'Target Group'
     frames = [
-        [entry("Contacts", 20.0, header=True), entry("C1", 65.0), entry("View All(15)", 115.0, view_all=True)],
         [entry("Contacts", 20.0, header=True), entry("C1", 65.0), entry("View All(15)", 115.0, view_all=True)],
         [entry("Contacts", 20.0, header=True), entry("C1", 65.0), entry("C2", 130.0)],
         [
@@ -379,13 +377,46 @@ def test_search_scrolling_retains_scrolled_off_sections_and_expands_delayed_grou
     monkeypatch.setattr(wx_ax, "dismiss_search_popup_if_open", lambda: None)
     monkeypatch.setattr(wx_ax.time, "sleep", lambda _s: None)
 
-    found, candidates = wx_ax._select_contact_from_search_results("Target Group")
-    assert found is True
+    matched_title, candidates = wx_ax._select_contact_from_search_results("Target Group")
+    assert matched_title == "Target Group"
+    assert frame_idx["i"] == len(frames)
     assert clicked == ["View All(15)", "View All(20)", "Target Group"]
     assert "C10" in candidates["contacts"]
     assert "C11" in candidates["contacts"]
     assert "More" in candidates["group_chats"]
     assert "Target Group" in candidates["group_chats"]
+
+
+def test_search_miss_collects_initial_popup_once_before_first_scroll(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def entry(text: str, y: float, header: bool = False) -> wx_ax.SearchEntry:
+        target = wx_ax.ScreenTarget(100.0, y, Rect(79.0, y, 80.0, 14.0), text)
+        return wx_ax.SearchEntry(target, text, y, is_header=header)
+
+    static_entries = [entry("Contacts", 20.0, header=True), entry("Alice", 65.0)]
+    events: list[str] = []
+
+    monkeypatch.setattr(
+        wx_ax,
+        "get_search_list",
+        lambda timeout=2.5: {"window_id": 99, "bounds": Rect(0, 0, 368, 300)},
+    )
+    monkeypatch.setattr(
+        wx_ax,
+        "_collect_search_entries",
+        lambda _sl: (events.append("collect") or static_entries),
+    )
+    monkeypatch.setattr(wx_ax, "get_upward_scroll_sign", lambda **_kw: 1)
+    monkeypatch.setattr(wx_ax, "post_scroll", lambda _c, _d: events.append("scroll"))
+    monkeypatch.setattr(wx_ax, "dismiss_search_popup_if_open", lambda: None)
+    monkeypatch.setattr(wx_ax.time, "sleep", lambda _s: None)
+
+    matched_title, candidates = wx_ax._select_contact_from_search_results("Nonexistent")
+    assert matched_title is None
+    assert candidates == {"contacts": ["Alice"], "group_chats": []}
+    # Initial popup must be captured/OCR'd once before the first scroll, not 4 times.
+    assert events[:2] == ["collect", "scroll"]
 
 
 def test_pasteboard_snapshot_and_restore_preserves_empty_and_binary() -> None:

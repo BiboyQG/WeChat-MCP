@@ -155,8 +155,9 @@ def test_publish_moment_draft_post_and_media_flows(monkeypatch, tmp_path) -> Non
     draft_text = ""
     long_presses: list[tuple[float, float]] = []
     keys_sent: list[int] = []
+    composer_ocr_calls = 0
 
-    main_bounds = Rect(1920.0, -367.0, 1080.0, 1879.0)
+    main_bounds = Rect(1920.0, -367.0, 964.0, 741.0)
     comp_bounds = Rect(2280.0, 372.0, 360.0, 400.0)
     media_comp_bounds = Rect(2280.0, 220.0, 360.0, 480.0)
 
@@ -206,6 +207,7 @@ def test_publish_moment_draft_post_and_media_flows(monkeypatch, tmp_path) -> Non
         )
 
     def fake_ocr(snap: WindowSnapshot, region: Rect | None = None):
+        nonlocal composer_ocr_calls
         if snap.window_id == 1:
             if region is not None and region.height <= 60.0:
                 return []
@@ -213,6 +215,7 @@ def test_publish_moment_draft_post_and_media_flows(monkeypatch, tmp_path) -> Non
                 OCRTextBox("Discover", Rect(76.0, 21.5, 61.0, 14.0), 0.99),
                 OCRTextBox("Moments", Rect(104.0, 69.7, 63.0, 14.4), 0.99),
             ]
+        composer_ocr_calls += 1
         btn_y = snap.bounds.height - 53.0
         boxes = [
             OCRTextBox("Mention", Rect(62.9, btn_y - 140.0, 55.3, 12.9), 0.99),
@@ -314,12 +317,15 @@ def test_publish_moment_draft_post_and_media_flows(monkeypatch, tmp_path) -> Non
         return snap, fake_ocr(snap), True
 
     monkeypatch.setattr(mod, "_open_media_composer", fake_open_media)
+    ocr_before_media_only = composer_ocr_calls
     res_media_only = publish_moment(
         content="", media_paths=[str(img1), str(img2)], publish=False
     )
     assert res_media_only["ok"] is True
     assert res_media_only["media_count"] == 2
     assert res_media_only["posted"] is False
+    # Media-only post reuses the snapshot + OCR boxes returned by _open_media_composer without re-OCRing
+    assert composer_ocr_calls == ocr_before_media_only + 1
 
     # 4. Calling text-only publish_moment while a stale media composer (>430pt tall) is open
     # must discard the stale media composer first instead of reusing old images!
@@ -407,6 +413,7 @@ def test_open_panel_hidden_extension_full_order_sort_and_disabled_ok_cleanup(
         "row_names": ["Today", "01_media", "03_media", "02_media"],
         "name_presses": 0,
         "cleanup_called": 0,
+        "ax_app_calls": 0,
         "clicked_points": [],
     }
 
@@ -474,7 +481,13 @@ def test_open_panel_hidden_extension_full_order_sort_and_disabled_ok_cleanup(
     monkeypatch.setattr(mod, "axvalue_to_size", lambda v: v[1] if isinstance(v, tuple) and v[0] == "sz" else None)
     monkeypatch.setattr(mod, "AXUIElementPerformAction", fake_perform_action)
     monkeypatch.setattr(mod, "send_key_with_modifiers", fake_send_key)
-    monkeypatch.setattr(mod, "get_wechat_ax_app", lambda: ax_app)
+    monkeypatch.setattr(
+        mod,
+        "get_wechat_ax_app",
+        lambda: (
+            state.__setitem__("ax_app_calls", state["ax_app_calls"] + 1) or ax_app
+        ),
+    )
     monkeypatch.setattr(
         mod,
         "click_screen_point",
@@ -492,6 +505,7 @@ def test_open_panel_hidden_extension_full_order_sort_and_disabled_ok_cleanup(
     assert state["name_presses"] == 1
     assert state["panel_open"] is False
     assert state["cleanup_called"] == 0
+    assert state["ax_app_calls"] == 1
     # Second click (after PathTextField click) targeted '01_media' row center y = 234 + 11 = 245.0
     assert state["clicked_points"][-1][1] == 245.0
 

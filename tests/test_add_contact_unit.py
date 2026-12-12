@@ -398,4 +398,114 @@ def test_add_contact_chinese_ui_and_light_mode_flow(monkeypatch) -> None:
     assert hide_their_checked is True
 
 
+def test_add_contact_default_options_capture_and_ocr_friend_request_once(
+    monkeypatch,
+) -> None:
+    import wechat_mcp.add_contact_by_wechat_id_utils as mod
+
+    add_open = False
+    req_open = False
+    req_captures = 0
+    req_ocrs = 0
+    add_bounds = Rect(500.0, 200.0, 360.0, 560.0)
+    req_bounds = Rect(520.0, 210.0, 360.0, 560.0)
+
+    monkeypatch.setattr(mod, "activate_wechat", lambda: 2399)
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(mod, "focus_and_type_search", lambda _q: None)
+    monkeypatch.setattr(mod, "send_key_with_modifiers", lambda _k, _f: None)
+    monkeypatch.setattr(mod, "paste_text", lambda _txt, select_all=False: None)
+
+    def fake_click_id_card() -> bool:
+        nonlocal add_open
+        add_open = True
+        return True
+
+    def fake_find_win(_pid: int, title: str):
+        if title == "Add Contacts" and add_open:
+            return {"window_id": 30, "title": "Add Contacts", "bounds": add_bounds}
+        if title == "Send Friend Request" and req_open:
+            return {
+                "window_id": 31,
+                "title": "Send Friend Request",
+                "bounds": req_bounds,
+            }
+        return None
+
+    def fake_capture(win):
+        nonlocal req_captures
+        img = Image.new("RGB", (360, 560), (25, 25, 25))
+        if win["title"] == "Send Friend Request":
+            req_captures += 1
+            draw = ImageDraw.Draw(img)
+            draw.rectangle((20, 310, 340, 460), fill=(44, 44, 46))
+            # Default WeChat state: 'Chats, Moments, WeRun, etc.' already checked, both switches OFF
+            draw.line((316, 329, 321, 334), fill=(7, 193, 96), width=2)
+            draw.line((321, 334, 330, 323), fill=(7, 193, 96), width=2)
+            draw.rectangle((298, 388, 332, 408), fill=(75, 75, 78))
+            draw.rectangle((298, 428, 332, 448), fill=(75, 75, 78))
+        return WindowSnapshot(
+            window_id=win["window_id"],
+            title=win["title"],
+            bounds=win["bounds"],
+            cg_image=None,
+            image_1x=img,
+        )
+
+    def fake_ocr(snap: WindowSnapshot):
+        nonlocal req_ocrs
+        if snap.title == "Add Contacts":
+            return [
+                OCRTextBox("Add Contacts", Rect(134.0, 14.0, 93.0, 13.0), 0.99),
+                OCRTextBox("Add to Contacts", Rect(125.0, 270.0, 109.0, 13.0), 0.99),
+            ]
+        req_ocrs += 1
+        return [
+            OCRTextBox("Send Friend Request", Rect(112.0, 14.0, 136.0, 14.0), 0.99),
+            OCRTextBox("Send Friend Request", Rect(28.0, 52.0, 132.0, 13.0), 0.98),
+            OCRTextBox("I'm TestUser", Rect(36.0, 80.0, 90.0, 15.0), 0.99),
+            OCRTextBox("Alias", Rect(28.0, 148.0, 38.0, 13.0), 0.99),
+            OCRTextBox("DefaultNick", Rect(36.0, 174.0, 84.0, 15.0), 0.98),
+            OCRTextBox("Privacy", Rect(28.0, 286.0, 52.0, 13.0), 0.99),
+            OCRTextBox(
+                "Chats, Moments, WeRun, etc.", Rect(36.0, 322.0, 210.0, 14.0), 0.99
+            ),
+            OCRTextBox("Chats Only", Rect(36.0, 354.0, 82.0, 14.0), 0.99),
+            OCRTextBox("Hide My Posts", Rect(36.0, 391.0, 102.0, 14.0), 0.99),
+            OCRTextBox("Hide Their Posts", Rect(36.0, 431.0, 114.0, 14.0), 0.99),
+            OCRTextBox("Cancel", Rect(92.0, 508.0, 54.0, 15.0), 0.99),
+            OCRTextBox("OK", Rect(226.0, 508.0, 28.0, 15.0), 0.99),
+        ]
+
+    def fake_click(sx: float, sy: float):
+        nonlocal req_open, add_open
+        if add_open and not req_open and abs(sy - (add_bounds.y + 276.5)) <= 12.0:
+            req_open = True
+            return
+        if (
+            req_open
+            and abs(sx - (req_bounds.x + 240.0)) <= 12.0
+            and abs(sy - (req_bounds.y + 515.5)) <= 12.0
+        ):
+            req_open = False
+            add_open = False
+
+    monkeypatch.setattr(mod, "_click_search_weixin_id_card", fake_click_id_card)
+    monkeypatch.setattr(mod, "find_wechat_window_by_title", fake_find_win)
+    monkeypatch.setattr(mod, "capture_window", fake_capture)
+    monkeypatch.setattr(mod, "ocr_region", fake_ocr)
+    monkeypatch.setattr(mod, "click_screen_point", fake_click)
+
+    res = add_contact_by_wechat_id(
+        "wxid_defaults",
+        friending_msg="Hi there",
+        remark="Colleague",
+    )
+    assert res["ok"] is True
+    assert res["status"] == "request_sent"
+    assert req_captures == 1
+    assert req_ocrs == 1
+
+
+
 

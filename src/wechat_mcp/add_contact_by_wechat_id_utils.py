@@ -8,18 +8,19 @@ import Quartz
 
 from .logging_config import logger
 from .wechat_accessibility import (
+    KEY_W,
     _collect_search_entries,
     activate_wechat,
     click_element_center,
     click_screen_point,
-    compute_scroll_lines,
     dismiss_search_popup_if_open,
+    find_bottom_action_box,
     focus_and_type_search,
     get_search_list,
-    get_upward_scroll_sign,
+    is_wechat_green_rgb,
     paste_text,
-    post_scroll,
     press_escape,
+    scroll_popup_down,
     send_key_with_modifiers,
 )
 from .wechat_vision import (
@@ -27,8 +28,6 @@ from .wechat_vision import (
     Rect,
     WindowSnapshot,
     capture_window,
-    find_main_wechat_window,
-    find_search_popup_window,
     find_wechat_window_by_title,
     ocr_region,
 )
@@ -135,7 +134,7 @@ def _close_window_if_open(pid: int, title_or_titles: str | tuple[str, ...]) -> N
     bounds: Rect = win["bounds"]
     click_screen_point(bounds.center[0], bounds.y + 14.0)
     time.sleep(0.08)
-    send_key_with_modifiers(13, Quartz.kCGEventFlagMaskCommand)
+    send_key_with_modifiers(KEY_W, Quartz.kCGEventFlagMaskCommand)
     time.sleep(0.25)
 
     win = _find_window_by_titles(pid, titles)
@@ -222,25 +221,7 @@ def _click_search_weixin_id_card() -> bool:
             last_sig = sig
             stable = 0
 
-        try:
-            pid = activate_wechat()
-            main_bounds = find_main_wechat_window(pid)["bounds"]
-            refreshed = find_search_popup_window(pid, main_bounds)
-            if refreshed is not None:
-                search_list = refreshed
-        except Exception:  # noqa: BLE001
-            pass
-
-        bounds: Rect = search_list["bounds"]
-        downward_sign = -get_upward_scroll_sign(
-            window_info=search_list,
-            scroll_area=Rect(0.0, 0.0, bounds.width, bounds.height),
-        )
-        step_lines = compute_scroll_lines(
-            bounds.height * 0.45, min_lines=3, max_lines=16
-        )
-        post_scroll(bounds.center, downward_sign * step_lines)
-        time.sleep(0.24)
+        scroll_popup_down(search_list)
 
     dismiss_search_popup_if_open()
     logger.warning("Did not find 'Search Weixin ID' entry in search results")
@@ -343,23 +324,16 @@ def inspect_row_control_state(
 
     Returns `(window_local_click_point, is_checked)`.
     """
-    rgb = image_1x.convert("RGB")
-    w, h = rgb.size
-    raw = rgb.tobytes()
-    stride = w * 3
-
+    w, h = image_1x.size
     cy = label_rect.center[1]
     y0 = max(0, int(round(cy)) - 11)
     y1 = min(h, int(round(cy)) + 12)
-    if y1 <= y0:
+    if w <= 0 or y1 <= y0:
         return (label_rect.center, False)
 
     # Estimate the row's own container/card background immediately above and below
     # label_rect so inset rounded cards (e.g. #2C2C2E on #191919 or #FFFFFF on #EDEDED)
     # are not mistaken for foreground controls.
-    bg_rs: list[int] = []
-    bg_gs: list[int] = []
-    bg_bs: list[int] = []
     sample_ys = [
         y
         for y in (
@@ -370,10 +344,43 @@ def inspect_row_control_state(
         )
         if 0 <= y < h
     ]
+    probe_ys = list(
+        dict.fromkeys(
+            py
+            for py in (
+                int(round(cy)) - 2,
+                int(round(cy)),
+                int(round(cy)) + 2,
+                *sample_ys,
+            )
+            if 0 <= py < h
+        )
+    )
+
+    band_y0 = max(0, min([y0, *sample_ys, *probe_ys]))
+    band_y1 = min(
+        h,
+        max(
+            [
+                y1,
+                *(y + 1 for y in sample_ys),
+                *(py + 1 for py in probe_ys),
+            ]
+        ),
+    )
+    band = image_1x.crop((0, band_y0, w, band_y1))
+    if band.mode != "RGB":
+        band = band.convert("RGB")
+    raw = band.tobytes()
+    stride = w * 3
+
+    bg_rs: list[int] = []
+    bg_gs: list[int] = []
+    bg_bs: list[int] = []
     sx0 = max(0, min(w - 1, int(label_rect.x) + 2))
     sx1 = max(sx0 + 1, min(w, int(label_rect.right) - 2))
     for y in sample_ys:
-        roff = y * stride
+        roff = (y - band_y0) * stride
         for x in range(sx0, sx1, max(1, (sx1 - sx0) // 12)):
             off = roff + x * 3
             bg_rs.append(raw[off])
@@ -382,7 +389,7 @@ def inspect_row_control_state(
 
     if not bg_rs:
         for y in range(y0, y1, 2):
-            roff = y * stride
+            roff = (y - band_y0) * stride
             for x in range(min(4, w - 1), min(12, w), 2):
                 off = roff + x * 3
                 bg_rs.append(raw[off])
@@ -400,21 +407,8 @@ def inspect_row_control_state(
 
     # Bound left/right scan zones inside the horizontal extent of this row's card container
     # by scanning inward from the window edges so tall switches/checkboxes are never clipped.
-    probe_ys = list(
-        dict.fromkeys(
-            py
-            for py in (
-                int(round(cy)) - 2,
-                int(round(cy)),
-                int(round(cy)) + 2,
-                *sample_ys,
-            )
-            if 0 <= py < h
-        )
-    )
-
     def _is_card_bg(px: int, py: int) -> bool:
-        off = py * stride + px * 3
+        off = (py - band_y0) * stride + px * 3
         return (
             max(
                 abs(raw[off] - bg_r),
@@ -451,12 +445,12 @@ def inspect_row_control_state(
         sum_x = 0.0
         green_sum_x = 0.0
         for y in range(y0, y1):
-            roff = y * stride
+            roff = (y - band_y0) * stride
             for x in range(zx0, zx1):
                 off = roff + x * 3
                 r, g, b = raw[off], raw[off + 1], raw[off + 2]
                 total += 1
-                if g - r >= 35 and g - b >= 20:
+                if is_wechat_green_rgb(r, g, b):
                     green_hits += 1
                     green_sum_x += x
                 if max(abs(r - bg_r), abs(g - bg_g), abs(b - bg_b)) >= 12:
@@ -487,21 +481,28 @@ def inspect_row_control_state(
     return (label_rect.center, is_checked)
 
 
-def _set_checkbox_by_title(
-    pid: int, title_candidates: tuple[str, ...], desired: bool
-) -> None:
-    win = _find_window_by_titles(pid, _FRIEND_REQUEST_TITLES)
-    if win is None:
-        logger.warning("Send Friend Request window missing before setting %r", title_candidates[0])
-        return
+def _refresh_friend_request_snapshot(
+    pid: int, fallback_win: dict[str, Any]
+) -> tuple[WindowSnapshot, list[OCRTextBox]]:
+    win = _find_window_by_titles(pid, _FRIEND_REQUEST_TITLES) or fallback_win
     snap = capture_window(win)
-    boxes = ocr_region(snap)
+    return snap, ocr_region(snap)
+
+
+def _set_checkbox_by_title(
+    pid: int,
+    snap: WindowSnapshot,
+    boxes: list[OCRTextBox],
+    fallback_win: dict[str, Any],
+    title_candidates: tuple[str, ...],
+    desired: bool,
+) -> tuple[WindowSnapshot, list[OCRTextBox]]:
     label_box = _find_label_box(
         boxes, title_candidates, min_y=80.0, allow_prefix=True
     )
     if label_box is None:
         logger.warning("Could not find checkbox label matching %r", title_candidates)
-        return
+        return snap, boxes
 
     click_pt, current_checked = inspect_row_control_state(snap.image_1x, label_box.rect)
     if current_checked == desired:
@@ -510,7 +511,7 @@ def _set_checkbox_by_title(
             label_box.text,
             desired,
         )
-        return
+        return snap, boxes
 
     logger.info(
         "Toggling option %r from %s -> %s at %s",
@@ -521,32 +522,32 @@ def _set_checkbox_by_title(
     )
     click_screen_point(*snap.to_screen_point(*click_pt))
     time.sleep(0.22)
+    return _refresh_friend_request_snapshot(pid, fallback_win)
 
 
 def _click_privacy_option(
-    pid: int, label_candidates: tuple[str, ...]
-) -> None:
-    win = _find_window_by_titles(pid, _FRIEND_REQUEST_TITLES)
-    if win is None:
-        logger.warning("Send Friend Request window missing before privacy selection")
-        return
-    snap = capture_window(win)
-    boxes = ocr_region(snap)
+    pid: int,
+    snap: WindowSnapshot,
+    boxes: list[OCRTextBox],
+    fallback_win: dict[str, Any],
+    label_candidates: tuple[str, ...],
+) -> tuple[WindowSnapshot, list[OCRTextBox]]:
     label_box = _find_label_box(
         boxes, label_candidates, min_y=80.0, allow_prefix=True
     )
     if label_box is None:
         logger.warning("Could not find privacy option matching %r", label_candidates)
-        return
+        return snap, boxes
 
     click_pt, is_selected = inspect_row_control_state(snap.image_1x, label_box.rect)
     if is_selected:
         logger.info("Privacy option %r already selected", label_box.text)
-        return
+        return snap, boxes
 
     logger.info("Selecting privacy option %r at %s", label_box.text, click_pt)
     click_screen_point(*snap.to_screen_point(*click_pt))
     time.sleep(0.25)
+    return _refresh_friend_request_snapshot(pid, fallback_win)
 
 
 def compute_friend_request_field_points(
@@ -670,17 +671,19 @@ def _normalize_privacy_mode(privacy: str | None) -> str | None:
 
 def _configure_friend_request_window(
     pid: int,
+    request_window: dict[str, Any],
     snap: WindowSnapshot,
     friending_msg: str | None,
     remark: str | None,
     privacy_mode: str,
     hide_my_posts: bool,
     hide_their_posts: bool,
-) -> str:
+) -> tuple[str, WindowSnapshot, list[OCRTextBox]]:
     """
-    Configure the 'Send Friend Request' window via Vision OCR + clipboard paste.
+    Configure the 'Send Friend Request' window via Vision OCR + clipboard paste,
+    re-capturing and re-OCRing only when an interactive control click alters state.
 
-    Returns the normalized privacy mode applied ('all' or 'chats_only').
+    Returns `(applied_privacy_mode, latest_snapshot, latest_boxes)`.
     """
     boxes = ocr_region(snap)
     msg_pt, remark_pt = compute_friend_request_field_points(snap.bounds, boxes)
@@ -703,16 +706,24 @@ def _configure_friend_request_window(
             logger.info("Updated remark/alias text")
 
     if privacy_mode == "chats_only":
-        _click_privacy_option(pid, _PRIVACY_CHATS_ONLY_LABELS)
+        snap, boxes = _click_privacy_option(
+            pid, snap, boxes, request_window, _PRIVACY_CHATS_ONLY_LABELS
+        )
         logger.info("Privacy set to Chats Only")
     else:
-        _click_privacy_option(pid, _PRIVACY_ALL_LABELS)
+        snap, boxes = _click_privacy_option(
+            pid, snap, boxes, request_window, _PRIVACY_ALL_LABELS
+        )
         logger.info("Privacy set to Chats, Moments, WeRun, etc.")
 
-        _set_checkbox_by_title(pid, _HIDE_MY_POSTS_LABELS, hide_my_posts)
-        _set_checkbox_by_title(pid, _HIDE_THEIR_POSTS_LABELS, hide_their_posts)
+        snap, boxes = _set_checkbox_by_title(
+            pid, snap, boxes, request_window, _HIDE_MY_POSTS_LABELS, hide_my_posts
+        )
+        snap, boxes = _set_checkbox_by_title(
+            pid, snap, boxes, request_window, _HIDE_THEIR_POSTS_LABELS, hide_their_posts
+        )
 
-    return privacy_mode
+    return privacy_mode, snap, boxes
 
 
 def add_contact_by_wechat_id(
@@ -759,7 +770,6 @@ def add_contact_by_wechat_id(
 
         logger.info("Typing WeChat ID into global search")
         focus_and_type_search(clean_id)
-        time.sleep(0.45)
 
         if not _click_search_weixin_id_card():
             error_msg = (
@@ -852,8 +862,9 @@ def add_contact_by_wechat_id(
             }
 
         req_snap = capture_window(request_window)
-        applied_privacy = _configure_friend_request_window(
+        applied_privacy, final_snap, final_boxes = _configure_friend_request_window(
             pid,
+            request_window,
             req_snap,
             friending_msg=friending_msg,
             remark=remark,
@@ -862,17 +873,10 @@ def add_contact_by_wechat_id(
             hide_their_posts=hide_their_posts,
         )
 
-        # Re-capture before locating OK in case privacy toggle expanded window height
-        final_win = _find_window_by_titles(pid, _FRIEND_REQUEST_TITLES) or request_window
-        final_snap = capture_window(final_win)
-        final_boxes = ocr_region(final_snap)
-        ok_candidates = [
-            b
-            for b in final_boxes
-            if b.text.strip().lower() in _CONFIRM_BUTTON_LABELS
-            and b.rect.y >= final_snap.bounds.height * 0.55
-        ]
-        if not ok_candidates:
+        ok_box = find_bottom_action_box(
+            final_boxes, _CONFIRM_BUTTON_LABELS, final_snap.bounds.height * 0.55
+        )
+        if ok_box is None:
             _cleanup_friend_dialogs(pid)
             error_msg = "Could not find 'OK' button in Send Friend Request window."
             logger.warning(error_msg)
@@ -884,7 +888,6 @@ def add_contact_by_wechat_id(
                 "stage": "confirm_request",
             }
 
-        ok_box = max(ok_candidates, key=lambda b: b.rect.y)
         logger.info("Clicking 'OK' to send friend request at %s", ok_box.rect)
         click_screen_point(*final_snap.rect_to_screen_center(ok_box.rect))
 
