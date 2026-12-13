@@ -279,7 +279,7 @@ _CONFIRM_LABELS = frozenset(
 _CANCEL_LABELS = frozenset({"cancel", "取消"})
 
 
-@dataclass(frozen=True)
+@dataclass
 class ChatInfoEditError(RuntimeError):
     """Structured error raised during contact or group chat info editing."""
 

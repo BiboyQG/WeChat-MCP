@@ -1365,3 +1365,107 @@ def test_wrapped_chip_push_occluded_dot_fade_caret_and_resize_dismiss(
         )
         is None
     )
+
+    # 5. Transient macOS inline IME cursor-accessory capsule (~24x18pt blue '[中]' or
+    #    40x18pt Graphite '[ABC]' pill under the empty home caret) is ignored as empty,
+    #    whereas multiline unsent paste pushing quote_chip past bottom-40, IME capsule
+    #    overlapping an unsent short quote pill, or >54pt tall quote block with pre-draft
+    #    MUST ALL fail send verification!
+    tall_comp_rect = Rect(300.0, 1680.0, 780.0, 199.0)
+    ime_after_send = make_dark_wechat_window(1080, 1879, sidebar_x=300, composer_y=1680)
+    d_ime = ImageDraw.Draw(ime_after_send)
+    d_ime.rectangle((316, 1690, 317, 1706), fill=(228, 228, 230))  # 2px caret
+    d_ime.rounded_rectangle((312, 1710, 336, 1727), radius=5, fill=(38, 118, 235))
+    assert composer_has_unsent_content(ime_after_send, tall_comp_rect) is False
+
+    graphite_ime = make_dark_wechat_window(1080, 1879, sidebar_x=300, composer_y=1680)
+    dg = ImageDraw.Draw(graphite_ime)
+    dg.rounded_rectangle((312, 1710, 351, 1727), radius=5, fill=(132, 132, 136))
+    assert composer_has_unsent_content(graphite_ime, tall_comp_rect) is False
+
+    # 2x->1x BILINEAR full-radius (radius=h/2=9pt) 20x18pt '[中]' / Caps-Lock capsule
+    # and horizontally offset caret (gap between caret x=308 and capsule x=314) also pass
+    hi_pill = Image.new("RGB", (2160, 3758), (30, 30, 31))
+    d_hp = ImageDraw.Draw(hi_pill)
+    d_hp.rectangle((616, 3380, 619, 3412), fill=(228, 228, 230))
+    d_hp.rounded_rectangle((628, 3420, 667, 3455), radius=18, fill=(38, 118, 235))
+    assert (
+        composer_has_unsent_content(
+            hi_pill.resize((1080, 1879), Image.Resampling.BILINEAR), tall_comp_rect
+        )
+        is False
+    )
+
+    # Short 2-line gapped glyphs ('|\n1 2') and clipped 40pt gray quote pill on 88pt composer
+    # must BOTH return True without raising IndexError
+    gapped_two_line = make_dark_wechat_window(1080, 1879, sidebar_x=300, composer_y=1680)
+    d_gt = ImageDraw.Draw(gapped_two_line)
+    d_gt.rectangle((316, 1691, 318, 1703), fill=(215, 215, 218))
+    d_gt.rectangle((316, 1713, 320, 1725), fill=(215, 215, 218))
+    d_gt.rectangle((326, 1713, 330, 1725), fill=(215, 215, 218))
+    assert composer_has_unsent_content(gapped_two_line, tall_comp_rect) is True
+
+    short_88_comp = Rect(300.0, 512.0, 500.0, 88.0)
+    clipped_gray_quote = make_dark_wechat_window(800, 600, sidebar_x=300, composer_y=512)
+    ImageDraw.Draw(clipped_gray_quote).rounded_rectangle(
+        (316, 544, 355, 565), radius=4, fill=(54, 54, 56)
+    )
+    assert composer_has_unsent_content(clipped_gray_quote, short_88_comp) is True
+
+    # Narrow 40pt neutral-gray quote pill (54,54,56) is NOT ignored as an IME capsule
+    narrow_quote = make_dark_wechat_window(1080, 1879, sidebar_x=300, composer_y=1680)
+    ImageDraw.Draw(narrow_quote).rounded_rectangle(
+        (316, 1712, 355, 1733), radius=4, fill=(54, 54, 56)
+    )
+    assert composer_has_unsent_content(narrow_quote, tall_comp_rect) is True
+
+    monkeypatch.setattr(
+        rmu,
+        "find_main_wechat_window",
+        lambda _p: {"window_id": 10, "bounds": Rect(0.0, 0.0, 1080.0, 1879.0)},
+    )
+    monkeypatch.setattr(
+        rmu, "capture_window", lambda _w: make_snapshot(ime_after_send, window_id=10)
+    )
+    sent_ok, _, _, last_chip = rmu._wait_for_quoted_send_completion(
+        123, (1080, 1879), tall_comp_rect, False, tall_img, b""
+    )
+    assert sent_ok is True and last_chip is None
+
+    # Counterexample A: 4-line unsent paste pushes quote pill down to y=548..571 (past bottom-40=560)
+    multiline_unsent = make_dark_wechat_window(800, 600, sidebar_x=250, composer_y=450)
+    dm = ImageDraw.Draw(multiline_unsent)
+    for row_y in (460, 480, 500, 520):
+        dm.rectangle((268, row_y, 460, row_y + 12), fill=(215, 215, 218))
+    dm.rounded_rectangle((268, 548, 520, 571), radius=4, fill=(56, 56, 58))
+    monkeypatch.setattr(
+        rmu,
+        "find_main_wechat_window",
+        lambda _p: {"window_id": 10, "bounds": Rect(0.0, 0.0, 800.0, 600.0)},
+    )
+    monkeypatch.setattr(
+        rmu, "capture_window", lambda _w: make_snapshot(multiline_unsent, window_id=10)
+    )
+    sent_multi, _, _, _ = rmu._wait_for_quoted_send_completion(
+        123, (800, 600), Rect(250.0, 450.0, 550.0, 150.0), False, multiline_unsent, b""
+    )
+    assert sent_multi is False
+
+    # Counterexample B: unsent line-1 text + IME capsule overlapping short quote pill
+    ime_overlap_unsent = make_dark_wechat_window(1080, 1879, sidebar_x=300, composer_y=1680)
+    do = ImageDraw.Draw(ime_overlap_unsent)
+    do.rectangle((316, 1691, 392, 1704), fill=(215, 215, 218))  # unsent line-1 text!
+    do.rounded_rectangle((316, 1716, 398, 1739), radius=4, fill=(54, 54, 56))
+    do.rounded_rectangle((388, 1710, 414, 1727), radius=5, fill=(38, 118, 235))
+    monkeypatch.setattr(
+        rmu,
+        "find_main_wechat_window",
+        lambda _p: {"window_id": 10, "bounds": Rect(0.0, 0.0, 1080.0, 1879.0)},
+    )
+    monkeypatch.setattr(
+        rmu, "capture_window", lambda _w: make_snapshot(ime_overlap_unsent, window_id=10)
+    )
+    sent_overlap, _, _, _ = rmu._wait_for_quoted_send_completion(
+        123, (1080, 1879), tall_comp_rect, False, tall_img, b""
+    )
+    assert sent_overlap is False

@@ -91,7 +91,7 @@ _UNAVAILABLE_QUOTE_PHRASES = (
 )
 
 
-@dataclass(frozen=True)
+@dataclass
 class QuoteReplyError(RuntimeError):
     """Structured error raised when locating or attaching a quote target fails."""
 
@@ -406,6 +406,113 @@ def _local_exclusion_boxes(
     ]
 
 
+def _is_caret_with_transient_ime_capsule(
+    image_1x: Image.Image,
+    composer_area: Rect,
+    cols: list[tuple[int, int, int, int, list[int], int, int]],
+    ch: int,
+) -> bool:
+    """
+    Return True when active foreground columns `cols` in the top-left home-caret
+    corner (`cx <= 64`) consist solely of an optional `1..3pt` vertical caret on
+    line 1 plus macOS's transient inline input-source/Caps-Lock capsule (`[中]` /
+    `[ABC]`, `14..48pt` wide, sitting at `cy >= 14` directly beneath the caret).
+    """
+    if not cols or cols[-1][0] > 64:
+        return False
+
+    # Locate the lower capsule rows: contiguous rows at cy >= 14 spanning >= 14px wide.
+    max_cy = max(c[2] for c in cols)
+    if max_cy < 24 or max_cy > min(ch - 1, 54):
+        return False
+
+    col_map = {c[0]: c[4] for c in cols}
+    cap_rows: list[tuple[int, int, int, int]] = []
+    for ry in range(14, max_cy + 1):
+        active_xs = [c[0] for c in cols if c[4][ry] >= 18]
+        if not active_xs:
+            continue
+        rw = active_xs[-1] - active_xs[0] + 1
+        if rw >= 8 and (len(active_xs) / rw) >= 0.65:
+            cap_rows.append((ry, active_xs[0], active_xs[-1], len(active_xs)))
+
+    if not cap_rows:
+        return False
+    # Capsule rows must form a single contiguous vertical block
+    if cap_rows[-1][0] - cap_rows[0][0] + 1 != len(cap_rows):
+        return False
+
+    cap_y0 = cap_rows[0][0]
+    cap_y1 = cap_rows[-1][0]
+    cap_h = cap_y1 - cap_y0 + 1
+    min_cap_h = 8 if cap_y1 >= ch - 1 else 12
+    if cap_y0 < 15 or not (min_cap_h <= cap_h <= 25):
+        return False
+
+    cap_x0 = min(r[1] for r in cap_rows)
+    cap_x1 = max(r[2] for r in cap_rows)
+    cap_w = cap_x1 - cap_x0 + 1
+    if not (14 <= cap_w <= 48):
+        return False
+
+    # Every column across [cap_x0..cap_x1] must participate, with solid pill fill.
+    if any(x not in col_map for x in range(cap_x0, cap_x1 + 1)):
+        return False
+    area = cap_w * cap_h
+    filled = sum(
+        1
+        for ry in range(cap_y0, cap_y1 + 1)
+        for x in range(cap_x0, cap_x1 + 1)
+        if col_map[x][ry] >= 18
+    )
+    hi_filled = sum(
+        1
+        for ry in range(cap_y0, cap_y1 + 1)
+        for x in range(cap_x0, cap_x1 + 1)
+        if col_map[x][ry] >= 60
+    )
+    solid_rows = sum(
+        1
+        for ry in range(cap_y0, cap_y1 + 1)
+        if sum(1 for x in range(cap_x0, cap_x1 + 1) if col_map[x][ry] >= 18)
+        >= math.ceil(cap_w * 0.75)
+    )
+    if (filled / area) < 0.72 or (hi_filled / area) < 0.50 or solid_rows < 2:
+        return False
+
+    # Nothing may appear below the capsule (allowing 1px rounded bottom arc inside
+    # [cap_x0..cap_x1]), and rows above cap_y0 must be empty or a single vertical caret.
+    upper_end = max(0, cap_y0 - 1)
+    upper_cols: list[tuple[int, int, int, int, list[int], int, int]] = []
+    for cx_i, _, col_y1, _, diffs, side, _ in cols:
+        in_cap_x = cap_x0 <= cx_i <= cap_x1
+        if col_y1 > (cap_y1 + 1 if in_cap_x else cap_y0 - 1):
+            return False
+        u_diffs = diffs[: upper_end if in_cap_x else cap_y0]
+        uy0 = -1
+        uy1 = -1
+        u_peak = 0
+        u_py = 0
+        for uy, d in enumerate(u_diffs):
+            if d >= 18:
+                if uy0 < 0:
+                    uy0 = uy
+                uy1 = uy
+                if d > u_peak:
+                    u_peak = d
+                    u_py = uy
+        if uy0 >= 0:
+            upper_cols.append((cx_i, uy0, uy1, u_peak, u_diffs, side, u_py))
+
+    if upper_cols and not _is_single_vertical_caret_cluster(upper_cols):
+        return False
+
+    # Never mistake a narrow >=36pt neutral-gray WeChat quote pill for an IME capsule.
+    if cap_w >= 36 and detect_composer_quote_chip(image_1x, composer_area) is not None:
+        return False
+    return True
+
+
 def composer_has_unsent_content(
     image_1x: Image.Image,
     composer_area: Rect,
@@ -416,7 +523,8 @@ def composer_has_unsent_content(
     Return True when the composer text/quote zone above the bottom 48pt toolbar
     contains unsent foreground text (including narrow single-char replies like
     `'1'`, `'!'`, `'.'`) or an attached quote pill, while ignoring a focused
-    `1..3pt` blinking vertical cursor `|`.
+    `1..3pt` blinking vertical cursor `|` (and macOS's transient inline input-source
+    capsule directly beneath an empty home cursor).
     """
     w, h = image_1x.size
     if w <= 16 or h <= 16:
@@ -468,12 +576,18 @@ def composer_has_unsent_content(
                     peak_y = cy_i
         if cy_min >= 0:
             cols.append((cx_i, cy_min, cy_max, peak, diffs, 1, peak_y))
-            if len(cols) > 6 or (cols[-1][0] - cols[0][0] + 1) > 6:
+            if len(cols) > 48 or (cols[-1][0] - cols[0][0] + 1) > 48:
                 return True
 
     if not cols:
         return False
-    return not _is_single_vertical_caret_cluster(cols)
+    if _is_single_vertical_caret_cluster(cols):
+        return False
+    if exclude_rect is None and _is_caret_with_transient_ime_capsule(
+        rgb, clamped, cols, ch
+    ):
+        return False
+    return True
 
 
 def _composer_changed_beyond_caret(
@@ -1590,8 +1704,11 @@ def _wait_for_quoted_send_completion(
                     has_content = composer_has_unsent_content(snap.image_1x, comp)
         else:
             layout = detect_main_window_layout(snap.image_1x)
-            if layout.composer_area is not None:
-                comp = layout.composer_area
+            if layout.composer_area is None:
+                last_snap = snap
+                last_chip = None
+                return None
+            comp = layout.composer_area
             chip = detect_composer_quote_chip(snap.image_1x, comp)
             has_content = composer_has_unsent_content(snap.image_1x, comp)
 
