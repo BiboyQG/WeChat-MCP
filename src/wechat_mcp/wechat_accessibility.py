@@ -1305,14 +1305,18 @@ def _find_exact_match_in_entries(
     """
     target = contact_name.strip()
     target_lower = target.lower()
+    target_compact = re.sub(r"\s+", "", target_lower)
     headers = _build_section_headers(entries)
 
     contact_exact = None
     contact_ci = None
+    contact_ws: list[ScreenTarget] = []
     most_used_exact = None
     most_used_ci = None
+    most_used_ws: list[ScreenTarget] = []
     group_exact = None
     group_ci = None
+    group_ws: list[ScreenTarget] = []
     feature_match = None
 
     for entry in entries:
@@ -1322,13 +1326,18 @@ def _find_exact_match_in_entries(
         entry_clean = entry.text.strip()
         is_exact = entry_clean == target
         is_ci = entry_clean.lower() == target_lower
+        is_ws = (
+            not is_ci
+            and len(target_compact) >= 3
+            and re.sub(r"\s+", "", entry_clean.lower()) == target_compact
+        )
         is_file_transfer_alias = (
             expected_kind is None
             and section in ("Contacts", "Features", "Most used")
             and target_lower in FILE_TRANSFER_NAMES
             and entry_clean.lower() in FILE_TRANSFER_NAMES
         )
-        if not (is_ci or is_file_transfer_alias):
+        if not (is_ci or is_ws or is_file_transfer_alias):
             continue
 
         if section == "Contacts":
@@ -1336,42 +1345,75 @@ def _find_exact_match_in_entries(
                 contact_exact = entry.element
             elif is_ci and contact_ci is None:
                 contact_ci = entry.element
+            elif is_ws:
+                contact_ws.append(entry.element)
             elif is_file_transfer_alias and feature_match is None:
                 feature_match = entry.element
-        elif section == "Most used" and is_ci:
+        elif section == "Most used" and (is_ci or is_ws):
             if is_exact and most_used_exact is None:
                 most_used_exact = entry.element
-            elif most_used_ci is None:
+            elif is_ci and most_used_ci is None:
                 most_used_ci = entry.element
+            elif is_ws:
+                most_used_ws.append(entry.element)
         elif section == "Group Chats":
             if is_exact and group_exact is None:
                 group_exact = entry.element
-            elif group_ci is None:
+            elif is_ci and group_ci is None:
                 group_ci = entry.element
+            elif is_ws:
+                group_ws.append(entry.element)
         elif is_file_transfer_alias:
             if feature_match is None:
                 feature_match = entry.element
 
+    u_contact_ws = contact_ws[0] if len(contact_ws) == 1 else None
+    u_most_ws = most_used_ws[0] if len(most_used_ws) == 1 else None
+    u_group_ws = group_ws[0] if len(group_ws) == 1 else None
+
     if expected_kind == "contact":
-        return contact_exact or contact_ci or (
-            (most_used_exact or most_used_ci)
-            if (allow_most_used_fallback and group_exact is None and group_ci is None)
-            else None
+        return (
+            contact_exact
+            or contact_ci
+            or u_contact_ws
+            or (
+                (most_used_exact or most_used_ci or u_most_ws)
+                if (
+                    allow_most_used_fallback
+                    and group_exact is None
+                    and group_ci is None
+                    and not group_ws
+                )
+                else None
+            )
         )
     if expected_kind == "group":
-        return group_exact or group_ci or (
-            (most_used_exact or most_used_ci)
-            if (allow_most_used_fallback and contact_exact is None and contact_ci is None)
-            else None
+        return (
+            group_exact
+            or group_ci
+            or u_group_ws
+            or (
+                (most_used_exact or most_used_ci or u_most_ws)
+                if (
+                    allow_most_used_fallback
+                    and contact_exact is None
+                    and contact_ci is None
+                    and not contact_ws
+                )
+                else None
+            )
         )
 
     return (
         contact_exact
         or contact_ci
+        or u_contact_ws
         or most_used_exact
         or most_used_ci
+        or u_most_ws
         or group_exact
         or group_ci
+        or u_group_ws
         or feature_match
     )
 

@@ -25,13 +25,14 @@ Drive WeChat for Mac (`4.x+`, English or Simplified Chinese UI, Dark or Light Mo
 - **Never re-fetch newer messages**: Start with `fetch_messages_by_chat(chat_name=..., limit=50, offset=0)`. If `has_more` is `true` and older context is needed (for history search, action-item extraction, or relationship/topic summaries), call again with `offset=next_offset` (e.g., `limit=50, offset=50`, then `offset=100`) instead of increasing `limit`.
 - **Interpret visual records accurately**:
   - `sender` is `"ME"`, `"OTHER"`, or `"UNKNOWN"` (centered system cards or service-account notifications).
-  - Messages come from 2D visual bubble segmentation + Apple Vision OCR; pure stickers, images, or voice notes without text inside the bubble may not appear as text lines.
+  - Forwarded multi-message bundles (`Chat History` / `聊天记录`) in the returned page are expanded automatically by default (`expand_forwarded=True`), adding `forwarded_title`, `forwarded_messages` (`[{"sender", "time", "text"}]`), and `forwarded_truncated` to that message while still counting as 1 top-level item for `limit`/`offset`/`next_offset`. Pass `expand_forwarded=False` during rapid multi-chat triage if forwarded bundle contents are not needed.
+  - Messages come from 2D visual bubble segmentation + Apple Vision OCR; pure stickers, images, or voice notes without text inside a main-chat bubble may not appear as text lines (inside expanded forwarded bundles, image/media-only entries appear as `"[Image / non-text media]"`).
 
 ## 3. Multi-Chat Triage
 
 When asked to check multiple chats or catch up on unread updates:
 1. Call `list_recent_chats()` to inspect `current_chat` and visible `recent_chats`.
-2. Fetch `limit=20, offset=0` for each target chat.
+2. Fetch `limit=20, offset=0` for each target chat (optionally with `expand_forwarded=False` for faster scanning when forwarded bundle details are not needed upfront).
 3. Group results concisely for the user:
    - **Action / Reply Needed**: Direct questions, scheduling prompts, or pending requests where the latest turn is `"OTHER"`.
    - **Updates / FYI**: Informational messages or resolved threads.

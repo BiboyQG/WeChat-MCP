@@ -54,17 +54,21 @@ def test_mcp_v2_tools_annotations_schemas_and_ergonomics(
             or {"error": "not found", "candidates": {"contacts": ["File Transfer"], "group_chats": []}}
         ),
     )
+    fetch_calls: list[tuple[int, int, bool]] = []
     monkeypatch.setattr(
         server_mod,
         "fetch_messages_page",
-        lambda limit=50, offset=0: {
-            "messages": [{"sender": "ME", "text": f"msg@{offset}"}],
-            "returned_count": 1,
-            "offset": offset,
-            "limit": limit,
-            "has_more": offset < 50,
-            "next_offset": (offset + 1) if offset < 50 else None,
-        },
+        lambda limit=50, offset=0, expand_forwarded=True: (
+            fetch_calls.append((limit, offset, expand_forwarded))
+            or {
+                "messages": [{"sender": "ME", "text": f"msg@{offset}"}],
+                "returned_count": 1,
+                "offset": offset,
+                "limit": limit,
+                "has_more": offset < 50,
+                "next_offset": (offset + 1) if offset < 50 else None,
+            }
+        ),
     )
     monkeypatch.setattr(
         server_mod,
@@ -87,6 +91,9 @@ def test_mcp_v2_tools_annotations_schemas_and_ergonomics(
                 "publish_moment",
             }
             assert "media_paths" in by_name["publish_moment"].input_schema["properties"]
+            fetch_props = by_name["fetch_messages_by_chat"].input_schema["properties"]
+            assert "expand_forwarded" in fetch_props
+            assert fetch_props["expand_forwarded"]["default"] is True
             reply_props = by_name["reply_to_messages_by_chat"].input_schema["properties"]
             assert "quote_message" in reply_props
             assert "quote_sender" in reply_props
@@ -128,11 +135,17 @@ def test_mcp_v2_tools_annotations_schemas_and_ergonomics(
             r_ci = _extract_payload(
                 await client.call_tool(
                     "fetch_messages_by_chat",
-                    {"chat_name": "file transfer", "limit": 10, "offset": 10},
+                    {
+                        "chat_name": "file transfer",
+                        "limit": 10,
+                        "offset": 10,
+                        "expand_forwarded": False,
+                    },
                 )
             )
             assert r_ci["ok"] is True
             assert r_ci["offset"] == 10
+            assert fetch_calls == [(10, 0, True), (10, 10, False)]
             assert open_calls == []  # Case-insensitive active-chat reuse avoided global search!
 
             # 3. Disambiguation candidates on missing chat
@@ -297,7 +310,8 @@ def test_mcp_v2_concurrent_tool_calls_are_serialized(
         sent_log.append((active_chat["name"], list(msgs)))
         return list(msgs)
 
-    def fake_fetch_page(limit: int = 50, offset: int = 0):
+    def fake_fetch_page(limit: int = 50, offset: int = 0, expand_forwarded: bool = True):
+        _ = expand_forwarded
         in_flight["count"] += 1
         in_flight["max_seen"] = max(in_flight["max_seen"], in_flight["count"])
         both_arrived.wait(timeout=1.0)

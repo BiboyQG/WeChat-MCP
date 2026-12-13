@@ -30,6 +30,25 @@ EXCLUDED_MAIN_WINDOW_TITLES = frozenset(
     }
 )
 
+CHAT_HISTORY_WINDOW_TITLE_RE = re.compile(
+    r"^(?:Chat\s+History(?:\s+for\s+.+)?|(?:.+的)?聊天[记記][录錄])$",
+    re.IGNORECASE,
+)
+
+
+def is_chat_history_window_title(title: str) -> bool:
+    """Return True when `title` matches a WeChat forwarded `Chat History` / `聊天记录` viewer window."""
+    cleaned = title.strip()
+    return bool(cleaned) and bool(CHAT_HISTORY_WINDOW_TITLE_RE.match(cleaned))
+
+
+def is_excluded_main_window_title(title: str) -> bool:
+    """Return True when `title` belongs to a known auxiliary or forwarded-history WeChat window."""
+    cleaned = title.strip()
+    return cleaned in EXCLUDED_MAIN_WINDOW_TITLES or is_chat_history_window_title(
+        cleaned
+    )
+
 
 @dataclass(frozen=True)
 class Rect:
@@ -686,7 +705,7 @@ def find_main_wechat_window(pid: int) -> dict[str, Any]:
     candidates = [
         w
         for w in windows
-        if w["title"] not in EXCLUDED_MAIN_WINDOW_TITLES
+        if not is_excluded_main_window_title(w["title"])
         and w["bounds"].width >= 450.0
         and w["bounds"].height >= 320.0
     ]

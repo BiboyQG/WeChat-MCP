@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from difflib import SequenceMatcher
 import re
 import time
@@ -10,6 +10,12 @@ from typing import Any, Literal
 from PIL import Image
 
 from . import wechat_accessibility as _wx_ax
+from .forwarded_messages_utils import (
+    ForwardedSubMessage,
+    detect_forwarded_card,
+    ensure_main_window_frontmost,
+    expand_forwarded_card,
+)
 from .logging_config import logger
 from .wechat_accessibility import (
     _cluster_and_merge_lines,
@@ -17,6 +23,7 @@ from .wechat_accessibility import (
     get_or_capture_main_window,
     get_upward_scroll_sign,
     is_wechat_green_rgb,
+    poll_until,
     post_scroll,
 )
 from .wechat_vision import (
@@ -46,9 +53,25 @@ SenderLabel = Literal["ME", "OTHER", "UNKNOWN"]
 class ChatMessage:
     sender: SenderLabel
     text: str
+    forwarded_title: str | None = None
+    forwarded_messages: list[ForwardedSubMessage] | None = None
+    forwarded_truncated: bool = False
+    forwarded_error: str | None = None
 
-    def to_dict(self) -> dict[str, str]:
-        return asdict(self)
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "sender": self.sender,
+            "text": self.text,
+        }
+        if self.forwarded_messages is not None:
+            payload["forwarded_title"] = self.forwarded_title or ""
+            payload["forwarded_messages"] = [
+                item.to_dict() for item in self.forwarded_messages
+            ]
+            payload["forwarded_truncated"] = self.forwarded_truncated
+            if self.forwarded_error is not None:
+                payload["forwarded_error"] = self.forwarded_error
+        return payload
 
 
 @dataclass(frozen=True)
@@ -926,6 +949,9 @@ def scroll_to_bottom(pid: int) -> tuple[WindowSnapshot, Rect, int]:
     if layout.message_area is None:
         raise RuntimeError("Could not detect WeChat chat message area on screen")
 
+    ensure_main_window_frontmost(
+        pid, snapshot.window_id, snapshot.bounds, snapshot.title
+    )
     was_calibrated = _wx_ax._CACHED_UPWARD_SCROLL_SIGN is not None
     win_info = {
         "window_id": snapshot.window_id,
@@ -957,20 +983,31 @@ def _normalize_for_align(text: str) -> str:
     return " ".join(text.split())
 
 
-def merge_older_messages(
+def _copy_forwarded_metadata(dst: ChatMessage, src: ChatMessage) -> None:
+    if dst.forwarded_messages is None and src.forwarded_messages is not None:
+        dst.forwarded_title = src.forwarded_title
+        dst.forwarded_messages = src.forwarded_messages
+        dst.forwarded_truncated = src.forwarded_truncated
+        dst.forwarded_error = src.forwarded_error
+
+
+def merge_older_messages_with_alignment(
     older_visible: list[ChatMessage],
     accumulated: list[ChatMessage],
-) -> tuple[list[ChatMessage], bool]:
+) -> tuple[list[ChatMessage], bool, dict[int, int]]:
     """
     Prepend newly revealed older messages onto accumulated history using
-    semi-global suffix-to-prefix sequence alignment (older_visible[i0:] against
-    accumulated[j0:j1]), tolerating isolated mid-screen OCR indels or top-edge
-    jitter without deleting real interior messages on repeated short replies.
+    semi-global suffix-to-prefix sequence alignment (`older_visible[i0:]` against
+    `accumulated[j0:j1]`), returning `(merged_messages, added, vis_to_merged_idx)`.
     """
     if not older_visible:
-        return accumulated, False
+        return accumulated, False, {}
     if not accumulated:
-        return list(older_visible), True
+        return (
+            list(older_visible),
+            True,
+            {idx: idx for idx in range(len(older_visible))},
+        )
 
     m = len(older_visible)
     p = min(len(accumulated), m + 6)
@@ -1009,6 +1046,9 @@ def merge_older_messages(
     dp: list[list[tuple[float, int, int] | None]] = [
         [None] * (p + 1) for _ in range(m + 1)
     ]
+    parent: list[list[tuple[int, int, bool] | None]] = [
+        [None] * (p + 1) for _ in range(m + 1)
+    ]
 
     max_j0 = min(2, p - 1)
     for i0 in range(m):
@@ -1018,6 +1058,7 @@ def merge_older_messages(
             cand = (init_score, i0, -j0)
             if cur is None or cand > (cur[0], cur[1], -cur[2]):
                 dp[i0][j0] = (init_score, i0, j0)
+                parent[i0][j0] = None
 
     def _better(
         cand: tuple[float, int, int], existing: tuple[float, int, int] | None
@@ -1043,43 +1084,145 @@ def merge_older_messages(
                 nxt = (score + scores[i][j], i0, j0)
                 if _better(nxt, dp[i + 1][j + 1]):
                     dp[i + 1][j + 1] = nxt
+                    parent[i + 1][j + 1] = (i, j, True)
 
             if started and i < m:
                 nxt = (score + gap_penalty, i0, j0)
                 if _better(nxt, dp[i + 1][j]):
                     dp[i + 1][j] = nxt
+                    parent[i + 1][j] = (i, j, False)
 
             if started and j < p:
                 nxt = (score + gap_penalty, i0, j0)
                 if _better(nxt, dp[i][j + 1]):
                     dp[i][j + 1] = nxt
+                    parent[i][j + 1] = (i, j, False)
 
     best_end: tuple[float, int, int] | None = None
+    best_j1 = 0
     for j1 in range(1, p + 1):
         cand = dp[m][j1]
         if cand is not None and cand[0] >= 2.0 and _better(cand, best_end):
             best_end = cand
+            best_j1 = j1
 
     if best_end is not None:
         _, i0, j0 = best_end
+        aligned_pairs: dict[int, int] = {}
+        ci, cj = m, best_j1
+        while (ci, cj) != (i0, j0):
+            step_info = parent[ci][cj]
+            if step_info is None:
+                break
+            pi, pj, is_diag = step_info
+            if is_diag and scores[pi][pj] > 0.0:
+                aligned_pairs[pi] = pj
+            ci, cj = pi, pj
+
+        if j0 > 0:
+            head_k = min(i0, j0)
+            for r in range(head_k):
+                vis_r = i0 - head_k + r
+                acc_r = j0 - head_k + r
+                if older_visible[vis_r].sender == accumulated[acc_r].sender:
+                    _copy_forwarded_metadata(older_visible[vis_r], accumulated[acc_r])
+
+        for vis_i, acc_j in aligned_pairs.items():
+            if (
+                accumulated[acc_j].forwarded_messages is None
+                and len(older_visible[vis_i].text) > len(accumulated[acc_j].text)
+            ):
+                accumulated[acc_j].text = older_visible[vis_i].text
+
         if i0 < j0:
-            return accumulated, False
+            vis_map = dict(aligned_pairs)
+            for r in range(i0):
+                acc_r = j0 - i0 + r
+                if older_visible[r].sender == accumulated[acc_r].sender:
+                    vis_map[r] = acc_r
+            return accumulated, False, vis_map
+
         if i0 == j0:
             if j0 > 0 and any(
                 len(older_visible[idx].text) > len(accumulated[idx].text)
+                or older_visible[idx].sender != accumulated[idx].sender
                 for idx in range(j0)
             ):
-                return older_visible[:i0] + accumulated[j0:], True
-            return accumulated, False
-        merged = older_visible[:i0] + accumulated[j0:]
-        return merged, len(merged) > len(accumulated)
+                merged_eq = older_visible[:i0] + accumulated[j0:]
+                vis_map = {idx: idx for idx in range(i0)}
+                for vis_i, acc_j in aligned_pairs.items():
+                    if acc_j >= j0:
+                        vis_map[vis_i] = acc_j
+                return merged_eq, True, vis_map
+            vis_map = {
+                idx: idx
+                for idx in range(i0)
+                if older_visible[idx].sender == accumulated[idx].sender
+            }
+            vis_map.update(aligned_pairs)
+            return accumulated, False, vis_map
 
-    return older_visible + accumulated, True
+        shift = i0 - j0
+        merged = older_visible[:i0] + accumulated[j0:]
+        vis_map = {idx: idx for idx in range(i0)}
+        for vis_i, acc_j in aligned_pairs.items():
+            if acc_j >= j0:
+                vis_map[vis_i] = acc_j + shift
+        return merged, len(merged) > len(accumulated), vis_map
+
+    return (
+        older_visible + accumulated,
+        True,
+        {idx: idx for idx in range(m)},
+    )
+
+
+def merge_older_messages(
+    older_visible: list[ChatMessage],
+    accumulated: list[ChatMessage],
+) -> tuple[list[ChatMessage], bool]:
+    """
+    Prepend newly revealed older messages onto accumulated history using
+    semi-global suffix-to-prefix sequence alignment (`older_visible[i0:]` against
+    `accumulated[j0:j1]`), tolerating isolated mid-screen OCR indels or top-edge
+    jitter without deleting real interior messages on repeated short replies.
+    """
+    merged, added, _ = merge_older_messages_with_alignment(older_visible, accumulated)
+    return merged, added
+
+
+def _stabilize_main_window_after_popup(
+    pid: int, pre_bounds: Rect
+) -> tuple[dict[str, Any], WindowSnapshot]:
+    """
+    Re-capture the main WeChat window after closing a `Chat History` popup, waiting
+    briefly if a tiling window manager (e.g. AeroSpace) is restoring `pre_bounds`.
+    """
+    main_win = find_main_wechat_window(pid)
+    if main_win["bounds"] != pre_bounds:
+        prev_b = main_win["bounds"]
+
+        def _settled() -> dict[str, Any] | None:
+            nonlocal prev_b
+            cur_w = find_main_wechat_window(pid)
+            if cur_w["bounds"] == pre_bounds or cur_w["bounds"] == prev_b:
+                return cur_w
+            prev_b = cur_w["bounds"]
+            return None
+
+        settled_w = poll_until(_settled, timeout=0.36, interval=0.06, sleep_first=True)
+        if settled_w is not None:
+            main_win = settled_w
+    return main_win, capture_window(main_win)
 
 
 def _collect_recent_messages_raw(
     stop_count: int,
     max_scrolls: int | None = None,
+    *,
+    expand_forwarded: bool = False,
+    page_offset: int = 0,
+    page_limit: int | None = None,
 ) -> tuple[list[ChatMessage], bool]:
     """
     Collect up to `stop_count` recent messages from the currently open chat,
@@ -1095,6 +1238,8 @@ def _collect_recent_messages_raw(
     last_window_size = snapshot.image_1x.size
 
     upward_lines = _compute_upward_step_units(message_area)
+    page_lo = max(0, page_offset)
+    page_hi = (page_lo + page_limit) if page_limit is not None else stop_count
 
     messages: list[ChatMessage] = []
     last_sig: bytes | None = None
@@ -1136,6 +1281,8 @@ def _collect_recent_messages_raw(
             )
             moved_up = shift_dy > 2
             at_top = same_frame and unchanged_scrolls >= 2
+            visible_located: list[LocatedChatMessage] = []
+            vis_to_msg: dict[int, int] = {}
 
             if last_sig is None or not same_frame:
                 prev_image_1x = cached_image_1x
@@ -1230,7 +1377,7 @@ def _collect_recent_messages_raw(
                     if shift_dy > 0
                     else message_area.height * 0.48
                 )
-                visible = fuse_bubbles_and_ocr(
+                visible_located = fuse_bubbles_and_ocr_located(
                     cached_bubbles,
                     cached_ocr_boxes,
                     message_area,
@@ -1238,8 +1385,14 @@ def _collect_recent_messages_raw(
                     drop_bottom_clipped=cached_drop_bottom,
                     bottom_clip_max_height=cached_bottom_clip_max_h,
                 )
+                visible = [
+                    ChatMessage(sender=item.sender, text=item.text)
+                    for item in visible_located
+                ]
 
-                messages, added = merge_older_messages(visible, messages)
+                messages, added, vis_to_msg = merge_older_messages_with_alignment(
+                    visible, messages
+                )
                 if added:
                     no_new_counter = 0
                     empty_moving_scrolls = 0
@@ -1248,11 +1401,20 @@ def _collect_recent_messages_raw(
                 else:
                     no_new_counter += 1
             elif at_top:
+                if cached_image_1x is None or (cached_bubbles and not cached_ocr_boxes):
+                    cached_bubbles = detect_message_bubbles(
+                        snapshot.image_1x, message_area
+                    )
+                    cached_ocr_boxes = (
+                        ocr_region(snapshot, message_area) if cached_bubbles else []
+                    )
+                    cached_image_1x = snapshot.image_1x
+                    cached_message_area = message_area
                 if (
                     cached_bubbles
                     and cached_bubbles[0].rect.y <= cached_message_area.y + 4.0
                 ):
-                    visible = fuse_bubbles_and_ocr(
+                    visible_located = fuse_bubbles_and_ocr_located(
                         cached_bubbles,
                         cached_ocr_boxes,
                         cached_message_area,
@@ -1260,7 +1422,13 @@ def _collect_recent_messages_raw(
                         drop_bottom_clipped=cached_drop_bottom,
                         bottom_clip_max_height=cached_bottom_clip_max_h,
                     )
-                    messages, added = merge_older_messages(visible, messages)
+                    visible = [
+                        ChatMessage(sender=item.sender, text=item.text)
+                        for item in visible_located
+                    ]
+                    messages, added, vis_to_msg = merge_older_messages_with_alignment(
+                        visible, messages
+                    )
                 else:
                     added = False
                 if added:
@@ -1272,7 +1440,141 @@ def _collect_recent_messages_raw(
             max_empty_scrolls = max(
                 20, int(600.0 / max(12.0, _compute_upward_step_px(message_area)))
             )
-            if at_top or no_new_counter >= 4 or empty_moving_scrolls >= max_empty_scrolls:
+            will_exhaust = (
+                at_top
+                or no_new_counter >= 4
+                or empty_moving_scrolls >= max_empty_scrolls
+            )
+            will_stop = (
+                will_exhaust
+                or len(messages) >= stop_count
+                or (max_scrolls is not None and scrolls >= max_scrolls)
+            )
+
+            if expand_forwarded and visible_located and vis_to_msg:
+                frame_drifted = False
+                drifted_ref_located: list[LocatedChatMessage] | None = None
+                pre_popup_img = snapshot.image_1x
+                pre_popup_cg = snapshot.cg_image
+                pre_popup_area = message_area
+                # Record bottom-up duplicate occurrence rank among identical (sender, text)
+                # cards on this frame so reflow recovery never confuses duplicate bundles.
+                dup_counts: dict[tuple[str, str], int] = {}
+                vis_occ_rank: dict[int, int] = {}
+                for v_i in range(len(visible_located) - 1, -1, -1):
+                    key = (
+                        visible_located[v_i].sender,
+                        _normalize_for_align(visible_located[v_i].text),
+                    )
+                    occ = dup_counts.get(key, 0) + 1
+                    dup_counts[key] = occ
+                    vis_occ_rank[v_i] = occ
+
+                for v_i in range(len(visible_located) - 1, -1, -1):
+                    m_i = vis_to_msg.get(v_i)
+                    if m_i is None or not (0 <= m_i < len(messages)):
+                        continue
+                    rev_idx = len(messages) - 1 - m_i
+                    if not (page_lo <= rev_idx < page_hi):
+                        continue
+                    target_msg = messages[m_i]
+                    if target_msg.forwarded_messages is not None:
+                        continue
+
+                    orig_loc = visible_located[v_i]
+                    # Fast pre-check on the pre-popup frame avoids re-OCRing the drifted
+                    # window for ordinary text/media messages above an expanded card.
+                    if (
+                        detect_forwarded_card(
+                            orig_loc,
+                            pre_popup_img,
+                            pre_popup_area,
+                            cg_image=pre_popup_cg,
+                        )
+                        is None
+                    ):
+                        continue
+
+                    loc_item = orig_loc
+                    if frame_drifted:
+                        if drifted_ref_located is None:
+                            ref_bubbles = detect_message_bubbles(
+                                snapshot.image_1x, message_area
+                            )
+                            ref_boxes = (
+                                ocr_region(snapshot, message_area)
+                                if ref_bubbles
+                                else []
+                            )
+                            cached_bubbles = ref_bubbles
+                            cached_ocr_boxes = ref_boxes
+                            cached_image_1x = snapshot.image_1x
+                            cached_message_area = message_area
+                            drifted_ref_located = fuse_bubbles_and_ocr_located(
+                                ref_bubbles,
+                                ref_boxes,
+                                message_area,
+                                drop_bottom_clipped=cached_drop_bottom,
+                                bottom_clip_max_height=cached_bottom_clip_max_h,
+                            )
+                        want_key = (
+                            orig_loc.sender,
+                            _normalize_for_align(orig_loc.text),
+                        )
+                        want_occ = vis_occ_rank.get(v_i, 1)
+                        seen_occ = 0
+                        relocated = None
+                        for cand_loc in reversed(drifted_ref_located):
+                            if (
+                                cand_loc.sender,
+                                _normalize_for_align(cand_loc.text),
+                            ) == want_key:
+                                seen_occ += 1
+                                if seen_occ == want_occ:
+                                    relocated = cand_loc
+                                    break
+                        if relocated is None:
+                            continue
+                        loc_item = relocated
+
+                    card = detect_forwarded_card(
+                        loc_item,
+                        snapshot.image_1x,
+                        message_area,
+                        cg_image=snapshot.cg_image,
+                    )
+                    if card is None:
+                        continue
+
+                    pre_bounds = snapshot.bounds
+                    exp = expand_forwarded_card(
+                        pid, snapshot, message_area, card, upward_sign
+                    )
+                    target_msg.forwarded_title = exp.title
+                    target_msg.forwarded_messages = exp.messages
+                    target_msg.forwarded_truncated = exp.truncated
+                    target_msg.forwarded_error = exp.error
+
+                    _, snapshot = _stabilize_main_window_after_popup(pid, pre_bounds)
+                    if snapshot.image_1x.size != last_window_size:
+                        layout = detect_main_window_layout(snapshot.image_1x)
+                        last_window_size = snapshot.image_1x.size
+                        if layout.message_area is not None:
+                            message_area = layout.message_area
+                            upward_lines = _compute_upward_step_units(message_area)
+                    center = snapshot.rect_to_screen_center(message_area)
+                    post_sig = _message_area_signature(snapshot.image_1x, message_area)
+                    if not _signatures_match(post_sig, cur_sig):
+                        frame_drifted = True
+                        drifted_ref_located = None
+                        cur_sig = post_sig
+                        cur_profile = compute_row_profile(
+                            snapshot.image_1x, message_area
+                        )
+                        cached_image_1x = None
+                        cached_ocr_boxes = []
+
+            if will_exhaust:
                 exhausted = True
                 break
             if len(messages) >= stop_count:
@@ -1368,10 +1670,13 @@ def fetch_messages_page(
     limit: int = 50,
     offset: int = 0,
     max_scrolls: int | None = None,
+    expand_forwarded: bool = True,
 ) -> dict[str, Any]:
     """
     Fetch a paginated slice of chat messages from the currently open WeChat chat
-    without duplicating messages across consecutive `offset` pages.
+    without duplicating messages across consecutive `offset` pages, optionally
+    expanding forwarded multi-message (`Chat History` / `聊天记录`) cards in the
+    returned `[offset, offset + limit)` page.
     """
     if limit <= 0:
         raise ValueError("limit must be >= 1")
@@ -1380,7 +1685,11 @@ def fetch_messages_page(
 
     stop_count = offset + limit + 1
     raw_messages, exhausted = _collect_recent_messages_raw(
-        stop_count=stop_count, max_scrolls=max_scrolls
+        stop_count=stop_count,
+        max_scrolls=max_scrolls,
+        expand_forwarded=expand_forwarded,
+        page_offset=offset,
+        page_limit=limit,
     )
     page_info = slice_messages_page(
         raw_messages=raw_messages,
@@ -1389,10 +1698,11 @@ def fetch_messages_page(
         offset=offset,
     )
     logger.info(
-        "Fetched page of %d messages (limit=%d, offset=%d, has_more=%s)",
+        "Fetched page of %d messages (limit=%d, offset=%d, expand_forwarded=%s, has_more=%s)",
         page_info["returned_count"],
         limit,
         offset,
+        expand_forwarded,
         page_info["has_more"],
     )
     return page_info

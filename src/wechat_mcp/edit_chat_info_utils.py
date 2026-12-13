@@ -39,6 +39,7 @@ from .wechat_vision import (
     detect_main_window_layout,
     find_box_matching_phrases,
     find_main_wechat_window,
+    is_excluded_main_window_title,
     list_wechat_overlay_windows,
     ocr_region,
 )
@@ -817,7 +818,7 @@ def _capture_open_drawer(
     for ov in sorted(
         overlays, key=lambda w: w["bounds"].width * w["bounds"].height, reverse=True
     ):
-        if ov.get("title") in EXCLUDED_MAIN_WINDOW_TITLES:
+        if is_excluded_main_window_title(str(ov.get("title") or "")):
             continue
         ov_snap = capture_window(ov)
         ov_boxes = ocr_region(ov_snap)

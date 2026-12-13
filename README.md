@@ -16,7 +16,7 @@ An MCP server that automates WeChat 4.x+ on macOS using native Apple Vision OCR,
 
 ## Features
 
-- 📨 Fetch recent messages from any chat (contact or group) with non-overlapping `limit`/`offset` pagination
+- 📨 Fetch recent messages from any chat (contact or group) with non-overlapping `limit`/`offset` pagination and automatic expansion of forwarded multi-message (`Chat History` / `聊天记录`) bundles
 - ✍️ Send single, multi-bubble, or quoted replies targeting earlier messages in chat history
 - 🏷️ Edit 1-on-1 contact remarks & descriptions, or group chat local remarks & your own group alias
 - 📷 Publish Moments posts with text, up to 9 ordered photos, or a video (plus optional draft-only mode)
@@ -121,7 +121,7 @@ wechat-mcp --transport sse --host 127.0.0.1 --port 8000
 ### Available MCP Tools
 
 - **`list_recent_chats`** - Inspect the currently active chat and visible recent sessions in the left sidebar (read-only)
-- **`fetch_messages_by_chat`** - Fetch chat messages with non-overlapping `limit` / `offset` pagination (or read the currently open chat when `chat_name` is omitted)
+- **`fetch_messages_by_chat`** - Fetch chat messages with non-overlapping `limit` / `offset` pagination and automatic forwarded `Chat History` / `聊天记录` expansion (`expand_forwarded=True` by default, or omit `chat_name` to read the open chat)
 - **`reply_to_messages_by_chat`** - Open a chat and send a single reply, a `list[str]` of sequential bubbles, or a quoted reply targeting an earlier message (`quote_message`, `quote_sender`, `quote_occurrence`)
 - **`edit_contact_info`** - Edit or clear a 1-on-1 contact's remark (`remark`) and/or description (`description`)
 - **`edit_group_chat_info`** - Edit or clear a group chat's private local remark (`group_remark`, visible only to you) and/or your own nickname in the group (`my_alias_in_group`)

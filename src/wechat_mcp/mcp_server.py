@@ -43,9 +43,11 @@ _SERVER_INSTRUCTIONS = (
     "Automate WeChat for Mac via native Vision OCR and synthetic input. "
     "Recommended agent workflow: "
     "(1) Call list_recent_chats when you need the active chat title or visible recent sessions. "
-    "(2) Call fetch_messages_by_chat(chat_name, limit=..., offset=0) before replying; if more older context "
-    "is needed and has_more is true, call again with offset=next_offset so newer messages already in context "
-    "are not duplicated. "
+    "(2) Call fetch_messages_by_chat(chat_name, limit=..., offset=0) before replying (forwarded "
+    "'Chat History' / '聊天记录' bundles are expanded automatically into `forwarded_messages` by default; "
+    "pass expand_forwarded=False during quick multi-chat triage if forwarded bundle bodies are not needed); "
+    "if more older context is needed and has_more is true, call again with offset=next_offset so newer "
+    "messages already in context are not duplicated. "
     "(3) When error_code is 'chat_not_found', pick an exact display name from candidates (or ask the user to "
     "disambiguate) instead of guessing. "
     "(4) Keep replies natural for instant messaging (no surrounding quotes or speaker prefixes); pass a "
@@ -230,23 +232,32 @@ def fetch_messages_by_chat(
     chat_name: str | None = None,
     limit: int = 50,
     offset: int = 0,
+    expand_forwarded: bool = True,
 ) -> dict[str, Any]:
     """
-    Fetch messages from a WeChat chat (contact or group) with non-overlapping pagination.
+    Fetch messages from a WeChat chat (contact or group) with non-overlapping pagination,
+    automatically expanding forwarded multi-message (`Chat History` / `聊天记录`) bundles by default.
 
     Args:
     - `chat_name`: Exact display name of the contact or group. Omit or pass None to read
       from whichever chat is currently open in WeChat.
-    - `limit`: Maximum number of messages to return in this page (`1..200`, default `50`).
-    - `offset`: Number of newest messages at the bottom of the chat to skip (`>= 0`, default `0`).
+    - `limit`: Maximum number of top-level messages to return in this page (`1..200`, default `50`).
+    - `offset`: Number of newest top-level messages at the bottom of the chat to skip (`>= 0`, default `0`).
       For example, after calling with `limit=50, offset=0`, pass `limit=50, offset=50` (or
       `offset=next_offset`) to fetch the *preceding* 50 older messages without re-returning
-      the newest 50 messages already in your context window.
+      the newest 50 messages already in your context window. Each forwarded `Chat History` card
+      always counts as 1 top-level message for `limit` / `offset` / `next_offset`.
+    - `expand_forwarded`: When `True` (default), opens any forwarded `Chat History` / `聊天记录`
+      cards falling within the returned `[offset, offset + limit)` page and attaches
+      `forwarded_title`, `forwarded_messages` (`[{"sender", "time", "text"}]`), and
+      `forwarded_truncated` alongside `sender` and `text`. Pass `False` to skip opening
+      forwarded cards when doing fast multi-chat triage.
 
     Returns a dict with:
     - `ok`: bool
     - `chat_name`: resolved chat title
     - `messages`: list of `{"sender": "ME" | "OTHER" | "UNKNOWN", "text": str}` ordered oldest -> newest
+      (with `forwarded_title`, `forwarded_messages`, `forwarded_truncated` added on expanded forwarded cards)
     - `returned_count`, `offset`, `limit`
     - `has_more`: True if older messages exist above this page
     - `next_offset`: integer offset to pass on the next call when `has_more` is True, else None
@@ -255,10 +266,11 @@ def fetch_messages_by_chat(
     with _run_serialized():
         try:
             logger.info(
-                "Tool fetch_messages_by_chat called (chat=%r, limit=%r, offset=%r)",
+                "Tool fetch_messages_by_chat called (chat=%r, limit=%r, offset=%r, expand_forwarded=%r)",
                 chat_name,
                 limit,
                 offset,
+                expand_forwarded,
             )
             if not isinstance(limit, int) or isinstance(limit, bool) or not (1 <= limit <= 200):
                 return _error_payload(
@@ -270,6 +282,12 @@ def fetch_messages_by_chat(
                 return _error_payload(
                     "invalid_argument",
                     "offset must be a non-negative integer",
+                    chat_name=chat_name,
+                )
+            if not isinstance(expand_forwarded, bool):
+                return _error_payload(
+                    "invalid_argument",
+                    "expand_forwarded must be a boolean",
                     chat_name=chat_name,
                 )
 
@@ -293,7 +311,11 @@ def fetch_messages_by_chat(
                         chat_name=chat_name,
                     )
 
-            page = fetch_messages_page(limit=limit, offset=offset)
+            page = fetch_messages_page(
+                limit=limit,
+                offset=offset,
+                expand_forwarded=expand_forwarded,
+            )
             return {
                 "ok": True,
                 "chat_name": resolved_chat,

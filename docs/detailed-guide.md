@@ -20,11 +20,11 @@ Captures a single read-only snapshot of WeChat's main window (zero clicks or scr
 
 ### `fetch_messages_by_chat`
 
-**Signature**: `fetch_messages_by_chat(chat_name: str | null = null, limit: int = 50, offset: int = 0) -> dict`
+**Signature**: `fetch_messages_by_chat(chat_name: str | null = null, limit: int = 50, offset: int = 0, expand_forwarded: bool = true) -> dict`
 
 Opens the chat for `chat_name` (or reads the currently open chat when `chat_name` is omitted; active-chat matching is case-insensitive). When using global search it prefers an **exact name match** in `"Contacts"`, then `"Group Chats"`, ignoring `"Chat History"`, `"Official Accounts"`, or `"More"`. On miss it returns `{"ok": false, "error_code": "chat_not_found", "candidates": {"contacts": [...], "group_chats": [...]}}`.
 
-Once open, it fetches up to `limit` (`1..200`) messages skipping the newest `offset` (`>= 0`) messages from the bottom, returning `{"ok": true, "chat_name": "...", "messages": [...], "returned_count": n, "offset": offset, "limit": limit, "has_more": bool, "next_offset": int | null}` so agents can page backward (`offset=next_offset`) without duplicating newer messages already in their context window. Each message in `"messages"` is:
+Once open, it fetches up to `limit` (`1..200`) top-level messages skipping the newest `offset` (`>= 0`) top-level messages from the bottom, returning `{"ok": true, "chat_name": "...", "messages": [...], "returned_count": n, "offset": offset, "limit": limit, "has_more": bool, "next_offset": int | null}` so agents can page backward (`offset=next_offset`) without duplicating newer messages already in their context window. When `expand_forwarded=true` (the default), any forwarded multi-message (`Chat History` / `聊天记录`) card inside the returned `[offset, offset + limit)` slice is opened in its popup viewer, parsed into chronological `forwarded_messages` (`[{"sender", "time", "text"}]`, plus `"is_forwarded": true` on nested forwarded cards), and closed automatically while still counting as 1 top-level message for pagination. Each ordinary message in `"messages"` is:
 
 ```json
 {
