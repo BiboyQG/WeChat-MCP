@@ -36,14 +36,38 @@ def test_mcp_v2_tools_annotations_schemas_and_ergonomics(
     open_calls: list[str] = []
     sent_batches: list[list[str]] = []
 
+    list_calls: list[tuple[int | None, bool]] = []
     monkeypatch.setattr(
         server_mod,
         "inspect_recent_chats",
-        lambda: {
-            "current_chat": "File Transfer",
-            "sidebar_collapsed": False,
-            "recent_chats": ["File Transfer", "Lab Sync"],
-        },
+        lambda limit=None, unread_only=False: (
+            list_calls.append((limit, unread_only))
+            or {
+                "current_chat": "File Transfer",
+                "sidebar_collapsed": False,
+                "recent_chats": [
+                    {
+                        "chat_name": "File Transfer",
+                        "time": "14:20",
+                        "preview": "[Draft] notes",
+                        "unread": False,
+                        "has_draft": True,
+                    },
+                    {
+                        "chat_name": "Lab Sync",
+                        "time": "13:05",
+                        "preview": "[Someone@me] [3 messages] Alice: review",
+                        "unread": True,
+                        "unread_badge": "dot",
+                        "unread_count": 3,
+                        "mentioned_me": True,
+                    },
+                ][: limit if limit is not None else 2],
+                "returned_count": 1 if limit == 1 else 2,
+                "scanned_count": 2,
+                "has_more": False,
+            }
+        ),
     )
     monkeypatch.setattr(server_mod, "get_current_chat_name", lambda: "File Transfer")
     monkeypatch.setattr(
@@ -115,14 +139,59 @@ def test_mcp_v2_tools_annotations_schemas_and_ergonomics(
             assert "tags" not in add_props
             assert add_props["privacy"]["enum"] == ["all", "chats_only"]
 
-            # 1. list_recent_chats
+            # 1. list_recent_chats (schema, default call, filtered call, invalid arguments)
+            list_props = by_name["list_recent_chats"].input_schema["properties"]
+            assert "limit" in list_props
+            assert list_props["unread_only"]["default"] is False
             r_list = _extract_payload(await client.call_tool("list_recent_chats", {}))
             assert r_list == {
                 "ok": True,
                 "current_chat": "File Transfer",
                 "sidebar_collapsed": False,
-                "recent_chats": ["File Transfer", "Lab Sync"],
+                "recent_chats": [
+                    {
+                        "chat_name": "File Transfer",
+                        "time": "14:20",
+                        "preview": "[Draft] notes",
+                        "unread": False,
+                        "has_draft": True,
+                    },
+                    {
+                        "chat_name": "Lab Sync",
+                        "time": "13:05",
+                        "preview": "[Someone@me] [3 messages] Alice: review",
+                        "unread": True,
+                        "unread_badge": "dot",
+                        "unread_count": 3,
+                        "mentioned_me": True,
+                    },
+                ],
+                "returned_count": 2,
+                "scanned_count": 2,
+                "has_more": False,
             }
+            assert list_calls[-1] == (None, False)
+            r_list_lim = _extract_payload(
+                await client.call_tool(
+                    "list_recent_chats", {"limit": 1, "unread_only": True}
+                )
+            )
+            assert r_list_lim["ok"] is True
+            assert list_calls[-1] == (1, True)
+            for bad_args in ({"limit": 0}, {"limit": 101}):
+                r_bad_list = _extract_payload(
+                    await client.call_tool("list_recent_chats", bad_args)
+                )
+                assert r_bad_list["ok"] is False
+                assert r_bad_list["error_code"] == "invalid_argument"
+            assert (
+                server_mod.list_recent_chats(limit=True)["error_code"]  # type: ignore[arg-type]
+                == "invalid_argument"
+            )
+            assert (
+                server_mod.list_recent_chats(unread_only="yes")["error_code"]  # type: ignore[arg-type]
+                == "invalid_argument"
+            )
 
             # 2. fetch_messages_by_chat with omitted chat_name AND case-insensitive active match
             r_cur = _extract_payload(

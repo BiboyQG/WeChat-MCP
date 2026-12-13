@@ -14,9 +14,13 @@ The server is implemented in `src/wechat_mcp/mcp_server.py` (using `MCPServer` f
 
 ### `list_recent_chats`
 
-**Signature**: `list_recent_chats() -> dict`
+**Signature**: `list_recent_chats(limit: int | null = null, unread_only: bool = false) -> dict`
 
-Captures a single read-only snapshot of WeChat's main window (zero clicks or scrolling) and returns `{"ok": true, "current_chat": str | null, "sidebar_collapsed": bool, "recent_chats": list[str]}` ordered from most recent at top to older below.
+Performs zero-click read-only inbox triage on WeChat's main window (never clicking into sessions, so unread badges remain intact). With default arguments (`limit=null, unread_only=false`), captures a single instant frame with zero scrolling; when `limit` (`1..100`) or `unread_only=true` needs sessions below the visible fold, scrolls the left sidebar downward and rewinds it back to the top in `finally`.
+
+Returns `{"ok": true, "current_chat": str | null, "sidebar_collapsed": bool, "recent_chats": list[dict], "returned_count": int, "scanned_count": int, "has_more": bool}` where each session entry in `recent_chats` contains:
+- Fixed keys: `{"chat_name": str, "time": str | null, "preview": str | null, "unread": bool}` (`preview` preserves original `[Draft]` / `[Someone@me]` / `[N messages]` text)
+- Sparse optional keys (present only when active): `"unread_badge": "number" | "dot"`, `"unread_count": int`, `"unread_count_capped": true`, `"mentioned_me": true`, `"has_draft": true`.
 
 ### `fetch_messages_by_chat`
 
@@ -97,7 +101,7 @@ The main MCP server implementation that:
 
 - Creates an `MCPServer` server instance (`mcp 2.x`)
 - Defines the tool functions decorated with `@mcp.tool()`
-  - `list_recent_chats()`
+  - `list_recent_chats(limit=..., unread_only=...)`
   - `fetch_messages_by_chat(...)`
   - `reply_to_messages_by_chat(...)`
   - `edit_contact_info(...)`
@@ -132,7 +136,7 @@ Holds the shared `CGEvent` input synthesis, clipboard management, OS-level windo
 **Chat navigation & global search:**
 
 - `get_current_chat_name()` / `extract_chat_title_from_header()` / `_normalize_chat_title()` / `locate_chat_header_more_button(image_1x, chat_header)` - Read active chat header title via OCR and locate the top-right `...` (`Chat Info`) button across Dark/Light Mode
-- `inspect_recent_chats()` / `collect_chat_elements()` / `find_chat_element_by_name(chat_name)` / `extract_sidebar_chat_targets()` - Inspect active chat + visible left-sidebar sessions in a single read-only capture while filtering unread badges, avatars, previews, and timestamps
+- `inspect_recent_chats(limit, unread_only)` / `collect_chat_elements()` / `find_chat_element_by_name(chat_name)` / `extract_sidebar_chat_targets()` - Inspect active chat + structured left-sidebar session rows (delegating to `list_recent_chats_utils.py` for unread badge BFS, red-ink `[Draft]`/`[Someone@me]` verification, and optional downward scrolling with top rewind)
 - `open_chat_for_contact(chat_name)` - Open chat via sidebar first, then global search (`Contacts` → `Group Chats`, returning up to 15 candidates per category when no exact match exists)
 - `focus_and_type_search(text)` / `get_search_list()` / `dismiss_search_popup_if_open()` - Drive `Cmd+F` search bar and locate the `layer=3` floating search popup
 - `extract_search_entries_from_popup()` / `_select_contact_from_search_results(contact_name)` - Parse and scroll search popup sections while expanding `"View All"`

@@ -16,6 +16,7 @@
 
 ## 功能特性
 
+- 📥 零点击收件箱分拣（`list_recent_chats`）：不消红点即可读取未读数字角标/免打扰红点（`unread_badge` / `unread_count`）、`[有人@我]`（`mentioned_me`）、`[草稿]`（`has_draft`）、时间戳与消息预览，并支持 `limit` / `unread_only` 侧栏按需滚动与自动回顶
 - 📨 获取任何聊天（联系人或群组）的历史消息，支持基于 `limit` / `offset` 的无重复向上翻页与合并转发聊天记录（`Chat History` / `聊天记录`）自动展开读取
 - ✍️ 发送单条、多条连续气泡，或引用指定历史消息回复
 - 🏷️ 修改或清空单聊联系人的备注与描述，以及群聊本地备注（`group_remark`，仅自己可见，绝不修改公共 `群聊名称`）与本人在群内的昵称
@@ -120,8 +121,8 @@ wechat-mcp --transport sse --host 127.0.0.1 --port 8000
 
 ### 可用的 MCP 工具
 
-- **`list_recent_chats`** - 只读获取当前打开的聊天标题与左侧最近会话列表
-- **`fetch_messages_by_chat`** - 支持 `limit` / `offset` 无重复翻页获取聊天消息（省略 `chat_name` 时直接读取当前活跃会话）
+- **`list_recent_chats`** - 零点击只读分拣当前打开会话与左侧最近会话（含未读数字/免打扰红点、`@我`、草稿标记、时间、消息预览，支持 `limit` / `unread_only` 侧栏滚动并自动回顶）
+- **`fetch_messages_by_chat`** - 支持 `limit` / `offset` 无重复翻页获取聊天消息，默认自动展开合并转发聊天记录（`expand_forwarded=True`，省略 `chat_name` 时直接读取当前活跃会话）
 - **`reply_to_messages_by_chat`** - 打开指定会话并发送单条、`list[str]` 多条连续气泡或引用指定历史消息（`quote_message`、`quote_sender`、`quote_occurrence`）的回复
 - **`edit_contact_info`** - 修改或清空单聊联系人的备注（`remark`）与描述（`description`）
 - **`edit_group_chat_info`** - 修改或清空群聊的本地备注（`group_remark`，仅自己可见，不改动公共群名）与自己在群里的昵称（`my_alias_in_group`）

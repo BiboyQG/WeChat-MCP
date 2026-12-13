@@ -143,7 +143,7 @@ SEARCH_SUBTITLE_PREFIXES = (
 )
 
 _ELIDED_NARROW_TIME_RE = re.compile(
-    r"^(?:\d{1,2}[:/]?|(?:Ye|Mo|Tu|We|Th|Fr|Sa|Su|昨|前|星|周)[a-z]*)(?:\.{2,3}|…)$",
+    r"^(?:\d{1,2}[:：./-]?|(?:Ye|To|Ju|Mo|Tu|We|Th|Fr|Sa|Su|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec|昨|前|今|刚|星|周|上|下|凌|早|中|傍|晚)[a-z]*)(?:\.{2,3}|…)$",
     re.IGNORECASE,
 )
 _VIEW_ALL_RE = re.compile(
@@ -152,15 +152,16 @@ _VIEW_ALL_RE = re.compile(
 )
 _TIME_LIKE_RE = re.compile(
     r"^(?:"
-    r"(?:上午|下午|凌晨|早上|清晨|中午|傍晚|晚上)?\s*\d{1,2}:\d{2}(?:\s?[AP]M)?"
-    r"|(?:Yesterday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday"
+    r"(?:上午|下午|凌晨|早上|清晨|中午|傍晚|晚上)?\s*\d{1,2}[:：]\d{2}(?:\s?[AP]M)?"
+    r"|(?:Just\s+now|刚刚)"
+    r"|(?:Today|Yesterday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday"
     r"|Mon|Tue|Wed|Thu|Fri|Sat|Sun"
-    r"|昨天|前天|(?:星期|周)[一二三四五六日天])"
-    r"(?:\s+(?:(?:上午|下午|凌晨|早上|清晨|中午|傍晚|晚上)\s*)?\d{1,2}:\d{2}(?:\s?[AP]M)?)?"
-    r"|\d{1,2}/\d{1,2}(?:/\d{2,4})?"
-    r"|\d{2,4}/\d{1,2}/\d{1,2}"
-    r"|\d{4}-\d{1,2}-\d{1,2}"
-    r"|(?:\d{2,4}年)?\d{1,2}月\d{1,2}日"
+    r"|今天|昨天|前天|(?:星期|周)[一二三四五六日天])"
+    r"(?:\s*(?:(?:上午|下午|凌晨|早上|清晨|中午|傍晚|晚上)\s*)?\d{1,2}[:：]\d{2}(?:\s?[AP]M)?)?"
+    r"|\d{1,2}[./-]\d{1,2}(?:[./-]\d{2,4})?"
+    r"|\d{2,4}[./-]\d{1,2}[./-]\d{1,2}"
+    r"|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2}(?:,?\s*\d{4})?"
+    r"|(?:\d{2,4}年)?\d{1,2}月\d{1,2}日(?:\s*(?:(?:上午|下午|凌晨|早上|清晨|中午|傍晚|晚上)\s*)?\d{1,2}[:：]\d{2})?"
     r")$",
     re.IGNORECASE,
 )
@@ -715,79 +716,18 @@ def extract_sidebar_chat_targets(
     avatar-only strip with no text titles; return `{}` immediately so callers
     use global search (Cmd+F).
     """
-    if sidebar_list.width < 110.0:
-        logger.info(
-            "Sidebar collapsed to %.0fpt (<110pt avatar-only mode); skipping sidebar OCR",
-            sidebar_list.width,
-        )
-        return {}
+    from .list_recent_chats_utils import extract_sidebar_chat_rows
 
-    boxes = ocr_region(snapshot, sidebar_list)
-    if not boxes:
-        return {}
-
-    # Avatar + unread numeric badge occupy [sidebar_list.x, sidebar_list.x + 48];
-    # timestamps are right-aligned in the trailing ~108pt strip.
-    avatar_right_cutoff = sidebar_list.x + 48.0
-    title_max_start_x = min(sidebar_list.x + 98.0, sidebar_list.right - 12.0)
-    time_min_start_x = max(sidebar_list.x + 68.0, sidebar_list.right - 108.0)
-
-    filtered: list[OCRTextBox] = []
-    for box in boxes:
-        if box.rect.x < avatar_right_cutoff:
-            continue
-        in_right_edge = box.rect.right >= sidebar_list.right - 36.0
-        raw_txt = box.text.strip()
-        is_time_like = bool(_TIME_LIKE_RE.match(raw_txt)) or (
-            sidebar_list.width < 165.0
-            and in_right_edge
-            and box.rect.x >= sidebar_list.x + 80.0
-            and bool(_ELIDED_NARROW_TIME_RE.match(raw_txt))
-        )
-        if (
-            box.rect.x > sidebar_list.x + 64.0
-            and (in_right_edge or box.rect.x >= time_min_start_x)
-            and is_time_like
-        ) or (
-            box.rect.x >= time_min_start_x
-            and in_right_edge
-            and not is_primary_text_box(
-                snapshot.image_1x, box.rect, dark_min_bright=175, light_max_dark=120
-            )
-        ):
-            continue
-        filtered.append(box)
-
-    lines = _cluster_and_merge_lines(filtered, cy_tolerance=8.0, max_gap=18.0)
-
+    rows = extract_sidebar_chat_rows(
+        snapshot,
+        sidebar_list,
+        ocr_fn=ocr_region,
+        detect_badges=False,
+    )
     results: dict[str, ScreenTarget] = {}
-    last_title_y: float | None = None
-
-    for line in lines:
-        if line.rect.x > title_max_start_x:
-            continue
-        # Any line 12..38pt below an accepted row title is that row's message preview.
-        if last_title_y is not None and (line.rect.y - last_title_y) < 38.0:
-            continue
-
-        if not is_primary_text_box(
-            snapshot.image_1x, line.rect, dark_min_bright=175, light_max_dark=120
-        ):
-            continue
-
-        chat_name = line.text.strip()
-        if not chat_name:
-            continue
-
-        last_title_y = line.rect.y
-        if chat_name not in results:
-            sx, sy = snapshot.rect_to_screen_center(line.rect)
-            results[chat_name] = ScreenTarget(
-                screen_x=sx,
-                screen_y=sy,
-                local_rect=line.rect,
-                text=chat_name,
-            )
+    for row in rows:
+        if row.chat_name not in results:
+            results[row.chat_name] = row.screen_target
 
     logger.info("Collected %d chat targets from sidebar via OCR", len(results))
     return results
@@ -799,25 +739,26 @@ def collect_chat_elements() -> dict[str, ScreenTarget]:
     return extract_sidebar_chat_targets(snapshot, layout.sidebar_list)
 
 
-def inspect_recent_chats() -> dict[str, Any]:
+def inspect_recent_chats(
+    limit: int | None = None,
+    unread_only: bool = False,
+    *,
+    max_scrolls: int | None = None,
+) -> dict[str, Any]:
     """
-    Capture a single read-only snapshot of WeChat's main window to report the
-    currently active chat title and the visible recent session names ordered
-    top-to-bottom.
+    Inspect WeChat's currently active chat title and left-sidebar session rows
+    (unread badges, `@me` / draft flags, timestamps, and message previews),
+    optionally scrolling downward and rewinding to the top without clicking.
     """
-    _, snapshot, layout = get_or_capture_main_window(post_activate_sleep=0.08)
-    current_chat = (
-        extract_chat_title_from_header(snapshot, layout.chat_header)
-        if layout.chat_header is not None
-        else None
+    from .list_recent_chats_utils import (
+        inspect_recent_chats as _inspect_recent_chats_impl,
     )
-    sidebar_collapsed = layout.sidebar_list.width < 110.0
-    targets = extract_sidebar_chat_targets(snapshot, layout.sidebar_list)
-    return {
-        "current_chat": current_chat,
-        "sidebar_collapsed": sidebar_collapsed,
-        "recent_chats": list(targets.keys()),
-    }
+
+    return _inspect_recent_chats_impl(
+        limit=limit,
+        unread_only=unread_only,
+        max_scrolls=max_scrolls,
+    )
 
 
 def find_chat_element_by_name(chat_name: str) -> ScreenTarget | None:

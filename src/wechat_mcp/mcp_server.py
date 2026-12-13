@@ -42,7 +42,9 @@ except PackageNotFoundError:
 _SERVER_INSTRUCTIONS = (
     "Automate WeChat for Mac via native Vision OCR and synthetic input. "
     "Recommended agent workflow: "
-    "(1) Call list_recent_chats when you need the active chat title or visible recent sessions. "
+    "(1) Call list_recent_chats(limit=..., unread_only=...) for inbox triage (unread red badges/counts, "
+    "`mentioned_me`, `has_draft`, timestamps, and message previews without clicking or clearing unread state) "
+    "or when you need the active chat title or visible recent sessions. "
     "(2) Call fetch_messages_by_chat(chat_name, limit=..., offset=0) before replying (forwarded "
     "'Chat History' / '聊天记录' bundles are expanded automatically into `forwarded_messages` by default; "
     "pass expand_forwarded=False during quick multi-chat triage if forwarded bundle bodies are not needed); "
@@ -203,24 +205,64 @@ def _resolve_or_open_chat(target_name: str) -> tuple[str | None, dict[str, Any] 
 
 
 @mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
-def list_recent_chats() -> dict[str, Any]:
+def list_recent_chats(
+    limit: int | None = None,
+    unread_only: bool = False,
+) -> dict[str, Any]:
     """
-    Inspect WeChat's currently open chat and visible recent sessions in the left sidebar.
+    Inspect WeChat's currently open chat and recent sessions in the left sidebar,
+    including unread red badges/counts, `[Someone@me]` / `[Draft]` indicators,
+    timestamps, and message previews.
 
-    Read-only single-frame snapshot (no clicks or scrolling). Use this first when the
-    user refers to "the current chat", "recent messages", or an approximate contact/group
-    name whose exact WeChat display title is unknown.
+    Zero-click read-only inspection: never clicks into chats, so unread badges stay
+    untouched. With default arguments (`limit=None, unread_only=False`), captures a
+    single instant frame with zero scrolling; when `limit` or `unread_only=True` needs
+    deeper rows below the visible fold, scrolls the sidebar downward and rewinds it
+    back to the top automatically.
+
+    Args:
+    - `limit`: Optional maximum number of chats to return (`1..100`). When `None` (default),
+      returns all sessions visible on the first screen (`unread_only=False`) or all unread
+      sessions found within the bounded top inbox scan (`unread_only=True`).
+    - `unread_only`: When `True`, filters `recent_chats` to sessions with `unread=True`
+      (numeric red badges, muted red dots, or `[Someone@me]` / `[有人@我]`), scanning past
+      pinned read sessions at the top of the sidebar if needed.
 
     Returns a dict with:
     - `ok`: bool
     - `current_chat`: active chat header title, or None if no chat pane is open
-    - `sidebar_collapsed`: True when the window is shrunk to avatar-only sidebar mode (<110pt)
-    - `recent_chats`: visible session display names ordered most-recent first (top-to-bottom)
+    - `sidebar_collapsed`: True when shrunk to avatar-only sidebar mode (<110pt)
+    - `recent_chats`: list of session dicts ordered top-to-bottom:
+      `{"chat_name": str, "time": str | None, "preview": str | None, "unread": bool}`
+      plus sparse optional keys when active:
+      `unread_badge` (`"number"` | `"dot"`), `unread_count` (`int`),
+      `unread_count_capped` (`True`), `mentioned_me` (`True`), `has_draft` (`True`)
+    - `returned_count`: number of session dicts in `recent_chats`
+    - `scanned_count`: total unique sidebar sessions inspected across frames
+    - `has_more`: True when additional sessions exist below the inspected/returned range
     """
     with _run_serialized():
         try:
-            logger.info("Tool list_recent_chats called")
-            info = inspect_recent_chats()
+            logger.info(
+                "Tool list_recent_chats called (limit=%r, unread_only=%r)",
+                limit,
+                unread_only,
+            )
+            if limit is not None and (
+                not isinstance(limit, int)
+                or isinstance(limit, bool)
+                or not (1 <= limit <= 100)
+            ):
+                return _error_payload(
+                    "invalid_argument",
+                    "limit must be an integer between 1 and 100 or None",
+                )
+            if not isinstance(unread_only, bool):
+                return _error_payload(
+                    "invalid_argument",
+                    "unread_only must be a boolean",
+                )
+            info = inspect_recent_chats(limit=limit, unread_only=unread_only)
             return {"ok": True, **info}
         except Exception as exc:
             logger.exception("Error in list_recent_chats: %s", exc)

@@ -16,6 +16,7 @@ An MCP server that automates WeChat 4.x+ on macOS using native Apple Vision OCR,
 
 ## Features
 
+- 📥 Zero-click inbox triage (`list_recent_chats`) with unread red badges/counts (`"number"` vs `"dot"`), `[Someone@me]` / `[Draft]` flags, timestamps, message previews, and optional downward sidebar scrolling (`limit`, `unread_only`)
 - 📨 Fetch recent messages from any chat (contact or group) with non-overlapping `limit`/`offset` pagination and automatic expansion of forwarded multi-message (`Chat History` / `聊天记录`) bundles
 - ✍️ Send single, multi-bubble, or quoted replies targeting earlier messages in chat history
 - 🏷️ Edit 1-on-1 contact remarks & descriptions, or group chat local remarks & your own group alias
@@ -120,7 +121,7 @@ wechat-mcp --transport sse --host 127.0.0.1 --port 8000
 
 ### Available MCP Tools
 
-- **`list_recent_chats`** - Inspect the currently active chat and visible recent sessions in the left sidebar (read-only)
+- **`list_recent_chats`** - Zero-click inbox triage of the active chat and recent sidebar sessions (`chat_name`, `time`, `preview`, `unread`, `unread_badge`, `unread_count`, `mentioned_me`, `has_draft`, with optional `limit` & `unread_only` scrolling)
 - **`fetch_messages_by_chat`** - Fetch chat messages with non-overlapping `limit` / `offset` pagination and automatic forwarded `Chat History` / `聊天记录` expansion (`expand_forwarded=True` by default, or omit `chat_name` to read the open chat)
 - **`reply_to_messages_by_chat`** - Open a chat and send a single reply, a `list[str]` of sequential bubbles, or a quoted reply targeting an earlier message (`quote_message`, `quote_sender`, `quote_occurrence`)
 - **`edit_contact_info`** - Edit or clear a 1-on-1 contact's remark (`remark`) and/or description (`description`)
