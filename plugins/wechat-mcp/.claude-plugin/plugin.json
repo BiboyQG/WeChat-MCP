@@ -1,6 +1,6 @@
 {
   "name": "wechat-mcp",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Automate WeChat 4.x on macOS via Apple Vision OCR: inspect recent chats, read paginated history, send multi-bubble or quoted replies, edit 1-on-1 contact remarks/descriptions and group local remarks/aliases, send friend requests by WeChat ID, and publish text/photo/video Moments.",
   "author": {
     "name": "Banghao Chi",

@@ -1,6 +1,6 @@
 [project]
 name = "wechat-mcp-server"
-version = "0.3.0"
+version = "0.3.1"
 description = "WeChat 4.x+ MCP server on macOS powered by Apple Vision OCR and Quartz/Accessibility input synthesis"
 readme = "README.md"
 requires-python = ">=3.12"

@@ -101,7 +101,7 @@ mkdir -p ~/.gemini/config/skills/wechat && curl -fsSL https://raw.githubusercont
 1. Open **System Settings → Privacy & Security → Accessibility** and enable your terminal / MCP host app (Terminal.app, iTerm2, Ghostty, Claude, etc.)
 2. Open **System Settings → Privacy & Security → Screen & System Audio Recording** and enable the same app
 3. WeChat for Mac (`4.x+`) supports **English** and **Simplified Chinese (`简体中文`)** UI languages in both **Dark Mode** and **Light Mode** (all 4 combinations, plus mixed Chinese/English contact names and messages)
-4. Ensure WeChat is running before using the server (arbitrary window sizes, tiling WMs such as AeroSpace, multi-monitor setups, and scroll tools such as Mos are supported automatically)
+4. Ensure WeChat is running before using the server (arbitrary window sizes and internal pane splitters, tiling WMs such as AeroSpace, multi-monitor setups, and scroll tools such as Mos are supported automatically)
 
 ## Usage
 

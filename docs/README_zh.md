@@ -101,7 +101,7 @@ mkdir -p ~/.gemini/config/skills/wechat && curl -fsSL https://raw.githubusercont
 1. 打开 **系统设置 → 隐私与安全性 → 辅助功能**，添加并启用你的终端/宿主应用（Terminal.app、iTerm2、Ghostty、Claude 等）
 2. 打开 **系统设置 → 隐私与安全性 → 录屏与系统录音**，添加并启用同一应用
 3. 全面支持微信 Mac 版（`4.x+`）的 **简体中文** 与 **English** 界面语言，以及 **深色模式（Dark Mode）** 与 **浅色模式（Light Mode）** 全部四种搭配（同时支持中英文混合联系人、群名与聊天内容识别）
-4. 使用服务器前确保微信正在运行（自动适配任意窗口尺寸、AeroSpace 等平铺窗口管理器、多显示器负坐标及 Mos 等滚轮反转工具）
+4. 使用服务器前确保微信正在运行（自动适配任意窗口尺寸与内部分栏比例、AeroSpace 等平铺窗口管理器、多显示器负坐标及 Mos 等滚轮反转工具）
 
 ## 使用方法
 

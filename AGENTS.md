@@ -36,6 +36,25 @@
 - PRs should include: summary, motivation, how to reproduce/verify, and any macOS/WeChat version specifics.
 - Attach relevant log snippets from `logs/wechat_mcp.log` when debugging Vision or Accessibility issues.
 
+## Release Checklist
+Every new release (`vX.Y.Z`) must complete all of the following steps in order:
+1. **Version Bump, Docs & Validation**:
+   - Bump the version across `pyproject.toml`, `src/wechat_mcp/mcp_server.py` (`_PACKAGE_VERSION` fallback), `plugins/wechat-mcp/plugin.json`, and `plugins/wechat-mcp/.claude-plugin/plugin.json`.
+   - Run `uv sync` to update `uv.lock` (required because `.github/workflows/publish.yml` runs `uv sync --locked --dev`).
+   - Ensure `README.md`, `docs/`, and `plugins/wechat-mcp/skills/wechat/SKILL.md` reflect all current tools, parameters, and capabilities.
+   - Run `uv run pytest`, `agy plugin validate --strict plugins/wechat-mcp`, and `claude plugin validate --strict .`.
+   - Commit the release prep (`chore(release): prepare vX.Y.Z release`) and push `master` to `origin`.
+2. **GitHub Release & PyPI Release**:
+   - Publish the GitHub Release via `gh release create vX.Y.Z --target master --title "vX.Y.Z — ..." --notes "..."`.
+   - Publishing the GitHub Release triggers `.github/workflows/publish.yml`, which runs `pytest` on `macos-latest`, publishes `wechat-mcp-server==X.Y.Z` to PyPI (`https://pypi.org/project/wechat-mcp-server/`) via Trusted Publishing, signs wheels/sdists with Sigstore, and uploads release assets back to the GitHub Release.
+   - Watch the workflow to completion (`gh run list --workflow=publish.yml` / `gh run watch`) and verify `X.Y.Z` is live on PyPI (`https://pypi.org/pypi/wechat-mcp-server/json`).
+3. **GitHub Discussions Announcement**:
+   - Post a release announcement in the **Announcements** category of `BiboyQG/WeChat-MCP` GitHub Discussions (`gh api graphql` `createDiscussion` mutation) summarizing highlights, upgrade commands (`pip install -U wechat-mcp-server` / `uvx`), and links to the GitHub Release and landing page.
+4. **Landing Page Update (`gh-pages` → `https://banghaochi.com/WeChat-MCP/`)**:
+   - Check out the `gh-pages` branch in a temporary `git worktree` (do not overwrite `master`).
+   - Update `landing-page/index.html` and `landing-page/src/content/` (`site.ts` `VERSION` & overview copy, `tools.ts` tool specs, `setup.ts` version notes, and `changelog.ts` new release entry with the UTC PyPI upload date).
+   - Build inside `landing-page/` (`npm ci && npm run build` and `npm run lint`), sync built static artifacts to the `gh-pages` root (`rm -rf assets index.html favicon.svg && cp -R landing-page/dist/* .`), commit (`docs(site): update landing page for vX.Y.Z`), push `origin gh-pages`, and remove the temporary worktree.
+
 ## Agent-Specific Instructions
 - Keep diffs minimal and localized; avoid large refactors unless explicitly requested.
 - Preserve existing logging, error handling, GUI mutual-exclusion locking, and transport behavior when extending features.
