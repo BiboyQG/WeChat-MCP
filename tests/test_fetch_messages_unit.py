@@ -60,10 +60,20 @@ def test_detect_bubbles_and_fuse_multiline_cards_excluding_timestamps_and_nickna
         ma,
     )
     assert msgs == [
-        ChatMessage(sender="OTHER", text="First line from friend\nSecond line here"),
+        ChatMessage(
+            sender="OTHER",
+            text="First line from friend\nSecond line here",
+            sender_name="Tommy",
+        ),
         ChatMessage(sender="ME", text="Sounds great!"),
         ChatMessage(sender="ME", text="report_final.pdf\n2.4 MB"),
     ]
+    assert msgs[0].to_dict() == {
+        "sender": "OTHER",
+        "sender_name": "Tommy",
+        "text": "First line from friend\nSecond line here",
+    }
+    assert "sender_name" not in msgs[1].to_dict()
 
 
 def test_drop_top_clipped_bubble_until_history_top() -> None:
@@ -627,10 +637,15 @@ def test_light_mode_detects_gray_other_bubbles_pastel_green_me_and_white_cards()
         ma,
     )
     assert msgs == [
-        ChatMessage(sender="OTHER", text="明天下午三点开组会\n记得带上实验结果"),
+        ChatMessage(
+            sender="OTHER",
+            text="明天下午三点开组会\n记得带上实验结果",
+            sender_name="张老师",
+        ),
         ChatMessage(sender="ME", text="收到，准时参加！"),
         ChatMessage(sender="ME", text="组会汇报_终稿.pdf\n3.8 MB"),
     ]
+    assert list(msgs[0].to_dict().keys()) == ["sender", "sender_name", "text"]
 
 
 def test_fetch_messages_page_recovers_top_clipped_bubble_without_duplicate_ocr(
@@ -763,6 +778,8 @@ def test_pixel_scroll_overlay_noise_tolerance_and_deep_history_bottom_restore(
     win_bounds = Rect(0.0, 0.0, float(w), float(h))
     monkeypatch.setattr(wa, "_CACHED_UPWARD_SCROLL_SIGN", 1)
     monkeypatch.setattr(wa, "_CACHED_PX_PER_LINE", 20.0)
+    monkeypatch.setattr(fmu, "activate_wechat", lambda: 1)
+    monkeypatch.setattr(fmu, "ensure_main_window_frontmost", lambda *_a, **_kw: None)
     monkeypatch.setattr(fmu.time, "sleep", lambda _s: None)
     monkeypatch.setattr(
         fmu,
@@ -914,6 +931,8 @@ def test_incremental_ocr_edge_cases_and_signature_bounds(monkeypatch) -> None:
     win_bounds = Rect(0.0, 0.0, float(w), float(h))
     monkeypatch.setattr(wa, "_CACHED_UPWARD_SCROLL_SIGN", 1)
     monkeypatch.setattr(wa, "_CACHED_PX_PER_LINE", 20.0)
+    monkeypatch.setattr(fmu, "activate_wechat", lambda: 1)
+    monkeypatch.setattr(fmu, "ensure_main_window_frontmost", lambda *_a, **_kw: None)
     monkeypatch.setattr(fmu.time, "sleep", lambda _s: None)
     monkeypatch.setattr(fmu, "activate_wechat", lambda: 1234)
     monkeypatch.setattr(
@@ -1423,6 +1442,487 @@ def test_narrow_and_short_message_area_bubbles_url_unwrap_and_scroll_calibration
     dnc.rectangle((542, 140, 659, 198), fill=(47, 47, 48))
     narrow_card_bubbles = detect_message_bubbles(narrow_card_img, ma_240)
     assert [b.sender for b in narrow_card_bubbles] == ["ME", "OTHER"]
+
+
+def test_group_sender_name_vs_direct_chat_and_hidden_group_nicknames() -> None:
+    # 1. Direct 1:1 / hidden-nickname group chat: left 36x36 avatar top aligns with bubble top
+    #    (not 18pt above), so canvas text above OTHER bubbles must never become sender_name.
+    direct_img = Image.new("RGB", (1080, 900), (30, 30, 31))
+    dd = ImageDraw.Draw(direct_img)
+    ma = Rect(300.0, 52.0, 780.0, 678.0)
+
+    # 1:1 OTHER bubble 1 with avatar aligned to bubble top y=130
+    dd.rectangle((318, 130, 354, 166), fill=(90, 130, 180))
+    dd.rectangle((368, 130, 660, 170), fill=(47, 47, 48))
+    # 1:1 OTHER bubble 2 with avatar aligned to bubble top y=220 and a bare text line right above it
+    dd.rectangle((318, 220, 354, 256), fill=(90, 130, 180))
+    dd.rectangle((368, 220, 660, 260), fill=(47, 47, 48))
+
+    direct_bubbles = detect_message_bubbles(direct_img, ma)
+    assert [b.has_header_avatar for b in direct_bubbles] == [False, False]
+    direct_ocr = [
+        OCRTextBox("Yesterday 19:39", Rect(368.0, 110.0, 96.0, 14.0), 0.95),
+        OCRTextBox("Hello from 1:1 chat", Rect(380.0, 142.0, 170.0, 16.0), 0.99),
+        OCRTextBox("Unfiltered Left Banner", Rect(368.0, 200.0, 140.0, 14.0), 0.95),
+        OCRTextBox("Second 1:1 bubble", Rect(380.0, 232.0, 160.0, 16.0), 0.99),
+    ]
+    direct_msgs = fuse_bubbles_and_ocr(direct_bubbles, direct_ocr, ma)
+    assert [m.sender_name for m in direct_msgs] == [None, None]
+    assert all("sender_name" not in m.to_dict() for m in direct_msgs)
+
+    # 2. Group chat with bright/dark inline emoji nicknames, pure-emoji nickname, avatar monogram
+    #    OCR noise, <22pt preceding-bubble footer attachment, and long nickname over short "OK" bubble.
+    grp_img = Image.new("RGB", (1080, 900), (250, 250, 250))
+    dg = ImageDraw.Draw(grp_img)
+
+    # Bubble A: emoji nickname "Alice 🌸" with bright yellow/pink pixels + avatar monogram "A"
+    dg.rectangle((318, 90, 354, 126), fill=(70, 120, 200))
+    dg.rectangle((370, 93, 384, 105), fill=(255, 240, 80))  # bright emoji pixels
+    dg.rectangle((368, 112, 430, 150), fill=(238, 238, 240))  # short "OK" bubble
+
+    # External <22pt single-line quote/status attachment hugging Bubble A bottom (y=154..168)
+    # right above Bubble B (which has leading un-OCRed emoji gap dx_left=20pt and pure-emoji name "🐱")
+    dg.rectangle((318, 182, 354, 218), fill=(180, 95, 110))
+    dg.rectangle((368, 202, 620, 242), fill=(238, 238, 240))
+
+    # Bubble C: preceded closely by a <22pt attachment of Bubble B without its own nickname
+    dg.rectangle((318, 276, 354, 312), fill=(120, 175, 130))
+    dg.rectangle((368, 276, 610, 316), fill=(238, 238, 240))
+
+    grp_bubbles = detect_message_bubbles(grp_img, ma)
+    assert [b.has_header_avatar for b in grp_bubbles] == [True, True, False]
+
+    grp_ocr = [
+        OCRTextBox("A", Rect(326.0, 98.0, 16.0, 16.0), 0.90),  # avatar monogram (must ignore)
+        OCRTextBox("Alice", Rect(368.0, 92.0, 42.0, 14.0), 0.98),
+        OCRTextBox("Lab 🌸", Rect(416.0, 92.0, 56.0, 14.0), 0.96),
+        OCRTextBox("OK", Rect(380.0, 123.0, 26.0, 16.0), 0.99),
+        OCRTextBox("Bob: previous quote chip", Rect(368.0, 154.0, 150.0, 13.0), 0.92),
+        OCRTextBox("🐱", Rect(388.0, 183.0, 18.0, 14.0), 0.95),  # dx_left = +20pt after graphic icon
+        OCRTextBox("Got it!", Rect(380.0, 214.0, 72.0, 16.0), 0.99),
+        OCRTextBox("External tail chip", Rect(368.0, 246.0, 120.0, 13.0), 0.92),
+        OCRTextBox("Hidden alias bubble", Rect(380.0, 288.0, 150.0, 16.0), 0.99),
+    ]
+    grp_msgs = fuse_bubbles_and_ocr(grp_bubbles, grp_ocr, ma)
+    assert [(m.sender, m.sender_name, m.text) for m in grp_msgs] == [
+        ("OTHER", "Alice Lab 🌸", "OK"),
+        ("OTHER", "🐱", "Got it!"),
+        ("OTHER", None, "Hidden alias bubble"),
+    ]
+
+
+def test_narrow_pane_sender_name_disambiguates_centered_timestamps_and_notices() -> None:
+    # Narrow 220pt message_area (x=300..520, mid_x=410, lane=[358..462], lane_w=104pt)
+    ma_220 = Rect(300.0, 52.0, 220.0, 620.0)
+
+    # Case A: Dark-on-dark avatar (has_header_avatar=None) with centered 1x glued timestamps,
+    # system notices, and 2-line wrapped centered group notice directly above OTHER bubbles.
+    dark_img = Image.new("RGB", (520, 720), (30, 30, 31))
+    dd = ImageDraw.Draw(dark_img)
+    for idx, by0 in enumerate((110, 210, 310, 420)):
+        dd.rectangle((314, by0, 350, by0 + 36), fill=(32, 32, 33))  # dark avatar -> None
+        dd.rectangle((358, by0, 458, by0 + 38), fill=(47, 47, 48))
+
+    bubbles_none = detect_message_bubbles(dark_img, ma_220)
+    assert len(bubbles_none) == 4
+    assert all(b.sender == "OTHER" and b.has_header_avatar is None for b in bubbles_none)
+
+    noisy_ocr = [
+        # 1. 1x glued numeric timestamp centered in 220pt pane
+        OCRTextBox("2026-10-1214:55", Rect(364.0, 90.0, 92.0, 13.0), 0.95),
+        OCRTextBox("Msg after glued ts", Rect(366.0, 121.0, 84.0, 15.0), 0.99),
+        # 2. New-messages divider
+        OCRTextBox("以下是新消息", Rect(372.0, 190.0, 76.0, 13.0), 0.95),
+        OCRTextBox("Msg after divider", Rect(366.0, 221.0, 84.0, 15.0), 0.99),
+        # 3. 2-line wrapped centered system notice whose 2nd line isn't matched by a single keyword
+        OCRTextBox('"Alice" invited', Rect(365.0, 272.0, 90.0, 13.0), 0.95),
+        OCRTextBox('"Charlie" here', Rect(368.0, 290.0, 84.0, 13.0), 0.95),
+        OCRTextBox("Msg after wrapped notice", Rect(366.0, 321.0, 84.0, 15.0), 0.99),
+        # 4. Short centered arbitrary banner in narrow pane when has_header_avatar is None
+        OCRTextBox("System Tip", Rect(374.0, 400.0, 72.0, 13.0), 0.95),
+        OCRTextBox("Msg after centered tip", Rect(366.0, 431.0, 84.0, 15.0), 0.99),
+    ]
+    msgs_none = fuse_bubbles_and_ocr(bubbles_none, noisy_ocr, ma_220)
+    assert [m.sender_name for m in msgs_none] == [None, None, None, None]
+
+    # Case B: Real group header avatar (has_header_avatar=True) in the SAME 220pt narrow pane
+    # with an elided nickname "Alexander..." spanning x=358..460 (center=409 ~ mid_x=410!).
+    grp_220 = Image.new("RGB", (520, 300), (30, 30, 31))
+    dg2 = ImageDraw.Draw(grp_220)
+    dg2.rectangle((314, 98, 350, 134), fill=(95, 145, 205))  # group header-aligned avatar
+    dg2.rectangle((358, 118, 456, 156), fill=(47, 47, 48))
+    b_grp_220 = detect_message_bubbles(grp_220, Rect(300.0, 52.0, 220.0, 220.0))
+    assert len(b_grp_220) == 1 and b_grp_220[0].has_header_avatar is True
+
+    m_grp_220 = fuse_bubbles_and_ocr(
+        b_grp_220,
+        [
+            OCRTextBox("Alexander...", Rect(358.0, 99.0, 102.0, 13.0), 0.97),
+            OCRTextBox("Narrow group reply", Rect(366.0, 129.0, 82.0, 15.0), 0.99),
+        ],
+        Rect(300.0, 52.0, 220.0, 220.0),
+    )
+    assert len(m_grp_220) == 1
+    assert m_grp_220[0].sender_name == "Alexander..."
+
+
+def test_incremental_scroll_seam_recovers_top_clipped_sender_name_without_duplicate_ocr(
+    monkeypatch,
+) -> None:
+    import wechat_mcp.fetch_messages_by_chat_utils as fmu
+    import wechat_mcp.wechat_accessibility as wa
+    from wechat_mcp.wechat_vision import WindowSnapshot
+
+    w, h = 964, 741
+    win_bounds = Rect(0.0, 0.0, float(w), float(h))
+    # World coordinates (message_area height = 488, y=[52..540]):
+    # - Msg 0 (oldest, wy=22..62): group OTHER bubble whose nickname sits at wy=2..16 (near top at scroll=0 -> ma.y+22=74)
+    # - Msg 1 (wy=114..414, 300pt tall card!): at initial scroll_y=96, bubble starts at ma.y + (114-96) = 70
+    #   (bubble body is NOT clipped, but its nickname at wy=94 -> ma.y-2=50 IS clipped above ma.y=52!)
+    # - Msg 2 (wy=456..496): group OTHER bubble with nickname "Alice" at wy=436..450
+    world_items = [
+        (22, 62, "陈博士", "Oldest top group msg"),
+        (114, 414, "王含灵", "Tall research proposal card line 1\nTall card bottom line"),
+        (456, 496, "Alice", "Latest short reply"),
+    ]
+    state = {"scroll_y": 96}
+    ocr_regions: list[Rect] = []
+
+    def render_frame() -> WindowSnapshot:
+        sy = state["scroll_y"]
+        img = make_dark_wechat_window(w, h, nav_x=60, sidebar_x=300, header_y=51, composer_y=540)
+        draw = ImageDraw.Draw(img)
+        for wy0, wy1, _nick, _txt in world_items:
+            by0 = 52 + (wy0 - sy)
+            by1 = 52 + (wy1 - sy)
+            av_y0 = by0 - 20
+            av_y1 = av_y0 + 36
+            if av_y1 > 52 and av_y0 < 540:
+                draw.rectangle((318, max(52, av_y0), 354, min(539, av_y1)), fill=(90, 135, 190))
+            if by1 > 52 and by0 < 540:
+                draw.rectangle((368, max(52, by0), 720, min(539, by1)), fill=(47, 47, 48))
+        return WindowSnapshot(1, "Weixin", win_bounds, None, img)
+
+    def fake_ocr(snap: WindowSnapshot, region: Rect | None = None) -> list[OCRTextBox]:
+        reg = region or Rect(0.0, 0.0, float(w), float(h))
+        ocr_regions.append(reg)
+        sy = state["scroll_y"]
+        boxes: list[OCRTextBox] = []
+        for wy0, wy1, nick, txt in world_items:
+            ny0 = 52.0 + float(wy0 - 20 - sy)
+            if ny0 + 14.0 > reg.y and ny0 < reg.bottom:
+                vis_ny0 = max(reg.y, ny0)
+                vis_nh = min(reg.bottom, ny0 + 14.0) - vis_ny0
+                if vis_nh >= 4.0:
+                    boxes.append(OCRTextBox(nick, Rect(368.0, vis_ny0, 64.0, vis_nh), 0.97))
+            lines = txt.splitlines()
+            for l_i, line in enumerate(lines):
+                ly = 52.0 + float(wy0 + 12 + l_i * 220 - sy)
+                if reg.y <= ly + 8.0 <= reg.bottom:
+                    boxes.append(OCRTextBox(line, Rect(380.0, ly, 260.0, 16.0), 0.99))
+        return boxes
+
+    def fake_scroll(_center, delta: int) -> None:
+        if delta > 0:
+            state["scroll_y"] = max(0, state["scroll_y"] - 96)
+        else:
+            state["scroll_y"] = min(96, state["scroll_y"] + 96)
+
+    monkeypatch.setattr(wa, "_CACHED_UPWARD_SCROLL_SIGN", 1)
+    monkeypatch.setattr(wa, "_CACHED_PX_PER_LINE", 20.0)
+    monkeypatch.setattr(fmu, "activate_wechat", lambda: 1)
+    monkeypatch.setattr(fmu, "ensure_main_window_frontmost", lambda *_a, **_kw: None)
+    monkeypatch.setattr(fmu.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        fmu,
+        "find_main_wechat_window",
+        lambda _pid: {"window_id": 1, "bounds": win_bounds},
+    )
+    monkeypatch.setattr(fmu, "capture_window", lambda _win: render_frame())
+    monkeypatch.setattr(fmu, "post_scroll", fake_scroll)
+    monkeypatch.setattr(fmu, "ocr_region", fake_ocr)
+
+    page = fmu.fetch_messages_page(limit=10, offset=0, expand_forwarded=False)
+    assert page["messages"] == [
+        {"sender": "OTHER", "sender_name": "陈博士", "text": "Oldest top group msg"},
+        {
+            "sender": "OTHER",
+            "sender_name": "王含灵",
+            "text": "Tall research proposal card line 1\nTall card bottom line",
+        },
+        {"sender": "OTHER", "sender_name": "Alice", "text": "Latest short reply"},
+    ]
+    # Frame 1 incremental OCR must NOT re-OCR the 300pt card body or bottom of message_area!
+    assert len(ocr_regions) == 2
+    assert ocr_regions[1].height < 220.0
+    assert state["scroll_y"] == 96
+
+
+def test_dp_alignment_disambiguates_distinct_group_senders_and_backfills_sender_name() -> None:
+    from wechat_mcp.fetch_messages_by_chat_utils import merge_older_messages_with_alignment
+
+    # 1. Identical short replies ("收到") from DIFFERENT group members must NOT collapse!
+    accum = [
+        ChatMessage("OTHER", "收到", sender_name="Bob"),
+        ChatMessage("ME", "好的"),
+    ]
+    older = [
+        ChatMessage("OTHER", "收到", sender_name="Alice"),
+        ChatMessage("OTHER", "收到", sender_name="Bob"),
+        ChatMessage("ME", "好的"),
+    ]
+    merged, added, _ = merge_older_messages_with_alignment(older, accum)
+    assert added is True
+    assert [(m.sender, m.sender_name, m.text) for m in merged] == [
+        ("OTHER", "Alice", "收到"),
+        ("OTHER", "Bob", "收到"),
+        ("ME", "None" if False else None, "好的"),
+    ]
+
+    # 2. Missing sender_name on top bubble in earlier frame is backfilled in-place when revealed,
+    #    keeping added=False on equal-length frames so stationary checks never loop.
+    acc_clipped = [
+        ChatMessage("OTHER", "Top bubble whose header was clipped", sender_name=None),
+        ChatMessage("ME", "Follow-up"),
+    ]
+    older_revealed = [
+        ChatMessage(
+            "OTHER",
+            "Top bubble whose header was clipped",
+            sender_name="Alexander...",
+        ),
+        ChatMessage("ME", "Follow-up"),
+    ]
+    merged_eq, added_eq, _ = merge_older_messages_with_alignment(
+        older_revealed, acc_clipped
+    )
+    assert added_eq is False
+    assert merged_eq[0].sender_name == "Alexander..."
+
+    # 3. Narrow-pane elided nickname ("Alexander..." vs "Alexander Wang") and 1-char CJK OCR jitter
+    #    on a >=20-char distinctive paragraph ("王含灵" vs "王含靈") align without duplication.
+    long_para = "这是一段超过二十个字符的完整实验方案说明，用于验证长文本对齐稳定性"
+    acc_long = [
+        ChatMessage("OTHER", "Short check", sender_name="Alexander Wang"),
+        ChatMessage("OTHER", long_para, sender_name="王含靈"),
+    ]
+    old_long = [
+        ChatMessage("ME", "Earlier question"),
+        ChatMessage("OTHER", "Short check", sender_name="Alexander..."),
+        ChatMessage("OTHER", long_para, sender_name="王含灵"),
+    ]
+    merged_long, added_long, _ = merge_older_messages_with_alignment(old_long, acc_long)
+    assert added_long is True
+    assert len(merged_long) == 3
+    assert [m.sender_name for m in merged_long] == [None, "Alexander Wang", "王含靈"]
+
+
+def test_group_forwarded_card_preserves_top_level_sender_name() -> None:
+    from wechat_mcp.forwarded_messages_utils import (
+        ForwardedSubMessage,
+        detect_forwarded_card,
+    )
+
+    ma = Rect(300.0, 52.0, 780.0, 678.0)
+    img = Image.new("RGB", (1080, 900), (30, 30, 31))
+    d = ImageDraw.Draw(img)
+    # Group header avatar + forwarded Chat History card with internal footer divider
+    d.rectangle((318, 110, 354, 146), fill=(90, 140, 200))
+    d.rectangle((368, 130, 614, 244), fill=(47, 47, 48))
+    for x in range(382, 540, 6):
+        d.rectangle((x, 143, x + 3, 153), fill=(228, 228, 232))  # bright card title strokes
+    for py in (167, 187):
+        for x in range(382, 510, 6):
+            d.rectangle((x, py, x + 2, py + 8), fill=(138, 138, 142))  # secondary preview strokes
+    d.line((380, 214, 602, 214), fill=(68, 68, 70), width=1)
+    for x in range(382, 456, 6):
+        d.rectangle((x, 224, x + 2, 231), fill=(125, 125, 130))  # secondary footer strokes
+
+    bubbles = detect_message_bubbles(img, ma)
+    assert len(bubbles) == 1 and bubbles[0].has_header_avatar is True
+    ocr = [
+        OCRTextBox("王含灵", Rect(368.0, 111.0, 48.0, 14.0), 0.98),
+        OCRTextBox("Chat History for Lab", Rect(380.0, 140.0, 168.0, 16.0), 0.99),
+        OCRTextBox("Alice: benchmark v1", Rect(380.0, 164.0, 152.0, 14.0), 0.97),
+        OCRTextBox("Bob: looks solid", Rect(380.0, 184.0, 132.0, 14.0), 0.97),
+        OCRTextBox("Chat History", Rect(380.0, 222.0, 84.0, 12.0), 0.98),
+    ]
+    located = fmu_located = None
+    from wechat_mcp.fetch_messages_by_chat_utils import fuse_bubbles_and_ocr_located
+
+    fmu_located = fuse_bubbles_and_ocr_located(bubbles, ocr, ma)
+    assert len(fmu_located) == 1
+    assert fmu_located[0].sender_name == "王含灵"
+    card = detect_forwarded_card(fmu_located[0], img, ma)
+    assert card is not None
+
+    msg = ChatMessage(
+        sender="OTHER",
+        text=fmu_located[0].text,
+        sender_name=fmu_located[0].sender_name,
+        forwarded_title="Chat History for Lab",
+        forwarded_messages=[ForwardedSubMessage("Alice", "14:20", "benchmark v1")],
+    )
+    d_out = msg.to_dict()
+    assert list(d_out.keys()) == [
+        "sender",
+        "sender_name",
+        "text",
+        "forwarded_title",
+        "forwarded_messages",
+        "forwarded_truncated",
+    ]
+    assert d_out["sender_name"] == "王含灵"
+
+
+def test_direct_quote_sub_pill_split_emoji_nicknames_padded_quote_chips_and_long_chain_dp() -> None:
+    from wechat_mcp.fetch_messages_by_chat_utils import merge_older_messages_with_alignment
+
+    # 1. 1:1 / hidden-nickname quote-reply >=22pt sub-pill 5pt below a 1-line OTHER bubble
+    #    must NOT get has_header_avatar=True or disable narrow-pane banner protection;
+    #    meanwhile a top-border group bubble at by0=ma.y+13 in a 220pt pane keeps has_header_avatar=True.
+    ma_220 = Rect(300.0, 52.0, 220.0, 420.0)
+    dm_quote_img = Image.new("RGB", (520, 520), (30, 30, 31))
+    dq = ImageDraw.Draw(dm_quote_img)
+    # 1-line 1:1 OTHER bubble (y=100..136) with 1:1 avatar aligned at y=100..136
+    dq.rectangle((314, 100, 350, 136), fill=(95, 140, 200))
+    dq.rectangle((358, 100, 456, 136), fill=(47, 47, 48))
+    # >=22pt 2-line quoted sub-pill 5pt below (y=141..169) with NO avatar of its own
+    dq.rectangle((358, 141, 452, 169), fill=(44, 44, 46))
+    # Later dark-avatar 1:1 OTHER bubble (y=240..278) preceded by a centered banner "Admin Approval"
+    dq.rectangle((314, 240, 350, 276), fill=(32, 32, 33))
+    dq.rectangle((358, 240, 456, 278), fill=(47, 47, 48))
+
+    dm_q_bubbles = detect_message_bubbles(dm_quote_img, ma_220)
+    assert [b.has_header_avatar for b in dm_q_bubbles] == [False, False, None]
+    dm_q_msgs = fuse_bubbles_and_ocr(
+        dm_q_bubbles,
+        [
+            OCRTextBox("Main reply", Rect(366.0, 110.0, 72.0, 15.0), 0.99),
+            OCRTextBox("Alice: quoted two\nlines here", Rect(366.0, 145.0, 78.0, 20.0), 0.96),
+            OCRTextBox("Admin Approval", Rect(368.0, 220.0, 84.0, 13.0), 0.95),
+            OCRTextBox("Follow-up 1:1 msg", Rect(366.0, 251.0, 82.0, 15.0), 0.99),
+        ],
+        ma_220,
+    )
+    assert [m.sender_name for m in dm_q_msgs] == [None, None, None]
+
+    # Group chat with low-contrast white-bg avatar (has_header_avatar=None) + >=22pt quote sub-pill
+    # 5pt below must NOT cast a fake False vote that wipes the parent or later group sender_name!
+    grp_lc_quote = Image.new("RGB", (960, 420), (250, 250, 250))
+    dglq = ImageDraw.Draw(grp_lc_quote)
+    dglq.rectangle((318, 92, 354, 128), fill=(254, 254, 254))  # low-contrast avatar -> None
+    dglq.rectangle((368, 112, 588, 148), fill=(238, 238, 240))  # Alice main bubble
+    dglq.rectangle((368, 153, 560, 181), fill=(234, 234, 236))  # >=22pt quote sub-pill 5pt below
+    dglq.rectangle((318, 222, 354, 258), fill=(254, 254, 254))  # Bob low-contrast avatar -> None
+    dglq.rectangle((368, 242, 588, 278), fill=(238, 238, 240))  # Bob bubble
+    ma_glq = Rect(300.0, 52.0, 660.0, 340.0)
+    glq_bubbles = detect_message_bubbles(grp_lc_quote, ma_glq)
+    assert [b.has_header_avatar for b in glq_bubbles] == [None, None, None]
+    glq_msgs = fuse_bubbles_and_ocr(
+        glq_bubbles,
+        [
+            OCRTextBox("Alice", Rect(368.0, 93.0, 44.0, 14.0), 0.98),
+            OCRTextBox("Replying with quote", Rect(380.0, 122.0, 150.0, 16.0), 0.99),
+            OCRTextBox("Earlier: multi-line\nquoted context", Rect(378.0, 157.0, 140.0, 20.0), 0.95),
+            OCRTextBox("Bob", Rect(368.0, 223.0, 36.0, 14.0), 0.98),
+            OCRTextBox("Next low-contrast member", Rect(380.0, 252.0, 175.0, 16.0), 0.99),
+        ],
+        ma_glq,
+    )
+    assert [(m.sender_name, m.text) for m in glq_msgs] == [
+        ("Alice", "Replying with quote"),
+        (None, "Earlier: multi-line\nquoted context"),
+        ("Bob", "Next low-contrast member"),
+    ]
+
+    # Top-border group bubble at by0 = ma.y + 13 = 65 in 220pt pane (avatar y=53..82, elided nickname)
+    top_grp_220 = Image.new("RGB", (520, 220), (30, 30, 31))
+    dtg = ImageDraw.Draw(top_grp_220)
+    dtg.rectangle((314, 53, 350, 82), fill=(95, 145, 205))
+    dtg.rectangle((358, 65, 456, 103), fill=(47, 47, 48))
+    top_b = detect_message_bubbles(top_grp_220, Rect(300.0, 52.0, 220.0, 150.0))
+    assert len(top_b) == 1 and top_b[0].has_header_avatar is True
+    top_m = fuse_bubbles_and_ocr(
+        top_b,
+        [
+            OCRTextBox("Alexander...", Rect(358.0, 53.0, 102.0, 10.0), 0.96),
+            OCRTextBox("Top narrow msg", Rect(366.0, 76.0, 82.0, 15.0), 0.99),
+        ],
+        Rect(300.0, 52.0, 220.0, 150.0),
+        drop_top_clipped=False,
+    )
+    assert top_m[0].sender_name == "Alexander..."
+
+    # 2. Double-bitmap-emoji / WeCom org split nickname (gap=38pt > 26pt, right box 1pt lower from 'p')
+    #    plus padded <22pt single-line quote chip (gap_from_prev=8pt, v_gap=13pt) on low-contrast 1:1 chat.
+    ma_wide = Rect(300.0, 52.0, 660.0, 500.0)
+    split_img = Image.new("RGB", (960, 600), (250, 250, 250))
+    dsp = ImageDraw.Draw(split_img)
+    dsp.rectangle((318, 96, 354, 132), fill=(80, 130, 210))
+    dsp.rectangle((368, 116, 588, 154), fill=(238, 238, 240))
+    split_b = detect_message_bubbles(split_img, ma_wide)
+    split_m = fuse_bubbles_and_ocr(
+        split_b,
+        [
+            OCRTextBox("Alice", Rect(367.0, 97.7, 29.2, 11.6), 0.98),
+            OCRTextBox("Group", Rect(433.7, 97.7, 36.7, 12.6), 0.98),  # gap=37.5pt, bottom +1.0pt
+            OCRTextBox("Split emoji alias ok", Rect(380.0, 127.0, 160.0, 16.0), 0.99),
+        ],
+        ma_wide,
+    )
+    assert split_m[0].sender_name == "Alice Group"
+
+    low_contrast_dm = Image.new("RGB", (960, 600), (250, 250, 250))
+    dlc = ImageDraw.Draw(low_contrast_dm)
+    dlc.rectangle((318, 90, 354, 126), fill=(254, 254, 254))  # white-bg avatar -> None
+    dlc.rectangle((368, 90, 588, 128), fill=(238, 238, 240))
+    dlc.rectangle((318, 163, 354, 199), fill=(254, 254, 254))
+    dlc.rectangle((368, 163, 588, 201), fill=(238, 238, 240))
+    lc_b = detect_message_bubbles(low_contrast_dm, ma_wide)
+    lc_m = fuse_bubbles_and_ocr(
+        lc_b,
+        [
+            OCRTextBox("First 1:1 msg", Rect(380.0, 101.0, 120.0, 16.0), 0.99),
+            # Padded <22pt quote chip at y=132..153 -> text at y=136..150 (gap_from_prev=8, v_gap=13)
+            OCRTextBox("Bob: see you at 3", Rect(375.0, 136.0, 94.0, 14.0), 0.95),
+            OCRTextBox("Second 1:1 msg", Rect(380.0, 174.0, 130.0, 16.0), 0.99),
+        ],
+        ma_wide,
+    )
+    assert [m.sender_name for m in lc_m] == [None, None]
+
+    # 3. 5-person >=20-char identical group chain-reply ("打卡接龙") must preserve ALL 5 distinct senders!
+    chain_txt = "我已认真阅读群公告并确认按时参加周五下午组会讨论！"
+    assert len(chain_txt) >= 20
+    frames = [
+        [
+            ChatMessage("OTHER", chain_txt, sender_name="Charlie"),
+            ChatMessage("OTHER", chain_txt, sender_name="David"),
+            ChatMessage("OTHER", chain_txt, sender_name="Eve"),
+        ],
+        [
+            ChatMessage("OTHER", chain_txt, sender_name="Alice"),
+            ChatMessage("OTHER", chain_txt, sender_name="Bob"),
+            ChatMessage("OTHER", chain_txt, sender_name="Charlie"),
+        ],
+        [
+            ChatMessage("ME", "请大家接龙确认："),
+            ChatMessage("OTHER", chain_txt, sender_name="Alice"),
+            ChatMessage("OTHER", chain_txt, sender_name="Bob"),
+        ],
+    ]
+    acc_chain: list[ChatMessage] = []
+    for fr in frames:
+        acc_chain, _, _ = merge_older_messages_with_alignment(fr, acc_chain)
+    assert [(m.sender, m.sender_name) for m in acc_chain] == [
+        ("ME", None),
+        ("OTHER", "Alice"),
+        ("OTHER", "Bob"),
+        ("OTHER", "Charlie"),
+        ("OTHER", "David"),
+        ("OTHER", "Eve"),
+    ]
 
 
 

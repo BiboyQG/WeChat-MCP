@@ -57,12 +57,15 @@ class ChatMessage:
     forwarded_messages: list[ForwardedSubMessage] | None = None
     forwarded_truncated: bool = False
     forwarded_error: str | None = None
+    sender_name: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "sender": self.sender,
-            "text": self.text,
         }
+        if self.sender == "OTHER" and self.sender_name:
+            payload["sender_name"] = self.sender_name
+        payload["text"] = self.text
         if self.forwarded_messages is not None:
             payload["forwarded_title"] = self.forwarded_title or ""
             payload["forwarded_messages"] = [
@@ -76,10 +79,11 @@ class ChatMessage:
 
 @dataclass(frozen=True)
 class DetectedBubble:
-    """Bounding box and inferred sender of a single visual chat bubble/card."""
+    """Bounding box, inferred sender, and group header-avatar state of a visual bubble."""
 
     rect: Rect
     sender: SenderLabel
+    has_header_avatar: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -90,6 +94,7 @@ class LocatedChatMessage:
     text: str
     bubble_rect: Rect
     line_boxes: tuple[OCRTextBox, ...]
+    sender_name: str | None = None
 
 
 _NONZERO_TO_ONE_LUT = [0] + [1] * 255
@@ -246,6 +251,80 @@ def _classify_bubble_sender(
     return "UNKNOWN"
 
 
+def _detect_other_header_avatar(
+    px: Any,
+    bg_rgb: tuple[int, int, int],
+    by0: int,
+    area_left: int,
+    lane_left: int,
+    y_top: int,
+    y_bot: int,
+) -> bool | None:
+    """
+    Distinguish group bubbles with a visible sender nickname header (where the 36pt
+    left avatar aligns with the nickname row `~14..22pt` above `by0`, covers
+    `[by0 + 2, by0 + 12]`, and ends before `by0 + 23`) from 1:1 or hidden-nickname
+    group bubbles (where the 36pt left avatar starts at `by0` and fills `[by0 + 23, by0 + 35]`).
+    """
+    av_x0 = max(0, area_left + 14)
+    av_x1 = max(0, min(lane_left - 2, area_left + 50))
+    if av_x1 - av_x0 < 6:
+        return None
+
+    u_y0 = max(y_top, by0 - 19)
+    u_y1 = by0 - 9
+    d_upper = (
+        _avatar_slot_density(px, bg_rgb, av_x0, av_x1, u_y0, u_y1)
+        if (u_y1 - u_y0) >= 6
+        else None
+    )
+
+    ja_y0 = max(y_top, by0 - 9)
+    ja_y1 = by0 - 2
+    d_just_above = (
+        _avatar_slot_density(px, bg_rgb, av_x0, av_x1, ja_y0, ja_y1)
+        if (ja_y1 - ja_y0) >= 6
+        else None
+    )
+
+    mid_y0 = max(y_top, by0 + 2)
+    mid_y1 = min(y_bot, by0 + 12)
+    d_mid = (
+        _avatar_slot_density(px, bg_rgb, av_x0, av_x1, mid_y0, mid_y1)
+        if (mid_y1 - mid_y0) >= 6
+        else None
+    )
+
+    lo_y0 = by0 + 23
+    lo_y1 = min(y_bot, by0 + 35)
+    d_lower = (
+        _avatar_slot_density(px, bg_rgb, av_x0, av_x1, lo_y0, lo_y1)
+        if (lo_y1 - lo_y0) >= 6
+        else None
+    )
+
+    upper_ok = (d_upper is not None and d_upper >= 0.10) or (
+        u_y0 == y_top and d_upper is None and d_lower is not None
+    )
+    if (
+        upper_ok
+        and d_just_above is not None
+        and d_just_above >= 0.10
+        and d_mid is not None
+        and d_mid >= 0.10
+        and (d_lower is None or d_lower < 0.10)
+    ):
+        return True
+    if (
+        d_just_above is not None
+        and d_just_above < 0.06
+        and d_lower is not None
+        and d_lower >= 0.10
+    ):
+        return False
+    return None
+
+
 def detect_message_bubbles(
     image_1x: Image.Image, message_area: Rect
 ) -> list[DetectedBubble]:
@@ -368,10 +447,35 @@ def detect_message_bubbles(
             y_top,
             y_bot,
         )
+        if sender != "OTHER":
+            has_header_avatar = None
+        elif bubbles and (by0 - int(bubbles[-1].rect.bottom)) <= 14:
+            # A sub-pill (e.g. >=22pt quote attachment) within 14pt below the previous
+            # bubble has no room for a sender header row above it; inherit False only
+            # when the parent OTHER bubble already proved non-header avatar alignment.
+            has_header_avatar = (
+                False
+                if (
+                    bubbles[-1].sender == "OTHER"
+                    and bubbles[-1].has_header_avatar is False
+                )
+                else None
+            )
+        else:
+            has_header_avatar = _detect_other_header_avatar(
+                px,
+                (bg_r, bg_g, bg_b),
+                by0,
+                int(clamped.x),
+                lane_left,
+                y_top,
+                y_bot,
+            )
         bubbles.append(
             DetectedBubble(
                 rect=Rect(float(bx0), float(by0), float(bw), float(bh)),
                 sender=sender,
+                has_header_avatar=has_header_avatar,
             )
         )
 
@@ -668,6 +772,163 @@ def unwrap_bubble_lines(
     return "\n".join(chunks), tainted
 
 
+_PURE_PUNCT_DIVIDER_RE = re.compile(
+    r"^[-─—_=~·•.…,，。:：;；/\\|+*#()（）\[\]【】<>《》\"'`\s]+$"
+)
+
+_CHAT_CLOCK_PATTERN = (
+    r"(?:(?:上午|下午|凌晨|早上|清晨|中午|傍晚|晚上)\s*)?"
+    r"\d{1,2}[:：]\d{2}(?:[:：]\d{2})?(?:\s*[AP]\.?M\.?)?"
+)
+
+_CHAT_TIMESTAMP_RE = re.compile(
+    r"^[-─—~\s]*(?:"
+    rf"(?:\d{{4}}[-/.]\d{{1,2}}[-/.]\d{{1,2}}|\d{{1,2}}[-/.]\d{{1,2}}(?:[-/.]\d{{2,4}})?)\s+{_CHAT_CLOCK_PATTERN}"
+    rf"|(?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+\d{{1,2}}(?:,?\s*\d{{4}})?,?\s+){_CHAT_CLOCK_PATTERN}"
+    rf"|(?:Yesterday|Today|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s*{_CHAT_CLOCK_PATTERN}"
+    rf"|(?:(?:\d{{2,4}}年)?\d{{1,2}}月\d{{1,2}}日|今天|昨天|前天|(?:星期|周)[一二三四五六日天])\s*{_CHAT_CLOCK_PATTERN}"
+    r"|(?:(?:\d{4}[-/.])?(?:1[0-2]|0?[1-9])[-/.](?:3[01]|[12]\d|0?[1-9]))(?:[01]\d|2[0-3])[:：][0-5]\d(?:[:：][0-5]\d)?(?:\s*[AP]\.?M\.?)?"
+    rf"|{_CHAT_CLOCK_PATTERN}"
+    r"|\d{4}[-/.]\d{1,2}[-/.]\d{1,2}"
+    r"|\d{4}年\d{1,2}月\d{1,2}日"
+    r"|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2},\s*\d{4}"
+    r"|(?:Today|Yesterday|今天|昨天|前天)"
+    r")[-─—~\s]*$",
+    re.IGNORECASE,
+)
+
+_SYSTEM_NOTICE_RE = re.compile(
+    r"(?:"
+    r"^[-─—~\s]*(?:below\s+are\s+new\s+messages|以下[是为]新消息|以上[是为]历史消息|以上是打招呼的内容)[-─—~\s]*$"
+    r"|(?:recalled\s+a\s+message|撤回了?一条消息)"
+    r"|(?:invited\s+.+\s+to\s+(?:the\s+)?group\s+chat|joined\s+(?:the\s+)?group\s+chat"
+    r"|shared\s+(?:the\s+)?group\s+qr\s+code|removed\s+.+\s+from\s+(?:the\s+)?group\s+chat"
+    r"|changed\s+(?:the\s+)?group\s+name\s+to|is\s+now\s+(?:the\s+)?group\s+owner"
+    r"|enabled\s+group\s+(?:chat\s+)?invitation\s+confirmation)"
+    r"|(?:邀请.+加入(?:了)?群聊|通过扫描.+二维码加入(?:了)?群聊|通过.+分享的二维码加入(?:了)?群聊"
+    r"|将.+移出了群聊|被.+移出了群聊|退出(?:了)?群聊|修改群名为|已成为新群主|开启了群聊邀请确认)"
+    r"|(?:拍了拍|tickled\s+\S)"
+    r"|(?:领取了.+的?红包|claimed\s+.+red\s+packet)"
+    r"|(?:你已添加了.+现在可以开始聊天|you\s+have\s+added\s+.+as\s+your\s+(?:wechat|weixin)\s+contact|开启了朋友验证)"
+    r"|^(?:re-edit|重新编辑|转文字|语音转文字|转换失败|收起|translated\s+by\s+(?:wechat|weixin)|由微信翻译(?:提供)?)$"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _is_non_nickname_canvas_label(text: str) -> bool:
+    """Return True if `text` is a canvas timestamp, divider, system notice, or bubble footer."""
+    cleaned = " ".join(text.strip().split())
+    if not cleaned or len(cleaned) > 64:
+        return True
+    if _PURE_PUNCT_DIVIDER_RE.match(cleaned):
+        return True
+    if _CHAT_TIMESTAMP_RE.match(cleaned):
+        return True
+    if _SYSTEM_NOTICE_RE.search(cleaned):
+        return True
+    return False
+
+
+def _match_other_bubble_sender_name(
+    bubble: DetectedBubble,
+    prev_bubble_rect: Rect | None,
+    bare_lines: Sequence[OCRTextBox],
+    message_area: Rect,
+    *,
+    drop_top_clipped: bool,
+    any_header_avatar_true: bool,
+    all_known_header_avatar_false: bool,
+) -> str | None:
+    """
+    Associate the secondary-gray group sender nickname directly above an `OTHER`
+    bubble without extra OCR, rejecting 1:1 chats, hidden group nicknames, centered
+    timestamps/notices, and `<22pt` bottom attachments of the preceding bubble.
+    """
+    if bubble.sender != "OTHER" or bubble.has_header_avatar is False:
+        return None
+    if prev_bubble_rect is not None and (bubble.rect.y - prev_bubble_rect.bottom) <= 14.0:
+        return None
+    if bubble.has_header_avatar is None and all_known_header_avatar_false:
+        return None
+    if not bare_lines:
+        return None
+
+    band_candidates: list[OCRTextBox] = []
+    for ln in bare_lines:
+        if not (6.0 <= ln.rect.height <= 22.0):
+            continue
+        if ln.rect.y < message_area.y - 1.0:
+            continue
+        v_gap = bubble.rect.y - ln.rect.bottom
+        top_span = bubble.rect.y - ln.rect.y
+        if not (-2.0 <= v_gap <= 14.0 and 4.0 <= top_span <= 32.0):
+            continue
+        if prev_bubble_rect is not None:
+            gap_from_prev = ln.rect.y - prev_bubble_rect.bottom
+            if gap_from_prev < 4.0 or v_gap >= gap_from_prev + 2.0:
+                continue
+        band_candidates.append(ln)
+
+    if not band_candidates:
+        return None
+
+    lowest = max(band_candidates, key=lambda item: item.rect.bottom)
+    row_candidates = sorted(
+        (
+            item
+            for item in band_candidates
+            if abs(item.rect.center[1] - lowest.rect.center[1]) <= 5.0
+        ),
+        key=lambda item: item.rect.x,
+    )
+    row_ids = {id(item) for item in row_candidates}
+    cand = row_candidates[0]
+    if drop_top_clipped and cand.rect.y <= message_area.y + 2.0:
+        return None
+    if (
+        not drop_top_clipped
+        and cand.rect.y <= message_area.y + 1.0
+        and cand.rect.height < 8.0
+    ):
+        return None
+
+    dx_left = cand.rect.x - bubble.rect.x
+    mid_x = message_area.center[0]
+    if bubble.has_header_avatar is True:
+        if not (-10.0 <= dx_left <= 24.0):
+            return None
+    else:
+        max_dx = (
+            24.0
+            if (
+                any_header_avatar_true
+                and abs(cand.rect.center[0] - mid_x) > max(14.0, dx_left * 0.9)
+            )
+            else 14.0
+        )
+        if not (-10.0 <= dx_left <= max_dx):
+            return None
+        if (
+            not any_header_avatar_true
+            and abs(cand.rect.center[0] - mid_x) <= 12.0
+            and (dx_left > 4.0 or message_area.width <= 320.0)
+        ):
+            return None
+        if abs(cand.rect.center[0] - mid_x) <= 14.0 and any(
+            id(other) not in row_ids
+            and -1.0 <= (cand.rect.y - other.rect.bottom) <= 10.0
+            and abs(other.rect.center[0] - mid_x) <= 14.0
+            for other in bare_lines
+        ):
+            return None
+
+    cleaned = " ".join(cand.text.strip().split())
+    if _is_non_nickname_canvas_label(cleaned):
+        return None
+    return cleaned
+
+
 def fuse_bubbles_and_ocr_located(
     bubbles: list[DetectedBubble],
     ocr_boxes: list[OCRTextBox],
@@ -678,25 +939,40 @@ def fuse_bubbles_and_ocr_located(
 ) -> list[LocatedChatMessage]:
     """
     Assign OCR text lines into detected 2D message bubbles, returning each fused
-    message alongside its visual `bubble_rect` and `line_boxes`.
+    message alongside its visual `bubble_rect`, `line_boxes`, and group `sender_name`.
     """
     if not bubbles or not ocr_boxes:
         return []
 
-    candidate_bubbles = bubbles
+    full_padded = [
+        Rect(b.rect.x - 4.0, b.rect.y, b.rect.width + 8.0, b.rect.height + 2.0)
+        for b in bubbles
+    ]
+    bubble_owned_ids: set[int] = set()
+    inside_by_idx: list[list[OCRTextBox]] = [[] for _ in bubbles]
+    for box in ocr_boxes:
+        cx, cy = box.rect.center
+        for b_idx, padded in enumerate(full_padded):
+            if padded.contains_point(cx, cy):
+                inside_by_idx[b_idx].append(box)
+                bubble_owned_ids.add(id(box))
+                break
+
+    start_idx = 0
+    end_idx = len(bubbles)
     if (
         drop_top_clipped
-        and candidate_bubbles
-        and candidate_bubbles[0].rect.y <= message_area.y + 4.0
+        and start_idx < end_idx
+        and bubbles[start_idx].rect.y <= message_area.y + 4.0
         and (
-            len(candidate_bubbles) >= 2
+            (end_idx - start_idx) >= 2
             or (
-                candidate_bubbles[0].rect.bottom < message_area.bottom - 12.0
-                and candidate_bubbles[0].rect.height < message_area.height * 0.72
+                bubbles[start_idx].rect.bottom < message_area.bottom - 12.0
+                and bubbles[start_idx].rect.height < message_area.height * 0.72
             )
         )
     ):
-        candidate_bubbles = candidate_bubbles[1:]
+        start_idx += 1
 
     max_bottom_drop_h = (
         bottom_clip_max_height
@@ -705,23 +981,43 @@ def fuse_bubbles_and_ocr_located(
     )
     if (
         drop_bottom_clipped
-        and candidate_bubbles
-        and candidate_bubbles[-1].rect.bottom >= message_area.bottom - 4.0
-        and candidate_bubbles[-1].rect.height < max_bottom_drop_h
+        and start_idx < end_idx
+        and bubbles[end_idx - 1].rect.bottom >= message_area.bottom - 4.0
+        and bubbles[end_idx - 1].rect.height < max_bottom_drop_h
     ):
-        candidate_bubbles = candidate_bubbles[:-1]
+        end_idx -= 1
+
+    avatar_gutter = min(58, max(40, (int(message_area.width) - 44) // 2))
+    lane_left = message_area.x + float(avatar_gutter)
+    bare_candidates = [
+        box
+        for box in ocr_boxes
+        if id(box) not in bubble_owned_ids
+        and box.text
+        and box.text.strip()
+        and box.rect.center[0] >= lane_left
+        and box.rect.x >= lane_left - 4.0
+        and box.rect.right <= message_area.right - 12.0
+    ]
+    bare_lines = (
+        _cluster_and_merge_lines(bare_candidates, cy_tolerance=5.0, max_gap=48.0)
+        if bare_candidates
+        else []
+    )
+    other_avatar_flags = [
+        b.has_header_avatar
+        for b in bubbles
+        if b.sender == "OTHER" and b.has_header_avatar is not None
+    ]
+    any_header_avatar_true = any(flag is True for flag in other_avatar_flags)
+    all_known_header_avatar_false = bool(other_avatar_flags) and all(
+        flag is False for flag in other_avatar_flags
+    )
 
     located: list[LocatedChatMessage] = []
-    for bubble in candidate_bubbles:
-        padded = Rect(
-            bubble.rect.x - 4.0,
-            bubble.rect.y,
-            bubble.rect.width + 8.0,
-            bubble.rect.height + 2.0,
-        )
-        inside = [
-            box for box in ocr_boxes if padded.contains_point(*box.rect.center)
-        ]
+    for b_idx in range(start_idx, end_idx):
+        bubble = bubbles[b_idx]
+        inside = inside_by_idx[b_idx]
         if not inside:
             continue
 
@@ -730,12 +1026,23 @@ def fuse_bubbles_and_ocr_located(
         )
         text, _ = unwrap_bubble_lines(merged_lines, bubble.rect, message_area)
         if text:
+            prev_rect = bubbles[b_idx - 1].rect if b_idx > 0 else None
+            sender_name = _match_other_bubble_sender_name(
+                bubble,
+                prev_rect,
+                bare_lines,
+                message_area,
+                drop_top_clipped=drop_top_clipped,
+                any_header_avatar_true=any_header_avatar_true,
+                all_known_header_avatar_false=all_known_header_avatar_false,
+            )
             located.append(
                 LocatedChatMessage(
                     sender=bubble.sender,
                     text=text,
                     bubble_rect=bubble.rect,
                     line_boxes=tuple(merged_lines),
+                    sender_name=sender_name,
                 )
             )
 
@@ -753,10 +1060,14 @@ def fuse_bubbles_and_ocr(
     """
     Assign OCR text lines into detected 2D message bubbles so multi-line messages
     and file cards stay grouped as single ChatMessage records while bare canvas
-    timestamps and group sender headers are excluded.
+    timestamps are excluded and group sender headers attach to `sender_name`.
     """
     return [
-        ChatMessage(sender=item.sender, text=item.text)
+        ChatMessage(
+            sender=item.sender,
+            text=item.text,
+            sender_name=item.sender_name,
+        )
         for item in fuse_bubbles_and_ocr_located(
             bubbles=bubbles,
             ocr_boxes=ocr_boxes,
@@ -991,6 +1302,48 @@ def _copy_forwarded_metadata(dst: ChatMessage, src: ChatMessage) -> None:
         dst.forwarded_error = src.forwarded_error
 
 
+def _copy_message_metadata(dst: ChatMessage, src: ChatMessage) -> None:
+    if dst.sender == src.sender and not dst.sender_name and src.sender_name:
+        dst.sender_name = src.sender_name
+    _copy_forwarded_metadata(dst, src)
+
+
+def _sender_names_jitter_plausible(name_a: str, name_b: str) -> bool:
+    """Return True only when two short/medium sender names are close enough to be single-char OCR jitter."""
+    na_ns = "".join(name_a.strip().split()).casefold()
+    nb_ns = "".join(name_b.strip().split()).casefold()
+    if min(len(na_ns), len(nb_ns)) < 2:
+        return False
+    return SequenceMatcher(None, na_ns, nb_ns).ratio() >= 0.60
+
+
+def _sender_names_compatible(name_a: str, name_b: str) -> bool:
+    """
+    Return True when two OCRed group sender nicknames refer to the same member,
+    tolerating whitespace/case jitter, narrow-pane `...`/`…` right-elision, and
+    single-character OCR jitter on longer names while keeping short names distinct.
+    """
+    na = " ".join(name_a.strip().split()).casefold()
+    nb = " ".join(name_b.strip().split()).casefold()
+    if not na or not nb or na == nb:
+        return True
+    na_ns = na.replace(" ", "")
+    nb_ns = nb.replace(" ", "")
+    if na_ns == nb_ns:
+        return True
+    if na.endswith(("...", "…")):
+        stem_a = na.rstrip(".… ").replace(" ", "")
+        if len(stem_a) >= 3 and nb_ns.startswith(stem_a):
+            return True
+    if nb.endswith(("...", "…")):
+        stem_b = nb.rstrip(".… ").replace(" ", "")
+        if len(stem_b) >= 3 and na_ns.startswith(stem_b):
+            return True
+    if min(len(na_ns), len(nb_ns)) >= 4:
+        return SequenceMatcher(None, na_ns, nb_ns).ratio() >= 0.78
+    return False
+
+
 def merge_older_messages_with_alignment(
     older_visible: list[ChatMessage],
     accumulated: list[ChatMessage],
@@ -1029,18 +1382,35 @@ def merge_older_messages_with_alignment(
                 continue
             na = norm_old[i]
             la = len(na)
+            base_score: float | None = None
             if a.text == b.text or na == nb:
-                scores[i][j] = 2.0 + min(4.0, la / 8.0)
-                continue
-            min_len = la if la <= lb else lb
-            max_len = lb if la <= lb else la
-            if min_len >= 10 and (min_len / max_len) >= 0.85:
-                if not seq2_ready:
-                    matcher.set_seq2(nb)
-                    seq2_ready = True
-                matcher.set_seq1(na)
-                if matcher.quick_ratio() >= 0.88 and matcher.ratio() >= 0.88:
-                    scores[i][j] = 2.0 + min(4.0, la / 8.0)
+                base_score = 2.0 + min(4.0, la / 8.0)
+            else:
+                min_len = la if la <= lb else lb
+                max_len = lb if la <= lb else la
+                if min_len >= 10 and (min_len / max_len) >= 0.85:
+                    if not seq2_ready:
+                        matcher.set_seq2(nb)
+                        seq2_ready = True
+                    matcher.set_seq1(na)
+                    if matcher.quick_ratio() >= 0.88 and matcher.ratio() >= 0.88:
+                        base_score = 2.0 + min(4.0, la / 8.0)
+            if base_score is not None:
+                if (
+                    a.sender == "OTHER"
+                    and a.sender_name
+                    and b.sender_name
+                ):
+                    if _sender_names_compatible(a.sender_name, b.sender_name):
+                        scores[i][j] = base_score + 0.45
+                    elif min(la, lb) >= 20 and _sender_names_jitter_plausible(
+                        a.sender_name, b.sender_name
+                    ):
+                        scores[i][j] = max(2.2, base_score - 2.0)
+                    else:
+                        scores[i][j] = -3.5
+                else:
+                    scores[i][j] = base_score
 
     # dp[i][j] = (score, start_i0, start_j0) for an active alignment reaching (i, j)
     dp: list[list[tuple[float, int, int] | None]] = [
@@ -1125,9 +1495,12 @@ def merge_older_messages_with_alignment(
                 vis_r = i0 - head_k + r
                 acc_r = j0 - head_k + r
                 if older_visible[vis_r].sender == accumulated[acc_r].sender:
-                    _copy_forwarded_metadata(older_visible[vis_r], accumulated[acc_r])
+                    _copy_message_metadata(older_visible[vis_r], accumulated[acc_r])
+                    _copy_message_metadata(accumulated[acc_r], older_visible[vis_r])
 
         for vis_i, acc_j in aligned_pairs.items():
+            _copy_message_metadata(accumulated[acc_j], older_visible[vis_i])
+            _copy_message_metadata(older_visible[vis_i], accumulated[acc_j])
             if (
                 accumulated[acc_j].forwarded_messages is None
                 and len(older_visible[vis_i].text) > len(accumulated[acc_j].text)
@@ -1139,10 +1512,15 @@ def merge_older_messages_with_alignment(
             for r in range(i0):
                 acc_r = j0 - i0 + r
                 if older_visible[r].sender == accumulated[acc_r].sender:
+                    _copy_message_metadata(accumulated[acc_r], older_visible[r])
                     vis_map[r] = acc_r
             return accumulated, False, vis_map
 
         if i0 == j0:
+            for idx in range(i0):
+                if older_visible[idx].sender == accumulated[idx].sender:
+                    _copy_message_metadata(accumulated[idx], older_visible[idx])
+                    _copy_message_metadata(older_visible[idx], accumulated[idx])
             if j0 > 0 and any(
                 len(older_visible[idx].text) > len(accumulated[idx].text)
                 or older_visible[idx].sender != accumulated[idx].sender
@@ -1302,17 +1680,48 @@ def _collect_recent_messages_raw(
                     # from prev_bubbles), never slicing through any current or previous
                     # bubble, and verify 1x overlap pixel match before reusing boxes.
                     re_ocr_prev_y = message_area.y + 26.0
+                    if prev_bubbles and prev_bubbles[0].rect.y > message_area.y + 8.0:
+                        re_ocr_prev_y = min(
+                            re_ocr_prev_y, prev_bubbles[0].rect.y - 1.0
+                        )
                     for pb in prev_bubbles:
                         if pb.rect.y <= message_area.y + 8.0:
                             re_ocr_prev_y = max(re_ocr_prev_y, pb.rect.bottom + 8.0)
+                        elif (
+                            pb.sender == "OTHER"
+                            and pb.rect.y <= message_area.y + 36.0
+                        ):
+                            re_ocr_prev_y = max(re_ocr_prev_y, pb.rect.y - 1.0)
                     for pb in prev_bubbles:
-                        if pb.rect.y < re_ocr_prev_y < pb.rect.bottom + 4.0:
+                        if (
+                            pb.sender == "OTHER"
+                            and (pb.rect.y - 34.0) <= re_ocr_prev_y < (pb.rect.y - 1.0)
+                        ):
+                            re_ocr_prev_y = pb.rect.y - 1.0
+                        elif (
+                            (pb.rect.y + 2.5 if pb.sender == "OTHER" else pb.rect.y)
+                            < re_ocr_prev_y
+                            < pb.rect.bottom + 4.0
+                        ):
                             re_ocr_prev_y = pb.rect.bottom + 6.0
                     fresh_bottom_y = min(
                         message_area.bottom, re_ocr_prev_y + float(shift_dy)
                     )
                     for cb in cached_bubbles:
-                        if (
+                        if cb.sender == "OTHER":
+                            if (
+                                cb.rect.y - 34.0
+                            ) <= fresh_bottom_y < (cb.rect.y - 1.0):
+                                fresh_bottom_y = min(
+                                    message_area.bottom, cb.rect.y
+                                )
+                            elif (
+                                cb.rect.y + 2.5
+                            ) < fresh_bottom_y < (cb.rect.bottom + 6.0):
+                                fresh_bottom_y = min(
+                                    message_area.bottom, cb.rect.bottom + 6.0
+                                )
+                        elif (
                             cb.rect.y <= fresh_bottom_y + 4.0
                             and cb.rect.bottom + 6.0 > fresh_bottom_y
                         ):
@@ -1343,22 +1752,34 @@ def _collect_recent_messages_raw(
                             for b in ocr_region(snapshot, fresh_region)
                             if b.rect.center[1] <= fresh_bottom_y
                         ]
-                        reused_boxes = [
-                            OCRTextBox(
-                                text=b.text,
-                                rect=Rect(
-                                    b.rect.x,
-                                    b.rect.y + float(shift_dy),
-                                    b.rect.width,
-                                    b.rect.height,
-                                ),
-                                confidence=b.confidence,
+                        reused_boxes: list[OCRTextBox] = []
+                        for b in prev_ocr_boxes:
+                            shifted_cy = b.rect.center[1] + float(shift_dy)
+                            if not (fresh_bottom_y < shifted_cy <= message_area.bottom):
+                                continue
+                            shifted_rect = Rect(
+                                b.rect.x,
+                                b.rect.y + float(shift_dy),
+                                b.rect.width,
+                                b.rect.height,
                             )
-                            for b in prev_ocr_boxes
-                            if fresh_bottom_y
-                            < (b.rect.center[1] + float(shift_dy))
-                            <= message_area.bottom
-                        ]
+                            if shifted_cy <= fresh_bottom_y + 8.0 and any(
+                                abs(fb.rect.center[1] - shifted_cy) <= 6.0
+                                and (
+                                    min(fb.rect.right, shifted_rect.right)
+                                    - max(fb.rect.x, shifted_rect.x)
+                                )
+                                >= 0.5 * min(fb.rect.width, shifted_rect.width)
+                                for fb in fresh_boxes
+                            ):
+                                continue
+                            reused_boxes.append(
+                                OCRTextBox(
+                                    text=b.text,
+                                    rect=shifted_rect,
+                                    confidence=b.confidence,
+                                )
+                            )
                         cached_ocr_boxes = fresh_boxes + reused_boxes
                         cached_ocr_boxes.sort(key=lambda b: (b.rect.y, b.rect.x))
                     else:
@@ -1386,7 +1807,11 @@ def _collect_recent_messages_raw(
                     bottom_clip_max_height=cached_bottom_clip_max_h,
                 )
                 visible = [
-                    ChatMessage(sender=item.sender, text=item.text)
+                    ChatMessage(
+                        sender=item.sender,
+                        text=item.text,
+                        sender_name=item.sender_name,
+                    )
                     for item in visible_located
                 ]
 
@@ -1410,9 +1835,12 @@ def _collect_recent_messages_raw(
                     )
                     cached_image_1x = snapshot.image_1x
                     cached_message_area = message_area
-                if (
-                    cached_bubbles
-                    and cached_bubbles[0].rect.y <= cached_message_area.y + 4.0
+                if cached_bubbles and (
+                    cached_bubbles[0].rect.y <= cached_message_area.y + 4.0
+                    or (
+                        cached_bubbles[0].sender == "OTHER"
+                        and cached_bubbles[0].rect.y <= cached_message_area.y + 36.0
+                    )
                 ):
                     visible_located = fuse_bubbles_and_ocr_located(
                         cached_bubbles,
@@ -1423,7 +1851,11 @@ def _collect_recent_messages_raw(
                         bottom_clip_max_height=cached_bottom_clip_max_h,
                     )
                     visible = [
-                        ChatMessage(sender=item.sender, text=item.text)
+                        ChatMessage(
+                            sender=item.sender,
+                            text=item.text,
+                            sender_name=item.sender_name,
+                        )
                         for item in visible_located
                     ]
                     messages, added, vis_to_msg = merge_older_messages_with_alignment(

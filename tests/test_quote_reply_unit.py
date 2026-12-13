@@ -1789,5 +1789,112 @@ def test_hover_placeholder_recalled_safety_weak_punctuation_and_ultra_short_comp
     )
 
 
+def test_send_quoted_messages_returns_sparse_sender_name_for_group_other_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    win_w, win_h = 960, 720
+    ma = Rect(300.0, 52.0, 660.0, 488.0)
+    comp = Rect(300.0, 540.0, 660.0, 180.0)
+    chip_rect = Rect(316.0, 576.0, 220.0, 24.0)
+    menu_win = {
+        "window_id": 88,
+        "title": "",
+        "layer": 101,
+        "bounds": Rect(420.0, 260.0, 132.0, 88.0),
+    }
+    st = {"group_avatar": True, "menu": False, "chip": False, "pasted": ""}
+
+    def render_main() -> WindowSnapshot:
+        img = make_dark_wechat_window(win_w, win_h, nav_x=60, sidebar_x=300, header_y=51, composer_y=540)
+        d = ImageDraw.Draw(img)
+        av_y0 = 200 if st["group_avatar"] else 220
+        d.rectangle((318, av_y0, 354, av_y0 + 36), fill=(90, 140, 200))
+        d.rectangle((368, 220, 650, 262), fill=(47, 47, 48))
+        if st["pasted"]:
+            d.rectangle((320, 551, 440, 565), fill=(215, 215, 218))
+        if st["chip"]:
+            d.rounded_rectangle(
+                (int(chip_rect.x), int(chip_rect.y), int(chip_rect.right), int(chip_rect.bottom)),
+                radius=4,
+                fill=(54, 54, 56),
+            )
+        return make_snapshot(img, window_id=10)
+
+    def fake_ocr(snap: WindowSnapshot, region: Rect | None = None) -> list[OCRTextBox]:
+        if snap.window_id == 88:
+            return [OCRTextBox("Quote", Rect(14.0, 34.0, 52.0, 16.0), 0.99)]
+        boxes = [OCRTextBox("Group proposal ready", Rect(380.0, 233.0, 180.0, 16.0), 0.99)]
+        if st["group_avatar"]:
+            boxes.insert(0, OCRTextBox("Alice", Rect(368.0, 201.0, 44.0, 14.0), 0.98))
+        return [b for b in boxes if region is None or region.contains_point(*b.rect.center)]
+
+    monkeypatch.setattr(rmu, "activate_wechat", lambda: 123)
+    monkeypatch.setattr(
+        rmu,
+        "find_main_wechat_window",
+        lambda _pid: {"window_id": 10, "bounds": Rect(0.0, 0.0, float(win_w), float(win_h))},
+    )
+    monkeypatch.setattr(
+        rmu,
+        "capture_window",
+        lambda w: make_snapshot(
+            Image.new("RGB", (132, 88), (45, 45, 45)),
+            bounds=menu_win["bounds"],
+            window_id=88,
+            title="",
+        )
+        if w["window_id"] == 88
+        else render_main(),
+    )
+    monkeypatch.setattr(rmu, "ocr_region", fake_ocr)
+    monkeypatch.setattr(rmu, "scroll_to_bottom", lambda _pid: (render_main(), ma, 1))
+    monkeypatch.setattr(rmu, "post_scroll", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        rmu,
+        "list_wechat_overlay_windows",
+        lambda *_a, **kw: (
+            [menu_win]
+            if st["menu"] and 88 not in kw.get("exclude_window_ids", set())
+            else []
+        ),
+    )
+    monkeypatch.setattr(rmu, "right_click_screen_point", lambda *_a: st.__setitem__("menu", True))
+    monkeypatch.setattr(
+        rmu,
+        "click_screen_point",
+        lambda sx, sy: (
+            st.__setitem__("menu", False),
+            st.__setitem__("chip", True),
+        )
+        if st["menu"] and menu_win["bounds"].contains_point(sx, sy)
+        else None,
+    )
+    monkeypatch.setattr(rmu, "paste_text", lambda txt, select_all=False: st.__setitem__("pasted", txt))
+    monkeypatch.setattr(
+        rmu,
+        "press_return",
+        lambda: (st.__setitem__("chip", False), st.__setitem__("pasted", "")),
+    )
+    monkeypatch.setattr(rmu, "press_escape", lambda: st.__setitem__("menu", False))
+    monkeypatch.setattr(rmu.time, "sleep", lambda _s: None)
+
+    sent_grp, quoted_grp = rmu.send_quoted_messages(
+        ["收到！"], quote_message="Group proposal ready", quote_sender="OTHER"
+    )
+    assert sent_grp == ["收到！"]
+    assert quoted_grp == {
+        "sender": "OTHER",
+        "sender_name": "Alice",
+        "text": "Group proposal ready",
+    }
+
+    st["group_avatar"] = False
+    sent_dm, quoted_dm = rmu.send_quoted_messages(
+        ["收到！"], quote_message="Group proposal ready", quote_sender="OTHER"
+    )
+    assert sent_dm == ["收到！"]
+    assert quoted_dm == {"sender": "OTHER", "text": "Group proposal ready"}
+
+
 
 

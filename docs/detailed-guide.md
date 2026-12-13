@@ -33,17 +33,18 @@ Once open, it fetches up to `limit` (`1..200`) top-level messages skipping the n
 ```json
 {
   "sender": "ME" | "OTHER" | "UNKNOWN",
+  "sender_name": "Group member nickname (sparse: included only on group OTHER bubbles when visible)",
   "text": "message text"
 }
 ```
 
-Internally, `fetch_messages_by_chat` auto-calibrates scroll-wheel polarity and pixels-per-line gain using 16-band 2D row-profile cross-correlation (supporting both native macOS scrolling and third-party smooth/reverse wheel tools such as Mos), segments 2D message bubbles and cards while excluding bare timestamps and group sender headers, and merges newly revealed history frames via semi-global suffix-to-prefix sequence alignment.
+Internally, `fetch_messages_by_chat` auto-calibrates scroll-wheel polarity and pixels-per-line gain using 16-band 2D row-profile cross-correlation (supporting both native macOS scrolling and third-party smooth/reverse wheel tools such as Mos), segments 2D message bubbles and cards while excluding bare timestamps and associating group sender headers above `"OTHER"` bubbles (omitting `"sender_name"` in 1:1 chats, `"ME"` / `"UNKNOWN"` bubbles, or when group nicknames are hidden), and merges newly revealed history frames via semi-global suffix-to-prefix sequence alignment.
 
 ### `reply_to_messages_by_chat`
 
 **Signature**: `reply_to_messages_by_chat(chat_name: str, reply_message: str | list[str] | null = null, quote_message: str | null = null, quote_sender: "ME" | "OTHER" | "UNKNOWN" | null = null, quote_occurrence: int = 1) -> dict`
 
-Ensures `chat_name` is open (reusing the active chat case-insensitively) and sends a single message bubble (`str`), multiple sequential bubbles in one call (`list[str]`), or opens the chat without sending (`null` / empty). When `quote_message` is provided, scrolls upward if needed to locate the `quote_occurrence`-th newest matching bubble (optionally filtered by `quote_sender`), attaches it via WeChat's right-click `Quote` / `引用` context menu, sends the first bubble with the quote, and sends any remaining bubbles sequentially. Returns (with the optional `"quoted"` field included when `quote_message` is provided):
+Ensures `chat_name` is open (reusing the active chat case-insensitively) and sends a single message bubble (`str`), multiple sequential bubbles in one call (`list[str]`), or opens the chat without sending (`null` / empty). When `quote_message` is provided, scrolls upward if needed to locate the `quote_occurrence`-th newest matching bubble (optionally filtered by `quote_sender` role `"ME" | "OTHER" | "UNKNOWN"` — always pass `"OTHER"` rather than a group member's `sender_name`), attaches it via WeChat's right-click `Quote` / `引用` context menu, sends the first bubble with the quote, and sends any remaining bubbles sequentially. Returns (with the optional `"quoted"` field included when `quote_message` is provided, carrying sparse `"sender_name"` on group `"OTHER"` quotes):
 
 ```json
 {
@@ -54,6 +55,7 @@ Ensures `chat_name` is open (reusing the active chat case-insensitively) and sen
   "sent_messages": ["First bubble", "Second bubble"],
   "quoted": {
     "sender": "OTHER",
+    "sender_name": "Group member nickname (sparse: group OTHER only)",
     "text": "Matched message text"
   }
 }
@@ -160,8 +162,8 @@ Implements the Vision + `NSOpenPanel` Accessibility flow for publishing Moments 
 
 Implements multi-screen chat history extraction:
 
-- `estimate_canvas_background(image_1x, message_area)` / `detect_message_bubbles(image_1x, message_area)` - Segment 2D message bubbles and cards while excluding bare timestamps and group sender headers, classifying `ME` / `OTHER` / `UNKNOWN` via green fill, left/right avatar occupancy, and horizontal margins.
-- `fuse_bubbles_and_ocr(...)` / `merge_older_messages(older_visible, accumulated)` / `slice_messages_page(...)` / `fetch_messages_page(limit, offset)` - Group multiline bubble OCR, stitch upward scroll frames via semi-global suffix-to-prefix DP alignment, and slice non-overlapping pagination windows.
+- `estimate_canvas_background(image_1x, message_area)` / `detect_message_bubbles(image_1x, message_area)` - Segment 2D message bubbles and cards while excluding bare timestamps and canvas headers, classifying `ME` / `OTHER` / `UNKNOWN` via green fill, left/right avatar occupancy, and horizontal margins, and detecting group header-aligned avatars (`has_header_avatar`).
+- `fuse_bubbles_and_ocr(...)` / `merge_older_messages(older_visible, accumulated)` / `slice_messages_page(...)` / `fetch_messages_page(limit, offset)` - Group multiline bubble OCR, attach sparse `sender_name` headers above group `OTHER` bubbles, stitch upward scroll frames via semi-global suffix-to-prefix DP alignment (disambiguating identical short replies from distinct group senders and backfilling top-clipped headers), and slice non-overlapping pagination windows.
 
 #### `src/wechat_mcp/reply_to_messages_by_chat_utils.py`
 

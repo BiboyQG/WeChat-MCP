@@ -24,7 +24,7 @@ Drive WeChat for Mac (`4.x+`, English or Simplified Chinese UI, Dark or Light Mo
 
 - **Never re-fetch newer messages**: Start with `fetch_messages_by_chat(chat_name=..., limit=50, offset=0)`. If `has_more` is `true` and older context is needed (for history search, action-item extraction, or relationship/topic summaries), call again with `offset=next_offset` (e.g., `limit=50, offset=50`, then `offset=100`) instead of increasing `limit`.
 - **Interpret visual records accurately**:
-  - `sender` is `"ME"`, `"OTHER"`, or `"UNKNOWN"` (centered system cards or service-account notifications).
+  - `sender` is `"ME"`, `"OTHER"`, or `"UNKNOWN"` (centered system cards or service-account notifications). In group chats where member nicknames are displayed above bubbles, `"OTHER"` messages also include sparse `"sender_name": str` (omitted in 1:1 chats, `"ME"` / `"UNKNOWN"` records, or when group nicknames are hidden).
   - Forwarded multi-message bundles (`Chat History` / `聊天记录`) in the returned page are expanded automatically by default (`expand_forwarded=True`), adding `forwarded_title`, `forwarded_messages` (`[{"sender", "time", "text"}]`), and `forwarded_truncated` to that message while still counting as 1 top-level item for `limit`/`offset`/`next_offset`. Pass `expand_forwarded=False` during rapid multi-chat triage if forwarded bundle contents are not needed.
   - Messages come from 2D visual bubble segmentation + Apple Vision OCR; pure stickers, images, or voice notes without text inside a main-chat bubble may not appear as text lines (inside expanded forwarded bundles, image/media-only entries appear as `"[Image / non-text media]"`).
 
@@ -42,7 +42,7 @@ When asked to check multiple chats or catch up on unread updates:
 
 - **Match tone and register**: Read recent `"ME"` and `"OTHER"` bubbles first to match language (Chinese, English, or mixed), formality (friend vs colleague/advisor/group chat), and brevity.
 - **Write like instant messaging**: Do not wrap replies in quotation marks, speaker labels (`"Reply:"`), or Markdown headings/tables unless intentionally sending technical notes. When a casual reply naturally splits into 2–3 short thoughts, pass `reply_message=["第一句", "第二句"]` (`list[str]`) to `reply_to_messages_by_chat` so they send as sequential bubbles in one call.
-- **Quote replies**: To quote a specific earlier message, pass `quote_message="<exact text or distinctive substring>"` (plus optional `quote_sender="OTHER" | "ME"` and `quote_occurrence=1` for repeated short messages like `"ok"` or `"好的"`) to `reply_to_messages_by_chat`. When `reply_message` is a `list[str]`, the first bubble carries the quote and remaining bubbles send right after it.
+- **Quote replies**: To quote a specific earlier message, pass `quote_message="<exact text or distinctive substring>"` (plus optional `quote_sender="OTHER" | "ME"` — always use the role `"OTHER"` rather than a group member's `sender_name` — and `quote_occurrence=1` for repeated short messages like `"ok"` or `"好的"`) to `reply_to_messages_by_chat`. When `reply_message` is a `list[str]`, the first bubble carries the quote and remaining bubbles send right after it.
 - **Hard safety boundaries** (sent WeChat messages cannot be recalled via MCP):
   - Never commit money, schedules/deadlines, binding approvals, or private third-party information on the user's behalf without explicit confirmation.
   - When the user asks to "auto-reply" to a high-stakes or ambiguous message, draft the reply and confirm with the user first (or send only a explicitly requested acknowledgment).

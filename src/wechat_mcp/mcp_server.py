@@ -45,7 +45,8 @@ _SERVER_INSTRUCTIONS = (
     "(1) Call list_recent_chats(limit=..., unread_only=...) for inbox triage (unread red badges/counts, "
     "`mentioned_me`, `has_draft`, timestamps, and message previews without clicking or clearing unread state) "
     "or when you need the active chat title or visible recent sessions. "
-    "(2) Call fetch_messages_by_chat(chat_name, limit=..., offset=0) before replying (forwarded "
+    "(2) Call fetch_messages_by_chat(chat_name, limit=..., offset=0) before replying (group OTHER "
+    "messages carry sparse `sender_name` when group nicknames are visible, and forwarded "
     "'Chat History' / '聊天记录' bundles are expanded automatically into `forwarded_messages` by default; "
     "pass expand_forwarded=False during quick multi-chat triage if forwarded bundle bodies are not needed); "
     "if more older context is needed and has_more is true, call again with offset=next_offset so newer "
@@ -298,8 +299,10 @@ def fetch_messages_by_chat(
     Returns a dict with:
     - `ok`: bool
     - `chat_name`: resolved chat title
-    - `messages`: list of `{"sender": "ME" | "OTHER" | "UNKNOWN", "text": str}` ordered oldest -> newest
-      (with `forwarded_title`, `forwarded_messages`, `forwarded_truncated` added on expanded forwarded cards)
+    - `messages`: list of `{"sender": "ME" | "OTHER" | "UNKNOWN", "text": str}` ordered oldest -> newest,
+      with sparse `"sender_name": str` included on group `"OTHER"` messages when visible above the bubble
+      (omitted in 1:1 chats, `"ME"` / `"UNKNOWN"` bubbles, or when group member nicknames are hidden), and
+      `forwarded_title`, `forwarded_messages`, `forwarded_truncated` added on expanded forwarded cards
     - `returned_count`, `offset`, `limit`
     - `has_more`: True if older messages exist above this page
     - `next_offset`: integer offset to pass on the next call when `has_more` is True, else None
@@ -397,13 +400,15 @@ def reply_to_messages_by_chat(
     - `quote_message`: Optional text (exact message or distinctive substring from
       `fetch_messages_by_chat`) of the message bubble to quote. Short tokens (`<=4` ASCII
       chars like `"ok"` or `<=2` CJK chars like `"好的"`) match full bubble text only.
-    - `quote_sender`: Optional sender filter (`"ME"`, `"OTHER"`, or `"UNKNOWN"`) to
-      disambiguate repeated messages.
+    - `quote_sender`: Optional sender role filter (`"ME"`, `"OTHER"`, or `"UNKNOWN"`) to
+      disambiguate repeated messages (pass `"OTHER"` for any contact or group member, not
+      a member nickname).
     - `quote_occurrence`: `1`-based match index scanning newest-to-oldest (`1` = most
       recent matching bubble, `2` = second most recent).
 
     Returns a dict with `ok`, `chat_name`, `sent`, `sent_count`, and `sent_messages`
-    (plus `quoted` when `quote_message` is used, or `ok=False, error_code=...` on error).
+    (plus `quoted` — carrying sparse `sender_name` on group `"OTHER"` quotes — when
+    `quote_message` is used, or `ok=False, error_code=...` on error).
     """
     with _run_serialized():
         logger.info(

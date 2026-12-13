@@ -2093,6 +2093,7 @@ def send_quoted_messages(
             quote_occurrence,
             state,
         )
+        initial_sender_name = target_hit.sender_name
         attached = _nudge_and_attach_quote(
             pid,
             upward_sign,
@@ -2104,6 +2105,7 @@ def send_quoted_messages(
             state,
         )
         target_hit = attached.target_hit
+        effective_sender_name = target_hit.sender_name or initial_sender_name
         require_sig_reset = attached.quote_chip is None and not had_initial_draft
 
         # Clicking 'Quote'/'引用' in WeChat 4.x's context menu auto-focuses QTextEdit;
@@ -2237,7 +2239,11 @@ def send_quoted_messages(
             time.sleep(0.08)
             press_return()
 
-        return cleaned, {"sender": target_hit.sender, "text": target_hit.text}
+        quoted_info: dict[str, str] = {"sender": target_hit.sender}
+        if target_hit.sender == "OTHER" and effective_sender_name:
+            quoted_info["sender_name"] = effective_sender_name
+        quoted_info["text"] = target_hit.text
+        return cleaned, quoted_info
     finally:
         if state.menu_may_be_open:
             try:
