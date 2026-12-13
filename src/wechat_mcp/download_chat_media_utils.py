@@ -53,6 +53,7 @@ from .reply_to_messages_by_chat_utils import (
     _NESTED_QUOTE_FOOTER_RE,
     compute_bubble_nudge_px,
 )
+from .voice_transcription_utils import find_voice_related_bubble_indices
 from .wechat_accessibility import (
     KEY_G,
     KEY_RETURN,
@@ -1535,6 +1536,71 @@ def locate_visible_media_candidates(
         return []
 
     ocr_boxes = eff_ocr(snapshot, message_area)
+
+    # Strip all voice bars, neutral transcript/translation sub-bubbles, and top-clipped
+    # orphan voice sub-bubbles BEFORE `_merge_split_screenshot_bubbles` so a same-width
+    # voice bar + transcript sub-bubble pair can never merge into a tall fake screenshot.
+    raw_padded = [
+        Rect(b.rect.x - 4.0, b.rect.y, b.rect.width + 8.0, b.rect.height + 2.0)
+        for b in raw_bubbles
+    ]
+    raw_owned_ids: set[int] = set()
+    raw_inside: list[list[OCRTextBox]] = [[] for _ in raw_bubbles]
+    for box in ocr_boxes:
+        cx, cy = box.rect.center
+        for idx_r, padded in enumerate(raw_padded):
+            if padded.contains_point(cx, cy):
+                raw_inside[idx_r].append(box)
+                raw_owned_ids.add(id(box))
+                break
+    avatar_gutter = min(58, max(40, (int(message_area.width) - 44) // 2))
+    lane_left = message_area.x + float(avatar_gutter)
+    lane_right = message_area.right - float(avatar_gutter)
+    lane_w = max(40.0, lane_right - lane_left)
+    raw_bare_cands = [
+        box
+        for box in ocr_boxes
+        if id(box) not in raw_owned_ids
+        and box.text
+        and box.text.strip()
+        and box.rect.center[0] >= lane_left
+        and box.rect.x >= lane_left - 4.0
+        and box.rect.right <= message_area.right - 12.0
+    ]
+    raw_bare_lines = (
+        _cluster_and_merge_lines(raw_bare_cands, cy_tolerance=5.0, max_gap=48.0)
+        if raw_bare_cands
+        else []
+    )
+    raw_other_avatar_flags = [
+        b.has_header_avatar
+        for b in raw_bubbles
+        if b.sender == "OTHER" and b.has_header_avatar is not None
+    ]
+    raw_voice_indices = find_voice_related_bubble_indices(
+        rgb,
+        bg_rgb,
+        raw_bubbles,
+        raw_inside,
+        ocr_boxes,
+        raw_bare_lines,
+        message_area,
+        unwrap_bubble_lines,
+        cg_image=snapshot.cg_image,
+    )
+    voice_owned_ids: set[int] = set()
+    if raw_voice_indices:
+        voice_owned_ids = {
+            id(box)
+            for idx_r in raw_voice_indices
+            for box in raw_inside[idx_r]
+        }
+        raw_bubbles = [
+            b for idx_r, b in enumerate(raw_bubbles) if idx_r not in raw_voice_indices
+        ]
+        if not raw_bubbles:
+            return []
+
     bubbles = _merge_split_screenshot_bubbles(
         rgb, raw_bubbles, ocr_boxes, message_area, bg_rgb
     )
@@ -1545,9 +1611,11 @@ def locate_visible_media_candidates(
         Rect(b.rect.x - 4.0, b.rect.y, b.rect.width + 8.0, b.rect.height + 2.0)
         for b in bubbles
     ]
-    bubble_owned_ids: set[int] = set()
+    bubble_owned_ids: set[int] = set(voice_owned_ids)
     inside_by_idx: list[list[OCRTextBox]] = [[] for _ in bubbles]
     for box in ocr_boxes:
+        if id(box) in voice_owned_ids:
+            continue
         cx, cy = box.rect.center
         for idx_b, padded in enumerate(full_padded):
             if padded.contains_point(cx, cy):
@@ -1579,11 +1647,6 @@ def locate_visible_media_candidates(
     ):
         end_idx -= 1
 
-    avatar_gutter = min(58, max(40, (int(message_area.width) - 44) // 2))
-    lane_left = message_area.x + float(avatar_gutter)
-    lane_right = message_area.right - float(avatar_gutter)
-    lane_w = max(40.0, lane_right - lane_left)
-
     bare_candidates = [
         box
         for box in ocr_boxes
@@ -1599,7 +1662,7 @@ def locate_visible_media_candidates(
         if bare_candidates
         else []
     )
-    other_avatar_flags = [
+    other_avatar_flags = list(raw_other_avatar_flags) or [
         b.has_header_avatar
         for b in bubbles
         if b.sender == "OTHER" and b.has_header_avatar is not None

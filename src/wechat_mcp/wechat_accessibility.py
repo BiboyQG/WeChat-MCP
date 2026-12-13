@@ -291,7 +291,9 @@ def find_bottom_action_box(
     return max(candidates, key=lambda b: b.rect.y)
 
 
-_MENU_ICON_PREFIX_RE = re.compile(r"^(?:[^\w\s]{1,3}|[A-Za-z0-9]{1,2})\s+")
+_MENU_ICON_PREFIX_RE = re.compile(
+    r"^(?:[^\w\s]{1,3}|[A-Za-z0-9]{1,2}|[\(\[（［]?[\u2e80-\u9fff\uf900-\ufaff]{1,2}[\)\]）］]?)\s+"
+)
 _T = TypeVar("_T")
 
 

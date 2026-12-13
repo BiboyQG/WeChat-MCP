@@ -123,7 +123,7 @@ wechat-mcp --transport sse --host 127.0.0.1 --port 8000
 ### 可用的 MCP 工具
 
 - **`list_recent_chats`** - 零点击只读分拣当前打开会话与左侧最近会话（含未读数字/免打扰红点、`@我`、草稿标记、时间、消息预览，支持 `limit` / `unread_only` 侧栏滚动并自动回顶）
-- **`fetch_messages_by_chat`** - 支持 `limit` / `offset` 无重复翻页获取聊天消息（群聊 `"OTHER"` 气泡稀疏附带 `sender_name`），默认自动展开合并转发聊天记录（`expand_forwarded=True`，省略 `chat_name` 时直接读取当前活跃会话）
+- **`fetch_messages_by_chat`** - 支持 `limit` / `offset` 无重复翻页获取聊天消息（群聊 `"OTHER"` 气泡稀疏附带 `sender_name`），默认自动展开合并转发聊天记录（`expand_forwarded=True`）并触发微信原生语音转文字（`transcribe_voice=True`，全程静音不外放音频；省略 `chat_name` 时直接读取当前活跃会话）
 - **`get_chat_info`** - 只读读取联系人、群聊或内置会话详情（群人数、公共群名、只读群公告摘要、群本地备注、我的群昵称、可见成员列表，或联系人微信号、原昵称、备注、描述、标签、地区、来源及免打扰/置顶开关，自动关闭抽屉）
 - **`download_chat_media`** - 将聊天中的图片气泡或文件卡片下载保存到本地目录（支持 `query`、`media_type`、`sender`、`occurrence`、`output_dir`），返回 `saved_path`、`mime_type`、`size_bytes` 及图片宽高
 - **`reply_to_messages_by_chat`** - 打开指定会话并发送单条、`list[str]` 多条连续气泡、`1..9` 个本地文件/图片（`file_paths`），或引用指定历史消息（`quote_message`、`quote_sender`、`quote_occurrence`）的回复

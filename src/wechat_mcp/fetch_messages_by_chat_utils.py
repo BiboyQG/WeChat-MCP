@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 import re
 import time
@@ -17,6 +17,13 @@ from .forwarded_messages_utils import (
     expand_forwarded_card,
 )
 from .logging_config import logger
+from .voice_transcription_utils import (
+    VoiceState,
+    format_voice_placeholder,
+    group_bubbles_with_voice_transcripts,
+    is_top_clipped_orphan_subbubble,
+    transcribe_voice_bubble,
+)
 from .wechat_accessibility import (
     _cluster_and_merge_lines,
     activate_wechat,
@@ -58,6 +65,11 @@ class ChatMessage:
     forwarded_truncated: bool = False
     forwarded_error: str | None = None
     sender_name: str | None = None
+    is_voice: bool = False
+    voice_duration_sec: int | None = None
+    voice_transcribed: bool = False
+    voice_error: str | None = None
+    _voice_text_authoritative: bool = field(default=False, compare=False, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -66,6 +78,13 @@ class ChatMessage:
         if self.sender == "OTHER" and self.sender_name:
             payload["sender_name"] = self.sender_name
         payload["text"] = self.text
+        if self.is_voice:
+            payload["is_voice"] = True
+            if self.voice_duration_sec is not None:
+                payload["voice_duration_sec"] = self.voice_duration_sec
+            payload["voice_transcribed"] = self.voice_transcribed
+            if self.voice_error is not None and not self.voice_transcribed:
+                payload["voice_error"] = self.voice_error
         if self.forwarded_messages is not None:
             payload["forwarded_title"] = self.forwarded_title or ""
             payload["forwarded_messages"] = [
@@ -95,6 +114,24 @@ class LocatedChatMessage:
     bubble_rect: Rect
     line_boxes: tuple[OCRTextBox, ...]
     sender_name: str | None = None
+    is_voice: bool = False
+    voice_duration_sec: int | None = None
+    voice_transcribed: bool = False
+    voice_error: str | None = None
+    voice_state: VoiceState | None = None
+    voice_bar_rect: Rect | None = None
+    transcript_rect: Rect | None = None
+
+    def to_chat_message(self) -> ChatMessage:
+        return ChatMessage(
+            sender=self.sender,
+            text=self.text,
+            sender_name=self.sender_name,
+            is_voice=self.is_voice,
+            voice_duration_sec=self.voice_duration_sec,
+            voice_transcribed=self.voice_transcribed,
+            voice_error=self.voice_error,
+        )
 
 
 _NONZERO_TO_ONE_LUT = [0] + [1] * 255
@@ -810,7 +847,9 @@ _SYSTEM_NOTICE_RE = re.compile(
     r"|(?:拍了拍|tickled\s+\S)"
     r"|(?:领取了.+的?红包|claimed\s+.+red\s+packet)"
     r"|(?:你已添加了.+现在可以开始聊天|you\s+have\s+added\s+.+as\s+your\s+(?:wechat|weixin)\s+contact|开启了朋友验证)"
-    r"|^(?:re-edit|重新编辑|转文字|语音转文字|转换失败|收起|translated\s+by\s+(?:wechat|weixin)|由微信翻译(?:提供)?)$"
+    r"|^(?:re-edit|重新编辑|convert\s+to\s+text|audio\s+to\s+text|hide\s+text|collapse"
+    r"|转文字|轉文字|轉成文字|语音转文字|語音轉文字|转换失败|收起|收起文字|折疊|折疊文字"
+    r"|translated\s+by\s+(?:wechat|weixin)|由\s*(?:微信|wechat)\s*(?:提供翻译支持|翻译提供|翻译|提供翻譯支援))$"
     r")",
     re.IGNORECASE,
 )
@@ -936,12 +975,16 @@ def fuse_bubbles_and_ocr_located(
     drop_top_clipped: bool = False,
     drop_bottom_clipped: bool = False,
     bottom_clip_max_height: float | None = None,
+    *,
+    image_1x: Image.Image | None = None,
+    cg_image: Any = None,
 ) -> list[LocatedChatMessage]:
     """
     Assign OCR text lines into detected 2D message bubbles, returning each fused
-    message alongside its visual `bubble_rect`, `line_boxes`, and group `sender_name`.
+    message alongside its visual `bubble_rect`, `line_boxes`, group `sender_name`,
+    and (when `image_1x` is provided) composite voice bar + transcript sub-bubble state.
     """
-    if not bubbles or not ocr_boxes:
+    if not bubbles or (not ocr_boxes and image_1x is None):
         return []
 
     full_padded = [
@@ -957,35 +1000,6 @@ def fuse_bubbles_and_ocr_located(
                 inside_by_idx[b_idx].append(box)
                 bubble_owned_ids.add(id(box))
                 break
-
-    start_idx = 0
-    end_idx = len(bubbles)
-    if (
-        drop_top_clipped
-        and start_idx < end_idx
-        and bubbles[start_idx].rect.y <= message_area.y + 4.0
-        and (
-            (end_idx - start_idx) >= 2
-            or (
-                bubbles[start_idx].rect.bottom < message_area.bottom - 12.0
-                and bubbles[start_idx].rect.height < message_area.height * 0.72
-            )
-        )
-    ):
-        start_idx += 1
-
-    max_bottom_drop_h = (
-        bottom_clip_max_height
-        if bottom_clip_max_height is not None
-        else message_area.height * 0.48
-    )
-    if (
-        drop_bottom_clipped
-        and start_idx < end_idx
-        and bubbles[end_idx - 1].rect.bottom >= message_area.bottom - 4.0
-        and bubbles[end_idx - 1].rect.height < max_bottom_drop_h
-    ):
-        end_idx -= 1
 
     avatar_gutter = min(58, max(40, (int(message_area.width) - 44) // 2))
     lane_left = message_area.x + float(avatar_gutter)
@@ -1013,34 +1027,189 @@ def fuse_bubbles_and_ocr_located(
     all_known_header_avatar_false = bool(other_avatar_flags) and all(
         flag is False for flag in other_avatar_flags
     )
+    max_bottom_drop_h = (
+        bottom_clip_max_height
+        if bottom_clip_max_height is not None
+        else message_area.height * 0.48
+    )
+
+    if image_1x is None:
+        start_idx = 0
+        end_idx = len(bubbles)
+        if (
+            drop_top_clipped
+            and start_idx < end_idx
+            and bubbles[start_idx].rect.y <= message_area.y + 4.0
+            and (
+                (end_idx - start_idx) >= 2
+                or (
+                    bubbles[start_idx].rect.bottom < message_area.bottom - 12.0
+                    and bubbles[start_idx].rect.height < message_area.height * 0.72
+                )
+            )
+        ):
+            start_idx += 1
+
+        if (
+            drop_bottom_clipped
+            and start_idx < end_idx
+            and bubbles[end_idx - 1].rect.bottom >= message_area.bottom - 4.0
+            and bubbles[end_idx - 1].rect.height < max_bottom_drop_h
+        ):
+            end_idx -= 1
+
+        located_fast: list[LocatedChatMessage] = []
+        for b_idx in range(start_idx, end_idx):
+            bubble = bubbles[b_idx]
+            inside = inside_by_idx[b_idx]
+            if not inside:
+                continue
+
+            merged_lines = _cluster_and_merge_lines(
+                inside, cy_tolerance=7.0, max_gap=max(24.0, bubble.rect.width)
+            )
+            text, _ = unwrap_bubble_lines(merged_lines, bubble.rect, message_area)
+            if text:
+                prev_rect = bubbles[b_idx - 1].rect if b_idx > 0 else None
+                sender_name = _match_other_bubble_sender_name(
+                    bubble,
+                    prev_rect,
+                    bare_lines,
+                    message_area,
+                    drop_top_clipped=drop_top_clipped,
+                    any_header_avatar_true=any_header_avatar_true,
+                    all_known_header_avatar_false=all_known_header_avatar_false,
+                )
+                located_fast.append(
+                    LocatedChatMessage(
+                        sender=bubble.sender,
+                        text=text,
+                        bubble_rect=bubble.rect,
+                        line_boxes=tuple(merged_lines),
+                        sender_name=sender_name,
+                    )
+                )
+        return located_fast
+
+    rgb = image_1x if image_1x.mode == "RGB" else image_1x.convert("RGB")
+    bg_rgb = estimate_canvas_background(rgb, message_area)
+    groups = group_bubbles_with_voice_transcripts(
+        rgb,
+        bg_rgb,
+        bubbles,
+        inside_by_idx,
+        ocr_boxes,
+        message_area,
+        unwrap_bubble_lines,
+        cg_image=cg_image,
+    )
+    if not groups:
+        return []
+
+    g_start = 0
+    g_end = len(groups)
+    if drop_top_clipped and g_start < g_end:
+        if groups[g_start].union_rect.y <= message_area.y + 4.0 and (
+            (g_end - g_start) >= 2
+            or (
+                groups[g_start].union_rect.bottom < message_area.bottom - 12.0
+                and groups[g_start].union_rect.height < message_area.height * 0.72
+            )
+        ):
+            g_start += 1
+
+        px = rgb.load()
+        if px is not None and g_start < g_end and (g_end - g_start) >= 2:
+            clamped_ma = message_area.clamp(float(rgb.width), float(rgb.height))
+            av_gut = min(58, max(40, (int(clamped_ma.width) - 44) // 2))
+            lane_l = max(0, int(clamped_ma.x) + av_gut)
+            lane_r = min(rgb.width, int(clamped_ma.right) - av_gut)
+            y_t = max(0, int(clamped_ma.y) + 1)
+            y_b = min(rgb.height, int(clamped_ma.bottom) - 1)
+            while (
+                g_start < g_end
+                and (g_end - g_start) >= 2
+                and is_top_clipped_orphan_subbubble(
+                    rgb,
+                    px,
+                    bg_rgb,
+                    groups[g_start],
+                    bubbles,
+                    bare_lines,
+                    message_area,
+                    clamped_ma,
+                    lane_l,
+                    lane_r,
+                    y_t,
+                    y_b,
+                )
+            ):
+                g_start += 1
+
+    if drop_bottom_clipped and g_start < g_end:
+        last_g = groups[g_end - 1]
+        if (
+            last_g.union_rect.bottom >= message_area.bottom - 4.0
+            and last_g.union_rect.height < max_bottom_drop_h
+        ):
+            g_end -= 1
+        elif (
+            last_g.is_voice
+            and last_g.transcript_rect is None
+            and (g_end - g_start) >= 2
+            and last_g.voice_bar_rect is not None
+            and last_g.voice_bar_rect.bottom >= message_area.bottom - 30.0
+        ):
+            g_end -= 1
 
     located: list[LocatedChatMessage] = []
-    for b_idx in range(start_idx, end_idx):
-        bubble = bubbles[b_idx]
-        inside = inside_by_idx[b_idx]
-        if not inside:
-            continue
-
-        merged_lines = _cluster_and_merge_lines(
-            inside, cy_tolerance=7.0, max_gap=max(24.0, bubble.rect.width)
+    for g_idx in range(g_start, g_end):
+        grp = groups[g_idx]
+        primary_bubble = bubbles[grp.primary_index]
+        prev_rect = groups[g_idx - 1].union_rect if g_idx > 0 else None
+        sender_name = _match_other_bubble_sender_name(
+            primary_bubble,
+            prev_rect,
+            bare_lines,
+            message_area,
+            drop_top_clipped=drop_top_clipped,
+            any_header_avatar_true=any_header_avatar_true,
+            all_known_header_avatar_false=all_known_header_avatar_false,
         )
-        text, _ = unwrap_bubble_lines(merged_lines, bubble.rect, message_area)
-        if text:
-            prev_rect = bubbles[b_idx - 1].rect if b_idx > 0 else None
-            sender_name = _match_other_bubble_sender_name(
-                bubble,
-                prev_rect,
-                bare_lines,
-                message_area,
-                drop_top_clipped=drop_top_clipped,
-                any_header_avatar_true=any_header_avatar_true,
-                all_known_header_avatar_false=all_known_header_avatar_false,
-            )
+
+        if grp.is_voice:
             located.append(
                 LocatedChatMessage(
-                    sender=bubble.sender,
+                    sender=grp.sender,
+                    text=grp.voice_text or format_voice_placeholder(grp.voice_duration_sec),
+                    bubble_rect=grp.union_rect,
+                    line_boxes=grp.inside_boxes,
+                    sender_name=sender_name,
+                    is_voice=True,
+                    voice_duration_sec=grp.voice_duration_sec,
+                    voice_transcribed=grp.voice_transcribed,
+                    voice_error=grp.voice_error,
+                    voice_state=grp.voice_state,
+                    voice_bar_rect=grp.voice_bar_rect,
+                    transcript_rect=grp.transcript_rect,
+                )
+            )
+            continue
+
+        if not grp.inside_boxes:
+            continue
+        merged_lines = _cluster_and_merge_lines(
+            list(grp.inside_boxes),
+            cy_tolerance=7.0,
+            max_gap=max(24.0, primary_bubble.rect.width),
+        )
+        text, _ = unwrap_bubble_lines(merged_lines, primary_bubble.rect, message_area)
+        if text:
+            located.append(
+                LocatedChatMessage(
+                    sender=primary_bubble.sender,
                     text=text,
-                    bubble_rect=bubble.rect,
+                    bubble_rect=primary_bubble.rect,
                     line_boxes=tuple(merged_lines),
                     sender_name=sender_name,
                 )
@@ -1056,18 +1225,17 @@ def fuse_bubbles_and_ocr(
     drop_top_clipped: bool = False,
     drop_bottom_clipped: bool = False,
     bottom_clip_max_height: float | None = None,
+    *,
+    image_1x: Image.Image | None = None,
+    cg_image: Any = None,
 ) -> list[ChatMessage]:
     """
-    Assign OCR text lines into detected 2D message bubbles so multi-line messages
-    and file cards stay grouped as single ChatMessage records while bare canvas
-    timestamps are excluded and group sender headers attach to `sender_name`.
+    Assign OCR text lines into detected 2D message bubbles so multi-line messages,
+    file cards, and voice messages stay grouped as single ChatMessage records while
+    bare canvas timestamps are excluded and group sender headers attach to `sender_name`.
     """
     return [
-        ChatMessage(
-            sender=item.sender,
-            text=item.text,
-            sender_name=item.sender_name,
-        )
+        item.to_chat_message()
         for item in fuse_bubbles_and_ocr_located(
             bubbles=bubbles,
             ocr_boxes=ocr_boxes,
@@ -1075,6 +1243,8 @@ def fuse_bubbles_and_ocr(
             drop_top_clipped=drop_top_clipped,
             drop_bottom_clipped=drop_bottom_clipped,
             bottom_clip_max_height=bottom_clip_max_height,
+            image_1x=image_1x,
+            cg_image=cg_image,
         )
     ]
 
@@ -1290,8 +1460,19 @@ def scroll_to_bottom(pid: int) -> tuple[WindowSnapshot, Rect, int]:
     return snapshot, message_area, upward_sign
 
 
+_ALIGN_PUNCT_RE = re.compile(r"[\s,，.。!！?？;；:：、\"”'’()（）\[\]【】—\-…]+")
+
+
 def _normalize_for_align(text: str) -> str:
     return " ".join(text.split())
+
+
+def _strip_align_punct(text: str) -> str:
+    return _ALIGN_PUNCT_RE.sub("", text).casefold()
+
+
+def _voice_durations_compatible(dur_a: int | None, dur_b: int | None) -> bool:
+    return dur_a is None or dur_b is None or dur_a == dur_b
 
 
 def _copy_forwarded_metadata(dst: ChatMessage, src: ChatMessage) -> None:
@@ -1302,10 +1483,65 @@ def _copy_forwarded_metadata(dst: ChatMessage, src: ChatMessage) -> None:
         dst.forwarded_error = src.forwarded_error
 
 
-def _copy_message_metadata(dst: ChatMessage, src: ChatMessage) -> None:
+def _merge_voice_metadata(
+    dst: ChatMessage,
+    src: ChatMessage,
+    *,
+    allow_orphan_upgrade: bool = False,
+) -> None:
+    """
+    Monotonically merge voice transcription state from `src` onto `dst`:
+    never overwrite a transcribed body (even 1-char `'好'`) with an untranscribed
+    placeholder (`'[Voice 18\"]'`), and prefer lossless `Copy` (`_voice_text_authoritative`)
+    over viewport-clipped OCR.
+    """
+    if dst.is_voice and src.is_voice:
+        if not _voice_durations_compatible(dst.voice_duration_sec, src.voice_duration_sec):
+            return
+        if dst.voice_duration_sec is None and src.voice_duration_sec is not None:
+            dst.voice_duration_sec = src.voice_duration_sec
+        if src.voice_transcribed and not dst.voice_transcribed:
+            dst.voice_transcribed = True
+            dst.text = src.text
+            dst._voice_text_authoritative = src._voice_text_authoritative
+            dst.voice_error = None
+        elif src.voice_transcribed and dst.voice_transcribed:
+            if src._voice_text_authoritative and not dst._voice_text_authoritative:
+                dst.text = src.text
+                dst._voice_text_authoritative = True
+            elif (
+                src._voice_text_authoritative == dst._voice_text_authoritative
+                and len(src.text) > len(dst.text)
+            ):
+                dst.text = src.text
+        elif not dst.voice_transcribed and not src.voice_transcribed:
+            if dst.voice_duration_sec is not None:
+                dst.text = format_voice_placeholder(dst.voice_duration_sec)
+            if dst.voice_error is None and src.voice_error is not None:
+                dst.voice_error = src.voice_error
+    elif allow_orphan_upgrade and src.is_voice and not dst.is_voice:
+        dst.sender = src.sender
+        if src.sender == "OTHER" and src.sender_name and not dst.sender_name:
+            dst.sender_name = src.sender_name
+        dst.is_voice = True
+        dst.voice_duration_sec = src.voice_duration_sec
+        dst.voice_transcribed = src.voice_transcribed
+        dst.voice_error = src.voice_error
+        dst._voice_text_authoritative = src._voice_text_authoritative
+        if src.voice_transcribed or len(src.text) >= len(dst.text):
+            dst.text = src.text
+
+
+def _copy_message_metadata(
+    dst: ChatMessage,
+    src: ChatMessage,
+    *,
+    allow_orphan_upgrade: bool = False,
+) -> None:
     if dst.sender == src.sender and not dst.sender_name and src.sender_name:
         dst.sender_name = src.sender_name
     _copy_forwarded_metadata(dst, src)
+    _merge_voice_metadata(dst, src, allow_orphan_upgrade=allow_orphan_upgrade)
 
 
 def _sender_names_jitter_plausible(name_a: str, name_b: str) -> bool:
@@ -1378,23 +1614,87 @@ def merge_older_messages_with_alignment(
         seq2_ready = False
         for i in range(m):
             a = older_visible[i]
-            if a.sender != b.sender:
-                continue
             na = norm_old[i]
             la = len(na)
+
+            # V3: Tall expanded voice transcript whose voice bar was top-clipped on the
+            # earlier frame (`j == 0` non-voice orphan fragment, even if narrow-pane neutral
+            # width caused `b.sender` to differ from `a.sender`).
+            if (
+                j == 0
+                and a.is_voice
+                and a.voice_transcribed
+                and not b.is_voice
+                and lb >= 4
+            ):
+                sa = _strip_align_punct(na)
+                sb = _strip_align_punct(nb)
+                min_sb = 3 if a.sender == b.sender else 6
+                if len(sb) >= min_sb and (
+                    sa.endswith(sb)
+                    or (
+                        len(sb) >= 10
+                        and SequenceMatcher(
+                            None, sa[-min(len(sa), len(sb) + 12) :], sb
+                        ).ratio()
+                        >= 0.84
+                    )
+                ):
+                    scores[i][j] = 2.6
+                    continue
+
+            if a.sender != b.sender:
+                continue
+
             base_score: float | None = None
-            if a.text == b.text or na == nb:
-                base_score = 2.0 + min(4.0, la / 8.0)
+            if a.is_voice or b.is_voice:
+                if a.is_voice and b.is_voice and _voice_durations_compatible(
+                    a.voice_duration_sec, b.voice_duration_sec
+                ):
+                    if a.voice_transcribed and b.voice_transcribed:
+                        # V1: Both frames carry transcribed speech text.
+                        sa = _strip_align_punct(na)
+                        sb = _strip_align_punct(nb)
+                        if a.text == b.text or na == nb or (sa and sa == sb):
+                            base_score = 2.0 + min(4.0, max(la, lb) / 8.0)
+                        elif sa and sb:
+                            min_s = min(len(sa), len(sb))
+                            if min_s >= 4 and (
+                                sa.startswith(sb)
+                                or sb.startswith(sa)
+                                or sa.endswith(sb)
+                                or sb.endswith(sa)
+                            ):
+                                base_score = 2.0 + min(4.0, max(la, lb) / 8.0)
+                            elif (
+                                min_s >= 6
+                                and SequenceMatcher(None, sa, sb).ratio() >= 0.82
+                            ):
+                                base_score = 2.0 + min(4.0, max(la, lb) / 8.0)
+                    elif not a.voice_transcribed and not b.voice_transcribed:
+                        if (
+                            a.voice_duration_sec is not None
+                            and a.voice_duration_sec == b.voice_duration_sec
+                        ):
+                            base_score = 2.0 + min(4.0, la / 8.0)
+                        else:
+                            base_score = 2.4
+                    else:
+                        # V2: One frame transcribed, the other still collapsed/clipped.
+                        base_score = 2.4
             else:
-                min_len = la if la <= lb else lb
-                max_len = lb if la <= lb else la
-                if min_len >= 10 and (min_len / max_len) >= 0.85:
-                    if not seq2_ready:
-                        matcher.set_seq2(nb)
-                        seq2_ready = True
-                    matcher.set_seq1(na)
-                    if matcher.quick_ratio() >= 0.88 and matcher.ratio() >= 0.88:
-                        base_score = 2.0 + min(4.0, la / 8.0)
+                if a.text == b.text or na == nb:
+                    base_score = 2.0 + min(4.0, la / 8.0)
+                else:
+                    min_len = la if la <= lb else lb
+                    max_len = lb if la <= lb else la
+                    if min_len >= 10 and (min_len / max_len) >= 0.85:
+                        if not seq2_ready:
+                            matcher.set_seq2(nb)
+                            seq2_ready = True
+                        matcher.set_seq1(na)
+                        if matcher.quick_ratio() >= 0.88 and matcher.ratio() >= 0.88:
+                            base_score = 2.0 + min(4.0, la / 8.0)
             if base_score is not None:
                 if (
                     a.sender == "OTHER"
@@ -1499,10 +1799,16 @@ def merge_older_messages_with_alignment(
                     _copy_message_metadata(accumulated[acc_r], older_visible[vis_r])
 
         for vis_i, acc_j in aligned_pairs.items():
-            _copy_message_metadata(accumulated[acc_j], older_visible[vis_i])
+            _copy_message_metadata(
+                accumulated[acc_j],
+                older_visible[vis_i],
+                allow_orphan_upgrade=(acc_j == 0),
+            )
             _copy_message_metadata(older_visible[vis_i], accumulated[acc_j])
             if (
                 accumulated[acc_j].forwarded_messages is None
+                and not accumulated[acc_j].is_voice
+                and not older_visible[vis_i].is_voice
                 and len(older_visible[vis_i].text) > len(accumulated[acc_j].text)
             ):
                 accumulated[acc_j].text = older_visible[vis_i].text
@@ -1517,15 +1823,37 @@ def merge_older_messages_with_alignment(
             return accumulated, False, vis_map
 
         if i0 == j0:
-            for idx in range(i0):
-                if older_visible[idx].sender == accumulated[idx].sender:
-                    _copy_message_metadata(accumulated[idx], older_visible[idx])
-                    _copy_message_metadata(older_visible[idx], accumulated[idx])
-            if j0 > 0 and any(
-                len(older_visible[idx].text) > len(accumulated[idx].text)
+            should_replace_prefix = j0 > 0 and any(
+                (
+                    not accumulated[idx].is_voice
+                    and not older_visible[idx].is_voice
+                    and len(older_visible[idx].text) > len(accumulated[idx].text)
+                )
+                or (
+                    not accumulated[idx].is_voice
+                    and older_visible[idx].is_voice
+                    and older_visible[idx].voice_transcribed
+                    and len(older_visible[idx].text) >= len(accumulated[idx].text)
+                )
                 or older_visible[idx].sender != accumulated[idx].sender
                 for idx in range(j0)
-            ):
+            )
+            for idx in range(i0):
+                if older_visible[idx].sender == accumulated[idx].sender:
+                    _copy_message_metadata(
+                        accumulated[idx],
+                        older_visible[idx],
+                        allow_orphan_upgrade=(
+                            idx == 0
+                            and not accumulated[idx].is_voice
+                            and older_visible[idx].is_voice
+                            and older_visible[idx].voice_transcribed
+                            and len(older_visible[idx].text)
+                            >= len(accumulated[idx].text)
+                        ),
+                    )
+                    _copy_message_metadata(older_visible[idx], accumulated[idx])
+            if should_replace_prefix:
                 merged_eq = older_visible[:i0] + accumulated[j0:]
                 vis_map = {idx: idx for idx in range(i0)}
                 for vis_i, acc_j in aligned_pairs.items():
@@ -1594,11 +1922,86 @@ def _stabilize_main_window_after_popup(
     return main_win, capture_window(main_win)
 
 
+def _relocate_voice_target_on_drifted_frame(
+    orig_loc: LocatedChatMessage,
+    expected_y: float,
+    last_handled_bar_y: float | None,
+    drifted_ref_located: Sequence[LocatedChatMessage],
+    upper_neighbor_text: str | None,
+    lower_neighbor_text: str | None,
+    message_area: Rect,
+    *,
+    want_clipped_transcribed: bool,
+) -> LocatedChatMessage | None:
+    """
+    Relocate `orig_loc` on a drifted frame using `expected_y` (`tracked_y[v_i]`),
+    `last_handled_bar_y` upper-bound ordering, duration compatibility, and neighbor
+    message text anchors — preventing duplicate `5\"`/`18\"` voice bars from colliding.
+    """
+    max_dist = max(84.0, message_area.height * 0.40)
+    best_cand: LocatedChatMessage | None = None
+    best_cost = float("inf")
+
+    for idx, cand in enumerate(drifted_ref_located):
+        if not cand.is_voice or cand.sender != orig_loc.sender:
+            continue
+        if not _voice_durations_compatible(
+            orig_loc.voice_duration_sec, cand.voice_duration_sec
+        ):
+            continue
+        cand_bar = cand.voice_bar_rect or cand.bubble_rect
+        if last_handled_bar_y is not None and cand_bar.y >= last_handled_bar_y - 10.0:
+            continue
+
+        if want_clipped_transcribed:
+            if cand.voice_state != "transcribed" or cand.transcript_rect is None:
+                continue
+        else:
+            if cand.voice_state not in ("collapsed", "loading", "transcribed", "error"):
+                continue
+
+        dist = abs(cand_bar.y - expected_y)
+        neighbor_bonus = 0.0
+        if (
+            upper_neighbor_text
+            and idx > 0
+            and _normalize_for_align(drifted_ref_located[idx - 1].text)
+            == upper_neighbor_text
+        ):
+            neighbor_bonus += 48.0
+        if (
+            lower_neighbor_text
+            and idx + 1 < len(drifted_ref_located)
+            and _normalize_for_align(drifted_ref_located[idx + 1].text)
+            == lower_neighbor_text
+        ):
+            neighbor_bonus += 48.0
+
+        if dist > max_dist and neighbor_bonus < 40.0:
+            continue
+
+        state_penalty = (
+            0.0
+            if (
+                want_clipped_transcribed
+                or cand.voice_state in ("collapsed", "loading")
+            )
+            else 28.0
+        )
+        cost = dist + state_penalty - neighbor_bonus
+        if cost < best_cost:
+            best_cost = cost
+            best_cand = cand
+
+    return best_cand
+
+
 def _collect_recent_messages_raw(
     stop_count: int,
     max_scrolls: int | None = None,
     *,
     expand_forwarded: bool = False,
+    transcribe_voice: bool = True,
     page_offset: int = 0,
     page_limit: int | None = None,
 ) -> tuple[list[ChatMessage], bool]:
@@ -1620,6 +2023,7 @@ def _collect_recent_messages_raw(
     page_hi = (page_lo + page_limit) if page_limit is not None else stop_count
 
     messages: list[ChatMessage] = []
+    attempted_voice_ids: set[int] = set()
     last_sig: bytes | None = None
     prev_profile: list[Any] | None = None
     cached_image_1x: Image.Image | None = None
@@ -1632,6 +2036,8 @@ def _collect_recent_messages_raw(
     no_new_counter = 0
     empty_moving_scrolls = 0
     scrolls = 0
+    extra_recovery_scrolls = 0
+    viewport_mutated = False
     snapshot_stale = False
     exhausted = False
 
@@ -1805,15 +2211,10 @@ def _collect_recent_messages_raw(
                     drop_top_clipped=not (at_top or max_scrolls == 0),
                     drop_bottom_clipped=cached_drop_bottom,
                     bottom_clip_max_height=cached_bottom_clip_max_h,
+                    image_1x=snapshot.image_1x,
+                    cg_image=snapshot.cg_image,
                 )
-                visible = [
-                    ChatMessage(
-                        sender=item.sender,
-                        text=item.text,
-                        sender_name=item.sender_name,
-                    )
-                    for item in visible_located
-                ]
+                visible = [item.to_chat_message() for item in visible_located]
 
                 messages, added, vis_to_msg = merge_older_messages_with_alignment(
                     visible, messages
@@ -1836,10 +2237,10 @@ def _collect_recent_messages_raw(
                     cached_image_1x = snapshot.image_1x
                     cached_message_area = message_area
                 if cached_bubbles and (
-                    cached_bubbles[0].rect.y <= cached_message_area.y + 4.0
+                    cached_bubbles[0].rect.y <= cached_message_area.y + 54.0
                     or (
                         cached_bubbles[0].sender == "OTHER"
-                        and cached_bubbles[0].rect.y <= cached_message_area.y + 36.0
+                        and cached_bubbles[0].rect.y <= cached_message_area.y + 54.0
                     )
                 ):
                     visible_located = fuse_bubbles_and_ocr_located(
@@ -1849,15 +2250,10 @@ def _collect_recent_messages_raw(
                         drop_top_clipped=False,
                         drop_bottom_clipped=cached_drop_bottom,
                         bottom_clip_max_height=cached_bottom_clip_max_h,
+                        image_1x=snapshot.image_1x,
+                        cg_image=snapshot.cg_image,
                     )
-                    visible = [
-                        ChatMessage(
-                            sender=item.sender,
-                            text=item.text,
-                            sender_name=item.sender_name,
-                        )
-                        for item in visible_located
-                    ]
+                    visible = [item.to_chat_message() for item in visible_located]
                     messages, added, vis_to_msg = merge_older_messages_with_alignment(
                         visible, messages
                     )
@@ -1883,12 +2279,18 @@ def _collect_recent_messages_raw(
                 or (max_scrolls is not None and scrolls >= max_scrolls)
             )
 
-            if expand_forwarded and visible_located and vis_to_msg:
+            pushed_target_above_top = False
+            if (expand_forwarded or transcribe_voice) and visible_located and vis_to_msg:
                 frame_drifted = False
                 drifted_ref_located: list[LocatedChatMessage] | None = None
                 pre_popup_img = snapshot.image_1x
                 pre_popup_cg = snapshot.cg_image
                 pre_popup_area = message_area
+                tracked_y: list[float] = [
+                    (loc.voice_bar_rect or loc.bubble_rect).y for loc in visible_located
+                ]
+                last_handled_bar_y: float | None = None
+
                 # Record bottom-up duplicate occurrence rank among identical (sender, text)
                 # cards on this frame so reflow recovery never confuses duplicate bundles.
                 dup_counts: dict[tuple[str, str], int] = {}
@@ -1902,6 +2304,81 @@ def _collect_recent_messages_raw(
                     dup_counts[key] = occ
                     vis_occ_rank[v_i] = occ
 
+                def _ensure_drifted_ref() -> list[LocatedChatMessage]:
+                    nonlocal drifted_ref_located, cached_bubbles, cached_ocr_boxes
+                    nonlocal cached_image_1x, cached_message_area
+                    if drifted_ref_located is None:
+                        ref_bubbles = detect_message_bubbles(
+                            snapshot.image_1x, message_area
+                        )
+                        ref_boxes = (
+                            ocr_region(snapshot, message_area) if ref_bubbles else []
+                        )
+                        cached_bubbles = ref_bubbles
+                        cached_ocr_boxes = ref_boxes
+                        cached_image_1x = snapshot.image_1x
+                        cached_message_area = message_area
+                        drifted_ref_located = fuse_bubbles_and_ocr_located(
+                            ref_bubbles,
+                            ref_boxes,
+                            message_area,
+                            drop_bottom_clipped=cached_drop_bottom,
+                            bottom_clip_max_height=cached_bottom_clip_max_h,
+                            image_1x=snapshot.image_1x,
+                            cg_image=snapshot.cg_image,
+                        )
+                    return drifted_ref_located
+
+                def _record_post_action_drift(
+                    v_idx: int,
+                    pre_img: Image.Image,
+                    anchor_top_y: float,
+                    action_mutated_viewport: bool,
+                    known_dy: float | None = None,
+                ) -> None:
+                    nonlocal frame_drifted, drifted_ref_located, cur_sig, cur_profile
+                    nonlocal cached_image_1x, cached_ocr_boxes, viewport_mutated
+                    if action_mutated_viewport:
+                        viewport_mutated = True
+                    post_sig = _message_area_signature(snapshot.image_1x, message_area)
+                    if not _signatures_match(post_sig, cur_sig):
+                        viewport_mutated = True
+                        dy_up = 0.0
+                        if (
+                            pre_img.size == snapshot.image_1x.size
+                            and (anchor_top_y - message_area.y) >= 48.0
+                        ):
+                            upper_band = Rect(
+                                message_area.x,
+                                message_area.y,
+                                message_area.width,
+                                anchor_top_y - message_area.y,
+                            )
+                            dy_up = float(
+                                estimate_vertical_shift(
+                                    compute_row_profile(pre_img, upper_band),
+                                    compute_row_profile(snapshot.image_1x, upper_band),
+                                    max_shift_ratio=0.80,
+                                )
+                            )
+                        if (
+                            abs(dy_up) < 2.0
+                            and known_dy is not None
+                            and abs(known_dy) >= 2.0
+                        ):
+                            dy_up = known_dy
+                        if abs(dy_up) >= 1.0:
+                            for u_i in range(v_idx):
+                                tracked_y[u_i] += dy_up
+                        frame_drifted = True
+                        drifted_ref_located = None
+                        cur_sig = post_sig
+                        cur_profile = compute_row_profile(
+                            snapshot.image_1x, message_area
+                        )
+                        cached_image_1x = None
+                        cached_ocr_boxes = []
+
                 for v_i in range(len(visible_located) - 1, -1, -1):
                     m_i = vis_to_msg.get(v_i)
                     if m_i is None or not (0 <= m_i < len(messages)):
@@ -1910,12 +2387,155 @@ def _collect_recent_messages_raw(
                     if not (page_lo <= rev_idx < page_hi):
                         continue
                     target_msg = messages[m_i]
-                    if target_msg.forwarded_messages is not None:
+                    orig_loc = visible_located[v_i]
+
+                    # Branch 1: Voice message native transcription (or clipped-transcript Copy).
+                    if orig_loc.is_voice:
+                        if (
+                            not transcribe_voice
+                            or id(target_msg) in attempted_voice_ids
+                        ):
+                            continue
+                        tr_rect = orig_loc.transcript_rect
+                        is_clipped_transcript = (
+                            orig_loc.voice_state == "transcribed"
+                            and tr_rect is not None
+                            and not target_msg._voice_text_authoritative
+                            and (
+                                tr_rect.y <= pre_popup_area.y + 6.0
+                                or tr_rect.bottom >= pre_popup_area.bottom - 6.0
+                            )
+                        )
+                        needs_trigger = (
+                            orig_loc.voice_state in ("collapsed", "loading")
+                            and not target_msg.voice_transcribed
+                            and target_msg.voice_error is None
+                        )
+                        if not (needs_trigger or is_clipped_transcript):
+                            continue
+
+                        loc_item = orig_loc
+                        if frame_drifted:
+                            ref_list = _ensure_drifted_ref()
+                            up_txt = (
+                                _normalize_for_align(messages[m_i - 1].text)
+                                if m_i > 0 and not messages[m_i - 1].is_voice
+                                else None
+                            )
+                            lo_txt = (
+                                _normalize_for_align(messages[m_i + 1].text)
+                                if (m_i + 1) < len(messages)
+                                else None
+                            )
+                            reloc_v = _relocate_voice_target_on_drifted_frame(
+                                orig_loc,
+                                tracked_y[v_i],
+                                last_handled_bar_y,
+                                ref_list,
+                                up_txt,
+                                lo_txt,
+                                message_area,
+                                want_clipped_transcribed=is_clipped_transcript,
+                            )
+                            if reloc_v is None:
+                                if (needs_trigger or is_clipped_transcript) and (
+                                    tracked_y[v_i] < message_area.y + 24.0
+                                    or (
+                                        last_handled_bar_y is not None
+                                        and last_handled_bar_y < message_area.y + 96.0
+                                    )
+                                ):
+                                    pushed_target_above_top = True
+                                continue
+                            loc_item = reloc_v
+                            if (
+                                loc_item.voice_state == "transcribed"
+                                and loc_item.transcript_rect is not None
+                                and loc_item.transcript_rect.y > message_area.y + 6.0
+                                and loc_item.transcript_rect.bottom
+                                < message_area.bottom - 6.0
+                            ):
+                                target_msg.is_voice = True
+                                target_msg.voice_transcribed = True
+                                target_msg.text = loc_item.text
+                                target_msg.voice_error = None
+                                if loc_item.voice_duration_sec is not None:
+                                    target_msg.voice_duration_sec = (
+                                        loc_item.voice_duration_sec
+                                    )
+                                attempted_voice_ids.add(id(target_msg))
+                                last_handled_bar_y = (
+                                    loc_item.voice_bar_rect or loc_item.bubble_rect
+                                ).y
+                                continue
+
+                        bar_rect = loc_item.voice_bar_rect or loc_item.bubble_rect
+                        pre_v_img = snapshot.image_1x
+                        anchor_y = bar_rect.y
+                        attempted_voice_ids.add(id(target_msg))
+                        vres = transcribe_voice_bubble(
+                            pid,
+                            snapshot,
+                            message_area,
+                            bar_rect,
+                            loc_item.sender,
+                            target_msg.voice_duration_sec or loc_item.voice_duration_sec,
+                            upward_sign,
+                            initial_state=loc_item.voice_state or "collapsed",
+                            initial_transcript_rect=loc_item.transcript_rect,
+                            detect_bubbles_fn=detect_message_bubbles,
+                            estimate_bg_fn=estimate_canvas_background,
+                            detect_layout_fn=detect_main_window_layout,
+                            unwrap_lines_fn=unwrap_bubble_lines,
+                            find_window_fn=find_main_wechat_window,
+                            capture_fn=capture_window,
+                            ocr_fn=ocr_region,
+                            post_scroll_fn=post_scroll,
+                        )
+                        snapshot = vres.snapshot
+                        if snapshot.image_1x.size != last_window_size:
+                            last_window_size = snapshot.image_1x.size
+                            message_area = vres.message_area
+                            upward_lines = _compute_upward_step_units(message_area)
+                        else:
+                            message_area = vres.message_area
+                        center = snapshot.rect_to_screen_center(message_area)
+
+                        target_msg.is_voice = True
+                        if vres.transcribed:
+                            target_msg.voice_transcribed = True
+                            target_msg.text = vres.text
+                            target_msg.voice_error = None
+                            if vres.authoritative:
+                                target_msg._voice_text_authoritative = True
+                        elif not target_msg.voice_transcribed:
+                            target_msg.voice_error = vres.error
+                            target_msg.text = format_voice_placeholder(
+                                target_msg.voice_duration_sec
+                            )
+
+                        known_bar_dy = (
+                            (vres.voice_bar_rect.y - anchor_y)
+                            if vres.voice_bar_rect is not None
+                            else None
+                        )
+                        last_handled_bar_y = (
+                            vres.voice_bar_rect.y
+                            if vres.voice_bar_rect is not None
+                            else anchor_y
+                        )
+                        _record_post_action_drift(
+                            v_i,
+                            pre_v_img,
+                            anchor_y,
+                            vres.viewport_mutated,
+                            known_dy=known_bar_dy,
+                        )
                         continue
 
-                    orig_loc = visible_located[v_i]
-                    # Fast pre-check on the pre-popup frame avoids re-OCRing the drifted
-                    # window for ordinary text/media messages above an expanded card.
+                    # Branch 2: Forwarded `Chat History` / `聊天记录` multi-message card.
+                    if not expand_forwarded or target_msg.forwarded_messages is not None:
+                        continue
                     if (
                         detect_forwarded_card(
                             orig_loc,
@@ -1929,26 +2549,7 @@ def _collect_recent_messages_raw(
 
                     loc_item = orig_loc
                     if frame_drifted:
-                        if drifted_ref_located is None:
-                            ref_bubbles = detect_message_bubbles(
-                                snapshot.image_1x, message_area
-                            )
-                            ref_boxes = (
-                                ocr_region(snapshot, message_area)
-                                if ref_bubbles
-                                else []
-                            )
-                            cached_bubbles = ref_bubbles
-                            cached_ocr_boxes = ref_boxes
-                            cached_image_1x = snapshot.image_1x
-                            cached_message_area = message_area
-                            drifted_ref_located = fuse_bubbles_and_ocr_located(
-                                ref_bubbles,
-                                ref_boxes,
-                                message_area,
-                                drop_bottom_clipped=cached_drop_bottom,
-                                bottom_clip_max_height=cached_bottom_clip_max_h,
-                            )
+                        ref_list = _ensure_drifted_ref()
                         want_key = (
                             orig_loc.sender,
                             _normalize_for_align(orig_loc.text),
@@ -1956,7 +2557,7 @@ def _collect_recent_messages_raw(
                         want_occ = vis_occ_rank.get(v_i, 1)
                         seen_occ = 0
                         relocated = None
-                        for cand_loc in reversed(drifted_ref_located):
+                        for cand_loc in reversed(ref_list):
                             if (
                                 cand_loc.sender,
                                 _normalize_for_align(cand_loc.text),
@@ -1966,6 +2567,8 @@ def _collect_recent_messages_raw(
                                     relocated = cand_loc
                                     break
                         if relocated is None:
+                            if tracked_y[v_i] < message_area.y + 24.0:
+                                pushed_target_above_top = True
                             continue
                         loc_item = relocated
 
@@ -1978,6 +2581,8 @@ def _collect_recent_messages_raw(
                     if card is None:
                         continue
 
+                    pre_f_img = snapshot.image_1x
+                    anchor_f_y = loc_item.bubble_rect.y
                     pre_bounds = snapshot.bounds
                     exp = expand_forwarded_card(
                         pid, snapshot, message_area, card, upward_sign
@@ -1995,22 +2600,17 @@ def _collect_recent_messages_raw(
                             message_area = layout.message_area
                             upward_lines = _compute_upward_step_units(message_area)
                     center = snapshot.rect_to_screen_center(message_area)
-                    post_sig = _message_area_signature(snapshot.image_1x, message_area)
-                    if not _signatures_match(post_sig, cur_sig):
-                        frame_drifted = True
-                        drifted_ref_located = None
-                        cur_sig = post_sig
-                        cur_profile = compute_row_profile(
-                            snapshot.image_1x, message_area
-                        )
-                        cached_image_1x = None
-                        cached_ocr_boxes = []
+                    last_handled_bar_y = anchor_f_y
+                    _record_post_action_drift(v_i, pre_f_img, anchor_f_y, False)
 
             if will_exhaust:
                 exhausted = True
                 break
             if len(messages) >= stop_count:
-                break
+                if pushed_target_above_top and extra_recovery_scrolls < 4:
+                    extra_recovery_scrolls += 1
+                else:
+                    break
             if max_scrolls is not None and scrolls >= max_scrolls:
                 break
 
@@ -2033,7 +2633,7 @@ def _collect_recent_messages_raw(
                     upward_lines = _compute_upward_step_units(message_area)
             center = snapshot.rect_to_screen_center(message_area)
     finally:
-        if scrolls > 0:
+        if scrolls > 0 or viewport_mutated:
             try:
                 if snapshot_stale:
                     main_win = find_main_wechat_window(pid)
@@ -2103,11 +2703,13 @@ def fetch_messages_page(
     offset: int = 0,
     max_scrolls: int | None = None,
     expand_forwarded: bool = True,
+    transcribe_voice: bool = True,
 ) -> dict[str, Any]:
     """
     Fetch a paginated slice of chat messages from the currently open WeChat chat
     without duplicating messages across consecutive `offset` pages, optionally
-    expanding forwarded multi-message (`Chat History` / `聊天记录`) cards in the
+    expanding forwarded multi-message (`Chat History` / `聊天记录`) cards and
+    natively transcribing voice messages (`Audio to Text` / `语音转文字`) in the
     returned `[offset, offset + limit)` page.
     """
     if limit <= 0:
@@ -2120,6 +2722,7 @@ def fetch_messages_page(
         stop_count=stop_count,
         max_scrolls=max_scrolls,
         expand_forwarded=expand_forwarded,
+        transcribe_voice=transcribe_voice,
         page_offset=offset,
         page_limit=limit,
     )
@@ -2130,11 +2733,12 @@ def fetch_messages_page(
         offset=offset,
     )
     logger.info(
-        "Fetched page of %d messages (limit=%d, offset=%d, expand_forwarded=%s, has_more=%s)",
+        "Fetched page of %d messages (limit=%d, offset=%d, expand_forwarded=%s, transcribe_voice=%s, has_more=%s)",
         page_info["returned_count"],
         limit,
         offset,
         expand_forwarded,
+        transcribe_voice,
         page_info["has_more"],
     )
     return page_info

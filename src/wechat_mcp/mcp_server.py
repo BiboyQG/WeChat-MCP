@@ -56,9 +56,12 @@ _SERVER_INSTRUCTIONS = (
     "`mentioned_me`, `has_draft`, timestamps, and message previews without clicking or clearing unread state) "
     "or when you need the active chat title or visible recent sessions. "
     "(2) Call fetch_messages_by_chat(chat_name, limit=..., offset=0) before replying (group OTHER "
-    "messages carry sparse `sender_name` when group nicknames are visible, and forwarded "
-    "'Chat History' / '聊天记录' bundles are expanded automatically into `forwarded_messages` by default; "
-    "pass expand_forwarded=False during quick multi-chat triage if forwarded bundle bodies are not needed); "
+    "messages carry sparse `sender_name` when group nicknames are visible, forwarded "
+    "'Chat History' / '聊天记录' bundles are expanded automatically into `forwarded_messages` by default, "
+    "and voice bubbles are natively transcribed via WeChat 'Audio to Text' / '语音转文字' into `text` with "
+    "sparse `is_voice=True`, `voice_transcribed`, and `voice_duration_sec` without playing audio out loud — "
+    "pass expand_forwarded=False or transcribe_voice=False during quick multi-chat triage or when unread "
+    "voice red dots must remain untouched); "
     "if more older context is needed and has_more is true, call again with offset=next_offset so newer "
     "messages already in context are not duplicated. "
     "(3) When error_code is 'chat_not_found', pick an exact display name from candidates (or ask the user to "
@@ -306,10 +309,12 @@ def fetch_messages_by_chat(
     limit: int = 50,
     offset: int = 0,
     expand_forwarded: bool = True,
+    transcribe_voice: bool = True,
 ) -> dict[str, Any]:
     """
     Fetch messages from a WeChat chat (contact or group) with non-overlapping pagination,
-    automatically expanding forwarded multi-message (`Chat History` / `聊天记录`) bundles by default.
+    automatically expanding forwarded multi-message (`Chat History` / `聊天记录`) bundles
+    and natively transcribing voice messages (`Audio to Text` / `语音转文字`) by default.
 
     Args:
     - `chat_name`: Exact display name of the contact or group. Omit or pass None to read
@@ -319,19 +324,27 @@ def fetch_messages_by_chat(
       For example, after calling with `limit=50, offset=0`, pass `limit=50, offset=50` (or
       `offset=next_offset`) to fetch the *preceding* 50 older messages without re-returning
       the newest 50 messages already in your context window. Each forwarded `Chat History` card
-      always counts as 1 top-level message for `limit` / `offset` / `next_offset`.
+      or voice message (with its expanded transcript) always counts as 1 top-level message for
+      `limit` / `offset` / `next_offset`.
     - `expand_forwarded`: When `True` (default), opens any forwarded `Chat History` / `聊天记录`
       cards falling within the returned `[offset, offset + limit)` page and attaches
       `forwarded_title`, `forwarded_messages` (`[{"sender", "time", "text"}]`), and
       `forwarded_truncated` alongside `sender` and `text`. Pass `False` to skip opening
       forwarded cards when doing fast multi-chat triage.
+    - `transcribe_voice`: When `True` (default), triggers or reads WeChat's native
+      `Audio to Text` / `语音转文字` transcript for any voice messages falling within the
+      returned `[offset, offset + limit)` page without ever playing audio out loud
+      (note: WeChat clears the voice bubble's unread red dot and keeps the transcript expanded;
+      pass `False` to return `"[Voice 18\\"]"` placeholders with zero clicks and preserve voice red dots).
 
     Returns a dict with:
     - `ok`: bool
     - `chat_name`: resolved chat title
     - `messages`: list of `{"sender": "ME" | "OTHER" | "UNKNOWN", "text": str}` ordered oldest -> newest,
-      with sparse `"sender_name": str` included on group `"OTHER"` messages when visible above the bubble
-      (omitted in 1:1 chats, `"ME"` / `"UNKNOWN"` bubbles, or when group member nicknames are hidden), and
+      with sparse `"sender_name": str` included on group `"OTHER"` messages when visible above the bubble,
+      sparse `"is_voice": True`, `"voice_transcribed": bool` (plus `"voice_duration_sec": int` when legible
+      and `"voice_error": str` on conversion failure) on voice messages (`"text"` holds the pure transcript
+      when `voice_transcribed=True`, or `"[Voice 18\\"]"` / `"[Voice]"` otherwise), and
       `forwarded_title`, `forwarded_messages`, `forwarded_truncated` added on expanded forwarded cards
     - `returned_count`, `offset`, `limit`
     - `has_more`: True if older messages exist above this page
@@ -341,11 +354,12 @@ def fetch_messages_by_chat(
     with _run_serialized():
         try:
             logger.info(
-                "Tool fetch_messages_by_chat called (chat=%r, limit=%r, offset=%r, expand_forwarded=%r)",
+                "Tool fetch_messages_by_chat called (chat=%r, limit=%r, offset=%r, expand_forwarded=%r, transcribe_voice=%r)",
                 chat_name,
                 limit,
                 offset,
                 expand_forwarded,
+                transcribe_voice,
             )
             if not isinstance(limit, int) or isinstance(limit, bool) or not (1 <= limit <= 200):
                 return _error_payload(
@@ -363,6 +377,12 @@ def fetch_messages_by_chat(
                 return _error_payload(
                     "invalid_argument",
                     "expand_forwarded must be a boolean",
+                    chat_name=chat_name,
+                )
+            if not isinstance(transcribe_voice, bool):
+                return _error_payload(
+                    "invalid_argument",
+                    "transcribe_voice must be a boolean",
                     chat_name=chat_name,
                 )
 
@@ -390,6 +410,7 @@ def fetch_messages_by_chat(
                 limit=limit,
                 offset=offset,
                 expand_forwarded=expand_forwarded,
+                transcribe_voice=transcribe_voice,
             )
             return {
                 "ok": True,

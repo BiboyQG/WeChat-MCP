@@ -22,11 +22,17 @@ from .fetch_messages_by_chat_utils import (
     _message_area_signature,
     _scroll_down_until_bottom,
     detect_message_bubbles,
+    estimate_canvas_background,
     fuse_bubbles_and_ocr_located,
     scroll_to_bottom,
     unwrap_bubble_lines,
 )
 from .logging_config import logger
+from .voice_transcription_utils import (
+    compute_safe_voice_bar_point,
+    format_voice_placeholder,
+    is_top_clipped_orphan_located_message,
+)
 from .wechat_accessibility import (
     KEY_RETURN,
     KEY_V,
@@ -1149,6 +1155,13 @@ def score_quote_candidate(
     if not nq:
         return 0
 
+    if msg.is_voice:
+        placeholder_cf = normalize_quote_query(
+            format_voice_placeholder(msg.voice_duration_sec)
+        ).casefold()
+        if nq == placeholder_cf:
+            return 3
+
     norm_full = normalize_quote_query(msg.text).casefold()
     if not norm_full:
         return 0
@@ -1223,9 +1236,14 @@ def compute_safe_bubble_right_click_point(
 ) -> tuple[float, float]:
     """
     Select a safe window-local `(x, y)` inside `msg.bubble_rect` for right-clicking:
-    clamped within `message_area`, avoiding URL text spans (including soft-wrapped
-    URL continuation lines) and avoiding bottom nested-quote preview blocks.
+    anchoring composite voice messages strictly on `msg.voice_bar_rect` (where `'Quote'` /
+    `'引用'` lives), avoiding URL text spans, and avoiding bottom nested-quote blocks.
     """
+    if msg.voice_bar_rect is not None:
+        return compute_safe_voice_bar_point(
+            msg.voice_bar_rect, msg.sender, message_area
+        )
+
     vx0 = max(message_area.x + 6.0, msg.bubble_rect.x)
     vy0 = max(message_area.y + 6.0, msg.bubble_rect.y)
     vx1 = min(message_area.right - 6.0, msg.bubble_rect.right)
@@ -1554,6 +1572,8 @@ def _locate_visible_messages(
         message_area,
         drop_top_clipped=False,
         drop_bottom_clipped=drop_bottom_clipped,
+        image_1x=snapshot.image_1x,  # type: ignore[attr-defined]
+        cg_image=getattr(snapshot, "cg_image", None),
     )
 
 
@@ -1593,16 +1613,41 @@ def _find_quote_target_in_history(
 
         can_scroll_more = (not state.at_top) and (scrolls < max_scrolls)
         skipped_top_clipped = False
+        frame_bg_rgb: tuple[int, int, int] | None = None
+        all_loc_rects_senders = [
+            (m.bubble_rect, m.sender) for m in located
+        ]
 
         for idx_loc in range(len(located) - 1, -1, -1):
             msg = located[idx_loc]
+            anchor_rect = msg.voice_bar_rect or msg.bubble_rect
             if (
                 can_scroll_more
-                and msg.bubble_rect.y <= message_area.y + 4.0
-                and msg.bubble_rect.bottom < message_area.bottom - 4.0
+                and anchor_rect.y <= message_area.y + 4.0
+                and anchor_rect.bottom < message_area.bottom - 4.0
             ):
                 skipped_top_clipped = True
                 continue
+            if (
+                can_scroll_more
+                and not msg.is_voice
+                and message_area.y + 4.0 < msg.bubble_rect.y <= message_area.y + 54.0
+                and hasattr(snapshot, "image_1x")
+            ):
+                if frame_bg_rgb is None:
+                    frame_bg_rgb = estimate_canvas_background(
+                        snapshot.image_1x, message_area  # type: ignore[attr-defined]
+                    )
+                if is_top_clipped_orphan_located_message(
+                    snapshot.image_1x,  # type: ignore[attr-defined]
+                    frame_bg_rgb,
+                    msg.bubble_rect,
+                    msg.line_boxes,
+                    all_loc_rects_senders,
+                    message_area,
+                ):
+                    skipped_top_clipped = True
+                    continue
 
             norm_txt = normalize_quote_query(msg.text).casefold()
             y_top = msg.bubble_rect.y
@@ -1761,8 +1806,9 @@ def _nudge_and_attach_quote(
     for _ in range(2):
         snapshot = state.snapshot
         message_area = state.message_area
+        target_anchor = target_hit.voice_bar_rect or target_hit.bubble_rect
         nudge_px = compute_bubble_nudge_px(
-            target_hit.bubble_rect,
+            target_anchor,
             message_area,
             at_top=state.at_top,
             at_bottom=state.at_bottom,
@@ -1801,9 +1847,9 @@ def _nudge_and_attach_quote(
         n_located = _locate_visible_messages(next_snap, message_area)
         best_reloc: LocatedChatMessage | None = None
         best_dist = float("inf")
-        expected_cy = target_hit.bubble_rect.center[1] + actual_dy
+        expected_cy = target_anchor.center[1] + actual_dy
         max_reloc_dist = max(
-            44.0, target_hit.bubble_rect.height * 0.85 + abs(nudge_px) * 0.6
+            44.0, target_anchor.height * 0.85 + abs(nudge_px) * 0.6
         )
         for cand in n_located:
             if score_quote_candidate(cand, norm_q, quote_sender=quote_sender) <= 0:
@@ -1814,7 +1860,8 @@ def _nudge_and_attach_quote(
                 and cand.sender not in (target_hit.sender, "UNKNOWN")
             ):
                 continue
-            dist = abs(cand.bubble_rect.center[1] - expected_cy)
+            cand_anchor = cand.voice_bar_rect or cand.bubble_rect
+            dist = abs(cand_anchor.center[1] - expected_cy)
             if dist <= max_reloc_dist and dist < best_dist:
                 best_dist = dist
                 best_reloc = cand

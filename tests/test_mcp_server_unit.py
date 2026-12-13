@@ -78,12 +78,12 @@ def test_mcp_v2_tools_annotations_schemas_and_ergonomics(
             or {"error": "not found", "candidates": {"contacts": ["File Transfer"], "group_chats": []}}
         ),
     )
-    fetch_calls: list[tuple[int, int, bool]] = []
+    fetch_calls: list[tuple[int, int, bool, bool]] = []
     monkeypatch.setattr(
         server_mod,
         "fetch_messages_page",
-        lambda limit=50, offset=0, expand_forwarded=True: (
-            fetch_calls.append((limit, offset, expand_forwarded))
+        lambda limit=50, offset=0, expand_forwarded=True, transcribe_voice=True: (
+            fetch_calls.append((limit, offset, expand_forwarded, transcribe_voice))
             or {
                 "messages": [{"sender": "ME", "text": f"msg@{offset}"}],
                 "returned_count": 1,
@@ -171,6 +171,8 @@ def test_mcp_v2_tools_annotations_schemas_and_ergonomics(
             fetch_props = by_name["fetch_messages_by_chat"].input_schema["properties"]
             assert "expand_forwarded" in fetch_props
             assert fetch_props["expand_forwarded"]["default"] is True
+            assert "transcribe_voice" in fetch_props
+            assert fetch_props["transcribe_voice"]["default"] is True
             reply_props = by_name["reply_to_messages_by_chat"].input_schema["properties"]
             assert "quote_message" in reply_props
             assert "quote_sender" in reply_props
@@ -264,13 +266,18 @@ def test_mcp_v2_tools_annotations_schemas_and_ergonomics(
                         "limit": 10,
                         "offset": 10,
                         "expand_forwarded": False,
+                        "transcribe_voice": False,
                     },
                 )
             )
             assert r_ci["ok"] is True
             assert r_ci["offset"] == 10
-            assert fetch_calls == [(10, 0, True), (10, 10, False)]
+            assert fetch_calls == [(10, 0, True, True), (10, 10, False, False)]
             assert open_calls == []  # Case-insensitive active-chat reuse avoided global search!
+            assert (
+                server_mod.fetch_messages_by_chat(transcribe_voice="no")["error_code"]  # type: ignore[arg-type]
+                == "invalid_argument"
+            )
 
             # 2b. get_chat_info active chat, case-insensitive reuse, invalid_argument, and chat_not_found
             r_info_cur = _extract_payload(
@@ -586,8 +593,13 @@ def test_mcp_v2_concurrent_tool_calls_are_serialized(
         sent_log.append((active_chat["name"], list(msgs)))
         return list(msgs)
 
-    def fake_fetch_page(limit: int = 50, offset: int = 0, expand_forwarded: bool = True):
-        _ = expand_forwarded
+    def fake_fetch_page(
+        limit: int = 50,
+        offset: int = 0,
+        expand_forwarded: bool = True,
+        transcribe_voice: bool = True,
+    ):
+        _ = (expand_forwarded, transcribe_voice)
         in_flight["count"] += 1
         in_flight["max_seen"] = max(in_flight["max_seen"], in_flight["count"])
         both_arrived.wait(timeout=1.0)

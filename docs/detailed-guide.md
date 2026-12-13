@@ -24,17 +24,34 @@ Returns `{"ok": true, "current_chat": str | null, "sidebar_collapsed": bool, "re
 
 ### `fetch_messages_by_chat`
 
-**Signature**: `fetch_messages_by_chat(chat_name: str | null = null, limit: int = 50, offset: int = 0, expand_forwarded: bool = true) -> dict`
+**Signature**: `fetch_messages_by_chat(chat_name: str | null = null, limit: int = 50, offset: int = 0, expand_forwarded: bool = true, transcribe_voice: bool = true) -> dict`
 
 Opens the chat for `chat_name` (or reads the currently open chat when `chat_name` is omitted; active-chat matching is case-insensitive). When using global search it prefers an **exact name match** in `"Contacts"`, then `"Group Chats"`, ignoring `"Chat History"`, `"Official Accounts"`, or `"More"`. On miss it returns `{"ok": false, "error_code": "chat_not_found", "candidates": {"contacts": [...], "group_chats": [...]}}`.
 
-Once open, it fetches up to `limit` (`1..200`) top-level messages skipping the newest `offset` (`>= 0`) top-level messages from the bottom, returning `{"ok": true, "chat_name": "...", "messages": [...], "returned_count": n, "offset": offset, "limit": limit, "has_more": bool, "next_offset": int | null}` so agents can page backward (`offset=next_offset`) without duplicating newer messages already in their context window. When `expand_forwarded=true` (the default), any forwarded multi-message (`Chat History` / `聊天记录`) card inside the returned `[offset, offset + limit)` slice is opened in its popup viewer, parsed into chronological `forwarded_messages` (`[{"sender", "time", "text"}]`, plus `"is_forwarded": true` on nested forwarded cards), and closed automatically while still counting as 1 top-level message for pagination. Each ordinary message in `"messages"` is:
+Once open, it fetches up to `limit` (`1..200`) top-level messages skipping the newest `offset` (`>= 0`) top-level messages from the bottom, returning `{"ok": true, "chat_name": "...", "messages": [...], "returned_count": n, "offset": offset, "limit": limit, "has_more": bool, "next_offset": int | null}` so agents can page backward (`offset=next_offset`) without duplicating newer messages already in their context window.
+
+- **Forwarded `Chat History` bundles (`expand_forwarded=true` by default)**: any forwarded multi-message (`Chat History` / `聊天记录`) card inside the returned `[offset, offset + limit)` slice is opened in its popup viewer, parsed into chronological `forwarded_messages` (`[{"sender", "time", "text"}]`, plus `"is_forwarded": true` on nested forwarded cards), and closed automatically while still counting as 1 top-level message for pagination.
+- **Native voice-message transcription (`transcribe_voice=true` by default)**: detects `ME` and `OTHER` voice bars (`1"`..`60"` across Dark/Light Mode, CJK/English UI, narrow panes, and font scales), fuses any already-expanded neutral transcript (and optional WeChat translation) sub-bubbles into 1 top-level message, and right-clicks unexpanded voice bars in the returned `[offset, offset + limit)` page to trigger WeChat's native `Audio to Text` / `语音转文字` (polling zero-OCR 1x geometry until streaming text stabilizes, then reading via Retina 2x OCR or lossless `'transcribe'` `Copy`). Never left-clicks voice bars and never plays audio out loud; note that WeChat natively clears the voice bubble's unread red dot and persists the expanded transcript when converting (pass `transcribe_voice=false` to keep voice red dots untouched and return `"[Voice 18\"]"` placeholders with zero clicks).
+
+Each ordinary message in `"messages"` is:
 
 ```json
 {
   "sender": "ME" | "OTHER" | "UNKNOWN",
   "sender_name": "Group member nickname (sparse: included only on group OTHER bubbles when visible)",
   "text": "message text"
+}
+```
+
+Voice messages include sparse voice metadata keys (`"text"` holds the pure transcript when `voice_transcribed=true`, so `reply_to_messages_by_chat(quote_message=...)` works directly on short spoken replies):
+
+```json
+{
+  "sender": "OTHER",
+  "text": "Transcribed spoken text (or \"[Voice 18\\\"]\" when transcribe_voice=false / failed)",
+  "is_voice": true,
+  "voice_duration_sec": 18,
+  "voice_transcribed": true
 }
 ```
 
@@ -179,12 +196,13 @@ Implements the Vision + `NSOpenPanel` Accessibility flow for publishing Moments 
 - `publish_moment(content="", media_paths=None, publish=True)` / `validate_moment_inputs(...)` - Support both WeChat 4.2's embedded `Discover → Moments` view (`Cmd+4`) and standalone `"Moments"` windows, long-pressing the camera button for text-only posts or selecting 1..9 ordered staged images / 1 video via macOS's native `NSOpenPanel`.
 - `locate_moments_camera_button(image_1x, is_standalone)` / `is_moments_composer_boxes(bounds, boxes)` / `_is_post_button_enabled(...)` - Locate the camera icon across light/dark cover photos, distinguish the `360x400` composer dialog from standalone timeline windows, and verify green `"Post"` button activation.
 
-#### `src/wechat_mcp/fetch_messages_by_chat_utils.py`
+#### `src/wechat_mcp/fetch_messages_by_chat_utils.py` & `src/wechat_mcp/voice_transcription_utils.py`
 
-Implements multi-screen chat history extraction:
+Implement multi-screen chat history extraction and native voice-message transcription:
 
 - `estimate_canvas_background(image_1x, message_area)` / `detect_message_bubbles(image_1x, message_area)` - Segment 2D message bubbles and cards while excluding bare timestamps and canvas headers, classifying `ME` / `OTHER` / `UNKNOWN` via green fill, left/right avatar occupancy, and horizontal margins, and detecting group header-aligned avatars (`has_header_avatar`).
-- `fuse_bubbles_and_ocr(...)` / `merge_older_messages(older_visible, accumulated)` / `slice_messages_page(...)` / `fetch_messages_page(limit, offset)` - Group multiline bubble OCR, attach sparse `sender_name` headers above group `OTHER` bubbles, stitch upward scroll frames via semi-global suffix-to-prefix DP alignment (disambiguating identical short replies from distinct group senders and backfilling top-clipped headers), and slice non-overlapping pagination windows.
+- `classify_voice_bar(...)` / `group_bubbles_with_voice_transcripts(...)` / `transcribe_voice_bubble(...)` - Detect `1"`..`60"` `ME` & `OTHER` voice bars via speaker-icon/duration/width invariants, fuse expanded neutral transcript & translation sub-bubbles into composite units before viewport clipping, trigger WeChat's right-click `Audio to Text` / `语音转文字` with zero audio playback, poll zero-OCR 1x geometry until streaming conversion settles, and extract lossless UTF-8 text via Retina 2x OCR or `'transcribe'` `Copy`.
+- `fuse_bubbles_and_ocr(...)` / `merge_older_messages(older_visible, accumulated)` / `slice_messages_page(...)` / `fetch_messages_page(limit, offset, expand_forwarded, transcribe_voice)` - Group multiline bubble OCR, attach sparse `sender_name` headers above group `OTHER` bubbles, stitch upward scroll frames via semi-global suffix-to-prefix DP alignment (preserving short voice transcripts and backfilling top-clipped headers), and slice non-overlapping pagination windows.
 
 #### `src/wechat_mcp/download_chat_media_utils.py`
 
