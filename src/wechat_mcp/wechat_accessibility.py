@@ -51,6 +51,7 @@ from .wechat_vision import (
     find_main_wechat_window,
     find_search_popup_window,
     is_primary_text_box,
+    max_vertical_shift_for_profile,
     ocr_region,
 )
 
@@ -141,6 +142,10 @@ SEARCH_SUBTITLE_PREFIXES = (
     "昵称：",
 )
 
+_ELIDED_NARROW_TIME_RE = re.compile(
+    r"^(?:\d{1,2}[:/]?|(?:Ye|Mo|Tu|We|Th|Fr|Sa|Su|昨|前|星|周)[a-z]*)(?:\.{2,3}|…)$",
+    re.IGNORECASE,
+)
 _VIEW_ALL_RE = re.compile(
     r"^(?:View\s+A[lI1]{2}(?:\b|\s*[（(])|(?:查看全部|展开全部)(?:$|\s*[（(\d]))",
     re.IGNORECASE,
@@ -481,14 +486,12 @@ def _join_adjacent_text(left_text: str, right_text: str, gap_pt: float) -> str:
         return right_text
     if not right_text:
         return left_text
-    if (
-        gap_pt >= 3.0
-        and left_text[-1].isascii()
-        and left_text[-1].isalnum()
-        and right_text[0].isascii()
-        and right_text[0].isalnum()
-    ):
-        return f"{left_text} {right_text}"
+    l_ch, r_ch = left_text[-1], right_text[0]
+    if l_ch.isalnum() and r_ch.isalnum():
+        if l_ch.isascii() and r_ch.isascii() and gap_pt >= 3.0:
+            return f"{left_text} {right_text}"
+        if l_ch.isascii() != r_ch.isascii() and gap_pt >= 3.5:
+            return f"{left_text} {right_text}"
     return f"{left_text}{right_text}"
 
 
@@ -499,7 +502,8 @@ def extract_chat_title_from_header(
     Extract the active chat title from the chat header region while excluding
     right-aligned header action icons ('...', add member, voice/video buttons).
     """
-    right_cutoff = max(chat_header.x + 80.0, chat_header.right - 135.0)
+    right_pad = min(135.0, max(46.0, chat_header.width * 0.24))
+    right_cutoff = max(chat_header.x + 40.0, chat_header.right - right_pad)
     title_region = Rect(
         x=chat_header.x + 6.0,
         y=chat_header.y + 2.0,
@@ -722,20 +726,34 @@ def extract_sidebar_chat_targets(
     if not boxes:
         return {}
 
-    # Avatar + unread numeric badge occupy [sidebar_list.x, sidebar_list.x + 48].
+    # Avatar + unread numeric badge occupy [sidebar_list.x, sidebar_list.x + 48];
+    # timestamps are right-aligned in the trailing ~108pt strip.
     avatar_right_cutoff = sidebar_list.x + 48.0
-    title_max_start_x = sidebar_list.x + min(98.0, sidebar_list.width * 0.44)
-    time_min_start_x = sidebar_list.x + sidebar_list.width * 0.56
+    title_max_start_x = min(sidebar_list.x + 98.0, sidebar_list.right - 12.0)
+    time_min_start_x = max(sidebar_list.x + 68.0, sidebar_list.right - 108.0)
 
     filtered: list[OCRTextBox] = []
     for box in boxes:
         if box.rect.x < avatar_right_cutoff:
             continue
         in_right_edge = box.rect.right >= sidebar_list.right - 36.0
-        if (box.rect.x >= time_min_start_x and in_right_edge) or (
+        raw_txt = box.text.strip()
+        is_time_like = bool(_TIME_LIKE_RE.match(raw_txt)) or (
+            sidebar_list.width < 165.0
+            and in_right_edge
+            and box.rect.x >= sidebar_list.x + 80.0
+            and bool(_ELIDED_NARROW_TIME_RE.match(raw_txt))
+        )
+        if (
             box.rect.x > sidebar_list.x + 64.0
             and (in_right_edge or box.rect.x >= time_min_start_x)
-            and _TIME_LIKE_RE.match(box.text)
+            and is_time_like
+        ) or (
+            box.rect.x >= time_min_start_x
+            and in_right_edge
+            and not is_primary_text_box(
+                snapshot.image_1x, box.rect, dark_min_bright=175, light_max_dark=120
+            )
         ):
             continue
         filtered.append(box)
@@ -1009,9 +1027,8 @@ def _click_collapsed_search_bar_if_present(pid: int, main_bounds: Rect) -> None:
         collapsed_bar is not None
         and collapsed_bar["bounds"].y <= main_bounds.y + 14.0
     ):
-        click_screen_point(
-            collapsed_bar["bounds"].x + 110.0, collapsed_bar["bounds"].y + 28.0
-        )
+        cb = collapsed_bar["bounds"]
+        click_screen_point(cb.x + min(110.0, cb.width * 0.40), cb.y + 28.0)
         time.sleep(0.08)
 
 
@@ -1044,7 +1061,11 @@ def focus_and_type_search(text: str) -> None:
         snap = capture_window(main_win)
         layout = detect_main_window_layout(snap.image_1x)
         sb = layout.sidebar_search_bar
-        pill_x = sb.center[0] if sb.width < 110.0 else (sb.x + sb.width * 0.42)
+        pill_x = (
+            sb.center[0]
+            if sb.width < 110.0
+            else (sb.x + min(104.0, max(28.0, (sb.width - 46.0) * 0.45)))
+        )
         pill_y = sb.y + sb.height * 0.52
         sx, sy = snap.to_screen_point(pill_x, pill_y)
         click_screen_point(sx, sy)
@@ -1855,14 +1876,15 @@ def get_upward_scroll_sign(
     snap0 = capture_window(window_info)
     center = snap0.rect_to_screen_center(scroll_area)
     prof0 = compute_row_profile(snap0.image_1x, scroll_area)
-    if len(prof0) < 60:
+    if len(prof0) < 32:
         return 1
 
-    # Two-step additive probe stays well inside max_shift even on 444pt-tall windows
-    # with smooth-scroll tools (probe=1 -> 2 lines total ~45px << max_shift=88px),
-    # rejects periodic bubble aliasing via dy1 + dy2 ~= dy_total, and restores viewport.
+    # Two-step additive probe stays well inside max_shift even on compact/short viewports
+    # with smooth-scroll tools, rejects periodic bubble aliasing via dy1 + dy2 ~= dy_total,
+    # and restores viewport cleanly.
     probe = max(1, min(4, len(prof0) // 220))
-    max_measurable = min(1100, max(1, min(len(prof0) - 40, len(prof0) // 2)))
+    cal_ratio = 0.72 if len(prof0) < 140 else 0.5
+    max_measurable = max_vertical_shift_for_profile(len(prof0), cal_ratio)
     boundary_fallback_sign: int | None = None
     boundary_fallback_gain: float | None = None
 
@@ -1871,7 +1893,7 @@ def get_upward_scroll_sign(
         time.sleep(0.20)
         snap1 = capture_window(window_info)
         prof1 = compute_row_profile(snap1.image_1x, scroll_area)
-        dy1 = estimate_vertical_shift(prof0, prof1)
+        dy1 = estimate_vertical_shift(prof0, prof1, max_shift_ratio=cal_ratio)
         if dy1 == 0:
             prof0 = prof1
             continue
@@ -1880,8 +1902,8 @@ def get_upward_scroll_sign(
         time.sleep(0.20)
         snap2 = capture_window(window_info)
         prof2 = compute_row_profile(snap2.image_1x, scroll_area)
-        dy2 = estimate_vertical_shift(prof1, prof2)
-        dy_tot = estimate_vertical_shift(prof0, prof2)
+        dy2 = estimate_vertical_shift(prof1, prof2, max_shift_ratio=cal_ratio)
+        dy_tot = estimate_vertical_shift(prof0, prof2, max_shift_ratio=cal_ratio)
 
         stepped_restore = (abs(dy1) + abs(dy2)) > max_measurable
         prof_mid: list[Any] | None = None
@@ -1905,9 +1927,11 @@ def get_upward_scroll_sign(
                 or abs(dy_tot - (dy1 + dy2)) <= max(10, abs(dy1 + dy2) // 3)
             )
         elif same_dir_two_step and prof_mid is not None:
-            # Total two-step displacement exceeds estimate_vertical_shift's n//2 window;
+            # Total two-step displacement exceeds estimate_vertical_shift's window;
             # confirm polarity via the single-step intermediate restore displacement.
-            dy_back_check = estimate_vertical_shift(prof2, prof_mid)
+            dy_back_check = estimate_vertical_shift(
+                prof2, prof_mid, max_shift_ratio=cal_ratio
+            )
             consistent_two_step = dy_back_check != 0 and (dy_back_check > 0) != (
                 dy1 > 0
             )
@@ -1951,7 +1975,9 @@ def get_upward_scroll_sign(
         ):
             ref_prof = prof_mid if prof_mid is not None else prof_restored
             back_steps = 1 if prof_mid is not None else 2
-            dy_back = estimate_vertical_shift(prof2, ref_prof)
+            dy_back = estimate_vertical_shift(
+                prof2, ref_prof, max_shift_ratio=cal_ratio
+            )
             if dy_back != 0 and (dy_back > 0) != (dy1 > 0):
                 moved_up = dy1 > 0
                 boundary_fallback_sign = (

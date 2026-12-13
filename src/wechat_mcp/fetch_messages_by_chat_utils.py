@@ -32,7 +32,9 @@ from .wechat_vision import (
     detect_main_window_layout,
     estimate_vertical_shift,
     find_main_wechat_window,
+    max_vertical_shift_for_profile,
     ocr_region,
+    profile_vertical_pad,
     signatures_match,
     trim_url_span,
 )
@@ -202,9 +204,17 @@ def _classify_bubble_sender(
 
     left_gap = bx0 - lane_left
     right_gap = lane_right - bx1
+    lane_w = max(1, lane_right - lane_left)
+    wide_other_w = min(280, max(36, int(lane_w * 0.78)))
+    max_left_gap = 20 if lane_w >= 300 else 14
     # ME text bubbles are green and ME file/link cards have fixed ~245pt width;
-    # a top-clipped or dark-avatar wide dark-gray bubble near lane_left is OTHER.
-    if bw > 280 and left_gap <= 20:
+    # a top-clipped or dark-avatar wide gray bubble near lane_left is OTHER unless
+    # it is clearly right-aligned against lane_right (narrow-pane ME file/link card).
+    if (
+        bw > wide_other_w
+        and left_gap <= max_left_gap
+        and (bw > 280 or not (right_gap + 8 < left_gap))
+    ):
         return "OTHER"
     if right_gap + 8 < left_gap and right_gap <= 55:
         return "ME"
@@ -225,9 +235,7 @@ def detect_message_bubbles(
     bg_r, bg_g, bg_b = estimate_canvas_background(rgb, message_area)
 
     clamped = message_area.clamp(float(rgb.width), float(rgb.height))
-    avatar_gutter = min(58, max(44, int(clamped.width * 0.08)))
-    if clamped.width >= 360:
-        avatar_gutter = 58
+    avatar_gutter = min(58, max(40, (int(clamped.width) - 44) // 2))
     lane_left = max(0, int(clamped.x) + avatar_gutter)
     lane_right = min(rgb.width, int(clamped.right) - avatar_gutter)
     y_top = max(0, int(clamped.y) + 1)
@@ -554,7 +562,11 @@ def _try_unwrap_url_line(
     char_w = max(5.5, min(11.0, cur_box.rect.width / max(1.0, visual_units)))
     w_unit1 = unit1_len * char_w
 
-    min_wrap_w = min(230.0, message_area.width * 0.42)
+    min_wrap_w = min(
+        230.0,
+        message_area.width * 0.42,
+        max(44.0, (message_area.width - 136.0) * 0.72),
+    )
     if (prev_box.rect.width + w_unit1) < min_wrap_w:
         return None
 
@@ -651,8 +663,15 @@ def fuse_bubbles_and_ocr_located(
     candidate_bubbles = bubbles
     if (
         drop_top_clipped
-        and len(candidate_bubbles) >= 2
+        and candidate_bubbles
         and candidate_bubbles[0].rect.y <= message_area.y + 4.0
+        and (
+            len(candidate_bubbles) >= 2
+            or (
+                candidate_bubbles[0].rect.bottom < message_area.bottom - 12.0
+                and candidate_bubbles[0].rect.height < message_area.height * 0.72
+            )
+        )
     ):
         candidate_bubbles = candidate_bubbles[1:]
 
@@ -737,7 +756,9 @@ def _safe_inner_box(
         return None
     pad_l = 10 if clamped.width >= 40.0 else 0
     pad_r = 24 if clamped.width >= 40.0 else 0
-    pad_y = 10 if clamped.height >= 28.0 else 0
+    pad_y = (
+        min(10, max(2, int(clamped.height * 0.12))) if clamped.height >= 20.0 else 0
+    )
     x0 = min(width - 1, max(0, int(clamped.x) + pad_l))
     y0 = min(height - 1, max(0, int(clamped.y) + pad_y))
     x1 = min(width, max(x0 + 1, int(clamped.right) - pad_r))
@@ -830,15 +851,16 @@ def _compute_upward_step_units(message_area: Rect) -> int:
 
 def _compute_upward_step_px(message_area: Rect) -> float:
     """
-    Compute a safe upward target displacement (<= 44% of `message_area.height` and <= 78%
+    Compute a safe upward target displacement (<= 45% of `message_area.height` and <= 78%
     of `estimate_vertical_shift`'s `max_shift` window) so medium/tall bubbles are never
-    double-clipped across consecutive frames and short windows never overshoot `max_shift`.
+    double-clipped across consecutive frames and short viewports never overshoot `max_shift`.
     """
-    n_prof = max(1.0, message_area.height - 16.0)
-    max_est_shift = max(
-        20.0, min(1100.0, max(1.0, min(n_prof - 40.0, n_prof * 0.72)))
+    pad_y = profile_vertical_pad(message_area.height)
+    n_prof = max(1, int(message_area.height) - 2 * pad_y)
+    max_est_shift = float(max(16, max_vertical_shift_for_profile(n_prof, 0.72)))
+    desired = min(
+        message_area.height * 0.45, max(18.0, message_area.height * 0.44 - 12.0)
     )
-    desired = max(24.0, message_area.height * 0.44 - 12.0)
     return min(680.0, max_est_shift * 0.78, desired)
 
 
@@ -1227,7 +1249,7 @@ def _collect_recent_messages_raw(
                     no_new_counter += 1
             elif at_top:
                 if (
-                    len(cached_bubbles) >= 2
+                    cached_bubbles
                     and cached_bubbles[0].rect.y <= cached_message_area.y + 4.0
                 ):
                     visible = fuse_bubbles_and_ocr(
@@ -1247,7 +1269,10 @@ def _collect_recent_messages_raw(
                 else:
                     no_new_counter += 1
 
-            if at_top or no_new_counter >= 4 or empty_moving_scrolls >= 20:
+            max_empty_scrolls = max(
+                20, int(600.0 / max(12.0, _compute_upward_step_px(message_area)))
+            )
+            if at_top or no_new_counter >= 4 or empty_moving_scrolls >= max_empty_scrolls:
                 exhausted = True
                 break
             if len(messages) >= stop_count:

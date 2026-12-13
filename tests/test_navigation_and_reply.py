@@ -868,5 +868,101 @@ def test_search_popup_snapshot_cache_reuses_fresh_frame_and_invalidates_cleanly(
     assert getattr(wx_ax._TURN_CACHE, "search_popup", None) is None
 
 
+def test_sidebar_targets_header_title_and_search_across_sidebar_widths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from conftest import make_dark_wechat_window
 
+    # 1. Narrow 118pt text sidebar (nav_x=60, sidebar_x=178): multi-word title starting at x+58
+    #    must not drop or lose its trailing title token, while right-edge timestamp/preview drop.
+    narrow_img = make_dark_wechat_window(720, 560, nav_x=60, sidebar_x=178, header_y=51, composer_y=420)
+    t1_a = Rect(118.0, 68.0, 26.0, 14.0)
+    t1_b = Rect(148.0, 68.0, 24.0, 14.0)
+    preview_r = Rect(118.0, 88.0, 50.0, 12.0)
+    t2_title = Rect(118.0, 130.0, 32.0, 14.0)
+    t2_time = Rect(152.0, 130.0, 22.0, 12.0)
+    for r in (t1_a, t1_b, t2_title):
+        paint_text_box(narrow_img, r, (226, 226, 230))
+    paint_text_box(narrow_img, preview_r, (112, 112, 116))
+    paint_text_box(narrow_img, t2_time, (118, 118, 122))
+    narrow_snap = make_snapshot(narrow_img)
+    narrow_sb = Rect(60.0, 51.0, 118.0, 509.0)
+    monkeypatch.setattr(
+        wx_ax,
+        "ocr_region",
+        lambda _s, _r=None: [
+            OCRTextBox("21 ics", t1_a, 0.98),
+            OCRTextBox("王含灵", t1_b, 0.98),
+            OCRTextBox("收到文档", preview_r, 0.96),
+            OCRTextBox("Alice", t2_title, 0.99),
+            OCRTextBox("18:42", t2_time, 0.97),
+        ],
+    )
+    narrow_targets = wx_ax.extract_sidebar_chat_targets(narrow_snap, narrow_sb)
+    assert list(narrow_targets.keys()) == ["21 ics 王含灵", "Alice"]
+    assert wx_ax.is_same_chat_name(next(iter(narrow_targets)), "21 ics 王含灵")
+
+    # 2. Ultra-wide 620pt sidebar (nav_x=60, sidebar_x=680): long group name extending near right edge
+    #    keeps its trailing primary-brightness token while right-edge timestamp is stripped.
+    wide_img = make_dark_wechat_window(1024, 768, nav_x=60, sidebar_x=680, header_y=52, composer_y=610)
+    w_part1 = Rect(118.0, 72.0, 320.0, 15.0)
+    w_part2 = Rect(446.0, 72.0, 206.0, 15.0)
+    w_time = Rect(632.0, 94.0, 36.0, 12.0)
+    paint_text_box(wide_img, w_part1, (226, 226, 230))
+    paint_text_box(wide_img, w_part2, (226, 226, 230))
+    paint_text_box(wide_img, w_time, (112, 112, 116))
+    wide_snap = make_snapshot(wide_img)
+    wide_sb = Rect(60.0, 52.0, 620.0, 716.0)
+    monkeypatch.setattr(
+        wx_ax,
+        "ocr_region",
+        lambda _s, _r=None: [
+            OCRTextBox("Distributed Systems Research", w_part1, 0.99),
+            OCRTextBox("Weekly Sync Group", w_part2, 0.99),
+            OCRTextBox("昨天", w_time, 0.97),
+        ],
+    )
+    wide_targets = wx_ax.extract_sidebar_chat_targets(wide_snap, wide_sb)
+    assert list(wide_targets.keys()) == ["Distributed Systems Research Weekly Sync Group"]
+
+    # 3. Narrow 200pt chat_header (sidebar dragged to x=520 on 720x560): full title preserved
+    hdr_img = make_dark_wechat_window(720, 560, nav_x=60, sidebar_x=520, header_y=51, composer_y=420)
+    hdr_box = Rect(534.0, 18.0, 112.0, 16.0)
+    paint_text_box(hdr_img, hdr_box, (228, 228, 232))
+    captured_regions: list[Rect] = []
+    monkeypatch.setattr(
+        wx_ax,
+        "ocr_region",
+        lambda _s, reg=None: (
+            captured_regions.append(reg)  # type: ignore[arg-type]
+            or [OCRTextBox("File Transfer", hdr_box, 0.99)]
+        ),
+    )
+    title = wx_ax.extract_chat_title_from_header(
+        make_snapshot(hdr_img), Rect(520.0, 0.0, 200.0, 51.0)
+    )
+    assert title == "File Transfer"
+    assert captured_regions[-1].right >= 668.0  # leaves >=148pt for title while excluding '...' at x~694
+
+    # 4. focus_and_type_search fallback click stays inside search pill across narrow and ultra-wide sidebars
+    clicks: list[tuple[float, float]] = []
+    monkeypatch.setattr(wx_ax, "activate_wechat", lambda: 999)
+    monkeypatch.setattr(wx_ax, "send_key_with_modifiers", lambda *_a: None)
+    monkeypatch.setattr(wx_ax, "paste_text", lambda *_a, **_kw: None)
+    monkeypatch.setattr(wx_ax, "find_search_popup_window", lambda *_a, **_kw: None)
+    monkeypatch.setattr(wx_ax, "click_screen_point", lambda x, y: clicks.append((x, y)))
+    monkeypatch.setattr(wx_ax.time, "sleep", lambda _s: None)
+
+    for win_w, sb_x in [(720, 178), (1920, 1350)]:
+        im = make_dark_wechat_window(win_w, 600, nav_x=60, sidebar_x=sb_x, header_y=51, composer_y=440)
+        sn = make_snapshot(im)
+        monkeypatch.setattr(
+            wx_ax, "find_main_wechat_window", lambda _p, b=sn.bounds: {"window_id": 1, "bounds": b}
+        )
+        monkeypatch.setattr(wx_ax, "capture_window", lambda _w, s=sn: s)
+        clicks.clear()
+        wx_ax.focus_and_type_search("File Transfer")
+        assert len(clicks) == 1
+        cx, _ = clicks[0]
+        assert 72.0 <= cx <= min(float(sb_x - 45), 180.0)
 

@@ -1312,3 +1312,117 @@ def test_unwrap_bubble_lines_tainted_ids_and_scroll_to_bottom_turn_cache(
         assert counts["capture"] == 2
 
 
+def test_narrow_and_short_message_area_bubbles_url_unwrap_and_scroll_calibration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import wechat_mcp.fetch_messages_by_chat_utils as fmu
+    import wechat_mcp.wechat_accessibility as wa
+
+    # 1. Narrow 220pt message_area (720x560 with wide sidebar_x=500):
+    #    - 58pt avatar gutter prevents 36pt left/right avatars from merging with bubbles
+    #    - top-clipped wide gray OTHER bubble (bw=92 in 104pt lane) classifies as OTHER
+    #    - soft-wrapped Tencent Doc URL inside narrow 88pt text width unwraps cleanly
+    narrow_win = make_dark_wechat_window(720, 560, nav_x=60, sidebar_x=500, header_y=51, composer_y=440)
+    dn = ImageDraw.Draw(narrow_win)
+    ma_narrow = Rect(500.0, 52.0, 220.0, 388.0)
+    # Top-clipped wide gray OTHER bubble (no visible avatar)
+    dn.rectangle((564, 52, 658, 118), fill=(47, 47, 48))
+    # Normal OTHER bubble with left avatar and wrapped URL
+    dn.rectangle((518, 140, 554, 176), fill=(95, 135, 185))
+    dn.rectangle((564, 140, 658, 212), fill=(47, 47, 48))
+    # Green ME bubble with right avatar
+    dn.rectangle((668, 240, 704, 276), fill=(120, 150, 95))
+    dn.rectangle((584, 240, 658, 278), fill=(68, 207, 141))
+
+    bubbles = detect_message_bubbles(narrow_win, ma_narrow)
+    assert [b.sender for b in bubbles] == ["OTHER", "OTHER", "ME"]
+    assert all(b.rect.x >= 558.0 and b.rect.right <= 662.0 for b in bubbles)
+
+    ocr_narrow = [
+        OCRTextBox("Top clipped wide reply", Rect(568.0, 68.0, 82.0, 14.0), 0.98),
+        OCRTextBox("https://docs.qq.com/doc/", Rect(568.0, 150.0, 82.0, 14.0), 0.99),
+        OCRTextBox("DVmN6VUFYb3pUZGhC", Rect(568.0, 170.0, 80.0, 14.0), 0.99),
+        OCRTextBox("Got it", Rect(594.0, 250.0, 48.0, 14.0), 0.99),
+    ]
+    fused_narrow = fuse_bubbles_and_ocr(bubbles, ocr_narrow, ma_narrow)
+    assert fused_narrow == [
+        ChatMessage("OTHER", "Top clipped wide reply"),
+        ChatMessage("OTHER", "https://docs.qq.com/doc/DVmN6VUFYb3pUZGhC"),
+        ChatMessage("ME", "Got it"),
+    ]
+
+    # 2. Ultra-short 68pt message_area (1050x460 with tall composer_y=120):
+    #    reversed natural-scroll calibration (-1, 22px/unit) succeeds and restores viewport.
+    world = Image.new("RGB", (750, 340), (30, 30, 31))
+    dw = ImageDraw.Draw(world)
+    for idx, wy in enumerate((30, 86, 142, 198, 254)):
+        if idx % 2 == 0:
+            dw.rectangle((66, wy, 360 + idx * 25, wy + 34), fill=(47, 47, 48))
+        else:
+            dw.rectangle((420 - idx * 20, wy, 688, wy + 34), fill=(68, 207, 141))
+
+    short_ma = Rect(300.0, 52.0, 750.0, 68.0)
+    scroll_y = {"y": 150}
+
+    def snap_short(_win):
+        im = make_dark_wechat_window(1050, 460, nav_x=60, sidebar_x=300, header_y=51, composer_y=120)
+        im.paste(world.crop((0, scroll_y["y"], 750, scroll_y["y"] + 68)), (300, 52))
+        return make_snapshot(im)
+
+    def natural_scroll(_pt, delta: int) -> None:
+        # Reversed polarity: delta < 0 scrolls UP (decreases world y -> shifts content DOWN)
+        scroll_y["y"] = max(0, min(260, scroll_y["y"] + delta * 22))
+
+    monkeypatch.setattr(wa, "_CACHED_UPWARD_SCROLL_SIGN", None)
+    monkeypatch.setattr(wa, "_CACHED_PX_PER_LINE", 10.0)
+    monkeypatch.setattr(wa, "capture_window", snap_short)
+    monkeypatch.setattr(wa, "post_scroll", natural_scroll)
+    monkeypatch.setattr(wa.time, "sleep", lambda _s: None)
+
+    sign = wa.get_upward_scroll_sign(
+        {"window_id": 1, "bounds": Rect(0.0, 0.0, 1050.0, 460.0)}, short_ma
+    )
+    assert sign == -1
+    assert abs(wa._CACHED_PX_PER_LINE - 22.0) <= 2.0
+    assert scroll_y["y"] == 150
+
+    # 3. Single top-clipped bubble tail on a 97pt-tall message_area (500x444, composer_y=149)
+    #    must be deferred while drop_top_clipped=True so partial tails ('tall composer') never leak,
+    #    yet tall cross-viewport bubbles (>=72% height) are preserved.
+    ma_97 = Rect(137.0, 52.0, 363.0, 97.0)
+    tail_img = make_dark_wechat_window(500, 444, nav_x=60, sidebar_x=137, header_y=51, composer_y=149)
+    ImageDraw.Draw(tail_img).rectangle((220, 52, 438, 82), fill=(68, 207, 141))
+    tail_bubbles = detect_message_bubbles(tail_img, ma_97)
+    tail_ocr = [OCRTextBox("tall composer", Rect(230.0, 60.0, 96.0, 14.0), 0.99)]
+    assert fuse_bubbles_and_ocr(tail_bubbles, tail_ocr, ma_97, drop_top_clipped=True) == []
+    assert [
+        m.text for m in fuse_bubbles_and_ocr(tail_bubbles, tail_ocr, ma_97, drop_top_clipped=False)
+    ] == ["tall composer"]
+
+    # 4. Top-clipped right-aligned non-green ME file/link card in compact (500x444, 364pt ma)
+    #    and narrow (240pt ma) panes classifies as ME, while full-width gray OTHER bubbles stay OTHER.
+    compact_card_img = make_dark_wechat_window(
+        500, 444, nav_x=60, sidebar_x=136, header_y=51, composer_y=353
+    )
+    dc = ImageDraw.Draw(compact_card_img)
+    ma_364 = Rect(136.0, 52.0, 364.0, 301.0)  # lane=[194..442], lane_w=248
+    # Top-clipped right-aligned ME file card (no visible avatar, left_gap=12, right_gap=1, bw=235)
+    dc.rectangle((206, 52, 441, 118), fill=(52, 52, 54))
+    # Full-width top-clipped OTHER gray bubble (left_gap=6, right_gap=2, bw=240)
+    dc.rectangle((200, 146, 440, 206), fill=(47, 47, 48))
+    compact_bubbles = detect_message_bubbles(compact_card_img, ma_364)
+    assert [b.sender for b in compact_bubbles] == ["ME", "OTHER"]
+
+    narrow_card_img = make_dark_wechat_window(
+        720, 560, nav_x=60, sidebar_x=480, header_y=51, composer_y=440
+    )
+    dnc = ImageDraw.Draw(narrow_card_img)
+    ma_240 = Rect(480.0, 52.0, 240.0, 388.0)  # lane=[538..662], lane_w=124
+    # Right-aligned ME card (left_gap=12, right_gap=1, bw=111) vs left-aligned wide OTHER bubble (left_gap=4, right_gap=3, bw=117)
+    dnc.rectangle((550, 52, 661, 112), fill=(52, 52, 54))
+    dnc.rectangle((542, 140, 659, 198), fill=(47, 47, 48))
+    narrow_card_bubbles = detect_message_bubbles(narrow_card_img, ma_240)
+    assert [b.sender for b in narrow_card_bubbles] == ["ME", "OTHER"]
+
+
+

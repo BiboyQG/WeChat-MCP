@@ -6,11 +6,12 @@ import math
 import re
 import time
 
-from PIL import Image
+from PIL import Image, ImageChops, ImageDraw
 
 from .fetch_messages_by_chat_utils import (
     LocatedChatMessage,
     SenderLabel,
+    _compute_upward_step_px,
     _compute_upward_step_units,
     _message_area_signature,
     _scroll_down_until_bottom,
@@ -69,6 +70,7 @@ _SIBLING_MENU_LABELS = frozenset(
         "search",
         "open",
         "save as",
+        "find in chat",
         "复制",
         "放大",
         "转发",
@@ -80,6 +82,7 @@ _SIBLING_MENU_LABELS = frozenset(
         "搜一搜",
         "打开",
         "另存为",
+        "定位到聊天位置",
     }
 )
 _UNAVAILABLE_QUOTE_PHRASES = (
@@ -111,8 +114,12 @@ def compute_composer_input_point(composer_area: Rect) -> tuple[float, float]:
     attached quote preview pill sits immediately beneath `QTextEdit`).
     """
     local_x = composer_area.x + min(120.0, max(24.0, composer_area.width * 0.25))
-    usable_text_height = max(20.0, composer_area.height - 48.0)
-    local_y = composer_area.y + min(20.0, max(14.0, usable_text_height * 0.25))
+    max_safe_y = max(composer_area.y + 6.0, composer_area.bottom - 46.0)
+    usable_text_height = max(12.0, composer_area.height - 46.0)
+    local_y = min(
+        max_safe_y,
+        composer_area.y + min(20.0, max(10.0, usable_text_height * 0.25)),
+    )
     return (local_x, local_y)
 
 
@@ -146,7 +153,7 @@ def _estimate_composer_background(
     gs: list[int] = []
     bs: list[int] = []
 
-    rx0 = max(cx0 + 4, cx1 - 24)
+    rx0 = max(cx0 + 4, cx1 - 14)
     rx1 = max(rx0 + 1, cx1 - 4)
     ry0 = min(cy1 - 1, cy0 + 6)
     ry1 = max(ry0 + 1, min(cy1 - 4, cy1 - 46))
@@ -178,6 +185,35 @@ def _estimate_composer_background(
     return (rs[mid], gs[mid], bs[mid])
 
 
+def _diff_foreground_bbox(
+    img_a: Image.Image,
+    img_b: Image.Image,
+    thresh: int,
+    ex_boxes: list[tuple[int, int, int, int]] | None = None,
+) -> tuple[int, int, int, int] | None:
+    """
+    Return `(bx0, by0, bx1, by1)` bounding box of pixels where any RGB channel differs
+    by `>= thresh` outside `ex_boxes`, executed in Pillow C without Python pixel loops.
+    """
+    diff_im = ImageChops.difference(img_a, img_b)
+    if ex_boxes:
+        cw, ch = diff_im.size
+        draw = ImageDraw.Draw(diff_im)
+        for ex0, ey0, ex1, ey1 in ex_boxes:
+            if ex1 > 0 and ey1 > 0 and ex0 < cw and ey0 < ch:
+                draw.rectangle(
+                    (
+                        max(0, ex0),
+                        max(0, ey0),
+                        min(cw - 1, ex1 - 1),
+                        min(ch - 1, ey1 - 1),
+                    ),
+                    fill=(0, 0, 0),
+                )
+    lut = ([0] * thresh + [255] * (256 - thresh)) * 3
+    return diff_im.point(lut).getbbox()
+
+
 def detect_composer_quote_chip(
     image_1x: Image.Image, composer_area: Rect
 ) -> Rect | None:
@@ -186,7 +222,7 @@ def detect_composer_quote_chip(
     without OCR across both Dark Mode and Light Mode.
 
     The quote preview is rendered as a left-aligned neutral-gray rounded pill
-    (`width >= 36pt`, `height 16..54pt`) sitting beneath `QTextEdit` and above the
+    (`width >= 36pt`, `height 14..68pt`) sitting beneath `QTextEdit` and above the
     bottom ~40..44pt toolbar strip, with uniform neutral-gray top/bottom inner padding.
     """
     w, h = image_1x.size
@@ -196,10 +232,11 @@ def detect_composer_quote_chip(
     x_min = max(0, int(clamped.x) + 4)
     x_max = min(w, int(clamped.right) - 4)
     y_min = max(0, int(clamped.y) + 5)
-    y_max = min(h - 4, max(y_min + 18, int(clamped.bottom) - 40))
+    y_max = min(h - 4, int(clamped.bottom) - 40)
     cw = x_max - x_min
     ch = y_max - y_min
-    if cw < 40 or ch < 16:
+    min_band_h = 14 if ch < 24 else 16
+    if cw < 40 or ch < min_band_h:
         return None
 
     rgb = image_1x if image_1x.mode == "RGB" else image_1x.convert("RGB")
@@ -211,12 +248,18 @@ def detect_composer_quote_chip(
     surf_max = 204 if is_light else 216
 
     crop = rgb.crop((x_min, y_min, x_max, y_max))
+    fg_bbox = _diff_foreground_bbox(
+        crop, Image.new("RGB", (cw, ch), (bg_r, bg_g, bg_b)), non_bg_thresh
+    )
+    if fg_bbox is None:
+        return None
+    scan_x_end = min(cw, fg_bbox[2] + 8)
     raw = crop.tobytes()
     stride = cw * 3
 
     # Per-row candidate: (ry, lx, rx, run_w, non_bg_hits, surf_hits)
     row_hits: list[tuple[int, int, int, int, int, int] | None] = [None] * ch
-    for ry in range(ch):
+    for ry in range(fg_bbox[1], fg_bbox[3]):
         roff = ry * stride
         best_run: tuple[int, int, int, int, int, int] | None = None
         run_start = -1
@@ -224,7 +267,7 @@ def detect_composer_quote_chip(
         non_bg_hits = 0
         surf_hits = 0
 
-        for rx_i in range(cw):
+        for rx_i in range(scan_x_end):
             off = roff + rx_i * 3
             r = raw[off]
             g = raw[off + 1]
@@ -290,7 +333,7 @@ def detect_composer_quote_chip(
             ry += 1
 
         band_h = len(band)
-        if not (16 <= band_h <= 54):
+        if not (min_band_h <= band_h <= 68):
             continue
         mid = band[2:-2] if band_h > 6 else band
         min_mid_lx = min(item[1] for item in mid)
@@ -317,6 +360,8 @@ def detect_composer_quote_chip(
 
 def _is_single_vertical_caret_cluster(
     cols: list[tuple[int, int, int, int, list[int], int, int]],
+    *,
+    crop_height: int | None = None,
 ) -> bool:
     """
     Return True when contiguous active columns `cols`
@@ -341,7 +386,19 @@ def _is_single_vertical_caret_cluster(
     for _, _, _, peak, diffs, _, _ in core:
         half_t = max(9, int(peak * 0.5))
         hy = [y for y, d in enumerate(diffs) if d >= half_t]
-        if not hy or not (13 <= (hy[-1] - hy[0] + 1) <= 28):
+        if not hy:
+            return False
+        span = hy[-1] - hy[0] + 1
+        min_core_span = (
+            min(13, max(5, crop_height - 7))
+            if (
+                crop_height is not None
+                and crop_height < 22
+                and hy[-1] >= crop_height - 1
+            )
+            else 13
+        )
+        if not (min_core_span <= span <= 28):
             return False
         iy0, iy1 = hy[0] + 1, hy[-1] - 1
         if iy1 >= iy0:
@@ -372,7 +429,19 @@ def _is_single_vertical_caret_cluster(
             return False
         half_t = max(9, int(peak * 0.5))
         hy = [y for y, d in enumerate(diffs) if d >= half_t]
-        if not hy or not (12 <= (hy[-1] - hy[0] + 1) <= 29):
+        if not hy:
+            return False
+        f_span = hy[-1] - hy[0] + 1
+        min_fringe_span = (
+            min(12, max(4, crop_height - 8))
+            if (
+                crop_height is not None
+                and crop_height < 22
+                and hy[-1] >= crop_height - 1
+            )
+            else 12
+        )
+        if not (min_fringe_span <= f_span <= 29):
             return False
         if abs(hy[0] - cy0_min) > 2 or abs(hy[-1] - cy1_max) > 2:
             return False
@@ -387,8 +456,15 @@ def _composer_editor_crop_bounds(
 ) -> tuple[int, int, int, int]:
     x0 = max(0, int(clamped.x) + 4)
     x1 = min(w, int(clamped.right) - 16)
-    y0 = max(0, int(clamped.y) + 6)
-    y1 = min(h - 4, max(y0 + 12, int(clamped.bottom) - 48))
+    if clamped.height < 58.0:
+        y0 = max(0, int(clamped.y) + 2)
+        y1 = min(h - 4, int(clamped.bottom) - 38)
+    elif clamped.height < 76.0:
+        y0 = max(0, int(clamped.y) + 3)
+        y1 = min(h - 4, int(clamped.bottom) - 42)
+    else:
+        y0 = max(0, int(clamped.y) + 6)
+        y1 = min(h - 4, int(clamped.bottom) - 48)
     return (x0, y0, x1, y1)
 
 
@@ -513,6 +589,115 @@ def _is_caret_with_transient_ime_capsule(
     return True
 
 
+def _is_empty_hover_placeholder(
+    rgb: Image.Image,
+    clamped: Rect,
+    crop: Image.Image,
+    bg_rgb: tuple[int, int, int],
+    fg_bbox: tuple[int, int, int, int],
+    ex_boxes: list[tuple[int, int, int, int]],
+    has_exclusion: bool,
+) -> bool:
+    """
+    Return True when `fg_bbox` on line 1 (`by1 <= 28`) consists solely of WeChat 4.2+'s
+    dim empty-composer hover placeholder (`'Hold mouse to input by voice'` / `'按住鼠标说话'`,
+    RGB `~(74,74,75)` on `(30,30,31)` Dark or `~(178,178,178)` on `(250,250,250)` Light)
+    plus an optional blinking green/white/dark home caret at `x <= 24`.
+    """
+    if (
+        fg_bbox[0] > 28
+        or (fg_bbox[2] - fg_bbox[0]) < 36
+        or fg_bbox[1] > 16
+        or fg_bbox[3] > 28
+        or (fg_bbox[3] - fg_bbox[1]) > 20
+    ):
+        return False
+    bg_r, bg_g, bg_b = bg_rgb
+    is_light = (bg_r + bg_g + bg_b) >= 420
+    hi_thresh = 82 if is_light else 60
+    cw, ch = crop.size
+    bg_im = Image.new("RGB", (cw, ch), bg_rgb)
+    hi_bbox = _diff_foreground_bbox(crop, bg_im, hi_thresh, ex_boxes)
+    raw = crop.tobytes()
+    stride = cw * 3
+    body_ex = list(ex_boxes)
+    if hi_bbox is not None:
+        hbx0, _, hbx1, hby1 = hi_bbox
+        if (
+            hbx0 > 24
+            or (hbx1 - hbx0) > 6
+            or hby1 > 28
+            or fg_bbox[0] < hbx0 - 2
+            or (fg_bbox[2] - hbx1) < 24
+        ):
+            return False
+        caret_cols: list[tuple[int, int, int, int, list[int], int, int]] = []
+        for cx_i in range(hbx0, hbx1):
+            col_off = cx_i * 3
+            active_ex = [
+                (ey0, ey1) for ex0, ey0, ex1, ey1 in ex_boxes if ex0 <= cx_i < ex1
+            ]
+            diffs = [0] * ch
+            cy_min = -1
+            cy_max = -1
+            peak = 0
+            peak_y = 0
+            for cy_i in range(fg_bbox[3]):
+                if active_ex and any(ey0 <= cy_i < ey1 for ey0, ey1 in active_ex):
+                    continue
+                off = cy_i * stride + col_off
+                d = max(
+                    abs(raw[off] - bg_r),
+                    abs(raw[off + 1] - bg_g),
+                    abs(raw[off + 2] - bg_b),
+                )
+                diffs[cy_i] = d
+                if d >= 18:
+                    if cy_min < 0:
+                        cy_min = cy_i
+                    cy_max = cy_i
+                    if d > peak:
+                        peak = d
+                        peak_y = cy_i
+            if cy_min >= 0:
+                caret_cols.append((cx_i, cy_min, cy_max, peak, diffs, 1, peak_y))
+        if caret_cols and not _is_single_vertical_caret_cluster(
+            caret_cols, crop_height=ch
+        ):
+            return False
+        body_ex.append((max(0, hbx0 - 1), 0, min(cw, hbx1 + 1), ch))
+        body_bbox = _diff_foreground_bbox(crop, bg_im, 18, body_ex)
+        if body_bbox is None or (body_bbox[2] - body_bbox[0]) < 24:
+            return False
+    else:
+        body_bbox = fg_bbox
+
+    bx0, by0, bx1, by1 = body_bbox
+    min_bh = max(4, ch - 3) if (ch < 11 and by1 >= ch - 1) else 7
+    if (by1 - by0) < min_bh:
+        return False
+    for cy_i in range(by0 + 1, by1 - 1):
+        roff = cy_i * stride
+        if not any(
+            not any(
+                ex0 <= cx_i < ex1 and ey0 <= cy_i < ey1
+                for ex0, ey0, ex1, ey1 in body_ex
+            )
+            and max(
+                abs(raw[roff + cx_i * 3] - bg_r),
+                abs(raw[roff + cx_i * 3 + 1] - bg_g),
+                abs(raw[roff + cx_i * 3 + 2] - bg_b),
+            )
+            >= 18
+            for cx_i in range(bx0, bx1)
+        ):
+            return False
+
+    if not has_exclusion and detect_composer_quote_chip(rgb, clamped) is not None:
+        return False
+    return True
+
+
 def composer_has_unsent_content(
     image_1x: Image.Image,
     composer_area: Rect,
@@ -524,7 +709,7 @@ def composer_has_unsent_content(
     contains unsent foreground text (including narrow single-char replies like
     `'1'`, `'!'`, `'.'`) or an attached quote pill, while ignoring a focused
     `1..3pt` blinking vertical cursor `|` (and macOS's transient inline input-source
-    capsule directly beneath an empty home cursor).
+    capsule or WeChat's dim empty-composer voice-input hover placeholder).
     """
     w, h = image_1x.size
     if w <= 16 or h <= 16:
@@ -538,16 +723,36 @@ def composer_has_unsent_content(
 
     rgb = image_1x if image_1x.mode == "RGB" else image_1x.convert("RGB")
     bg_r, bg_g, bg_b = _estimate_composer_background(rgb, clamped)
-    raw = rgb.crop((x0, y0, x1, y1)).tobytes()
-    stride = cw * 3
+    crop = rgb.crop((x0, y0, x1, y1))
     ex_boxes = (
         _local_exclusion_boxes((exclude_rect,), x0, y0)
         if exclude_rect is not None
         else []
     )
+    fg_bbox = _diff_foreground_bbox(
+        crop, Image.new("RGB", (cw, ch), (bg_r, bg_g, bg_b)), 18, ex_boxes
+    )
+    if fg_bbox is None:
+        return False
+    bx0, _, bx1, by1 = fg_bbox
+    if (bx1 - bx0) > 48:
+        if _is_empty_hover_placeholder(
+            rgb,
+            clamped,
+            crop,
+            (bg_r, bg_g, bg_b),
+            fg_bbox,
+            ex_boxes,
+            exclude_rect is not None,
+        ):
+            return False
+        return True
+
+    raw = crop.tobytes()
+    stride = cw * 3
 
     cols: list[tuple[int, int, int, int, list[int], int, int]] = []
-    for cx_i in range(cw):
+    for cx_i in range(bx0, bx1):
         col_off = cx_i * 3
         active_ex = [
             (ey0, ey1) for ex0, ey0, ex1, ey1 in ex_boxes if ex0 <= cx_i < ex1
@@ -557,7 +762,7 @@ def composer_has_unsent_content(
         cy_max = -1
         peak = 0
         peak_y = 0
-        for cy_i in range(ch):
+        for cy_i in range(by1):
             if active_ex and any(ey0 <= cy_i < ey1 for ey0, ey1 in active_ex):
                 continue
             off = cy_i * stride + col_off
@@ -581,10 +786,20 @@ def composer_has_unsent_content(
 
     if not cols:
         return False
-    if _is_single_vertical_caret_cluster(cols):
+    if _is_single_vertical_caret_cluster(cols, crop_height=ch):
         return False
     if exclude_rect is None and _is_caret_with_transient_ime_capsule(
         rgb, clamped, cols, ch
+    ):
+        return False
+    if _is_empty_hover_placeholder(
+        rgb,
+        clamped,
+        crop,
+        (bg_r, bg_g, bg_b),
+        fg_bbox,
+        ex_boxes,
+        exclude_rect is not None,
     ):
         return False
     return True
@@ -616,14 +831,21 @@ def _composer_changed_beyond_caret(
 
     rgb_a = before_1x if before_1x.mode == "RGB" else before_1x.convert("RGB")
     rgb_b = after_1x if after_1x.mode == "RGB" else after_1x.convert("RGB")
-    bg_r, bg_g, bg_b = _estimate_composer_background(rgb_b, clamped)
-    raw_a = rgb_a.crop((x0, y0, x1, y1)).tobytes()
-    raw_b = rgb_b.crop((x0, y0, x1, y1)).tobytes()
-    stride = cw * 3
+    crop_a = rgb_a.crop((x0, y0, x1, y1))
+    crop_b = rgb_b.crop((x0, y0, x1, y1))
     ex_boxes = _local_exclusion_boxes(exclude_rects, x0, y0)
+    fg_bbox = _diff_foreground_bbox(crop_a, crop_b, 18, ex_boxes)
+    if fg_bbox is None:
+        return False
+    bx0, _, bx1, by1 = fg_bbox
+
+    bg_r, bg_g, bg_b = _estimate_composer_background(rgb_b, clamped)
+    raw_a = crop_a.tobytes()
+    raw_b = crop_b.tobytes()
+    stride = cw * 3
 
     cols: list[tuple[int, int, int, int, list[int], int, int]] = []
-    for cx_i in range(cw):
+    for cx_i in range(bx0, bx1):
         col_off = cx_i * 3
         active_ex = [
             (ey0, ey1) for ex0, ey0, ex1, ey1 in ex_boxes if ex0 <= cx_i < ex1
@@ -633,7 +855,7 @@ def _composer_changed_beyond_caret(
         cy_max = -1
         peak = 0
         peak_y = 0
-        for cy_i in range(ch):
+        for cy_i in range(by1):
             if active_ex and any(ey0 <= cy_i < ey1 for ey0, ey1 in active_ex):
                 continue
             off = cy_i * stride + col_off
@@ -673,7 +895,7 @@ def _composer_changed_beyond_caret(
     def _is_unoccluded_caret(
         cl: list[tuple[int, int, int, int, list[int], int, int]],
     ) -> bool:
-        if not _is_single_vertical_caret_cluster(cl):
+        if not _is_single_vertical_caret_cluster(cl, crop_height=ch):
             return False
         max_p = max(c[3] for c in cl)
         core_t = max(18, int(max_p * 0.45))
@@ -817,13 +1039,19 @@ def compute_composer_input_point_avoiding_quote(
         pill_top = min(b.rect.y for b in lowest) - 4.0
         pill_bot = max(b.rect.bottom for b in lowest) + 4.0
 
-    max_safe_y = max(composer_area.y + 14.0, composer_area.bottom - 48.0)
+    max_safe_y = min(
+        composer_area.bottom - 44.0,
+        max(composer_area.y + 6.0, composer_area.bottom - 48.0),
+    )
     if pill_top - composer_area.y >= 14.0:
         safe_y = max(composer_area.y + 8.0, min(base_y, pill_top - 4.0))
     elif max_safe_y - pill_bot >= 4.0:
         safe_y = min(max_safe_y, max(base_y, pill_bot + 4.0))
     else:
-        safe_y = max(composer_area.y + 8.0, pill_top - 4.0)
+        safe_y = max(
+            composer_area.y + 4.0,
+            min(max_safe_y, (composer_area.y + pill_top) * 0.5),
+        )
     return (base_x, safe_y)
 
 
@@ -959,15 +1187,19 @@ def compute_bubble_nudge_px(
     margin = min(14.0, max(6.0, message_area.height * 0.06))
     if bubble_rect.height >= max(36.0, message_area.height - 2.0 * margin - 8.0):
         return 0.0
+    pad = min(
+        22.0,
+        max(0.0, (message_area.height - 2.0 * margin - bubble_rect.height) * 0.5),
+    )
     if bubble_rect.y < message_area.y + margin and not at_top:
         return min(
             message_area.height * 0.35,
-            (message_area.y + margin + 22.0) - bubble_rect.y,
+            (message_area.y + margin + pad) - bubble_rect.y,
         )
     if bubble_rect.bottom > message_area.bottom - margin and not at_bottom:
         return -min(
             message_area.height * 0.35,
-            bubble_rect.bottom - (message_area.bottom - margin - 22.0),
+            bubble_rect.bottom - (message_area.bottom - margin - pad),
         )
     return 0.0
 
@@ -1326,9 +1558,8 @@ def _find_quote_target_in_history(
     the newest tier-1 nested-footer match when `quote_occurrence == 1`.
     """
     downward_sign = -upward_sign
-    max_scrolls = max(
-        8, min(20, int(round(3600.0 / max(120.0, state.message_area.height))))
-    )
+    step_px = max(18.0, _compute_upward_step_px(state.message_area))
+    max_scrolls = max(8, min(48, int(round(2400.0 / step_px))))
     scrolls = 0
     seen_physical: list[tuple[SenderLabel, str, float, float]] = []
     matched_count = 0
@@ -1349,8 +1580,13 @@ def _find_quote_target_in_history(
         can_scroll_more = (not state.at_top) and (scrolls < max_scrolls)
         skipped_top_clipped = False
 
-        for msg in reversed(located):
-            if can_scroll_more and msg.bubble_rect.y <= message_area.y + 4.0:
+        for idx_loc in range(len(located) - 1, -1, -1):
+            msg = located[idx_loc]
+            if (
+                can_scroll_more
+                and msg.bubble_rect.y <= message_area.y + 4.0
+                and msg.bubble_rect.bottom < message_area.bottom - 4.0
+            ):
                 skipped_top_clipped = True
                 continue
 
@@ -1379,6 +1615,16 @@ def _find_quote_target_in_history(
             seen_physical.append((msg.sender, norm_txt, y_top, y_bot))
 
             tier = score_quote_candidate(msg, norm_q, quote_sender=quote_sender)
+            if tier >= 3 and norm_txt != norm_q.casefold() and idx_loc > 0:
+                parent_b = located[idx_loc - 1].bubble_rect
+                first_ln = msg.text.splitlines()[0].strip() if msg.text else ""
+                if (
+                    0.0 <= (msg.bubble_rect.y - parent_b.bottom) <= 14.0
+                    and msg.bubble_rect.height <= 46.0
+                    and _NESTED_QUOTE_FOOTER_RE.match(first_ln)
+                    and not first_ln.casefold().startswith(("http://", "https://"))
+                ):
+                    tier = 1
             if tier >= 3:
                 matched_count += 1
                 if matched_count == quote_occurrence:
@@ -1611,6 +1857,22 @@ def _nudge_and_attach_quote(
     if after_layout.composer_area is None:
         raise RuntimeError("Lost WeChat composer area after clicking Quote")
 
+    attached_chip = detect_composer_quote_chip(
+        after_snap.image_1x, after_layout.composer_area
+    )
+    if (
+        attached_chip is None
+        and after_layout.composer_area != initial_composer_area
+    ):
+        time.sleep(0.10)
+        after_snap = capture_window(find_main_wechat_window(pid))
+        refreshed_after = detect_main_window_layout(after_snap.image_1x)
+        if refreshed_after.composer_area is not None:
+            after_layout = refreshed_after
+        attached_chip = detect_composer_quote_chip(
+            after_snap.image_1x, after_layout.composer_area
+        )
+
     if (
         after_layout.composer_area != initial_composer_area
         and initial_image_1x.size == after_snap.image_1x.size
@@ -1619,18 +1881,27 @@ def _nudge_and_attach_quote(
             initial_image_1x, after_layout.composer_area
         )
 
-    attached_chip = detect_composer_quote_chip(
-        after_snap.image_1x, after_layout.composer_area
-    )
     after_comp_sig = _composer_signature(
         after_snap.image_1x, after_layout.composer_area
     )
     if attached_chip is None:
-        if initial_image_1x.size == after_snap.image_1x.size:
-            composer_changed = _composer_changed_beyond_caret(
+        if (
+            initial_image_1x.size == after_snap.image_1x.size
+            and after_layout.composer_area == initial_composer_area
+        ):
+            composer_changed = (
+                state.had_initial_draft
+                or composer_has_unsent_content(
+                    after_snap.image_1x, after_layout.composer_area
+                )
+            ) and _composer_changed_beyond_caret(
                 initial_image_1x,
                 after_snap.image_1x,
                 after_layout.composer_area,
+            )
+        elif after_layout.composer_area != initial_composer_area:
+            composer_changed = state.had_initial_draft or composer_has_unsent_content(
+                after_snap.image_1x, after_layout.composer_area
             )
         else:
             composer_changed = (
@@ -1680,6 +1951,7 @@ def _wait_for_quoted_send_completion(
     require_sig_reset: bool,
     initial_image_1x: Image.Image,
     pre_composer_sig: bytes,
+    initial_composer_area: Rect | None = None,
 ) -> tuple[bool, WindowSnapshot | None, Rect, Rect | None]:
     """
     Poll briefly after `press_return()` to confirm the attached quote pill and
@@ -1717,10 +1989,16 @@ def _wait_for_quoted_send_completion(
         last_chip = chip
         if chip is not None or has_content:
             return None
-        if require_sig_reset:
+        if require_sig_reset and (
+            initial_composer_area is None or comp == initial_composer_area
+        ):
             if snap.image_1x.size == initial_image_1x.size:
+                line1_hover_strip = (Rect(comp.x, comp.y, comp.width, 36.0),)
                 if _composer_changed_beyond_caret(
-                    initial_image_1x, snap.image_1x, comp
+                    initial_image_1x,
+                    snap.image_1x,
+                    comp,
+                    exclude_rects=line1_hover_strip,
                 ):
                     return None
             elif not signatures_match(
@@ -1847,6 +2125,7 @@ def send_quoted_messages(
             require_sig_reset,
             initial_image_1x,
             state.pre_composer_sig,
+            initial_composer_area=initial_composer_area,
         )
 
         if not sent_ok and last_snap is not None and last_chip is not None:
@@ -1933,6 +2212,7 @@ def send_quoted_messages(
                     require_sig_reset,
                     initial_image_1x,
                     state.pre_composer_sig,
+                    initial_composer_area=initial_composer_area,
                 )
 
         if not sent_ok:

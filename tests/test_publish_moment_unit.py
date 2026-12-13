@@ -621,5 +621,38 @@ def test_publish_moment_chinese_ui_and_light_mode_composer(monkeypatch) -> None:
     assert composer_open is False
 
 
+def test_moments_collapsed_discover_sidebar_and_narrow_embedded_camera_button(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import wechat_mcp.publish_moment_utils as mod
+    from conftest import make_dark_wechat_window, make_snapshot
 
+    # 1. Collapsed 76pt Discover sidebar (500x444, sidebar_x=136): icon-only Discover sidebar
+    #    has no 'Discover'/'Moments' OCR text, yet _open_moments_timeline clicks the top icon slot.
+    collapsed_img = make_dark_wechat_window(500, 444, nav_x=60, sidebar_x=136, header_y=None, composer_y=None)
+    collapsed_snap = make_snapshot(collapsed_img, window_id=1)
+    clicks: list[tuple[float, float]] = []
+
+    monkeypatch.setattr(mod, "_find_standalone_moments_window", lambda _p: None)
+    monkeypatch.setattr(mod, "find_main_wechat_window", lambda _p: {"window_id": 1, "bounds": collapsed_snap.bounds})
+    monkeypatch.setattr(mod, "capture_window", lambda _w: collapsed_snap)
+    monkeypatch.setattr(mod, "ocr_region", lambda *_a, **_kw: [])
+    monkeypatch.setattr(mod, "send_key_with_modifiers", lambda *_a: None)
+    monkeypatch.setattr(mod, "_trigger_window_moments_menu", lambda: False)
+    monkeypatch.setattr(mod, "click_screen_point", lambda x, y: clicks.append((x, y)))
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+
+    _, _, is_standalone, _ = mod._open_moments_timeline(123)
+    assert is_standalone is False
+    assert len(clicks) == 1
+    assert 60.0 <= clicks[0][0] <= 136.0 and 56.0 <= clicks[0][1] <= 96.0
+
+    # 2. Ultra-wide sidebar (sidebar_x=520 on 720x560, right pane only 200pt wide):
+    #    locate_moments_camera_button with min_x=524 ignores bright sidebar icons left of sidebar_x.
+    wide_img = make_dark_wechat_window(720, 560, nav_x=60, sidebar_x=520, header_y=None, composer_y=None)
+    dw = ImageDraw.Draw(wide_img)
+    dw.rectangle((500, 20, 514, 34), fill=(215, 215, 218))  # bright '+' inside sidebar near x=507
+    dw.rectangle((634, 20, 648, 34), fill=(215, 215, 218))  # embedded camera icon at W-79 = 641
+    cam_x, cam_y = mod.locate_moments_camera_button(wide_img, is_standalone=False, min_x=524)
+    assert abs(cam_x - 641.0) <= 4.0 and abs(cam_y - 27.0) <= 4.0
 

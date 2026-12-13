@@ -928,3 +928,226 @@ def test_edit_group_chat_info_reuses_preexisting_overlay_drawer_without_toggling
     assert ui["aux_captures"] == 0
     assert ui["field_clicks"] == 1
     assert ui["overlay_open"] is False
+
+
+def test_embedded_drawer_detection_and_close_with_wide_sidebar(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Wide sidebar_x=520 on 1000x700 (>0.42W):
+    #    - no drawer open -> sidebar_x=520 is NOT mistaken for an embedded drawer border
+    #    - drawer open at x=716 -> detected at x=716, and _close_drawer_and_overlays clicks
+    #      inside uncovered chat_pane [520..716], never inside sidebar_list (<520).
+    base_wide = make_dark_wechat_window(1000, 700, nav_x=60, sidebar_x=520, header_y=52, composer_y=540)
+    bounds_1000 = Rect(0.0, 0.0, 1000.0, 700.0)
+    false_msg_boxes = [
+        OCRTextBox("消息免打扰", Rect(740.0, 210.0, 80.0, 16.0), 0.97),
+        OCRTextBox("置顶聊天", Rect(740.0, 250.0, 72.0, 16.0), 0.97),
+    ]
+    assert detect_embedded_drawer_rect(base_wide, bounds_1000, false_msg_boxes) is None
+
+    open_wide = base_wide.copy()
+    dw = ImageDraw.Draw(open_wide)
+    dw.rectangle((717, 0, 999, 699), fill=(38, 38, 40))
+    dw.line((716, 0, 716, 699), fill=(58, 58, 60))
+    drawer_boxes = [
+        OCRTextBox("聊天信息 (12)", Rect(810.0, 18.0, 96.0, 18.0), 0.99),
+        OCRTextBox("消息免打扰", Rect(740.0, 260.0, 80.0, 16.0), 0.99),
+    ]
+    d_rect = detect_embedded_drawer_rect(open_wide, bounds_1000, drawer_boxes)
+    assert d_rect is not None and abs(d_rect.x - 716.0) <= 2.0
+
+    real_capture_open_drawer = eci._capture_open_drawer
+    clicks: list[tuple[float, float]] = []
+    escapes: list[int] = []
+    snap_open = WindowSnapshot(1, "Weixin", bounds_1000, None, open_wide)
+    snap_closed = WindowSnapshot(1, "Weixin", bounds_1000, None, base_wide)
+    closed_state = {"open": True}
+
+    monkeypatch.setattr(eci, "list_wechat_overlay_windows", lambda *_a, **_kw: [])
+    monkeypatch.setattr(
+        eci,
+        "_capture_open_drawer",
+        lambda *_a, **kw: (
+            (snap_open, d_rect, drawer_boxes, False)
+            if closed_state["open"]
+            else (kw["captured_main_out"].append(snap_closed) or None)
+        ),
+    )
+    monkeypatch.setattr(
+        eci,
+        "click_screen_point",
+        lambda sx, sy: (clicks.append((sx, sy)) or closed_state.__setitem__("open", False)),
+    )
+    monkeypatch.setattr(
+        eci,
+        "press_escape",
+        lambda: (escapes.append(1) or closed_state.__setitem__("open", False)),
+    )
+    monkeypatch.setattr(eci.time, "sleep", lambda _s: None)
+
+    eci._close_drawer_and_overlays(
+        123,
+        set(),
+        (974.0, 26.0),
+        known_open_drawer=(snap_open, d_rect, drawer_boxes, False),
+    )
+    assert len(clicks) == 1
+    assert 540.0 <= clicks[0][0] < 716.0  # strictly inside uncovered chat_pane, never <520 sidebar!
+
+    # 2. Extreme wide sidebar_x=480 on 720x560 where 284pt drawer at x=436 overlaps sidebar_x:
+    #    drawer is still detected via top header fallback, and close uses Escape (never clicks <480 sidebar).
+    overlap_img = make_dark_wechat_window(720, 560, nav_x=60, sidebar_x=480, header_y=51, composer_y=430)
+    do = ImageDraw.Draw(overlap_img)
+    do.rectangle((437, 0, 719, 559), fill=(38, 38, 40))
+    do.line((436, 0, 436, 559), fill=(58, 58, 60))
+    ov_boxes = [
+        OCRTextBox("Chat Info", Rect(540.0, 18.0, 76.0, 18.0), 0.99),
+        OCRTextBox("Mute Notifications", Rect(460.0, 220.0, 130.0, 16.0), 0.98),
+    ]
+    bounds_720 = Rect(0.0, 0.0, 720.0, 560.0)
+    ov_rect = detect_embedded_drawer_rect(
+        overlap_img, bounds_720, ov_boxes, chat_pane_x=480.0
+    )
+    assert ov_rect is not None and abs(ov_rect.x - 436.0) <= 2.0
+
+    clicks.clear()
+    escapes.clear()
+    closed_state["open"] = True
+    snap_ov = WindowSnapshot(1, "Weixin", bounds_720, None, overlap_img)
+    eci._close_drawer_and_overlays(
+        123,
+        set(),
+        (694.0, 26.0),
+        known_open_drawer=(snap_ov, ov_rect, ov_boxes, False),
+        chat_pane_x=480.0,
+    )
+    assert clicks == []  # zero clicks into sidebar_list!
+    assert len(escapes) == 1
+
+    # 3. Scrolled wide-sidebar embedded drawer (top 'Chat Info' title scrolled off-screen,
+    #    has_top_header=False) + end-to-end chat_pane_x propagation in edit_group_chat_info +
+    #    layout-failure Escape fallback in _close_drawer_and_overlays.
+    scrolled_overlap = make_dark_wechat_window(
+        720, 560, nav_x=60, sidebar_x=480, header_y=51, composer_y=430
+    )
+    ds = ImageDraw.Draw(scrolled_overlap)
+    ds.rectangle((437, 0, 719, 559), fill=(38, 38, 40))
+    ds.line((436, 0, 436, 559), fill=(58, 58, 60))
+    scrolled_boxes = [
+        OCRTextBox("群公告", Rect(456.0, 92.0, 48.0, 16.0), 0.99),
+        OCRTextBox("备注", Rect(456.0, 186.0, 36.0, 16.0), 0.99),
+        OCRTextBox("旧群备注", Rect(456.0, 210.0, 68.0, 16.0), 0.98),
+        OCRTextBox("我在本群的昵称", Rect(456.0, 272.0, 110.0, 16.0), 0.99),
+        OCRTextBox("消息免打扰", Rect(456.0, 356.0, 80.0, 16.0), 0.99),
+    ]
+    # Detected both when chat_pane_x=480 is passed AND when chat_pane_x is omitted (composer occluded)
+    d_scrolled_known = detect_embedded_drawer_rect(
+        scrolled_overlap, bounds_720, scrolled_boxes, chat_pane_x=480.0
+    )
+    assert d_scrolled_known is not None and abs(d_scrolled_known.x - 436.0) <= 2.0
+    d_scrolled_auto = detect_embedded_drawer_rect(
+        scrolled_overlap, bounds_720, scrolled_boxes
+    )
+    assert d_scrolled_auto is not None and abs(d_scrolled_auto.x - 436.0) <= 2.0
+
+    # End-to-end edit_group_chat_info propagates pre-drawer chat_pane_x=480 across scroll + close
+    closed_720 = make_dark_wechat_window(
+        720, 560, nav_x=60, sidebar_x=480, header_y=51, composer_y=430
+    )
+    dc720 = ImageDraw.Draw(closed_720)
+    for dx in (720 - 28, 720 - 22, 720 - 16):
+        dc720.rectangle((dx, 25, dx + 2, 27), fill=(195, 195, 198))
+    open_top_boxes = [
+        OCRTextBox("聊天信息 (18)", Rect(532.0, 18.0, 96.0, 18.0), 0.99),
+        OCRTextBox("群聊名称", Rect(456.0, 210.0, 64.0, 16.0), 0.99),
+        OCRTextBox("宽侧栏项目群", Rect(456.0, 234.0, 96.0, 16.0), 0.98),
+    ]
+    snap_closed_720 = WindowSnapshot(1, "Weixin", bounds_720, None, closed_720)
+    snap_open_720 = WindowSnapshot(1, "Weixin", bounds_720, None, scrolled_overlap)
+    flow_st = {"open": False, "scrolled": False, "title": "宽侧栏项目群"}
+    flow_clicks: list[tuple[float, float]] = []
+    flow_escapes: list[int] = []
+
+    monkeypatch.setattr(eci, "_capture_open_drawer", real_capture_open_drawer)
+    monkeypatch.setattr(eci, "activate_wechat", lambda: 123)
+    monkeypatch.setattr(eci, "get_current_chat_name", lambda: flow_st["title"])
+    monkeypatch.setattr(
+        eci,
+        "find_main_wechat_window",
+        lambda _pid: {"window_id": 1, "title": "Weixin", "bounds": bounds_720},
+    )
+    monkeypatch.setattr(
+        eci,
+        "capture_window",
+        lambda _win: snap_open_720 if flow_st["open"] else snap_closed_720,
+    )
+    monkeypatch.setattr(
+        eci,
+        "ocr_region",
+        lambda snap, _reg=None: (
+            (scrolled_boxes if flow_st["scrolled"] else open_top_boxes)
+            if snap is snap_open_720
+            else []
+        ),
+    )
+    monkeypatch.setattr(eci, "list_wechat_overlay_windows", lambda *_a, **_kw: [])
+    monkeypatch.setattr(eci, "get_upward_scroll_sign", lambda _w, _r: 1)
+    monkeypatch.setattr(
+        eci, "post_scroll", lambda _pt, _d: flow_st.__setitem__("scrolled", True)
+    )
+    monkeypatch.setattr(
+        eci,
+        "click_screen_point",
+        lambda sx, sy: (
+            flow_clicks.append((sx, sy))
+            or (
+                flow_st.__setitem__("open", True)
+                if (not flow_st["open"] and sx >= 680.0 and sy <= 52.0)
+                else None
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        eci,
+        "paste_text",
+        lambda txt, select_all=False: flow_st.__setitem__("title", txt),
+    )
+    monkeypatch.setattr(eci, "press_return", lambda: None)
+    monkeypatch.setattr(
+        eci,
+        "press_escape",
+        lambda: (flow_escapes.append(1) or flow_st.__setitem__("open", False)),
+    )
+    monkeypatch.setattr(
+        eci, "extract_chat_title_from_header", lambda _s, _h: flow_st["title"]
+    )
+    monkeypatch.setattr(eci.time, "sleep", lambda _s: None)
+
+    res_wide_grp = eci.edit_group_chat_info("宽侧栏项目群", group_remark="新宽侧栏备注")
+    assert res_wide_grp["ok"] is True
+    assert res_wide_grp["chat_name"] == "新宽侧栏备注"
+    assert flow_st["open"] is False
+    # Click 1 = '...' at x>=680, Click 2 = field value inside drawer at x>=450; zero clicks <436 in sidebar!
+    assert all(cx >= 450.0 for cx, _ in flow_clicks)
+    assert len(flow_escapes) >= 1
+
+    # Layout failure fallback when chat_pane_x=None: _close_drawer_and_overlays presses Escape (zero <480 clicks)
+    flow_clicks.clear()
+    flow_escapes.clear()
+    flow_st["open"] = True
+
+    def raise_layout(_im: Image.Image):
+        raise RuntimeError("synthetic layout failure")
+
+    monkeypatch.setattr(eci, "detect_main_window_layout", raise_layout)
+    eci._close_drawer_and_overlays(
+        123,
+        set(),
+        (694.0, 26.0),
+        known_open_drawer=(snap_open_720, d_scrolled_known, scrolled_boxes, False),
+        chat_pane_x=None,
+    )
+    assert flow_clicks == []
+    assert len(flow_escapes) == 1
+
+

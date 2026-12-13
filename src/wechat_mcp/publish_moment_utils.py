@@ -602,7 +602,7 @@ def compute_moments_text_input_point(
 
 
 def locate_moments_camera_button(
-    image_1x: Image.Image, is_standalone: bool = False
+    image_1x: Image.Image, is_standalone: bool = False, min_x: int = 0
 ) -> tuple[float, float]:
     """
     Locate the Moments 'Post' (camera) icon in the top-right toolbar of either:
@@ -611,7 +611,7 @@ def locate_moments_camera_button(
     - Standalone 'Moments' timeline window (Camera ~W-32 when 3 icons, or ~W-80 when 4).
     """
     w, h = image_1x.size
-    x_start = max(0, w - 230)
+    x_start = max(0 if is_standalone else max(0, min_x), w - 230)
     x_end = max(x_start, w - 8)
     y_start = 16
     y_end = min(40, h)
@@ -950,7 +950,7 @@ def _open_moments_timeline(
         ),
         None,
     )
-    if moments_row is None and not has_discover:
+    if moments_row is None and not has_discover and sb_w >= 110.0:
         raise RuntimeError(
             "Could not open WeChat Moments view (neither standalone window nor Discover sidebar appeared)"
         )
@@ -1054,8 +1054,13 @@ def _open_or_reuse_text_composer(
     before_wids = {w["window_id"] for w in list_wechat_windows(pid)}
 
     tl_snap = tl_snap_opt if tl_snap_opt is not None else capture_window(timeline_win)
+    min_cam_x = (
+        0
+        if is_standalone
+        else int(sum(_discover_sidebar_span(tl_snap.image_1x))) + 4
+    )
     cam_x, cam_y = locate_moments_camera_button(
-        tl_snap.image_1x, is_standalone=is_standalone
+        tl_snap.image_1x, is_standalone=is_standalone, min_x=min_cam_x
     )
     sx, sy = tl_snap.to_screen_point(cam_x, cam_y)
     logger.info(
@@ -1120,8 +1125,13 @@ def _open_media_composer(
     before_wids = {w["window_id"] for w in list_wechat_windows(pid)}
 
     tl_snap = tl_snap_opt if tl_snap_opt is not None else capture_window(timeline_win)
+    min_cam_x = (
+        0
+        if is_standalone
+        else int(sum(_discover_sidebar_span(tl_snap.image_1x))) + 4
+    )
     cam_x, cam_y = locate_moments_camera_button(
-        tl_snap.image_1x, is_standalone=is_standalone
+        tl_snap.image_1x, is_standalone=is_standalone, min_x=min_cam_x
     )
     sx, sy = tl_snap.to_screen_point(cam_x, cam_y)
     logger.info(

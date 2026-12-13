@@ -1068,10 +1068,116 @@ def test_compute_region_signature_isolates_adjacent_panes_and_needs_english_refi
     assert _needs_english_ocr_refinement([OCRTextBox("备注：无", r, 0.9), OCRTextBox("消息免打扰", r, 0.9)]) is False
 
 
+@pytest.mark.parametrize("light_mode", [False, True])
+@pytest.mark.parametrize(
+    ("width", "height", "nav_x", "sidebar_x", "header_y", "composer_y", "banner_y", "drawer_x"),
+    [
+        # 500x444 hardware min: collapsed 76pt sidebar x ultra-short 52pt composer / ultra-tall 329pt composer / embedded drawer
+        (500, 444, 60, 136, 51, 392, None, None),
+        (500, 444, 60, 136, 51, 115, None, None),
+        (500, 444, 60, 136, 51, 245, None, 220),
+        # 720x560 half-screen: narrow 118pt sidebar, wide 422pt sidebar (>0.62W, narrow 240pt chat), and embedded drawer
+        (720, 560, 60, 178, 51, 496, None, None),
+        (720, 560, 60, 482, 51, 476, None, None),
+        (720, 560, 60, 482, 51, 115, None, None),
+        (720, 560, 60, 250, 51, 420, 94, 436),
+        # 1024x768 standard desktop: pinned group announcement banner + tall composer (<0.34H) + ultra-wide sidebar
+        (1024, 768, 60, 290, 52, 180, 96, None),
+        (1024, 768, 60, 680, 52, 708, 108, None),
+        (1024, 768, 60, 680, 52, 195, None, None),
+        # 1050x460 wide letterbox: wide sidebar + ultra-short 60pt message_area
+        (1050, 460, 60, 300, 51, 111, None, None),
+        (1050, 460, 60, 810, 51, 404, None, None),
+        # 1080x1879 tall portrait: tall composer (<0.34H = 638) + pinned banner + wide sidebar + ultra-short composer
+        (1080, 1879, 60, 300, 52, 260, 98, None),
+        (1080, 1879, 60, 840, 52, 1820, None, None),
+        # 1920x1200 ultrawide: extreme 1350pt sidebar (>0.70W) x ultra-tall 1040pt composer
+        (1920, 1200, 64, 1350, 54, 160, 104, None),
+        (1920, 1200, 64, 1350, 54, 1142, None, None),
+    ],
+)
+def test_detect_main_window_layout_internal_pane_resize_matrix(
+    light_mode: bool,
+    width: int,
+    height: int,
+    nav_x: int,
+    sidebar_x: int,
+    header_y: int,
+    composer_y: int,
+    banner_y: int | None,
+    drawer_x: int | None,
+) -> None:
+    builder = _make_light_wechat_window if light_mode else make_dark_wechat_window
+    img = builder(
+        width=width,
+        height=height,
+        nav_x=nav_x,
+        sidebar_x=sidebar_x,
+        header_y=header_y,
+        composer_y=composer_y,
+        with_bubbles=True,
+    )
+    draw = ImageDraw.Draw(img)
+
+    if banner_y is not None:
+        # Full-width pinned group announcement / live voice banner below chat_header
+        banner_fill = (242, 242, 244) if light_mode else (38, 38, 40)
+        banner_line = (228, 228, 230) if light_mode else (52, 52, 54)
+        draw.rectangle((sidebar_x + 1, header_y + 1, width - 1, banner_y - 1), fill=banner_fill)
+        draw.line((sidebar_x + 1, banner_y, width - 1, banner_y), fill=banner_line)
+
+    # Full-width QuoteChip inside narrow/tall composer_area must never hijack composer_y
+    if height - composer_y >= 82 and width - sidebar_x >= 180:
+        pill_fill = (236, 236, 238) if light_mode else (54, 54, 56)
+        draw.rounded_rectangle(
+            (sidebar_x + 16, composer_y + 16, width - 18, composer_y + 38),
+            radius=4,
+            fill=pill_fill,
+        )
+
+    if drawer_x is not None:
+        # Right-side embedded Chat Info drawer vertical border inside chat_pane
+        drawer_bg = (245, 245, 247) if light_mode else (38, 38, 40)
+        drawer_edge = (222, 222, 224) if light_mode else (58, 58, 60)
+        draw.rectangle((drawer_x + 1, header_y + 1, width - 1, composer_y - 1), fill=drawer_bg)
+        draw.line((drawer_x, 0, drawer_x, height - 1), fill=drawer_edge)
+
+    layout = detect_main_window_layout(img)
+    assert layout.window_size == (width, height)
+    assert abs(layout.nav_rail.width - nav_x) <= 2
+    assert abs(layout.chat_pane.x - sidebar_x) <= 2
+    assert layout.chat_header is not None
+    assert layout.message_area is not None
+    assert layout.composer_area is not None
+    assert abs(layout.chat_header.height - header_y) <= 2
+    assert abs(layout.composer_area.y - composer_y) <= 2
+
+    # Also verify real WeChat 4.2.1's horizontally inset composer_y hairline
+    # [sidebar_x + 10 .. width - 15] (erasing outer 1..9px and width-14..width-1 ends)
+    bg_rgb = (250, 250, 250) if light_mode else (30, 30, 31)
+    for cy_row in (composer_y, composer_y + 1):
+        if 0 <= cy_row < height:
+            draw.line((sidebar_x + 1, cy_row, sidebar_x + 9, cy_row), fill=bg_rgb)
+            draw.line((width - 14, cy_row, width - 1, cy_row), fill=bg_rgb)
+    inset_layout = detect_main_window_layout(img)
+    assert inset_layout.composer_area is not None
+    assert abs(inset_layout.composer_area.y - composer_y) <= 2
 
 
+def test_estimate_vertical_shift_on_short_and_narrow_message_area() -> None:
+    for area_w, area_h, true_dy in [(210, 62, 22), (240, 74, 28), (780, 66, -24)]:
+        world = Image.new("RGB", (max(600, area_w + 40), 320), (30, 30, 31))
+        dw = ImageDraw.Draw(world)
+        dw.rectangle((48, 42, min(area_w - 30, 175), 68), fill=(47, 47, 48))
+        dw.rectangle((max(52, area_w - 150), 86, area_w - 28, 114), fill=(68, 207, 141))
+        dw.rectangle((48, 132, min(area_w - 24, 190), 166), fill=(58, 58, 62))
 
-
-
-
+        base_y = 60
+        frame_a = world.crop((0, base_y, area_w, base_y + area_h))
+        frame_b = world.crop((0, base_y - true_dy, area_w, base_y - true_dy + area_h))
+        rect = Rect(0.0, 0.0, float(area_w), float(area_h))
+        prof_a = compute_row_profile(frame_a, rect)
+        prof_b = compute_row_profile(frame_b, rect)
+        est = estimate_vertical_shift(prof_a, prof_b, max_shift_ratio=0.72)
+        assert abs(est - true_dy) <= 1
 

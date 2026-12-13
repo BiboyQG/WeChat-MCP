@@ -414,36 +414,38 @@ def detect_embedded_drawer_rect(
         return None
 
     w, h = image_1x.size
-    try:
-        pane_x = (
-            float(chat_pane_x)
-            if chat_pane_x is not None
-            else float(detect_main_window_layout(image_1x).chat_pane.x)
-        )
-        if pane_x > w * 0.42:
-            pane_x = w * 0.28
-        min_after_sidebar = int(pane_x) + 16
-    except (RuntimeError, ValueError):
-        min_after_sidebar = max(120, int(w * 0.25))
+    pane_x: float | None = None
+    detected_layout = None
+    if chat_pane_x is not None:
+        pane_x = float(chat_pane_x)
+        min_after_sidebar = int(pane_x) + 12
+    else:
+        try:
+            detected_layout = detect_main_window_layout(image_1x)
+            pane_x = float(detected_layout.chat_pane.x)
+            min_after_sidebar = int(pane_x) + 12
+        except (RuntimeError, ValueError):
+            min_after_sidebar = max(120, int(w * 0.25))
     min_drawer_w = min(210, max(150, int(w * 0.22)))
     max_drawer_w = min(350, max(240, int(w * 0.62)))
-    x_lo = max(40, min_after_sidebar, w - max_drawer_w)
-    x_hi = max(x_lo, w - min_drawer_w)
+    x_hi = max(40, w - min_drawer_w)
     y0 = min(h - 10, 56)
     y1 = min(h, max(y0 + 20, h - 24))
 
-    best_x: int | None = None
-    best_score = 0.0
-    x_stop = min(w - 2, x_hi)
-    if y1 > y0 + 20 and x_hi > x_lo + 2 and x_stop > x_lo:
-        strip_x0 = x_lo - 1
-        strip_x1 = x_stop + 1
+    def _scan_drawer_border(x_lo_cand: int) -> int | None:
+        x_stop_cand = min(w - 2, max(x_lo_cand, x_hi))
+        if not (y1 > y0 + 20 and x_stop_cand > x_lo_cand + 2):
+            return None
+        strip_x0 = x_lo_cand - 1
+        strip_x1 = x_stop_cand + 1
         raw = image_1x.crop((strip_x0, y0, strip_x1, y1)).convert("RGB").tobytes()
         stride = (strip_x1 - strip_x0) * 3
         sample_rows = range(0, y1 - y0, max(3, (y1 - y0) // 48))
         n_rows = max(1, len(sample_rows))
-        for x in range(x_lo, x_stop):
-            col_off = (x - x_lo) * 3
+        cand_x: int | None = None
+        cand_score = 0.0
+        for x in range(x_lo_cand, x_stop_cand):
+            col_off = (x - x_lo_cand) * 3
             hits = 0
             for ry in sample_rows:
                 off = ry * stride + col_off
@@ -457,9 +459,33 @@ def detect_embedded_drawer_rect(
                 if step >= 8:
                     hits += 1
             ratio = hits / n_rows
-            if ratio >= 0.68 and ratio >= best_score:
-                best_score = ratio
-                best_x = x
+            if ratio >= 0.68 and ratio >= cand_score:
+                cand_score = ratio
+                cand_x = x
+        return cand_x
+
+    best_x = _scan_drawer_border(max(40, min_after_sidebar, w - max_drawer_w))
+    if best_x is None and pane_x is not None and (w - pane_x) <= 310.0:
+        # Wide sidebar leaving <= 310pt for chat_pane: the ~284pt drawer slides in
+        # flush with or slightly overlapping `sidebar_x` (including scrolled frames
+        # where top 'Chat Info' title scrolled out or occluded composer_area).
+        cand_x = _scan_drawer_border(max(40, w - max_drawer_w))
+        if cand_x is not None:
+            if not has_top_header and not (
+                chat_pane_x is not None and abs(float(cand_x) - float(chat_pane_x)) > 4.0
+            ):
+                if detected_layout is None:
+                    try:
+                        detected_layout = detect_main_window_layout(image_1x)
+                    except (RuntimeError, ValueError):
+                        detected_layout = None
+                composer_occluded = (
+                    detected_layout is None or detected_layout.composer_area is None
+                )
+            else:
+                composer_occluded = True
+            if composer_occluded:
+                best_x = cand_x
 
     if best_x is not None and any(
         b.rect.center[0] >= float(best_x) - 4.0 for b in marker_boxes
@@ -468,7 +494,12 @@ def detect_embedded_drawer_rect(
 
     if has_top_header and len(marker_boxes) >= 2:
         est_w = min(float(w) * 0.56, 280.0) if w < 620 else 284.0
-        est_x = max(float(min_after_sidebar), main_bounds.width - est_w)
+        floor_x = (
+            40.0
+            if (pane_x is not None and (w - pane_x) <= 310.0)
+            else float(min_after_sidebar)
+        )
+        est_x = max(floor_x, main_bounds.width - est_w)
         if est_x < main_bounds.width - 120.0 and all(
             b.rect.center[0] >= est_x - 8.0 for b in marker_boxes
         ):
@@ -823,6 +854,8 @@ def _capture_open_drawer(
 
 def _open_chat_info_drawer(
     pid: int,
+    *,
+    chat_pane_x_out: list[float] | None = None,
 ) -> tuple[WindowSnapshot, Rect, list[OCRTextBox], bool, tuple[float, float]]:
     """Ensure WeChat's right-side `Chat Info` (`...`) drawer is open and return its state."""
     _, main_snap, layout = get_or_capture_main_window(
@@ -831,6 +864,8 @@ def _open_chat_info_drawer(
         capture_fn=capture_window,
         layout_fn=detect_main_window_layout,
     )
+    if chat_pane_x_out is not None:
+        chat_pane_x_out.append(layout.chat_pane.x)
     existing = _capture_open_drawer(
         pid,
         pre_overlay_ids=set(),
@@ -886,6 +921,7 @@ def _close_drawer_and_overlays(
     more_screen: tuple[float, float],
     *,
     known_open_drawer: OpenedDrawer | None = None,
+    chat_pane_x: float | None = None,
 ) -> WindowSnapshot | None:
     """
     Dismiss any open modal/profile popover and close the `Chat Info` drawer,
@@ -916,7 +952,10 @@ def _close_drawer_and_overlays(
             opened: OpenedDrawer | None = known_open_drawer
         else:
             opened = _capture_open_drawer(
-                pid, pre_overlay_ids=baseline_overlay_ids, captured_main_out=probed_main
+                pid,
+                pre_overlay_ids=baseline_overlay_ids,
+                chat_pane_x=chat_pane_x,
+                captured_main_out=probed_main,
             )
         if opened is None:
             return probed_main[-1] if probed_main else None
@@ -924,21 +963,35 @@ def _close_drawer_and_overlays(
         if is_ov:
             press_escape()
         elif attempt == 0:
-            try:
-                pane_left = detect_main_window_layout(snap.image_1x).chat_pane.x
-                if pane_left > snap.bounds.width * 0.42:
-                    pane_left = max(136.0, snap.bounds.width * 0.28)
-            except (RuntimeError, ValueError):
-                pane_left = max(136.0, snap.bounds.width * 0.28)
-            if drawer_rect.x - pane_left >= 56.0:
-                safe_lx = max(pane_left + 20.0, drawer_rect.x - 32.0)
-                safe_ly = min(max(64.0, snap.bounds.height * 0.25), 110.0)
-                sx, sy = snap.to_screen_point(safe_lx, safe_ly)
-                click_screen_point(sx, sy)
+            pane_left: float | None
+            if chat_pane_x is not None:
+                pane_left = float(chat_pane_x)
             else:
-                click_screen_point(more_screen[0], more_screen[1])
-        else:
+                try:
+                    pane_left = float(
+                        detect_main_window_layout(snap.image_1x).chat_pane.x
+                    )
+                except (RuntimeError, ValueError):
+                    pane_left = None
+            if pane_left is None:
+                press_escape()
+            else:
+                uncovered_w = drawer_rect.x - pane_left
+                safe_ly = min(max(64.0, snap.bounds.height * 0.25), 110.0)
+                if uncovered_w >= 56.0:
+                    safe_lx = max(pane_left + 20.0, drawer_rect.x - 32.0)
+                    sx, sy = snap.to_screen_point(safe_lx, safe_ly)
+                    click_screen_point(sx, sy)
+                elif uncovered_w >= 24.0:
+                    safe_lx = (pane_left + drawer_rect.x) * 0.5
+                    sx, sy = snap.to_screen_point(safe_lx, safe_ly)
+                    click_screen_point(sx, sy)
+                else:
+                    press_escape()
+        elif more_screen[0] < snap.bounds.x + drawer_rect.x:
             click_screen_point(more_screen[0], more_screen[1])
+        else:
+            press_escape()
         time.sleep(0.20)
     return None
 
@@ -951,12 +1004,15 @@ def _scroll_container_to_field(
     forbid_group_fields: bool,
     *,
     initial_opened: OpenedDrawer | None = None,
+    chat_pane_x: float | None = None,
 ) -> tuple[WindowSnapshot, Rect, list[OCRTextBox], tuple[float, float], str | None]:
     """Scroll an open `Chat Info` drawer downward if needed until the target field is visible."""
     opened = (
         initial_opened
         if initial_opened is not None
-        else _capture_open_drawer(pid, pre_overlay_ids=baseline_overlay_ids)
+        else _capture_open_drawer(
+            pid, pre_overlay_ids=baseline_overlay_ids, chat_pane_x=chat_pane_x
+        )
     )
     for step in range(8):
         if opened is None:
@@ -999,7 +1055,9 @@ def _scroll_container_to_field(
         post_scroll(scroll_pt, down_sign * units)
         time.sleep(0.24)
 
-        after_opened = _capture_open_drawer(pid, pre_overlay_ids=baseline_overlay_ids)
+        after_opened = _capture_open_drawer(
+            pid, pre_overlay_ids=baseline_overlay_ids, chat_pane_x=chat_pane_x
+        )
         if after_opened is not None:
             after_sig = compute_region_signature(
                 after_opened[0].image_1x,
@@ -1251,12 +1309,20 @@ def _ensure_matching_drawer_kind(
     requested_name: str,
     expected_kind: ChatKind,
     baseline_overlay_ids: set[int],
+    *,
+    chat_pane_x_out: list[float] | None = None,
 ) -> tuple[WindowSnapshot, Rect, list[OCRTextBox], bool, tuple[float, float]]:
     """
     Open `Chat Info` and verify its type matches `expected_kind`. If a same-named
     sidebar row opened the wrong kind, retry once via global search with `expected_kind`.
     """
-    snap, d_rect, d_boxes, is_ov, more_pt = _open_chat_info_drawer(pid)
+    pane_xs: list[float] = []
+    snap, d_rect, d_boxes, is_ov, more_pt = _open_chat_info_drawer(
+        pid, chat_pane_x_out=pane_xs
+    )
+    first_pane_x = pane_xs[-1] if pane_xs else None
+    if chat_pane_x_out is not None and first_pane_x is not None:
+        chat_pane_x_out.append(first_pane_x)
     if is_ov:
         baseline_overlay_ids.discard(snap.window_id)
     detected = classify_drawer_chat_type(d_boxes)
@@ -1268,6 +1334,7 @@ def _ensure_matching_drawer_kind(
         baseline_overlay_ids,
         more_pt,
         known_open_drawer=(snap, d_rect, d_boxes, is_ov),
+        chat_pane_x=first_pane_x,
     )
     retry = open_chat_for_contact(
         requested_name.strip(), expected_kind=expected_kind, force_search=True
@@ -1275,7 +1342,13 @@ def _ensure_matching_drawer_kind(
     if isinstance(retry, dict) and retry.get("error"):
         _raise_chat_type_mismatch(requested_name, detected, expected_kind)
 
-    snap, d_rect, d_boxes, is_ov, more_pt = _open_chat_info_drawer(pid)
+    pane_xs.clear()
+    snap, d_rect, d_boxes, is_ov, more_pt = _open_chat_info_drawer(
+        pid, chat_pane_x_out=pane_xs
+    )
+    second_pane_x = pane_xs[-1] if pane_xs else first_pane_x
+    if chat_pane_x_out is not None and second_pane_x is not None:
+        chat_pane_x_out.append(second_pane_x)
     if is_ov:
         baseline_overlay_ids.discard(snap.window_id)
     detected2 = classify_drawer_chat_type(d_boxes)
@@ -1285,6 +1358,7 @@ def _ensure_matching_drawer_kind(
             baseline_overlay_ids,
             more_pt,
             known_open_drawer=(snap, d_rect, d_boxes, is_ov),
+            chat_pane_x=second_pane_x,
         )
         _raise_chat_type_mismatch(requested_name, detected2, expected_kind)
     return (snap, d_rect, d_boxes, is_ov, more_pt)
@@ -1485,6 +1559,7 @@ def _scroll_and_edit_group_field(
     target_labels: frozenset[str],
     placeholder_phrases: tuple[str, ...],
     initial_opened: OpenedDrawer | None = None,
+    chat_pane_x: float | None = None,
 ) -> None:
     f_snap, _, _, (flx, fly), _ = _scroll_container_to_field(
         pid,
@@ -1493,6 +1568,7 @@ def _scroll_and_edit_group_field(
         placeholder_phrases=placeholder_phrases,
         forbid_group_fields=True,
         initial_opened=initial_opened,
+        chat_pane_x=chat_pane_x,
     )
     fsx, fsy = f_snap.to_screen_point(flx, fly)
     _edit_field_at_point(
@@ -1545,10 +1621,11 @@ def edit_contact_info(
     more_pt: tuple[float, float] | None = None
     closed_snap: WindowSnapshot | None = None
     updated_fields: list[str] = []
+    pane_xs: list[float] = []
 
     try:
         d_snap, d_rect, d_boxes, is_ov, more_pt = _ensure_matching_drawer_kind(
-            pid, chat_name, "contact", baseline_overlays
+            pid, chat_name, "contact", baseline_overlays, chat_pane_x_out=pane_xs
         )
         pre_profile_ids = set(baseline_overlays)
         if is_ov:
@@ -1642,7 +1719,12 @@ def edit_contact_info(
                 pass
     finally:
         if more_pt is not None:
-            closed_snap = _close_drawer_and_overlays(pid, baseline_overlays, more_pt)
+            closed_snap = _close_drawer_and_overlays(
+                pid,
+                baseline_overlays,
+                more_pt,
+                chat_pane_x=(pane_xs[-1] if pane_xs else None),
+            )
 
     new_title = _read_updated_chat_title(
         pid, prev_title, norm_remark, closed_snap=closed_snap
@@ -1685,11 +1767,13 @@ def edit_group_chat_info(
     opened_after: OpenedDrawer | None = None
     closed_snap: WindowSnapshot | None = None
     updated_fields: list[str] = []
+    pane_xs: list[float] = []
 
     try:
         d_snap, d_rect, d_boxes, is_ov, more_pt = _ensure_matching_drawer_kind(
-            pid, chat_name, "group", baseline_overlays
+            pid, chat_name, "group", baseline_overlays, chat_pane_x_out=pane_xs
         )
+        pre_pane_x = pane_xs[-1] if pane_xs else None
         pending_opened: OpenedDrawer | None = (d_snap, d_rect, d_boxes, is_ov)
 
         if norm_remark is not None:
@@ -1700,6 +1784,7 @@ def edit_group_chat_info(
                 target_labels=_GROUP_REMARK_LABELS,
                 placeholder_phrases=_GROUP_REMARK_PLACEHOLDERS,
                 initial_opened=pending_opened,
+                chat_pane_x=pre_pane_x,
             )
             pending_opened = None
             updated_fields.append("group_remark")
@@ -1712,11 +1797,14 @@ def edit_group_chat_info(
                 target_labels=_GROUP_ALIAS_LABELS,
                 placeholder_phrases=(),
                 initial_opened=pending_opened,
+                chat_pane_x=pre_pane_x,
             )
             pending_opened = None
             updated_fields.append("my_alias_in_group")
 
-        opened_after = _capture_open_drawer(pid, pre_overlay_ids=baseline_overlays)
+        opened_after = _capture_open_drawer(
+            pid, pre_overlay_ids=baseline_overlays, chat_pane_x=pre_pane_x
+        )
         if opened_after is not None:
             err_notice = find_save_error_notice(opened_after[2])
             if err_notice is not None:
@@ -1730,6 +1818,7 @@ def edit_group_chat_info(
                 baseline_overlays,
                 more_pt,
                 known_open_drawer=opened_after,
+                chat_pane_x=(pane_xs[-1] if pane_xs else None),
             )
 
     new_title = _read_updated_chat_title(

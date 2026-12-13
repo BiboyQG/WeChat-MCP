@@ -414,6 +414,23 @@ def is_primary_text_box(
     return max_region_brightness(image_1x, rect) >= dark_min_bright
 
 
+def profile_vertical_pad(height: float) -> int:
+    """Return vertical top/bottom inset (px) for `compute_row_profile` given viewport height."""
+    return 4 if height < 96.0 else 8
+
+
+def max_vertical_shift_for_profile(n: int, max_shift_ratio: float = 0.5) -> int:
+    """
+    Compute the maximum measurable vertical shift (px) for a row profile of length `n`,
+    scaling minimum required overlap down proportionally on compact `<115px` viewports.
+    """
+    if n < 32:
+        return 0
+    clamped_ratio = max(0.25, min(0.75, max_shift_ratio))
+    min_overlap = min(40, max(18, int(n * 0.35)))
+    return min(1100, max(1, min(n - min_overlap, int(n * clamped_ratio))))
+
+
 def compute_row_profile(
     image_1x: Image.Image, area: Rect, num_bands: int = 16
 ) -> list[tuple[float, ...]]:
@@ -422,11 +439,14 @@ def compute_row_profile(
     so narrow vs wide bubbles cannot alias during vertical scroll-shift estimation.
     """
     clamped = area.clamp(float(image_1x.width), float(image_1x.height))
-    x0 = max(0, int(clamped.x) + 16)
-    y0 = max(0, int(clamped.y) + 8)
-    x1 = max(x0 + 8, min(image_1x.width, int(clamped.right) - 24))
-    y1 = max(y0 + 8, min(image_1x.height, int(clamped.bottom) - 8))
-    if x1 <= x0 or y1 <= y0:
+    pad_x_l = 8 if clamped.width < 220.0 else 16
+    pad_x_r = 12 if clamped.width < 220.0 else 24
+    pad_y = profile_vertical_pad(clamped.height)
+    x0 = max(0, int(clamped.x) + pad_x_l)
+    y0 = max(0, int(clamped.y) + pad_y)
+    x1 = min(image_1x.width, int(clamped.right) - pad_x_r)
+    y1 = min(image_1x.height, int(clamped.bottom) - pad_y)
+    if x1 - x0 < 8 or y1 - y0 < 8:
         return []
 
     crop = image_1x.crop((x0, y0, x1, y1))
@@ -477,7 +497,7 @@ def estimate_vertical_shift(
     - dy == 0: viewport did not move (at scroll boundary, blank region, or unrecoverable jump).
     """
     n = min(len(profile_before), len(profile_after))
-    if n < 60:
+    if n < 32:
         return 0
 
     first_elem = profile_before[0]
@@ -534,9 +554,11 @@ def estimate_vertical_shift(
     if r0 >= 0.985 and zero_mae < 2.0:
         return 0
 
-    clamped_ratio = max(0.25, min(0.75, max_shift_ratio))
-    max_shift = min(1100, max(1, min(n - 40, int(n * clamped_ratio))))
-    threshold = max(0.72, min(r0 + 0.03, 0.5 * (r0 + 1.0)))
+    max_shift = max_vertical_shift_for_profile(n, max_shift_ratio)
+    if max_shift <= 0:
+        return 0
+    min_corr = 0.78 if n < 60 else 0.72
+    threshold = max(min_corr, min(r0 + 0.03, 0.5 * (r0 + 1.0)))
     step = 1 if n <= 520 else 2
 
     scored: list[tuple[float, int]] = []
@@ -1513,10 +1535,14 @@ def _find_vertical_divider(
     min_edge_ratio: float,
     require_bg_step: float = 0.0,
     min_edge_diff: int = 4,
+    pick_first: bool = False,
 ) -> int | None:
     """
     Find a persistent vertical pane boundary x in [x_min, x_max] where pixels
     transition consistently across y_samples.
+
+    When `pick_first=True`, locks onto the first divider cluster `[first_x, first_x + 12]`
+    so right-side embedded drawers (`Chat Info`) never hijack `sidebar_x`.
     """
     if x_max < x_min or not y_samples:
         return None
@@ -1530,8 +1556,11 @@ def _find_vertical_divider(
 
     best_x: int | None = None
     best_score = -1.0
+    first_x: int | None = None
 
     for x in range(max(1, x_min), min(width - 2, x_max) + 1):
+        if pick_first and first_x is not None and x > first_x + 12:
+            break
         edge_hits = 0
         misses = 0
         off_prev = (x - 1) * 3
@@ -1568,6 +1597,8 @@ def _find_vertical_divider(
             if mean_bg_diff < require_bg_step:
                 continue
 
+            if first_x is None:
+                first_x = x
             score = edge_ratio + min(mean_bg_diff, 30.0) * 0.005
             # Prefer the right edge of a 1-2px divider border on ties.
             if score >= best_score - 1e-6:
@@ -1585,6 +1616,7 @@ def _find_horizontal_divider(
     x_samples: range,
     min_edge_ratio: float,
     pick_first: bool = True,
+    pick_last: bool = False,
     left_margin_xs: range | None = None,
     right_margin_xs: range | None = None,
     min_margin_ratio: float = 0.65,
@@ -1593,8 +1625,9 @@ def _find_horizontal_divider(
     Find a full-width horizontal hairline/divider y in [y_min, y_max] across x_samples.
 
     When left_margin_xs / right_margin_xs are provided, requires the divider to extend
-    through both outer avatar margins so wide message bubbles or image cards inside the
-    chat history never trigger a false match.
+    through both outer pure gutters so message bubbles, avatars, or composer quote pills
+    never trigger a false match. When `pick_last=True`, scans upward from `y_max` and
+    returns the bottom transition edge of the lowest full-width divider.
     """
     if y_max < y_min or not x_samples:
         return None
@@ -1625,10 +1658,15 @@ def _find_horizontal_divider(
 
     matches: list[tuple[int, float]] = []
     chosen_y: int | None = None
+    y_iter = (
+        range(y_max, max(1, y_min) - 1, -1)
+        if pick_last
+        else range(max(1, y_min), y_max + 1)
+    )
 
-    for y in range(max(1, y_min), y_max + 1):
+    for y in y_iter:
         # Group contiguous 1-3px border transitions and stop once past the first border.
-        if pick_first and chosen_y is not None and y > chosen_y + 2:
+        if pick_first and not pick_last and chosen_y is not None and y > chosen_y + 2:
             break
 
         prev_row = (y - 1) * stride
@@ -1682,6 +1720,8 @@ def _find_horizontal_divider(
                 if misses > max_misses:
                     break
         else:
+            if pick_last:
+                return y
             ratio = edge_hits / n_samples
             matches.append((y, ratio))
             if pick_first:
@@ -1760,8 +1800,9 @@ def detect_main_window_layout(image_1x: Image.Image) -> MainWindowLayout:
         )
 
     # At minimum window width (500pt), WeChat collapses the session sidebar to a 76pt
-    # avatar-only strip (avatars at nav_x+10..nav_x+50, divider at nav_x+76 = 136).
-    sidebar_max_x = min(width - 200, max(nav_x + 160, int(width * 0.62)))
+    # avatar-only strip (avatars at nav_x+10..nav_x+50, divider at nav_x+76 = 136);
+    # users can also drag `sidebar_x` arbitrarily wide while leaving >=160pt for `chat_pane`.
+    sidebar_max_x = max(nav_x + 80, width - 160)
     sidebar_x = _find_vertical_divider(
         raw,
         width,
@@ -1770,6 +1811,7 @@ def detect_main_window_layout(image_1x: Image.Image) -> MainWindowLayout:
         y_samples=y_samples,
         min_edge_ratio=0.72,
         require_bg_step=8.0,
+        pick_first=True,
     )
     if sidebar_x is None:
         # Light Mode with no active chat open renders an #EDEDED ~(237,237,237) empty
@@ -1783,18 +1825,24 @@ def detect_main_window_layout(image_1x: Image.Image) -> MainWindowLayout:
             min_edge_ratio=0.88,
             require_bg_step=2.0,
             min_edge_diff=2,
+            pick_first=True,
         )
     if sidebar_x is None:
         raise RuntimeError(
             f"Could not detect WeChat sidebar/chat vertical divider in {width}x{height} window"
         )
 
-    chat_x_start = sidebar_x + 18
-    chat_x_end = max(chat_x_start + 20, width - 22)
+    chat_x_start = sidebar_x + 14
+    chat_x_end = max(chat_x_start + 20, width - 18)
     x_step = max(2, (chat_x_end - chat_x_start) // 180)
     x_samples = range(chat_x_start, chat_x_end, x_step)
-    left_margin_xs = range(sidebar_x + 18, min(width - 22, sidebar_x + 54), 2)
-    right_margin_xs = range(max(sidebar_x + 18, width - 56), max(sidebar_x + 20, width - 22), 2)
+    # Real WeChat 4.x's horizontal `composer_y` hairline is inset to ~[sidebar_x + 10 .. width - 15],
+    # whereas avatars begin at `sidebar_x + 18`, bubbles at `sidebar_x + 58`, and QuoteChips
+    # (rounded radius=4 at `sidebar_x + 16`) leave `[sidebar_x + 10 .. sidebar_x + 16]` untouched.
+    left_margin_xs = range(sidebar_x + 10, min(width - 20, sidebar_x + 18), 2)
+    right_margin_xs = range(
+        max(sidebar_x + 18, width - 52), max(sidebar_x + 20, width - 18), 2
+    )
 
     header_y = _find_horizontal_divider(
         raw,
@@ -1808,8 +1856,8 @@ def detect_main_window_layout(image_1x: Image.Image) -> MainWindowLayout:
         right_margin_xs=right_margin_xs,
     )
 
-    composer_min_y = max((header_y or 52) + 80, int(height * 0.34))
-    composer_max_y = height - 72
+    composer_min_y = (header_y or 52) + 48
+    composer_max_y = height - 48
     composer_y = (
         _find_horizontal_divider(
             raw,
@@ -1818,7 +1866,8 @@ def detect_main_window_layout(image_1x: Image.Image) -> MainWindowLayout:
             y_max=composer_max_y,
             x_samples=x_samples,
             min_edge_ratio=0.88,
-            pick_first=True,
+            pick_first=False,
+            pick_last=True,
             left_margin_xs=left_margin_xs,
             right_margin_xs=right_margin_xs,
         )

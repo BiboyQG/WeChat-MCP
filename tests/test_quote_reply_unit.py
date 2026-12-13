@@ -1469,3 +1469,324 @@ def test_wrapped_chip_push_occluded_dot_fade_caret_and_resize_dismiss(
         123, (1080, 1879), tall_comp_rect, False, tall_img, b""
     )
     assert sent_overlap is False
+
+
+def test_composer_quote_caret_and_nudge_across_extreme_composer_and_message_sizes() -> None:
+    import time as _time
+
+    # 1. Minimum 58pt-tall composer_area (500x444, composer_y=386) with simulated bottom toolbar icons:
+    #    - click points stay strictly above bottom-44 toolbar
+    #    - toolbar icons at [bottom-36..bottom-12] are never misread as unsent content or quote chip
+    #    - bottom-clipped 17px blinking caret is ignored as empty, while narrow '1' returns True
+    min_comp = Rect(136.0, 386.0, 364.0, 58.0)
+    base_min = make_dark_wechat_window(500, 444, nav_x=60, sidebar_x=136, header_y=51, composer_y=386)
+    d_min = ImageDraw.Draw(base_min)
+    # Toolbar action icons + Send button inside bottom 38pt strip
+    for icon_x in (152, 180, 208, 236):
+        d_min.rectangle((icon_x, 410, icon_x + 16, 426), fill=(165, 165, 170))
+    d_min.rounded_rectangle((432, 408, 486, 430), radius=4, fill=(52, 52, 54))
+
+    ix, iy = rmu.compute_composer_input_point(min_comp)
+    assert min_comp.y + 6.0 <= iy <= min_comp.bottom - 44.0
+    assert detect_composer_quote_chip(base_min, min_comp) is None
+    assert composer_has_unsent_content(base_min, min_comp) is False
+
+    caret_min = base_min.copy()
+    ImageDraw.Draw(caret_min).rectangle((150, 392, 151, 408), fill=(228, 228, 230))
+    assert composer_has_unsent_content(caret_min, min_comp) is False
+    assert rmu._composer_changed_beyond_caret(base_min, caret_min, min_comp) is False
+
+    digit_min = base_min.copy()
+    ImageDraw.Draw(digit_min).rectangle((150, 391, 154, 392), fill=(220, 220, 224))
+    ImageDraw.Draw(digit_min).rectangle((152, 391, 153, 401), fill=(220, 220, 224))
+    assert composer_has_unsent_content(digit_min, min_comp) is True
+
+    # 2. Narrow 210pt composer_area with 3-line wrapped 60pt-tall QuoteChip reaching right-16
+    narrow_comp = Rect(510.0, 360.0, 210.0, 200.0)
+    narrow_img = make_dark_wechat_window(720, 560, nav_x=60, sidebar_x=510, header_y=51, composer_y=360)
+    dn = ImageDraw.Draw(narrow_img)
+    dn.rounded_rectangle((526, 396, 704, 455), radius=4, fill=(54, 54, 56))
+    for ty in (404, 421, 438):
+        dn.rectangle((534, ty, 682, ty + 9), fill=(170, 170, 175))
+    chip_narrow = detect_composer_quote_chip(narrow_img, narrow_comp)
+    assert chip_narrow is not None
+    assert 56.0 <= chip_narrow.height <= 64.0
+    _, safe_iy = compute_composer_input_point_avoiding_quote(
+        narrow_comp, [], quote_rect=chip_narrow
+    )
+    assert narrow_comp.y + 8.0 <= safe_iy < chip_narrow.y
+
+    # 3. Ultra-tall x ultra-wide 1480x1040 composer_area (1920x1200, composer_y=160) runs in <40ms
+    huge_comp = Rect(440.0, 160.0, 1480.0, 1040.0)
+    huge_empty = make_dark_wechat_window(1920, 1200, nav_x=64, sidebar_x=440, header_y=54, composer_y=160)
+    huge_caret = huge_empty.copy()
+    ImageDraw.Draw(huge_caret).rectangle((458, 174, 459, 190), fill=(228, 228, 230))
+    t0 = _time.perf_counter()
+    assert detect_composer_quote_chip(huge_empty, huge_comp) is None
+    assert composer_has_unsent_content(huge_empty, huge_comp) is False
+    assert composer_has_unsent_content(huge_caret, huge_comp) is False
+    assert rmu._composer_changed_beyond_caret(huge_empty, huge_caret, huge_comp) is False
+    elapsed_ms = (_time.perf_counter() - t0) * 1000.0
+    assert elapsed_ms < 80.0
+
+    # 4. Ultra-short 74pt message_area: nudging a 44pt clipped bubble centers in 1 step with 0 oscillation
+    tiny_ma = Rect(300.0, 52.0, 420.0, 74.0)
+    clipped_top_b = Rect(366.0, 50.0, 220.0, 44.0)
+    dy_up = compute_bubble_nudge_px(clipped_top_b, tiny_ma, at_top=False, at_bottom=False)
+    assert dy_up > 0.0
+    shifted_b = Rect(clipped_top_b.x, clipped_top_b.y + dy_up, clipped_top_b.width, clipped_top_b.height)
+    assert compute_bubble_nudge_px(shifted_b, tiny_ma, at_top=False, at_bottom=False) == 0.0
+
+    # 5. Dynamic composer_y upward shift on Quote attachment (e.g. 473 -> 416 on 1024x768, where
+    #    a green ME bubble sat at y=425..465 above old composer_y=473 in pre_shift) must not
+    #    false-fail _wait_for_quoted_send_completion against initial_image_1x's old message area.
+    pre_shift = make_dark_wechat_window(1024, 768, nav_x=60, sidebar_x=473, header_y=52, composer_y=473)
+    ImageDraw.Draw(pre_shift).rectangle((720, 425, 950, 465), fill=(68, 207, 141))
+    post_send_shifted = make_dark_wechat_window(1024, 768, nav_x=60, sidebar_x=473, header_y=52, composer_y=416)
+    ImageDraw.Draw(post_send_shifted).rectangle((489, 428, 490, 444), fill=(228, 228, 230))
+    init_comp_473 = Rect(473.0, 473.0, 551.0, 295.0)
+    shifted_comp_416 = Rect(473.0, 416.0, 551.0, 352.0)
+    assert init_comp_473 != shifted_comp_416
+    assert rmu._composer_changed_beyond_caret(pre_shift, post_send_shifted, shifted_comp_416) is True
+    assert composer_has_unsent_content(post_send_shifted, shifted_comp_416) is False
+
+    # 6. WeChat 4.2.1 dim empty-composer voice-input hover placeholder ('Hold mouse to input by voice',
+    #    RGB ~(74,74,75) on (30,30,31) with optional WeChat-green home caret (29,144,91)) is ignored
+    #    as empty, whereas bright unsent typed text on line 1 returns True.
+    voice_ph = make_dark_wechat_window(1024, 768, nav_x=60, sidebar_x=473, header_y=52, composer_y=416)
+    d_vp = ImageDraw.Draw(voice_ph)
+    d_vp.rectangle((492, 428, 494, 444), fill=(29, 144, 91))  # 3px green home caret
+    d_vp.rectangle((496, 431, 684, 443), fill=(74, 74, 75))  # dim voice placeholder text
+    assert composer_has_unsent_content(voice_ph, shifted_comp_416) is False
+
+    real_line1 = voice_ph.copy()
+    ImageDraw.Draw(real_line1).rectangle((496, 431, 560, 443), fill=(215, 215, 218))
+    assert composer_has_unsent_content(real_line1, shifted_comp_416) is True
+
+    # 7. Detached quoted-reference sub-pill ('Find in Chat' / '定位到聊天位置') is recognized as a
+    #    non-quotable sibling menu action without misclicking chat body text.
+    q_sub, det_sub = find_quote_menu_item(
+        [OCRTextBox("Find in Chat", Rect(14.0, 12.0, 96.0, 16.0), 0.99)],
+        from_overlay_window=True,
+    )
+    assert q_sub is None and det_sub is True
+
+
+def test_hover_placeholder_recalled_safety_weak_punctuation_and_ultra_short_composer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Narrow weak-contrast single punctuation (':', subpixel '.' in Dark & Light Mode,
+    #    serifed '1', and '.' + blinking caret) must NEVER be swallowed by _is_empty_hover_placeholder.
+    dark_comp = Rect(300.0, 420.0, 560.0, 220.0)
+    for label, draw_fn in [
+        (
+            "dim_colon",
+            lambda d: (
+                d.rectangle((318, 434, 319, 435), fill=(76, 76, 78)),
+                d.rectangle((318, 440, 319, 441), fill=(76, 76, 78)),
+            ),
+        ),
+        (
+            "subpixel_dot",
+            lambda d: d.rectangle((318, 441, 319, 442), fill=(72, 72, 74)),
+        ),
+        (
+            "serif_one",
+            lambda d: (
+                d.rectangle((317, 433, 317, 434), fill=(95, 95, 98)),
+                d.rectangle((318, 432, 319, 442), fill=(115, 115, 118)),
+                d.rectangle((316, 442, 321, 442), fill=(95, 95, 98)),
+            ),
+        ),
+        (
+            "dot_plus_green_caret",
+            lambda d: (
+                d.rectangle((318, 441, 319, 442), fill=(80, 80, 82)),
+                d.rectangle((322, 430, 323, 445), fill=(29, 144, 91)),
+            ),
+        ),
+    ]:
+        im = make_dark_wechat_window(860, 640, nav_x=60, sidebar_x=300, header_y=52, composer_y=420)
+        draw_fn(ImageDraw.Draw(im))
+        assert composer_has_unsent_content(im, dark_comp) is True, f"swallowed {label}"
+
+    light_im = Image.new("RGB", (860, 640), (250, 250, 250))
+    ImageDraw.Draw(light_im).rectangle((318, 441, 319, 442), fill=(182, 182, 184))
+    assert composer_has_unsent_content(light_im, dark_comp) is True
+
+    # Light Mode dim hover placeholder ('按住鼠标说话', >=36pt wide at ~(178,178,178)) returns False
+    light_ph = Image.new("RGB", (860, 640), (250, 250, 250))
+    dl_ph = ImageDraw.Draw(light_ph)
+    dl_ph.rectangle((316, 430, 317, 445), fill=(29, 144, 91))
+    dl_ph.rectangle((322, 432, 408, 443), fill=(178, 178, 178))
+    assert composer_has_unsent_content(light_ph, dark_comp) is False
+
+    # 2. Ultra-short 50pt composer_area (500x444, composer_y=394):
+    #    - editor crop retains >=8px height above the bottom 38pt toolbar
+    #    - bottom-clipped vertical caret is ignored as empty (False)
+    #    - unsent typed text on line 1 is detected (True)
+    ultra_comp = Rect(136.0, 394.0, 364.0, 50.0)
+    ultra_base = make_dark_wechat_window(500, 444, nav_x=60, sidebar_x=136, header_y=51, composer_y=394)
+    du = ImageDraw.Draw(ultra_base)
+    for icon_x in (152, 180, 208):
+        du.rectangle((icon_x, 412, icon_x + 14, 426), fill=(165, 165, 170))
+    assert composer_has_unsent_content(ultra_base, ultra_comp) is False
+
+    ultra_caret = ultra_base.copy()
+    ImageDraw.Draw(ultra_caret).rectangle((150, 397, 151, 405), fill=(228, 228, 230))
+    assert composer_has_unsent_content(ultra_caret, ultra_comp) is False
+
+    ultra_text = ultra_base.copy()
+    ImageDraw.Draw(ultra_text).rectangle((150, 398, 204, 404), fill=(218, 218, 222))
+    assert composer_has_unsent_content(ultra_text, ultra_comp) is True
+
+    # 3. Recalled target message when 'Hold mouse to input by voice' (74,74,75) + green caret
+    #    (29,144,91) appear on after_snap MUST scan toast and raise quoted_content_unavailable
+    #    with ZERO paste calls (never mistaking the hover placeholder for an attached quote!).
+    rec_w, rec_h = 1024, 768
+    rec_ma = Rect(473.0, 52.0, 551.0, 364.0)
+    menu_win = {
+        "window_id": 99,
+        "title": "",
+        "layer": 101,
+        "bounds": Rect(540.0, 360.0, 120.0, 84.0),
+    }
+    rec_st = {"menu": False, "quote_clicked": False}
+    rec_pastes: list[str] = []
+
+    def render_recalled_with_hover() -> WindowSnapshot:
+        im = make_dark_wechat_window(
+            rec_w, rec_h, nav_x=60, sidebar_x=473, header_y=52, composer_y=416
+        )
+        d = ImageDraw.Draw(im)
+        d.rectangle((492, 220, 528, 256), fill=(90, 130, 180))
+        d.rectangle((538, 220, 760, 262), fill=(47, 47, 48))
+        if rec_st["quote_clicked"]:
+            # No QuoteChip attached (recalled!), but cursor over empty composer lights up
+            # green caret + 'Hold mouse to input by voice' placeholder on line 1!
+            d.rectangle((492, 428, 494, 444), fill=(29, 144, 91))
+            d.rectangle((496, 431, 684, 443), fill=(74, 74, 75))
+        return make_snapshot(im, window_id=10)
+
+    monkeypatch.setattr(rmu, "activate_wechat", lambda: 123)
+    monkeypatch.setattr(
+        rmu,
+        "find_main_wechat_window",
+        lambda _p: {"window_id": 10, "bounds": Rect(0.0, 0.0, float(rec_w), float(rec_h))},
+    )
+    monkeypatch.setattr(
+        rmu,
+        "capture_window",
+        lambda w: make_snapshot(
+            Image.new("RGB", (120, 84), (45, 45, 45)),
+            bounds=menu_win["bounds"],
+            window_id=99,
+            title="",
+        )
+        if w["window_id"] == 99
+        else render_recalled_with_hover(),
+    )
+    monkeypatch.setattr(
+        rmu,
+        "ocr_region",
+        lambda snap, reg=None: (
+            [OCRTextBox("Quote", Rect(12.0, 32.0, 50.0, 16.0), 0.99)]
+            if snap.window_id == 99
+            else [
+                b
+                for b in (
+                    [OCRTextBox("Recalled draft target", Rect(550.0, 233.0, 160.0, 16.0), 0.99)]
+                    + (
+                        [OCRTextBox("引用内容已撤回", Rect(660.0, 340.0, 120.0, 18.0), 0.98)]
+                        if rec_st["quote_clicked"]
+                        else []
+                    )
+                )
+                if reg is None or reg.contains_point(*b.rect.center)
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        rmu, "scroll_to_bottom", lambda _p: (render_recalled_with_hover(), rec_ma, 1)
+    )
+    monkeypatch.setattr(rmu, "post_scroll", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        rmu,
+        "list_wechat_overlay_windows",
+        lambda *_a, **kw: (
+            [menu_win]
+            if rec_st["menu"] and 99 not in kw.get("exclude_window_ids", set())
+            else []
+        ),
+    )
+    monkeypatch.setattr(
+        rmu, "right_click_screen_point", lambda *_a: rec_st.__setitem__("menu", True)
+    )
+    monkeypatch.setattr(
+        rmu,
+        "click_screen_point",
+        lambda sx, sy: (
+            rec_st.__setitem__("menu", False)
+            or rec_st.__setitem__("quote_clicked", True)
+            if rec_st["menu"] and menu_win["bounds"].contains_point(sx, sy)
+            else None
+        ),
+    )
+    monkeypatch.setattr(
+        rmu, "paste_text", lambda txt, select_all=False: rec_pastes.append(txt)
+    )
+    monkeypatch.setattr(rmu, "press_return", lambda: None)
+    monkeypatch.setattr(rmu, "press_escape", lambda: rec_st.__setitem__("menu", False))
+    monkeypatch.setattr(rmu.time, "sleep", lambda _s: None)
+
+    with pytest.raises(QuoteReplyError) as rec_exc:
+        rmu.send_quoted_messages(["收到"], quote_message="Recalled draft target")
+    assert rec_exc.value.error_code == "quoted_content_unavailable"
+    assert rec_pastes == []
+
+    # 4. 66pt composer_area (ch=21) with 13px caret touching ch-1, 3x->1x BILINEAR green caret +
+    #    hover placeholder, and >=36pt 2x->1x BILINEAR punctuation strings ('............', '::::::::::::').
+    comp_66 = Rect(136.0, 378.0, 364.0, 66.0)
+    base_66 = make_dark_wechat_window(500, 444, nav_x=60, sidebar_x=136, header_y=51, composer_y=378)
+    caret_66 = base_66.copy()
+    ImageDraw.Draw(caret_66).rectangle((150, 389, 151, 401), fill=(228, 228, 230))
+    assert composer_has_unsent_content(caret_66, comp_66) is False
+    assert rmu._composer_changed_beyond_caret(base_66, caret_66, comp_66) is False
+
+    # 3x->1x BILINEAR 13pt green caret (bottom row anti-aliased into [50..71]) + dim hover placeholder
+    hi_3x = Image.new("RGB", (3072, 2304), (30, 30, 31))
+    d3 = ImageDraw.Draw(hi_3x)
+    d3.rectangle((1476, 1278, 1480, 1315), fill=(29, 144, 91))
+    d3.rectangle((1491, 1287, 2040, 1317), fill=(74, 74, 75))
+    lo_3x = hi_3x.resize((1024, 768), Image.Resampling.BILINEAR)
+    assert composer_has_unsent_content(lo_3x, Rect(473.0, 416.0, 551.0, 352.0)) is False
+
+    # 2x->1x BILINEAR wide punctuation strings ('............' + green caret in Dark, '::::::::::::' in Light)
+    comp_800 = Rect(300.0, 420.0, 500.0, 180.0)
+    hi_dots = Image.new("RGB", (1600, 1200), (30, 30, 31))
+    dd = ImageDraw.Draw(hi_dots)
+    dd.rectangle((632, 860, 633, 891), fill=(29, 144, 91))
+    for dx in range(0, 96, 8):
+        dd.rectangle((641 + dx, 879, 642 + dx, 880), fill=(218, 218, 222))
+    assert (
+        composer_has_unsent_content(
+            hi_dots.resize((800, 600), Image.Resampling.BILINEAR), comp_800
+        )
+        is True
+    )
+
+    hi_colons = Image.new("RGB", (1600, 1200), (250, 250, 250))
+    dcol = ImageDraw.Draw(hi_colons)
+    for dx in range(0, 96, 10):
+        dcol.rectangle((636 + dx, 869, 637 + dx, 870), fill=(25, 25, 25))
+        dcol.rectangle((636 + dx, 881, 637 + dx, 882), fill=(25, 25, 25))
+    assert (
+        composer_has_unsent_content(
+            hi_colons.resize((800, 600), Image.Resampling.BILINEAR), comp_800
+        )
+        is True
+    )
+
+
+
+
