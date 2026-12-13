@@ -10,7 +10,7 @@ Because WeChat 4.x for Mac hides its internal macOS Accessibility (`AXUIElement`
 
 ## Tools exposed to MCP clients
 
-The server is implemented in `src/wechat_mcp/mcp_server.py` (using `MCPServer` from `mcp 2.x` with `ToolAnnotations`, server-level workflow `instructions`, and a worker-thread GUI mutex) and exposes eight `@mcp.tool()` functions:
+The server is implemented in `src/wechat_mcp/mcp_server.py` (using `MCPServer` from `mcp 2.x` with `ToolAnnotations`, server-level workflow `instructions`, and a worker-thread GUI mutex) and exposes nine `@mcp.tool()` functions:
 
 ### `list_recent_chats`
 
@@ -49,6 +49,14 @@ Inspects read-only metadata for the currently open chat (`chat_name=null`) or a 
 - **Group chats (`chat_type="group"`)**: returns `member_count`, `group_name`, `group_notice` (read-only drawer preview; never clicks `Group Notice` to avoid opening editable admin dialogs), `group_notice_truncated`, `group_remark`, `my_alias_in_group`, `members` (4-column grid captions), `members_truncated`, `mute_notifications`, `pin_to_top`, and `display_member_names` (scrolling tall drawers on compact windows if needed).
 - **1-on-1 contacts (`chat_type="contact"`)**: opens the slot-0 Contact Profile Card in strictly zero-secondary-click read-only mode to extract `nickname`, `wechat_id`, `remark`, `description`, `tags` (`list[str]`), `region`, `source`, `mute_notifications`, and `pin_to_top`.
 - **Built-in / drawerless sessions (`chat_type="builtin"`)**: returns `{"ok": true, "chat_name": "...", "chat_type": "builtin", "drawer_available": bool, "mute_notifications": bool | null, "pin_to_top": bool | null}` with zero unnecessary clicks on `"File Transfer"` / `"WeChat Team"`.
+
+### `download_chat_media`
+
+**Signature**: `download_chat_media(chat_name: str | null = null, query: str | null = null, media_type: "any" | "image" | "file" = "any", sender: "ME" | "OTHER" | "UNKNOWN" | null = null, occurrence: int = 1, output_dir: str | null = null) -> dict`
+
+Saves an image bubble (photo, GIF, or screenshot) or file attachment card from `chat_name` (or the currently open chat when `chat_name` is omitted) to `output_dir` (defaulting to `WECHAT_MCP_DOWNLOAD_DIR` when set, else `~/Library/Caches/wechat_mcp/downloads`, allocating collision-safe `<stem>_1<ext>` filenames without overwriting existing files).
+
+Scans newest-to-oldest (`occurrence` is `1`-based from the bottom of chat history, scrolling upward if needed and restoring the viewport to the bottom in `finally`), verifies the bubble type against WeChat's right-click context menu (automatically excluding stickers, videos, and voice bars), and extracts the highest locally cached resolution via fast security-scoped `NSURL` / pasteboard bitmap copy with automatic fallback to macOS `NSSavePanel` (`Save as…` / `Download to...` into an isolated staging directory when App Sandbox container TCC restricts direct file reads or when cloud files have not yet been downloaded). Returns `{"ok": true, "chat_name": "...", "saved_path": "/abs/path", "filename": "...", "media_type": "image" | "file", "mime_type": "...", "size_bytes": int, "sender": "ME" | "OTHER" | "UNKNOWN", "matched_text": str | null}` plus sparse `sender_name` (group `"OTHER"`), `width`/`height` (`"image"`), and `original_filename` (when sanitized or renamed).
 
 ### `reply_to_messages_by_chat`
 
@@ -117,6 +125,7 @@ The main MCP server implementation that:
   - `list_recent_chats(limit=..., unread_only=...)`
   - `fetch_messages_by_chat(...)`
   - `get_chat_info(...)`
+  - `download_chat_media(...)`
   - `reply_to_messages_by_chat(...)`
   - `edit_contact_info(...)`
   - `edit_group_chat_info(...)`
@@ -176,6 +185,13 @@ Implements multi-screen chat history extraction:
 
 - `estimate_canvas_background(image_1x, message_area)` / `detect_message_bubbles(image_1x, message_area)` - Segment 2D message bubbles and cards while excluding bare timestamps and canvas headers, classifying `ME` / `OTHER` / `UNKNOWN` via green fill, left/right avatar occupancy, and horizontal margins, and detecting group header-aligned avatars (`has_header_avatar`).
 - `fuse_bubbles_and_ocr(...)` / `merge_older_messages(older_visible, accumulated)` / `slice_messages_page(...)` / `fetch_messages_page(limit, offset)` - Group multiline bubble OCR, attach sparse `sender_name` headers above group `OTHER` bubbles, stitch upward scroll frames via semi-global suffix-to-prefix DP alignment (disambiguating identical short replies from distinct group senders and backfilling top-clipped headers), and slice non-overlapping pagination windows.
+
+#### `src/wechat_mcp/download_chat_media_utils.py`
+
+Implements chat image and file attachment discovery and dual-channel local extraction:
+
+- `locate_visible_media_candidates(...)` / `classify_media_context_menu(...)` - Retain textless photo bubbles, merge split screenshot fragments, recover low-contrast avatar-anchored screenshots, classify file cards vs image bubbles, and verify downloadable targets via WeChat's right-click context menu (excluding stickers, videos, and voice bars).
+- `download_chat_media_from_open_chat(...)` / `finalize_downloaded_media_file(...)` - Scan newest-to-oldest across upward scroll frames, extract via transient security-scoped `NSURL` / pasteboard bitmap copy or `NSSavePanel` (`Save as…` / `Download to...`) staging directory fallback, place files atomically without overwriting existing names, and restore viewport/UI state unconditionally in `finally`.
 
 #### `src/wechat_mcp/reply_to_messages_by_chat_utils.py`
 

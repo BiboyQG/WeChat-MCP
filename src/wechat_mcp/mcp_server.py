@@ -13,6 +13,11 @@ from mcp.types import ToolAnnotations
 from .add_contact_by_wechat_id_utils import (
     add_contact_by_wechat_id as _add_contact_by_wechat_id,
 )
+from .download_chat_media_utils import (
+    MediaDownloadError,
+    download_chat_media_from_open_chat,
+    validate_media_download_arguments,
+)
 from .edit_chat_info_utils import (
     ChatInfoEditError,
     edit_contact_info as _edit_contact_info,
@@ -62,7 +67,10 @@ _SERVER_INSTRUCTIONS = (
     "list[str] to reply_to_messages_by_chat when sending multiple short bubbles in one turn, pass "
     "file_paths (1..9 local file/image paths) when sending images, PDFs, documents, or archives, and set "
     "quote_message (with optional quote_sender / quote_occurrence) when quoting a specific earlier message. "
-    "(5) Use get_chat_info(chat_name) for read-only contact/group metadata (member count, group notice, "
+    "(5) Use download_chat_media(chat_name, query=..., media_type=..., occurrence=...) to save "
+    "an image bubble or file card from a chat to a local directory so multimodal agents or local "
+    "tools can inspect images, PDFs, or documents directly. "
+    "(6) Use get_chat_info(chat_name) for read-only contact/group metadata (member count, group notice, "
     "group remark, my alias, visible members, or contact WeChat ID/nickname/remark/description/tags), "
     "edit_contact_info (remark / description) for 1-on-1 contacts, and edit_group_chat_info "
     "(local group_remark / my_alias_in_group) for groups; after changing a remark, use the returned "
@@ -94,6 +102,12 @@ _LOCAL_EDIT_ANNOTATIONS = ToolAnnotations(
     read_only_hint=False,
     destructive_hint=False,
     idempotent_hint=True,
+    open_world_hint=False,
+)
+_LOCAL_WRITE_ANNOTATIONS = ToolAnnotations(
+    read_only_hint=False,
+    destructive_hint=False,
+    idempotent_hint=False,
     open_world_hint=False,
 )
 _GROUP_EDIT_ANNOTATIONS = ToolAnnotations(
@@ -457,6 +471,125 @@ def get_chat_info(
                 exc,
             )
             return _error_payload("unexpected_error", str(exc), chat_name=chat_name)
+
+
+@mcp.tool(annotations=_LOCAL_WRITE_ANNOTATIONS)
+def download_chat_media(
+    chat_name: str | None = None,
+    query: str | None = None,
+    media_type: Literal["any", "image", "file"] = "any",
+    sender: Literal["ME", "OTHER", "UNKNOWN"] | None = None,
+    occurrence: int = 1,
+    output_dir: str | None = None,
+) -> dict[str, Any]:
+    """
+    Save an image bubble or file card from a WeChat chat to a local directory and
+    return its absolute file path and metadata so multimodal agents or local tools
+    can inspect images, screenshots, PDFs, spreadsheets, or documents directly.
+
+    Args:
+    - `chat_name`: Exact display name of the contact or group. Omit or pass `None`
+      to download from whichever chat is currently open in WeChat.
+    - `query`: Optional filename, file extension (e.g. `".pdf"`), or visible text
+      inside a file card or text-bearing screenshot. Omit or pass `None` to match
+      any media bubble (including textless photos).
+    - `media_type`: `"any"` (default, matches either image bubbles or file cards),
+      `"image"` (photos, GIFs, screenshots), or `"file"` (file attachment cards).
+      Stickers, videos, and voice bars are excluded automatically.
+    - `sender`: Optional sender role filter (`"ME"`, `"OTHER"`, or `"UNKNOWN"`).
+    - `occurrence`: `1`-based match index scanning newest-to-oldest (`1` = most
+      recent matching media bubble, `2` = second most recent).
+    - `output_dir`: Optional destination directory path. Defaults to
+      `WECHAT_MCP_DOWNLOAD_DIR` (when set) or `~/Library/Caches/wechat_mcp/downloads`,
+      allocating collision-safe `<stem>_1<ext>` filenames without overwriting existing files.
+
+    Returns a dict with `ok`, `chat_name`, `saved_path`, `filename`, `media_type`,
+    `mime_type`, `size_bytes`, `sender`, and `matched_text` (plus sparse `sender_name`
+    on group `"OTHER"` messages, `width`/`height` on images, and `original_filename`
+    when sanitized or suffixed).
+    """
+    with _run_serialized():
+        logger.info(
+            "Tool download_chat_media called (chat=%r, query=%r, media_type=%r, sender=%r, occurrence=%r, output_dir=%r)",
+            chat_name,
+            query,
+            media_type,
+            sender,
+            occurrence,
+            output_dir,
+        )
+        effective_chat: Any = chat_name
+        try:
+            if chat_name is not None and (
+                not isinstance(chat_name, str) or not chat_name.strip()
+            ):
+                return _error_payload(
+                    "invalid_argument",
+                    "chat_name must be a non-empty string or None",
+                    chat_name=chat_name,
+                )
+
+            resolved_out_dir = validate_media_download_arguments(
+                query=query,
+                media_type=media_type,
+                sender=sender,
+                occurrence=occurrence,
+                output_dir=output_dir,
+            )
+
+            if chat_name is None:
+                resolved_chat = get_current_chat_name()
+                if resolved_chat is None:
+                    return _error_payload(
+                        "no_active_chat",
+                        (
+                            "No chat is currently open in WeChat. Pass `chat_name` or "
+                            "call `list_recent_chats` to inspect available sessions."
+                        ),
+                        chat_name=None,
+                    )
+            else:
+                resolved_chat, err_payload = _resolve_or_open_chat(chat_name)
+                if err_payload is not None or resolved_chat is None:
+                    return err_payload or _error_payload(
+                        "chat_not_found",
+                        f"Could not open chat {chat_name!r}",
+                        chat_name=chat_name,
+                    )
+            effective_chat = resolved_chat
+
+            return download_chat_media_from_open_chat(
+                resolved_chat=resolved_chat,
+                output_dir=resolved_out_dir,
+                query=query.strip() if isinstance(query, str) else None,
+                media_type=media_type,
+                sender=sender,
+                occurrence=occurrence,
+            )
+        except MediaDownloadError as m_exc:
+            logger.warning(
+                "download_chat_media failed for chat=%r (%s): %s",
+                effective_chat,
+                m_exc.error_code,
+                m_exc.message,
+            )
+            return _error_payload(
+                m_exc.error_code,
+                m_exc.message,
+                chat_name=effective_chat,
+                **(m_exc.extra or {}),
+            )
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error in download_chat_media for chat=%r: %s",
+                effective_chat,
+                exc,
+            )
+            return _error_payload(
+                "unexpected_error",
+                str(exc),
+                chat_name=effective_chat,
+            )
 
 
 @mcp.tool(annotations=_ACTION_ANNOTATIONS)

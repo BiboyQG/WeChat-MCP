@@ -115,6 +115,36 @@ def test_mcp_v2_tools_annotations_schemas_and_ergonomics(
             }
         ),
     )
+    dl_calls: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        server_mod,
+        "download_chat_media_from_open_chat",
+        lambda resolved_chat, *, output_dir, query=None, media_type="any", sender=None, occurrence=1: (
+            dl_calls.append(
+                {
+                    "chat_name": resolved_chat,
+                    "output_dir": str(output_dir),
+                    "query": query,
+                    "media_type": media_type,
+                    "sender": sender,
+                    "occurrence": occurrence,
+                }
+            )
+            or {
+                "ok": True,
+                "chat_name": resolved_chat,
+                "saved_path": str(output_dir / "wechat_mcp_test_card.png"),
+                "filename": "wechat_mcp_test_card.png",
+                "media_type": "image" if media_type == "any" else media_type,
+                "mime_type": "image/png",
+                "size_bytes": 2116,
+                "sender": sender or "ME",
+                "matched_text": query,
+                "width": 240,
+                "height": 120,
+            }
+        ),
+    )
 
     async def _run() -> None:
         async with Client(server_mod.mcp) as client:
@@ -125,12 +155,18 @@ def test_mcp_v2_tools_annotations_schemas_and_ergonomics(
                 "list_recent_chats",
                 "fetch_messages_by_chat",
                 "get_chat_info",
+                "download_chat_media",
                 "reply_to_messages_by_chat",
                 "edit_contact_info",
                 "edit_group_chat_info",
                 "add_contact_by_wechat_id",
                 "publish_moment",
             }
+            dl_props = by_name["download_chat_media"].input_schema["properties"]
+            assert dl_props["media_type"]["enum"] == ["any", "image", "file"]
+            assert dl_props["occurrence"]["default"] == 1
+            assert by_name["download_chat_media"].annotations.read_only_hint is False
+            assert by_name["download_chat_media"].annotations.open_world_hint is False
             assert "media_paths" in by_name["publish_moment"].input_schema["properties"]
             fetch_props = by_name["fetch_messages_by_chat"].input_schema["properties"]
             assert "expand_forwarded" in fetch_props
@@ -262,6 +298,37 @@ def test_mcp_v2_tools_annotations_schemas_and_ergonomics(
             )
             assert r_info_miss["ok"] is False
             assert r_info_miss["error_code"] == "chat_not_found"
+
+            # 2c. download_chat_media active chat, case-insensitive reuse, invalid_argument, and chat_not_found
+            dl_tmp_dir = Path(__file__).resolve().parent
+            r_dl_cur = _extract_payload(
+                await client.call_tool(
+                    "download_chat_media",
+                    {"media_type": "image", "output_dir": str(dl_tmp_dir)},
+                )
+            )
+            assert r_dl_cur["ok"] is True
+            assert r_dl_cur["chat_name"] == "File Transfer"
+            assert r_dl_cur["media_type"] == "image"
+            assert dl_calls[-1]["chat_name"] == "File Transfer"
+
+            r_dl_blank_q = _extract_payload(
+                await client.call_tool(
+                    "download_chat_media",
+                    {"chat_name": "file transfer", "query": "   ", "output_dir": str(dl_tmp_dir)},
+                )
+            )
+            assert r_dl_blank_q["ok"] is False
+            assert r_dl_blank_q["error_code"] == "invalid_argument"
+
+            r_dl_miss = _extract_payload(
+                await client.call_tool(
+                    "download_chat_media",
+                    {"chat_name": "Unknown", "output_dir": str(dl_tmp_dir)},
+                )
+            )
+            assert r_dl_miss["ok"] is False
+            assert r_dl_miss["error_code"] == "chat_not_found"
 
             # 3. Disambiguation candidates on missing chat
             r_miss = _extract_payload(

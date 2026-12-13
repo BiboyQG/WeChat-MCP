@@ -3,7 +3,8 @@ name: wechat
 description: >-
   Automate WeChat 4.x on macOS via the wechat-mcp MCP tools: inspect active and
   recent chats, summarize or search chat history with non-overlapping offset
-  pagination, draft or send natural multi-bubble, quoted, or file/image IM
+  pagination, download chat images or file attachments locally for direct
+  inspection, draft or send natural multi-bubble, quoted, or file/image IM
   replies, triage unread or priority chats, inspect or edit contact and group
   chat metadata, add contacts by WeChat ID, and publish or stage Moments posts
   with photos or video. Use whenever the user mentions WeChat, Weixin, 微信,
@@ -27,6 +28,7 @@ Drive WeChat for Mac (`4.x+`, English or Simplified Chinese UI, Dark or Light Mo
   - `sender` is `"ME"`, `"OTHER"`, or `"UNKNOWN"` (centered system cards or service-account notifications). In group chats where member nicknames are displayed above bubbles, `"OTHER"` messages also include sparse `"sender_name": str` (omitted in 1:1 chats, `"ME"` / `"UNKNOWN"` records, or when group nicknames are hidden).
   - Forwarded multi-message bundles (`Chat History` / `聊天记录`) in the returned page are expanded automatically by default (`expand_forwarded=True`), adding `forwarded_title`, `forwarded_messages` (`[{"sender", "time", "text"}]`), and `forwarded_truncated` to that message while still counting as 1 top-level item for `limit`/`offset`/`next_offset`. Pass `expand_forwarded=False` during rapid multi-chat triage if forwarded bundle contents are not needed.
   - Messages come from 2D visual bubble segmentation + Apple Vision OCR; pure stickers, images, or voice notes without text inside a main-chat bubble may not appear as text lines (inside expanded forwarded bundles, image/media-only entries appear as `"[Image / non-text media]"`).
+- **Download chat images & file attachments for direct inspection**: When a chat contains photos, screenshots, PDFs, spreadsheets, or document cards that need visual or file-level analysis, call `download_chat_media(chat_name=..., query=..., media_type="any" | "image" | "file", sender=..., occurrence=1, output_dir=...)` (pass `query=None` for textless photos, or `query=".pdf"` / filename / screenshot text to target a specific attachment) and then read the returned `saved_path` directly.
 
 ## 3. Multi-Chat Triage
 
