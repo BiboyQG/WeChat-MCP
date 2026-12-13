@@ -80,24 +80,39 @@ _CANONICAL_SEARCH_SECTIONS: dict[str, str] = {
     "常用": "Most used",
     "contacts": "Contacts",
     "联系人": "Contacts",
+    "聯絡人": "Contacts",
     "group chats": "Group Chats",
     "群聊": "Group Chats",
+    "群組": "Group Chats",
+    "群组": "Group Chats",
     "chat history": "Chat History",
     "聊天记录": "Chat History",
+    "聊天記錄": "Chat History",
     "chat files": "Chat Files",
     "聊天文件": "Chat Files",
+    "聊天室檔案": "Chat Files",
+    "微信檔案": "Chat Files",
     "files": "Files",
     "文件": "Files",
+    "檔案": "Files",
     "favorites": "Favorites",
     "收藏": "Favorites",
     "official accounts": "Official Accounts",
     "公众号": "Official Accounts",
+    "公眾號": "Official Accounts",
+    "官方賬號": "Official Accounts",
+    "官方帳號": "Official Accounts",
     "subscriptions": "Subscriptions",
     "订阅号": "Subscriptions",
+    "訂閱號": "Subscriptions",
     "service accounts": "Service Accounts",
     "服务号": "Service Accounts",
+    "服務號": "Service Accounts",
+    "服務賬號": "Service Accounts",
+    "服務帳號": "Service Accounts",
     "channels": "Channels",
     "视频号": "Channels",
+    "影音號": "Channels",
     "moments": "Moments",
     "朋友圈": "Moments",
     "articles": "Articles",
@@ -106,17 +121,24 @@ _CANONICAL_SEARCH_SECTIONS: dict[str, str] = {
     "功能": "Features",
     "mini programs": "Mini Programs",
     "小程序": "Mini Programs",
+    "小程式": "Mini Programs",
     "recently used mini programs": "Mini Programs",
     "最近使用的小程序": "Mini Programs",
+    "最近使用的小程式": "Mini Programs",
     "recent searches": "Recent Searches",
     "最近搜索": "Recent Searches",
+    "最近在搜": "Recent Searches",
+    "最近搜尋": "Recent Searches",
+    "最近在搜尋": "Recent Searches",
     "internet search results": "Internet search results",
     "网络查找": "Internet search results",
     "搜一搜": "Internet search results",
+    "搜尋網路結果": "Internet search results",
     "more": "More",
     "更多": "More",
     "search results": "Search Results",
     "搜索结果": "Search Results",
+    "搜尋結果": "Search Results",
 }
 
 KNOWN_SEARCH_SECTIONS = frozenset(
@@ -134,14 +156,20 @@ SEARCH_SUBTITLE_PREFIXES = (
     "WeChat ID：",
     "微信号:",
     "微信号：",
+    "微信號:",
+    "微信號：",
     "[Chat History]",
     "［Chat History］",
     "[聊天记录]",
     "［聊天记录］",
+    "[聊天記錄]",
+    "［聊天記錄］",
     "Nickname:",
     "Nickname：",
     "昵称:",
     "昵称：",
+    "暱稱:",
+    "暱稱：",
 )
 
 _ELIDED_NARROW_TIME_RE = re.compile(
@@ -149,16 +177,16 @@ _ELIDED_NARROW_TIME_RE = re.compile(
     re.IGNORECASE,
 )
 _VIEW_ALL_RE = re.compile(
-    r"^(?:View\s+A[lI1]{2}(?:\b|\s*[（(])|(?:查看全部|展开全部)(?:$|\s*[（(\d]))",
+    r"^(?:(?:View|Show)\s+A[lI1]{2}(?:\b|\s*[（(])|(?:查看全部|展开全部|顯示全部|展開全部)(?:$|\s*[（(\d]))",
     re.IGNORECASE,
 )
 _TIME_LIKE_RE = re.compile(
     r"^(?:"
     r"(?:上午|下午|凌晨|早上|清晨|中午|傍晚|晚上)?\s*\d{1,2}[:：]\d{2}(?:\s?[AP]M)?"
-    r"|(?:Just\s+now|刚刚)"
+    r"|(?:Just\s+now|刚刚|剛剛)"
     r"|(?:Today|Yesterday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday"
     r"|Mon|Tue|Wed|Thu|Fri|Sat|Sun"
-    r"|今天|昨天|前天|(?:星期|周)[一二三四五六日天])"
+    r"|今天|昨天|前天|(?:星期|周|週)[一二三四五六日天])"
     r"(?:\s*(?:(?:上午|下午|凌晨|早上|清晨|中午|傍晚|晚上)\s*)?\d{1,2}[:：]\d{2}(?:\s?[AP]M)?)?"
     r"|\d{1,2}[./-]\d{1,2}(?:[./-]\d{2,4})?"
     r"|\d{2,4}[./-]\d{1,2}[./-]\d{1,2}"
@@ -1027,7 +1055,9 @@ def click_element_center(target: ScreenTarget | tuple[float, float]) -> None:
         click_screen_point(float(target[0]), float(target[1]))
 
 
-_EMPTY_SEARCH_HEADERS = frozenset({"recent searches", "最近搜索"})
+_EMPTY_SEARCH_HEADERS = frozenset(
+    {"recent searches", "最近搜索", "最近在搜", "最近搜尋", "最近在搜尋"}
+)
 
 
 def _is_empty_search_popup(popup_info: dict[str, Any]) -> bool:

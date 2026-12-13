@@ -57,6 +57,16 @@ Voice messages include sparse voice metadata keys (`"text"` holds the pure trans
 
 Internally, `fetch_messages_by_chat` auto-calibrates scroll-wheel polarity and pixels-per-line gain using 16-band 2D row-profile cross-correlation (supporting both native macOS scrolling and third-party smooth/reverse wheel tools such as Mos), segments 2D message bubbles and cards while excluding bare timestamps and associating group sender headers above `"OTHER"` bubbles (omitting `"sender_name"` in 1:1 chats, `"ME"` / `"UNKNOWN"` bubbles, or when group nicknames are hidden), and merges newly revealed history frames via semi-global suffix-to-prefix sequence alignment.
 
+### `search_chat_messages`
+
+**Signature**: `search_chat_messages(query: str, chat_name: str | null = null, limit: int = 20, offset: int = 0, max_chats: int = 5) -> dict`
+
+Searches WeChat's local full-text chat history across all conversations (`chat_name=null`) or within a single conversation (`chat_name="..."`) via `Cmd+F` (`Chat History` / `聊天记录`) → WeChat's standalone `Search chat history` (`SearchMsgWindow`) window, closing any newly opened search window automatically in `finally`:
+
+- **100% unread-safe read-only operation**: never calls `open_chat_for_contact`, never clicks `Contacts` / `Group Chats` rows or the right-pane `Enter` / `进入聊天` button, and enforces monotonic single-click spacing on left-pane session switches so the main WeChat window's active chat and unread red badges stay completely untouched.
+- **Ordering (`"order": "newest_first"`)**: returns matches in reverse chronological order (`newest -> oldest`), contrasting explicitly with `fetch_messages_by_chat` (`oldest -> newest`).
+- **Global fair-share quota & single-chat `offset` pagination**: in global mode (`chat_name=null`), scans up to `max(20, max_chats)` matching sessions into `matched_chats` and distributes `limit` fairly across up to `max_chats` sessions (rolling unused quota forward; pass `max_chats=0` for a fast session-only index). In single-chat mode (`chat_name="..."`), supports `offset >= 0` (`next_offset`) pagination and zero-click existence verification (`ok=true, total_matches=0` when the chat exists with zero hits vs `error_code="chat_not_found"` with `candidates={"contacts": [...], "group_chats": [...]}`).
+
 ### `get_chat_info`
 
 **Signature**: `get_chat_info(chat_name: str | null = null) -> dict`
@@ -141,6 +151,7 @@ The main MCP server implementation that:
 - Defines the tool functions decorated with `@mcp.tool()`
   - `list_recent_chats(limit=..., unread_only=...)`
   - `fetch_messages_by_chat(...)`
+  - `search_chat_messages(...)`
   - `get_chat_info(...)`
   - `download_chat_media(...)`
   - `reply_to_messages_by_chat(...)`
@@ -203,6 +214,13 @@ Implement multi-screen chat history extraction and native voice-message transcri
 - `estimate_canvas_background(image_1x, message_area)` / `detect_message_bubbles(image_1x, message_area)` - Segment 2D message bubbles and cards while excluding bare timestamps and canvas headers, classifying `ME` / `OTHER` / `UNKNOWN` via green fill, left/right avatar occupancy, and horizontal margins, and detecting group header-aligned avatars (`has_header_avatar`).
 - `classify_voice_bar(...)` / `group_bubbles_with_voice_transcripts(...)` / `transcribe_voice_bubble(...)` - Detect `1"`..`60"` `ME` & `OTHER` voice bars via speaker-icon/duration/width invariants, fuse expanded neutral transcript & translation sub-bubbles into composite units before viewport clipping, trigger WeChat's right-click `Audio to Text` / `语音转文字` with zero audio playback, poll zero-OCR 1x geometry until streaming conversion settles, and extract lossless UTF-8 text via Retina 2x OCR or `'transcribe'` `Copy`.
 - `fuse_bubbles_and_ocr(...)` / `merge_older_messages(older_visible, accumulated)` / `slice_messages_page(...)` / `fetch_messages_page(limit, offset, expand_forwarded, transcribe_voice)` - Group multiline bubble OCR, attach sparse `sender_name` headers above group `OTHER` bubbles, stitch upward scroll frames via semi-global suffix-to-prefix DP alignment (preserving short voice transcripts and backfilling top-clipped headers), and slice non-overlapping pagination windows.
+
+#### `src/wechat_mcp/search_chat_messages_utils.py`
+
+Implements zero-unread-impact local full-text chat history search via WeChat's standalone `SearchMsgWindow`:
+
+- `detect_search_msg_window_layout(...)` / `parse_search_msg_left_rows(...)` / `parse_search_detail_entries(...)` - Dynamically detect the 4-zone `SearchMsgWindow` layout across Dark/Light Mode and font-scaled window sizes, preserve `#07C160` green-highlighted matched keywords in both session titles and single-column detail rows, and parse trilingual (`EN` / `简中` / `繁中`) match counts.
+- `search_chat_messages_workflow(...)` / `verify_chat_exists_zero_click(...)` / `close_owned_search_msg_window(...)` - Drive `Cmd+F` (`Chat History`) safely into `SearchMsgWindow` with left-pane coordinate fencing, anti-double-click spacing, fair-share multi-chat quota distribution, single-chat `offset` pagination, zero-click `chat_not_found` disambiguation, and 3-stage owned-window `finally` cleanup.
 
 #### `src/wechat_mcp/download_chat_media_utils.py`
 

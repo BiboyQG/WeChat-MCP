@@ -23,7 +23,7 @@ An MCP server that automates WeChat 4.x+ on macOS using native Apple Vision OCR,
 - 🏷️ Inspect read-only contact & group metadata (`get_chat_info`: group member count, `Group Notice`, visible members, local remark & group alias, or contact WeChat ID, nickname, remark, description, tags, region, source) and edit 1-on-1 contact remarks/descriptions or group local remarks & aliases
 - 📷 Publish Moments posts with text, up to 9 ordered photos, or a video (plus optional draft-only mode)
 - 👥 Add contacts using WeChat ID with configurable privacy
-- 🔍 Smart chat search with exact name matching
+- 🔍 Read-only local full-text chat history search (`search_chat_messages`) across all chats or within one chat without switching the active conversation or clearing unread badges
 - 🧩 Bundled **Plugin + `wechat` Skill** (`plugins/wechat-mcp/`) for Claude Code, Codex, and Antigravity
 
 ## Quick Setup
@@ -124,6 +124,7 @@ wechat-mcp --transport sse --host 127.0.0.1 --port 8000
 
 - **`list_recent_chats`** - Zero-click inbox triage of the active chat and recent sidebar sessions (`chat_name`, `time`, `preview`, `unread`, `unread_badge`, `unread_count`, `mentioned_me`, `has_draft`, with optional `limit` & `unread_only` scrolling)
 - **`fetch_messages_by_chat`** - Fetch chat messages with non-overlapping `limit` / `offset` pagination, sparse group `sender_name` attribution on `"OTHER"` bubbles, automatic forwarded `Chat History` / `聊天记录` expansion (`expand_forwarded=True`), and native WeChat voice-message transcription (`transcribe_voice=True` via `Audio to Text` / `语音转文字` with zero audio playback, or omit `chat_name` to read the open chat)
+- **`search_chat_messages`** - Search WeChat's local full-text chat history globally or within a single `chat_name` (`limit`, `offset`, `max_chats`) in 100% read-only `newest_first` order without switching the active chat or clearing unread red badges
 - **`get_chat_info`** - Read-only contact, group, or built-in chat metadata via the `Chat Info` (`...`) drawer (group `member_count`, `group_name`, `group_notice`, `group_remark`, `my_alias_in_group`, `members`, or contact `wechat_id`, `nickname`, `remark`, `description`, `tags`, `region`, `source`, plus mute/pin toggles)
 - **`download_chat_media`** - Save an image bubble or file attachment card from a chat to a local directory (`query`, `media_type`, `sender`, `occurrence`, `output_dir`) and return its `saved_path`, `mime_type`, `size_bytes`, and image `width`/`height`
 - **`reply_to_messages_by_chat`** - Open a chat and send a single reply, a `list[str]` of sequential bubbles, `1..9` local files/images (`file_paths`), or a quoted reply targeting an earlier message (`quote_message`, `quote_sender`, `quote_occurrence`)

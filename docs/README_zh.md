@@ -23,7 +23,7 @@
 - 🏷️ 只读查看联系人与群聊详情（`get_chat_info`：群人数、`群公告`、群成员列表、群备注与本人群昵称，以及单聊微信号、原昵称、备注、描述、标签、地区、来源与免打扰/置顶状态），或修改单聊备注/描述、群聊本地备注与本人在群内的昵称
 - 📷 发布纯文字、最多 9 张保序图片或单视频朋友圈，并支持仅填充草稿模式（`publish=False`）
 - 👥 通过微信号添加联系人并配置隐私选项
-- 🔍 智能聊天搜索，支持精确名称匹配
+- 🔍 零清未读只读本地聊天记录全文检索（`search_chat_messages`），支持跨全库公平配额检索或单会话 `offset` 翻页，不切换主窗口当前会话、不清除任何未读红点
 - 🧩 内置跨平台 **Plugin + `wechat` Skill**（`plugins/wechat-mcp/`），一键适配 Claude Code、Codex 与 Antigravity
 
 ## 快速接入（Quick Setup）
@@ -124,6 +124,7 @@ wechat-mcp --transport sse --host 127.0.0.1 --port 8000
 
 - **`list_recent_chats`** - 零点击只读分拣当前打开会话与左侧最近会话（含未读数字/免打扰红点、`@我`、草稿标记、时间、消息预览，支持 `limit` / `unread_only` 侧栏滚动并自动回顶）
 - **`fetch_messages_by_chat`** - 支持 `limit` / `offset` 无重复翻页获取聊天消息（群聊 `"OTHER"` 气泡稀疏附带 `sender_name`），默认自动展开合并转发聊天记录（`expand_forwarded=True`）并触发微信原生语音转文字（`transcribe_voice=True`，全程静音不外放音频；省略 `chat_name` 时直接读取当前活跃会话）
+- **`search_chat_messages`** - 100% 只读检索微信本地聊天记录（支持跨全库 `max_chats` 公平配额或指定 `chat_name` + `offset` 翻页，按 `newest_first` 时间倒序返回匹配消息与命中会话汇总，绝不切换主会话或消除未读红点）
 - **`get_chat_info`** - 只读读取联系人、群聊或内置会话详情（群人数、公共群名、只读群公告摘要、群本地备注、我的群昵称、可见成员列表，或联系人微信号、原昵称、备注、描述、标签、地区、来源及免打扰/置顶开关，自动关闭抽屉）
 - **`download_chat_media`** - 将聊天中的图片气泡或文件卡片下载保存到本地目录（支持 `query`、`media_type`、`sender`、`occurrence`、`output_dir`），返回 `saved_path`、`mime_type`、`size_bytes` 及图片宽高
 - **`reply_to_messages_by_chat`** - 打开指定会话并发送单条、`list[str]` 多条连续气泡、`1..9` 个本地文件/图片（`file_paths`），或引用指定历史消息（`quote_message`、`quote_sender`、`quote_occurrence`）的回复

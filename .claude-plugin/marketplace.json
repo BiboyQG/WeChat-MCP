@@ -8,7 +8,7 @@
     {
       "name": "wechat-mcp",
       "source": "./plugins/wechat-mcp",
-      "description": "Automate WeChat 4.x on macOS via Apple Vision OCR: inspect recent chats and read-only contact/group profiles, read paginated history, download chat images and file attachments locally, send multi-bubble, quoted, or file/image replies, edit 1-on-1 contact remarks/descriptions and group local remarks/aliases, send friend requests by WeChat ID, and publish text/photo/video Moments."
+      "description": "Automate WeChat 4.x on macOS via Apple Vision OCR: inspect recent chats and read-only contact/group profiles, search local chat history without clearing unread badges, read paginated history with voice transcription, download chat images and file attachments locally, send multi-bubble, quoted, or file/image replies, edit 1-on-1 contact remarks/descriptions and group local remarks/aliases, send friend requests by WeChat ID, and publish text/photo/video Moments."
     }
   ]
 }

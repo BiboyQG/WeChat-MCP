@@ -36,6 +36,11 @@ from .reply_to_messages_by_chat_utils import (
     send_quoted_messages,
     validate_reply_file_paths,
 )
+from .search_chat_messages_utils import (
+    SearchChatMessagesError,
+    search_chat_messages_workflow,
+    validate_search_chat_messages_arguments,
+)
 from .wechat_accessibility import (
     get_current_chat_name,
     inspect_recent_chats,
@@ -55,25 +60,29 @@ _SERVER_INSTRUCTIONS = (
     "(1) Call list_recent_chats(limit=..., unread_only=...) for inbox triage (unread red badges/counts, "
     "`mentioned_me`, `has_draft`, timestamps, and message previews without clicking or clearing unread state) "
     "or when you need the active chat title or visible recent sessions. "
-    "(2) Call fetch_messages_by_chat(chat_name, limit=..., offset=0) before replying (group OTHER "
-    "messages carry sparse `sender_name` when group nicknames are visible, forwarded "
-    "'Chat History' / '聊天记录' bundles are expanded automatically into `forwarded_messages` by default, "
-    "and voice bubbles are natively transcribed via WeChat 'Audio to Text' / '语音转文字' into `text` with "
-    "sparse `is_voice=True`, `voice_transcribed`, and `voice_duration_sec` without playing audio out loud — "
-    "pass expand_forwarded=False or transcribe_voice=False during quick multi-chat triage or when unread "
-    "voice red dots must remain untouched); "
+    "(2) Call search_chat_messages(query, chat_name=..., limit=..., offset=0, max_chats=...) to search "
+    "WeChat's local full-text chat history across all chats or within one chat without switching the main "
+    "chat pane or clearing unread badges; note that search results are ordered `newest_first` (reverse "
+    "chronological), unlike fetch_messages_by_chat which returns `oldest -> newest`. "
+    "(3) Call fetch_messages_by_chat(chat_name, limit=..., offset=0) before replying or when surrounding "
+    "chronological context is needed (group OTHER messages carry sparse `sender_name` when group nicknames "
+    "are visible, forwarded 'Chat History' / '聊天记录' bundles are expanded automatically into "
+    "`forwarded_messages` by default, and voice bubbles are natively transcribed via WeChat 'Audio to Text' / "
+    "'语音转文字' into `text` with sparse `is_voice=True`, `voice_transcribed`, and `voice_duration_sec` "
+    "without playing audio out loud — pass expand_forwarded=False or transcribe_voice=False during quick "
+    "multi-chat triage or when unread voice red dots must remain untouched); "
     "if more older context is needed and has_more is true, call again with offset=next_offset so newer "
     "messages already in context are not duplicated. "
-    "(3) When error_code is 'chat_not_found', pick an exact display name from candidates (or ask the user to "
+    "(4) When error_code is 'chat_not_found', pick an exact display name from candidates (or ask the user to "
     "disambiguate) instead of guessing. "
-    "(4) Keep replies natural for instant messaging (no surrounding quotes or speaker prefixes); pass a "
+    "(5) Keep replies natural for instant messaging (no surrounding quotes or speaker prefixes); pass a "
     "list[str] to reply_to_messages_by_chat when sending multiple short bubbles in one turn, pass "
     "file_paths (1..9 local file/image paths) when sending images, PDFs, documents, or archives, and set "
     "quote_message (with optional quote_sender / quote_occurrence) when quoting a specific earlier message. "
-    "(5) Use download_chat_media(chat_name, query=..., media_type=..., occurrence=...) to save "
+    "(6) Use download_chat_media(chat_name, query=..., media_type=..., occurrence=...) to save "
     "an image bubble or file card from a chat to a local directory so multimodal agents or local "
     "tools can inspect images, PDFs, or documents directly. "
-    "(6) Use get_chat_info(chat_name) for read-only contact/group metadata (member count, group notice, "
+    "(7) Use get_chat_info(chat_name) for read-only contact/group metadata (member count, group notice, "
     "group remark, my alias, visible members, or contact WeChat ID/nickname/remark/description/tags), "
     "edit_contact_info (remark / description) for 1-on-1 contacts, and edit_group_chat_info "
     "(local group_remark / my_alias_in_group) for groups; after changing a remark, use the returned "
@@ -424,6 +433,98 @@ def fetch_messages_by_chat(
                 exc,
             )
             return _error_payload("unexpected_error", str(exc), chat_name=chat_name)
+
+
+@mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
+def search_chat_messages(
+    query: str,
+    chat_name: str | None = None,
+    limit: int = 20,
+    offset: int = 0,
+    max_chats: int = 5,
+) -> dict[str, Any]:
+    """
+    Search WeChat's local full-text chat history across all conversations or within
+    a single conversation via WeChat's standalone `Search chat history` window.
+
+    100% read-only and unread-safe: never switches the main WeChat window's active
+    chat or clears unread red badges, and closes any newly opened search window
+    automatically before returning. Note that matched messages are returned in
+    `newest_first` (reverse chronological) order, unlike `fetch_messages_by_chat`
+    which orders messages `oldest -> newest`.
+
+    Args:
+    - `query`: Required non-empty search keyword or phrase.
+    - `chat_name`: Optional exact display name of a contact or group to restrict
+      search results to one conversation. Omit or pass `None` to search globally
+      across all local chat histories.
+    - `limit`: Maximum number of matched messages to return (`1..100`, default `20`).
+    - `offset`: Number of newest matches to skip (`>= 0`, default `0`) when paginating
+      within a single `chat_name` (`offset > 0` requires passing `chat_name`).
+    - `max_chats`: When `chat_name` is `None`, maximum number of matching sessions
+      to expand for message details (`0..20`, default `5`, distributing `limit` fairly
+      across sessions so a single high-volume group does not starve other matches;
+      pass `0` to return `matched_chats` session counts/previews only).
+
+    Returns a dict with:
+    - `ok`: bool
+    - `query`: normalized query string
+    - `scope`: `"global"` or `"chat"`
+    - `order`: `"newest_first"`
+    - `chat_name`, `total_matches`: included when `scope == "chat"`
+    - `matches`: list of `{"chat_name": str, "sender": str, "time": str | None, "text": str}`
+      ordered newest -> oldest within each session
+    - `matched_chats`: list of `{"chat_name": str, "match_count"?: int, "returned_count"?: int, ...}`
+    - `returned_count`, `offset`, `limit`, `has_more`, `next_offset` (`int | None`)
+    - On single-chat exact-match miss: `ok=False`, `error_code="chat_not_found"`, and
+      `candidates={"contacts": [...], "group_chats": [...]}`.
+    """
+    try:
+        validate_search_chat_messages_arguments(
+            query=query,
+            chat_name=chat_name,
+            limit=limit,
+            offset=offset,
+            max_chats=max_chats,
+        )
+    except SearchChatMessagesError as v_exc:
+        return _error_payload(v_exc.error_code, v_exc.message, **v_exc.extra)
+
+    with _run_serialized():
+        logger.info(
+            "Tool search_chat_messages called (query=%r, chat=%r, limit=%r, offset=%r, max_chats=%r)",
+            query,
+            chat_name,
+            limit,
+            offset,
+            max_chats,
+        )
+        try:
+            return search_chat_messages_workflow(
+                query=query,
+                chat_name=chat_name,
+                limit=limit,
+                offset=offset,
+                max_chats=max_chats,
+            )
+        except SearchChatMessagesError as s_exc:
+            logger.warning(
+                "search_chat_messages failed (%s) for query=%r chat=%r: %s",
+                s_exc.error_code,
+                query,
+                chat_name,
+                s_exc.message,
+            )
+            return _error_payload(s_exc.error_code, s_exc.message, **s_exc.extra)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error in search_chat_messages (query=%r, chat=%r): %s",
+                query,
+                chat_name,
+                exc,
+            )
+            extra = {"chat_name": chat_name} if chat_name is not None else {}
+            return _error_payload("unexpected_error", str(exc), **extra)
 
 
 @mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)

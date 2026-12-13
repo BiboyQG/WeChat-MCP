@@ -116,6 +116,49 @@ def test_mcp_v2_tools_annotations_schemas_and_ergonomics(
         ),
     )
     dl_calls: list[dict[str, object]] = []
+    search_calls: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        server_mod,
+        "search_chat_messages_workflow",
+        lambda query, chat_name=None, limit=20, offset=0, max_chats=5: (
+            search_calls.append(
+                {
+                    "query": query,
+                    "chat_name": chat_name,
+                    "limit": limit,
+                    "offset": offset,
+                    "max_chats": max_chats,
+                }
+            )
+            or {
+                "ok": True,
+                "query": query.strip(),
+                "scope": "chat" if chat_name else "global",
+                "order": "newest_first",
+                **({"chat_name": chat_name.strip(), "total_matches": 1} if chat_name else {}),
+                "matches": [
+                    {
+                        "chat_name": (chat_name.strip() if chat_name else "File Transfer"),
+                        "sender": "Alice",
+                        "time": "14:20",
+                        "text": f"hit:{query.strip()}",
+                    }
+                ],
+                "matched_chats": [
+                    {
+                        "chat_name": (chat_name.strip() if chat_name else "File Transfer"),
+                        "match_count": 1,
+                        "returned_count": 1,
+                    }
+                ],
+                "returned_count": 1,
+                "offset": offset,
+                "limit": limit,
+                "has_more": False,
+                "next_offset": None,
+            }
+        ),
+    )
     monkeypatch.setattr(
         server_mod,
         "download_chat_media_from_open_chat",
@@ -154,6 +197,7 @@ def test_mcp_v2_tools_annotations_schemas_and_ergonomics(
             assert set(by_name.keys()) == {
                 "list_recent_chats",
                 "fetch_messages_by_chat",
+                "search_chat_messages",
                 "get_chat_info",
                 "download_chat_media",
                 "reply_to_messages_by_chat",
@@ -162,6 +206,13 @@ def test_mcp_v2_tools_annotations_schemas_and_ergonomics(
                 "add_contact_by_wechat_id",
                 "publish_moment",
             }
+            search_props = by_name["search_chat_messages"].input_schema["properties"]
+            assert "query" in search_props
+            assert search_props["limit"]["default"] == 20
+            assert search_props["offset"]["default"] == 0
+            assert search_props["max_chats"]["default"] == 5
+            assert by_name["search_chat_messages"].annotations.read_only_hint is True
+            assert by_name["search_chat_messages"].annotations.open_world_hint is False
             dl_props = by_name["download_chat_media"].input_schema["properties"]
             assert dl_props["media_type"]["enum"] == ["any", "image", "file"]
             assert dl_props["occurrence"]["default"] == 1
@@ -257,6 +308,42 @@ def test_mcp_v2_tools_annotations_schemas_and_ergonomics(
             assert r_cur["ok"] is True
             assert r_cur["chat_name"] == "File Transfer"
             assert r_cur["next_offset"] == 1
+
+            # 2b. search_chat_messages (global, single-chat, and invalid arguments)
+            r_search_global = _extract_payload(
+                await client.call_tool("search_chat_messages", {"query": "发票"})
+            )
+            assert r_search_global["ok"] is True
+            assert r_search_global["scope"] == "global"
+            assert r_search_global["order"] == "newest_first"
+            assert search_calls[-1] == {
+                "query": "发票",
+                "chat_name": None,
+                "limit": 20,
+                "offset": 0,
+                "max_chats": 5,
+            }
+            r_search_chat = _extract_payload(
+                await client.call_tool(
+                    "search_chat_messages",
+                    {"query": "发票", "chat_name": "File Transfer", "limit": 10, "offset": 5},
+                )
+            )
+            assert r_search_chat["ok"] is True
+            assert r_search_chat["scope"] == "chat"
+            assert r_search_chat["chat_name"] == "File Transfer"
+            for bad_search in (
+                {"query": "   "},
+                {"query": "ok", "offset": 5},
+                {"query": "ok", "limit": 0},
+                {"query": "ok", "max_chats": 25},
+                {"query": "ok", "chat_name": "   "},
+            ):
+                r_bad_s = _extract_payload(
+                    await client.call_tool("search_chat_messages", bad_search)
+                )
+                assert r_bad_s["ok"] is False
+                assert r_bad_s["error_code"] == "invalid_argument"
 
             r_ci = _extract_payload(
                 await client.call_tool(

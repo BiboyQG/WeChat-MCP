@@ -14,6 +14,20 @@ from PIL import Image, ImageChops
 from .logging_config import logger
 
 MAIN_WINDOW_TITLES = frozenset({"Weixin", "微信", "WeChat"})
+SEARCH_MSG_WINDOW_TITLES = frozenset(
+    {
+        "Search chat history",
+        "搜索聊天记录",
+        "搜尋聊天記錄",
+    }
+)
+UNIQUE_CHAT_SEARCH_WINDOW_TITLES = frozenset(
+    {
+        "Search Chat History",
+        "查找聊天内容",
+        "尋找聊天內容",
+    }
+)
 EXCLUDED_MAIN_WINDOW_TITLES = frozenset(
     {
         "Moments",
@@ -27,6 +41,8 @@ EXCLUDED_MAIN_WINDOW_TITLES = frozenset(
         "设置",
         "Select File",
         "选择文件",
+        *SEARCH_MSG_WINDOW_TITLES,
+        *UNIQUE_CHAT_SEARCH_WINDOW_TITLES,
     }
 )
 
@@ -42,11 +58,26 @@ def is_chat_history_window_title(title: str) -> bool:
     return bool(cleaned) and bool(CHAT_HISTORY_WINDOW_TITLE_RE.match(cleaned))
 
 
+def is_search_msg_window_title(title: str, *, case_insensitive: bool = False) -> bool:
+    """Return True when `title` matches WeChat's standalone `Search chat history` (`SearchMsgWindow`) title."""
+    cleaned = " ".join(title.strip().split())
+    if not cleaned or cleaned in UNIQUE_CHAT_SEARCH_WINDOW_TITLES:
+        return False
+    if cleaned in SEARCH_MSG_WINDOW_TITLES:
+        return True
+    if case_insensitive:
+        lowered = cleaned.casefold()
+        return any(t.casefold() == lowered for t in SEARCH_MSG_WINDOW_TITLES)
+    return False
+
+
 def is_excluded_main_window_title(title: str) -> bool:
-    """Return True when `title` belongs to a known auxiliary or forwarded-history WeChat window."""
+    """Return True when `title` belongs to a known auxiliary, search, or forwarded-history WeChat window."""
     cleaned = title.strip()
-    return cleaned in EXCLUDED_MAIN_WINDOW_TITLES or is_chat_history_window_title(
-        cleaned
+    return (
+        cleaned in EXCLUDED_MAIN_WINDOW_TITLES
+        or is_chat_history_window_title(cleaned)
+        or is_search_msg_window_title(cleaned)
     )
 
 
