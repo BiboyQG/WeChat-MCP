@@ -10,7 +10,7 @@ Because WeChat 4.x for Mac hides its internal macOS Accessibility (`AXUIElement`
 
 ## Tools exposed to MCP clients
 
-The server is implemented in `src/wechat_mcp/mcp_server.py` (using `MCPServer` from `mcp 2.x` with `ToolAnnotations`, server-level workflow `instructions`, and a worker-thread GUI mutex) and exposes seven `@mcp.tool()` functions:
+The server is implemented in `src/wechat_mcp/mcp_server.py` (using `MCPServer` from `mcp 2.x` with `ToolAnnotations`, server-level workflow `instructions`, and a worker-thread GUI mutex) and exposes eight `@mcp.tool()` functions:
 
 ### `list_recent_chats`
 
@@ -39,6 +39,16 @@ Once open, it fetches up to `limit` (`1..200`) top-level messages skipping the n
 ```
 
 Internally, `fetch_messages_by_chat` auto-calibrates scroll-wheel polarity and pixels-per-line gain using 16-band 2D row-profile cross-correlation (supporting both native macOS scrolling and third-party smooth/reverse wheel tools such as Mos), segments 2D message bubbles and cards while excluding bare timestamps and associating group sender headers above `"OTHER"` bubbles (omitting `"sender_name"` in 1:1 chats, `"ME"` / `"UNKNOWN"` bubbles, or when group nicknames are hidden), and merges newly revealed history frames via semi-global suffix-to-prefix sequence alignment.
+
+### `get_chat_info`
+
+**Signature**: `get_chat_info(chat_name: str | null = null) -> dict`
+
+Inspects read-only metadata for the currently open chat (`chat_name=null`) or a named contact/group/built-in session via WeChat's `Chat Info` (`...`) drawer (and the 1-on-1 Contact Profile Card), closing any opened drawer or profile card automatically in `finally`:
+
+- **Group chats (`chat_type="group"`)**: returns `member_count`, `group_name`, `group_notice` (read-only drawer preview; never clicks `Group Notice` to avoid opening editable admin dialogs), `group_notice_truncated`, `group_remark`, `my_alias_in_group`, `members` (4-column grid captions), `members_truncated`, `mute_notifications`, `pin_to_top`, and `display_member_names` (scrolling tall drawers on compact windows if needed).
+- **1-on-1 contacts (`chat_type="contact"`)**: opens the slot-0 Contact Profile Card in strictly zero-secondary-click read-only mode to extract `nickname`, `wechat_id`, `remark`, `description`, `tags` (`list[str]`), `region`, `source`, `mute_notifications`, and `pin_to_top`.
+- **Built-in / drawerless sessions (`chat_type="builtin"`)**: returns `{"ok": true, "chat_name": "...", "chat_type": "builtin", "drawer_available": bool, "mute_notifications": bool | null, "pin_to_top": bool | null}` with zero unnecessary clicks on `"File Transfer"` / `"WeChat Team"`.
 
 ### `reply_to_messages_by_chat`
 
@@ -105,6 +115,7 @@ The main MCP server implementation that:
 - Defines the tool functions decorated with `@mcp.tool()`
   - `list_recent_chats(limit=..., unread_only=...)`
   - `fetch_messages_by_chat(...)`
+  - `get_chat_info(...)`
   - `reply_to_messages_by_chat(...)`
   - `edit_contact_info(...)`
   - `edit_group_chat_info(...)`
@@ -172,10 +183,11 @@ Contains the helpers used by `reply_to_messages_by_chat`:
 - `compute_composer_input_point(composer_area)` / `find_input_field()` / `send_messages(messages)` - Focus the composer text zone, paste single or multi-bubble messages via `NSPasteboard`, and synthesize `Return`.
 - `send_quoted_messages(...)` / `detect_composer_quote_chip(...)` / `score_quote_candidate(...)` / `compute_safe_bubble_right_click_point(...)` / `find_quote_menu_item(...)` - Dismiss stale composer quote pills, scroll to locate target bubbles, synthesize safe non-URL right-clicks, click `Quote` / `引用`, verify post-`Return` send completion (with single upper-line focus recovery), and clean up unsent quote state on abort.
 
-#### `src/wechat_mcp/edit_chat_info_utils.py`
+#### `src/wechat_mcp/get_chat_info_utils.py` & `src/wechat_mcp/edit_chat_info_utils.py`
 
-Implements contact and group chat metadata editing:
+Implement read-only inspection and write editing of contact and group chat metadata:
 
+- `get_chat_info_for_open_chat(...)` / `parse_contact_profile_card(...)` / `extract_group_drawer_members(...)` / `inspect_drawer_toggle_state(...)` - Inspect group member counts, 4-column member grids, multi-frame `Group Notice` / `Remark` / `My Alias in Group` sections, right-column switch states, and 1-on-1 Contact Profile Cards (`wechat_id`, `nickname`, `remark`, `description`, `tags`, `region`, `source`) with guaranteed `finally` drawer/overlay closure.
 - `edit_contact_info(...)` / `edit_group_chat_info(...)` - Drive the `Chat Info` (`...`) drawer, slot-0 contact profile card / `Edit Contact` (`设置备注和标签`) form, and group `Remark` / `My Alias in Group` controls across inline `QLineEdit` and modal dialog states, enforcing `Group Name` safety aborts and post-edit `chat_header` title readback.
 
 #### `src/wechat_mcp/logging_config.py`

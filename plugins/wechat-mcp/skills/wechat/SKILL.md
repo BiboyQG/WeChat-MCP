@@ -47,8 +47,9 @@ When asked to check multiple chats or catch up on unread updates:
   - Never commit money, schedules/deadlines, binding approvals, or private third-party information on the user's behalf without explicit confirmation.
   - When the user asks to "auto-reply" to a high-stakes or ambiguous message, draft the reply and confirm with the user first (or send only a explicitly requested acknowledgment).
 
-## 5. Editing Contact & Group Chat Info, Adding Contacts & Moments
+## 5. Inspecting & Editing Contact / Group Chat Info, Adding Contacts & Moments
 
+- **Read-only chat & profile metadata**: Call `get_chat_info(chat_name=...)` (or omit `chat_name` for the active chat) to inspect `chat_type` (`"group"`, `"contact"`, or `"builtin"`), group `member_count`, `group_name`, `group_notice`, `group_remark`, `my_alias_in_group`, visible `members`, or contact `wechat_id`, `nickname`, `remark`, `description`, `tags`, `region`, `source`, and `mute_notifications` / `pin_to_top` switches without modifying anything.
 - **Contact remark & description**: Call `edit_contact_info(chat_name, remark=..., description=...)` (`None` = leave unchanged, `""` = clear). When `remark` changes, use the returned `chat_name` for any subsequent calls to that contact.
 - **Group local remark & my group alias**: Call `edit_group_chat_info(chat_name, group_remark=..., my_alias_in_group=...)` (`None` = leave unchanged, `""` = clear). `group_remark` is a private local alias visible only to the user (never changes the public `Group Name`), whereas `my_alias_in_group` updates the user's own display nickname seen by group members. Use the returned `chat_name` for subsequent calls if `group_remark` changed.
 - **Friend requests**: Call `add_contact_by_wechat_id(wechat_id, friending_msg=..., remark=..., privacy="all" | "chats_only", hide_my_posts=..., hide_their_posts=...)`. Report `error_code: "already_contact"` or `"user_not_found"` directly without retrying blindly.

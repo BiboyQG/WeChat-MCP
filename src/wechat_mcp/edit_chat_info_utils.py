@@ -49,7 +49,7 @@ OpenedDrawer = tuple[WindowSnapshot, Rect, list[OCRTextBox], bool]
 
 _CHAT_INFO_HEADER_LABELS = frozenset({"chat info", "聊天信息"})
 _CHAT_INFO_GROUP_HEADER_RE = re.compile(
-    r"^(?:chat info|聊天信息)\s*[（(]\s*\d+\s*[)）]$", re.IGNORECASE
+    r"^(?:chat info|聊天信息)\s*[（(]\s*(\d+)\s*[)）]$", re.IGNORECASE
 )
 _DRAWER_EXACT_MARKER_LABELS = frozenset(
     {
@@ -66,7 +66,15 @@ _DRAWER_EXACT_MARKER_LABELS = frozenset(
         "save to contacts",
         "保存到通讯录",
         "display member names",
+        "display group member names",
+        "display members' nicknames",
+        "display members’ nicknames",
+        "display members nicknames",
         "show group member nicknames",
+        "show group member alias",
+        "show member names",
+        "on-screen names",
+        "on screen names",
         "显示群成员昵称",
         "group name",
         "群聊名称",
@@ -99,7 +107,15 @@ _GROUP_ONLY_SECTION_LABELS = frozenset(
         "我在本群的昵称",
         "我在群里的昵称",
         "display member names",
+        "display group member names",
+        "display members' nicknames",
+        "display members’ nicknames",
+        "display members nicknames",
         "show group member nicknames",
+        "show group member alias",
+        "show member names",
+        "on-screen names",
+        "on screen names",
         "显示群成员昵称",
         "save to contacts",
         "保存到通讯录",
@@ -229,7 +245,15 @@ _KNOWN_OTHER_SECTION_LABELS = frozenset(
         "video call",
         "视频聊天",
         "display member names",
+        "display group member names",
+        "display members' nicknames",
+        "display members’ nicknames",
+        "display members nicknames",
         "show group member nicknames",
+        "show group member alias",
+        "show member names",
+        "on-screen names",
+        "on screen names",
         "显示群成员昵称",
         "mute notifications",
         "消息免打扰",

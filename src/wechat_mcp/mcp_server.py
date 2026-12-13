@@ -19,6 +19,7 @@ from .edit_chat_info_utils import (
     edit_group_chat_info as _edit_group_chat_info,
 )
 from .fetch_messages_by_chat_utils import fetch_messages_page
+from .get_chat_info_utils import get_chat_info_for_open_chat
 from .logging_config import logger
 from .publish_moment_utils import publish_moment as _publish_moment
 from .reply_to_messages_by_chat_utils import (
@@ -56,7 +57,9 @@ _SERVER_INSTRUCTIONS = (
     "(4) Keep replies natural for instant messaging (no surrounding quotes or speaker prefixes); pass a "
     "list[str] to reply_to_messages_by_chat when sending multiple short bubbles in one turn, and set "
     "quote_message (with optional quote_sender / quote_occurrence) when quoting a specific earlier message. "
-    "(5) Use edit_contact_info (remark / description) for 1-on-1 contacts and edit_group_chat_info "
+    "(5) Use get_chat_info(chat_name) for read-only contact/group metadata (member count, group notice, "
+    "group remark, my alias, visible members, or contact WeChat ID/nickname/remark/description/tags), "
+    "edit_contact_info (remark / description) for 1-on-1 contacts, and edit_group_chat_info "
     "(local group_remark / my_alias_in_group) for groups; after changing a remark, use the returned "
     "`chat_name` for subsequent calls."
 )
@@ -369,6 +372,74 @@ def fetch_messages_by_chat(
         except Exception as exc:
             logger.exception(
                 "Error in fetch_messages_by_chat for chat=%r: %s",
+                chat_name,
+                exc,
+            )
+            return _error_payload("unexpected_error", str(exc), chat_name=chat_name)
+
+
+@mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
+def get_chat_info(
+    chat_name: str | None = None,
+) -> dict[str, Any]:
+    """
+    Inspect read-only metadata for a WeChat contact, group chat, or built-in session
+    via WeChat's `Chat Info` (`...`) drawer (and 1-on-1 Contact Profile Card), closing
+    any opened drawer or profile card automatically afterward.
+
+    Args:
+    - `chat_name`: Exact display name of the contact or group. Omit or pass `None` to
+      inspect whichever chat is currently open in WeChat (switching to a non-active
+      chat focuses that session in WeChat UI without modifying any settings or messages).
+
+    Returns a dict with:
+    - For `"group"` (`chat_type="group"`):
+      `ok`, `chat_name`, `chat_type`, `member_count`, `group_name`, `group_notice`
+      (read-only drawer preview; never clicks `Group Notice`), `group_notice_truncated`,
+      `group_remark`, `my_alias_in_group`, `members` (visible member captions),
+      `members_truncated`, `mute_notifications`, `pin_to_top`, `display_member_names`.
+    - For `"contact"` (`chat_type="contact"`):
+      `ok`, `chat_name`, `chat_type`, `nickname`, `wechat_id`, `remark`, `description`,
+      `tags`, `region`, `source`, `mute_notifications`, `pin_to_top`.
+    - For `"builtin"` (`chat_type="builtin"`, e.g. `"File Transfer"` / `"WeChat Team"`):
+      `ok`, `chat_name`, `chat_type`, `drawer_available`, `mute_notifications`, `pin_to_top`.
+    """
+    with _run_serialized():
+        logger.info("Tool get_chat_info called for chat=%r", chat_name)
+        try:
+            resolved_chat: str | None = None
+            if chat_name is not None:
+                if not isinstance(chat_name, str) or not chat_name.strip():
+                    return _error_payload(
+                        "invalid_argument",
+                        "chat_name must be a non-empty string or None",
+                        chat_name=chat_name,
+                    )
+                resolved_chat, err_payload = _resolve_or_open_chat(chat_name)
+                if err_payload is not None or resolved_chat is None:
+                    return err_payload or _error_payload(
+                        "chat_not_found",
+                        f"Could not open chat {chat_name!r}",
+                        chat_name=chat_name,
+                    )
+
+            return get_chat_info_for_open_chat(resolved_chat=resolved_chat)
+        except ChatInfoEditError as exc:
+            logger.warning(
+                "get_chat_info failed (%s) for chat=%r: %s",
+                exc.error_code,
+                chat_name,
+                exc.message,
+            )
+            return _error_payload(
+                exc.error_code,
+                exc.message,
+                chat_name=chat_name,
+                **(exc.extra or {}),
+            )
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error in get_chat_info for chat=%r: %s",
                 chat_name,
                 exc,
             )

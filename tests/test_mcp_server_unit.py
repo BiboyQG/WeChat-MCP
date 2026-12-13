@@ -99,6 +99,22 @@ def test_mcp_v2_tools_annotations_schemas_and_ergonomics(
         "send_messages",
         lambda msgs: (sent_batches.append(list(msgs)) or list(msgs)),
     )
+    info_calls: list[str | None] = []
+    monkeypatch.setattr(
+        server_mod,
+        "get_chat_info_for_open_chat",
+        lambda resolved_chat=None: (
+            info_calls.append(resolved_chat)
+            or {
+                "ok": True,
+                "chat_name": resolved_chat or "File Transfer",
+                "chat_type": "builtin",
+                "drawer_available": False,
+                "mute_notifications": None,
+                "pin_to_top": None,
+            }
+        ),
+    )
 
     async def _run() -> None:
         async with Client(server_mod.mcp) as client:
@@ -108,6 +124,7 @@ def test_mcp_v2_tools_annotations_schemas_and_ergonomics(
             assert set(by_name.keys()) == {
                 "list_recent_chats",
                 "fetch_messages_by_chat",
+                "get_chat_info",
                 "reply_to_messages_by_chat",
                 "edit_contact_info",
                 "edit_group_chat_info",
@@ -127,6 +144,7 @@ def test_mcp_v2_tools_annotations_schemas_and_ergonomics(
             # Read-only vs local/open-world action annotations
             assert by_name["list_recent_chats"].annotations.read_only_hint is True
             assert by_name["fetch_messages_by_chat"].annotations.read_only_hint is True
+            assert by_name["get_chat_info"].annotations.read_only_hint is True
             assert by_name["reply_to_messages_by_chat"].annotations.read_only_hint is False
             assert by_name["edit_contact_info"].annotations.idempotent_hint is True
             assert by_name["edit_contact_info"].annotations.open_world_hint is False
@@ -216,6 +234,33 @@ def test_mcp_v2_tools_annotations_schemas_and_ergonomics(
             assert r_ci["offset"] == 10
             assert fetch_calls == [(10, 0, True), (10, 10, False)]
             assert open_calls == []  # Case-insensitive active-chat reuse avoided global search!
+
+            # 2b. get_chat_info active chat, case-insensitive reuse, invalid_argument, and chat_not_found
+            r_info_cur = _extract_payload(
+                await client.call_tool("get_chat_info", {})
+            )
+            assert r_info_cur["ok"] is True
+            assert r_info_cur["chat_type"] == "builtin"
+            assert info_calls[-1] is None
+
+            r_info_ci = _extract_payload(
+                await client.call_tool("get_chat_info", {"chat_name": "file transfer"})
+            )
+            assert r_info_ci["ok"] is True
+            assert info_calls[-1] == "File Transfer"
+            assert open_calls == []
+
+            r_info_blank = _extract_payload(
+                await client.call_tool("get_chat_info", {"chat_name": "   "})
+            )
+            assert r_info_blank["ok"] is False
+            assert r_info_blank["error_code"] == "invalid_argument"
+
+            r_info_miss = _extract_payload(
+                await client.call_tool("get_chat_info", {"chat_name": "Unknown"})
+            )
+            assert r_info_miss["ok"] is False
+            assert r_info_miss["error_code"] == "chat_not_found"
 
             # 3. Disambiguation candidates on missing chat
             r_miss = _extract_payload(

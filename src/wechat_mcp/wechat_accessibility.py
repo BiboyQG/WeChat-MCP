@@ -496,12 +496,16 @@ def _join_adjacent_text(left_text: str, right_text: str, gap_pt: float) -> str:
     return f"{left_text}{right_text}"
 
 
-def extract_chat_title_from_header(
+_HEADER_TRAILING_COUNT_RE = re.compile(r"\s*[（(]\s*(\d+)\s*[)）]$")
+_STANDALONE_HEADER_COUNT_RE = re.compile(r"^[（(]\s*(\d+)\s*[)）]$")
+
+
+def extract_chat_title_and_count_from_header(
     snapshot: WindowSnapshot, chat_header: Rect
-) -> str | None:
+) -> tuple[str | None, int | None]:
     """
-    Extract the active chat title from the chat header region while excluding
-    right-aligned header action icons ('...', add member, voice/video buttons).
+    Extract `(normalized_title, trailing_member_count)` from `chat_header` in a single
+    OCR pass while excluding right-aligned header action icons (`...`, call buttons).
     """
     right_pad = min(135.0, max(46.0, chat_header.width * 0.24))
     right_cutoff = max(chat_header.x + 40.0, chat_header.right - right_pad)
@@ -521,7 +525,7 @@ def extract_chat_title_from_header(
         and b.rect.x < right_cutoff
     ]
     if not bright_boxes:
-        return None
+        return (None, None)
 
     bright_boxes.sort(key=lambda b: b.rect.x)
     first = bright_boxes[0]
@@ -537,22 +541,56 @@ def extract_chat_title_from_header(
         combined_text = _join_adjacent_text(combined_text, box.text, gap)
         prev_right = max(prev_right, box.rect.right)
 
-    normalized = _normalize_chat_title(combined_text)
-    return normalized or None
+    count: int | None = None
+    matched_side_count = False
+    for box in sorted(boxes, key=lambda b: b.rect.x):
+        if (
+            box.rect.x >= right_cutoff
+            or abs(box.rect.center[1] - base_cy) > 12.0
+            or not (-2.0 <= (box.rect.x - prev_right) <= 28.0)
+        ):
+            continue
+        m_side = _STANDALONE_HEADER_COUNT_RE.match(box.text.strip())
+        if m_side is not None:
+            count = int(m_side.group(1))
+            matched_side_count = True
+            break
+
+    if not matched_side_count:
+        m_cnt = _HEADER_TRAILING_COUNT_RE.search(combined_text.strip())
+        if m_cnt is not None:
+            count = int(m_cnt.group(1))
+
+    normalized = (
+        combined_text.strip()
+        if matched_side_count
+        else _normalize_chat_title(combined_text)
+    )
+    return (normalized or None, count)
 
 
-def locate_chat_header_more_button(
+def extract_chat_title_from_header(
+    snapshot: WindowSnapshot, chat_header: Rect
+) -> str | None:
+    """
+    Extract the active chat title from the chat header region while excluding
+    right-aligned header action icons ('...', add member, voice/video buttons).
+    """
+    title, _ = extract_chat_title_and_count_from_header(snapshot, chat_header)
+    return title
+
+
+def detect_chat_header_more_button(
     image_1x: Image.Image, chat_header: Rect
-) -> tuple[float, float]:
+) -> tuple[float, float] | None:
     """
-    Locate the window-local center `(cx, cy)` of the top-right `...` (Chat Info)
-    button inside `chat_header`, adapting to Dark/Light Mode and arbitrary widths.
+    Detect the window-local center `(cx, cy)` of the top-right `...` (Chat Info)
+    three-dot icon inside `chat_header`, returning `None` when the header has no
+    `...` icon (e.g. `File Transfer`, `WeChat Team`, or service notification views).
     """
-    fallback_x = max(chat_header.x + 16.0, chat_header.right - 26.0)
-    fallback_y = chat_header.center[1]
     w, h = image_1x.size
     if w <= 16 or h <= 16 or chat_header.width < 48.0 or chat_header.height < 20.0:
-        return (fallback_x, fallback_y)
+        return None
 
     clamped = chat_header.clamp(float(w), float(h))
     scan_w = min(96.0, max(36.0, clamped.width * 0.42))
@@ -561,12 +599,12 @@ def locate_chat_header_more_button(
     y0 = max(0, int(clamped.y) + 8)
     y1 = min(h, int(clamped.bottom) - 8)
     if x1 - x0 < 12 or y1 - y0 < 8:
-        return (fallback_x, fallback_y)
+        return None
 
     rgb = image_1x if image_1x.mode == "RGB" else image_1x.convert("RGB")
     px = rgb.load()
     if px is None:
-        return (fallback_x, fallback_y)
+        return None
 
     rs: list[int] = []
     gs: list[int] = []
@@ -578,7 +616,7 @@ def locate_chat_header_more_button(
             gs.append(g)
             bs.append(b)
     if not rs:
-        return (fallback_x, fallback_y)
+        return None
     rs.sort()
     gs.sort()
     bs.sort()
@@ -601,7 +639,7 @@ def locate_chat_header_more_button(
             active_cols.append((x, sum_y / hits, hits))
 
     if not active_cols:
-        return (fallback_x, fallback_y)
+        return None
 
     # Group foreground columns across the ~3-6pt gaps between the three '...' dots.
     clusters: list[list[tuple[int, float, int]]] = [[active_cols[0]]]
@@ -611,14 +649,35 @@ def locate_chat_header_more_button(
         else:
             clusters.append([col])
 
+    min_cx = (
+        clamped.right - 52.0
+        if clamped.width >= 100.0
+        else clamped.x + clamped.width * 0.45
+    )
     for cluster in reversed(clusters):
         span_w = cluster[-1][0] - cluster[0][0] + 1
         total_hits = sum(c[2] for c in cluster)
         if 6 <= span_w <= 34 and total_hits >= 4:
             cx = sum(c[0] * c[2] for c in cluster) / total_hits
             cy = sum(c[1] * c[2] for c in cluster) / total_hits
-            return (float(cx), float(cy))
+            if cx >= min_cx:
+                return (float(cx), float(cy))
 
+    return None
+
+
+def locate_chat_header_more_button(
+    image_1x: Image.Image, chat_header: Rect
+) -> tuple[float, float]:
+    """
+    Locate the window-local center `(cx, cy)` of the top-right `...` (Chat Info)
+    button inside `chat_header`, falling back to the standard right-edge slot.
+    """
+    detected = detect_chat_header_more_button(image_1x, chat_header)
+    if detected is not None:
+        return detected
+    fallback_x = max(chat_header.x + 16.0, chat_header.right - 26.0)
+    fallback_y = chat_header.center[1]
     return (fallback_x, fallback_y)
 
 
