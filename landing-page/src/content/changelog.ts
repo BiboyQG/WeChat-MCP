@@ -24,6 +24,68 @@ export const changelogCopy = {
 
 export const releases: Release[] = [
   {
+    version: '0.3.1',
+    date: '2026-12-13',
+    title: {
+      en: 'Quote replies, contact and group remarks, internal pane resizing',
+      zh: '引用回复、联系人与群聊备注、内部分栏任意缩放',
+    },
+    summary: {
+      en: 'Expands the server to seven tools with native quote replies and 1-on-1 or group remark editing, adapts every workflow to arbitrary internal pane splitter positions, speeds up backward scrolling with pixel-unit wheel events and strip OCR, and trims PyObjC down to four frameworks.',
+      zh: '新增原生引用回复以及单聊、群聊备注编辑，工具扩展到七个；所有工作流适配主窗口内部分栏的任意拖拽比例；历史翻页改用像素级滚轮与增量条带 OCR；PyObjC 依赖精简为四个框架。',
+    },
+    install: 'pip install -U wechat-mcp-server',
+    groups: [
+      {
+        heading: { en: 'Tools and quote reply', zh: '工具与引用回复' },
+        items: [
+          {
+            en: '`reply_to_messages_by_chat` adds `quote_message`, `quote_sender` and `quote_occurrence`: finds the target bubble in history, attaches it through WeChat’s right-click `Quote` menu, verifies the 2D `QuoteChip` in the composer (catching recalled-message toasts as `quoted_content_unavailable`), and sends.',
+            zh: '`reply_to_messages_by_chat` 新增 `quote_message`、`quote_sender` 和 `quote_occurrence`：在历史里定位目标气泡，通过右键「引用」菜单挂载引用，做输入框二维 `QuoteChip` 校验（遇到已撤回提示时返回 `quoted_content_unavailable`），再发出回复。',
+          },
+          {
+            en: 'New `edit_contact_info(chat_name, remark=None, description=None)`: edits or clears (`""`) a 1-on-1 contact’s local remark and description, and returns the updated `chat_name`.',
+            zh: '新增 `edit_contact_info(chat_name, remark=None, description=None)`：修改或清空（`""`）单聊联系人的本地备注与描述，并返回更新后的 `chat_name`。',
+          },
+          {
+            en: 'New `edit_group_chat_info(chat_name, group_remark=None, my_alias_in_group=None)`: edits or clears your private local group remark and your own alias inside the group, with section exclusion and modal-abort guards so the public `Group Name` and `Group Notice` are never touched.',
+            zh: '新增 `edit_group_chat_info(chat_name, group_remark=None, my_alias_in_group=None)`：修改或清空仅自己可见的群聊本地备注与你在本群的昵称，带区域排除和弹窗中止保护，绝不改动公开的「群聊名称」与「群公告」。',
+          },
+        ],
+      },
+      {
+        heading: { en: 'Layout and internal panes', zh: '布局与内部分栏缩放' },
+        items: [
+          {
+            en: 'Dividers and target geometry adapt across arbitrary `sidebar_list`, `message_area` and `composer_area` splitter combinations — from `76pt` avatar-only and `123pt` elided narrow sidebars up to wide sidebars, `97pt` short message viewports, and tall composers across `500×444` to `1080×1879` portrait and `1920×1200` windows.',
+            zh: '分隔线检测与点击几何适配 `sidebar_list`、`message_area`、`composer_area` 的任意拖拽组合——覆盖 `76pt` 纯头像折叠侧栏、`123pt` 省略号窄侧栏到宽侧栏、`97pt` 矮消息区与高输入框，以及 `500×444` 到 `1080×1879` 竖屏、`1920×1200` 窗口。',
+          },
+          {
+            en: 'Composer state checks ignore macOS’s inline input-source capsule and WeChat 4.2.1’s dim voice-input hover placeholder while still catching single-character drafts, and wide-sidebar `Chat Info` drawers close via `Escape` without misclicking the session list.',
+            zh: '输入框状态检测忽略 macOS 内联输入法指示胶囊与微信 4.2.1 空框悬停语音提示，同时保留单字符草稿检出；宽侧栏下的「聊天信息」内嵌抽屉改走 `Escape` 收起，不误点左侧会话列表。',
+          },
+        ],
+      },
+      {
+        heading: { en: 'Scrolling, OCR and packaging', zh: '滚动、OCR 与打包' },
+        items: [
+          {
+            en: 'History pagination uses pixel-unit wheel events (`kCGScrollEventUnitPixel`), runs OCR only on newly revealed top strips, and verifies that the viewport returns to the bottom of the chat afterwards.',
+            zh: '历史翻页改用像素单位滚轮事件（`kCGScrollEventUnitPixel`），只对顶部新露出的条带做增量 OCR，并在读取结束后校验视口已回到会话底部。',
+          },
+          {
+            en: 'Targeted `en-US` Vision refinement runs on URL spans to keep case-sensitive links (such as `docs.qq.com/doc/...`) intact, and soft-wrapped URLs inside a bubble are unwrapped automatically.',
+            zh: '对链接区域做定向 `en-US` Vision 校正，保留 `docs.qq.com/doc/...` 等区分大小写的链接字符，并自动拼合气泡内软折行的长链接。',
+          },
+          {
+            en: 'Replaces the umbrella `pyobjc` meta-package with only `Cocoa`, `Quartz`, `Vision` and `ApplicationServices` for much smaller `uvx` installs, and caches the main-window capture and layout within each tool turn.',
+            zh: '用 `Cocoa`、`Quartz`、`Vision`、`ApplicationServices` 四个框架替代全量 `pyobjc` 元包，大幅缩小 `uvx` 首次安装体积，并在单次工具调用内复用主窗口截图与布局结果。',
+          },
+        ],
+      },
+    ],
+  },
+  {
     version: '0.3.0',
     date: '2026-12-12',
     title: { en: 'Apple Vision engine for WeChat 4.x', zh: '面向微信 4.x 的 Apple Vision 引擎' },
@@ -31,7 +93,7 @@ export const releases: Release[] = [
       en: 'WeChat 4.x hides the internal widget tree that 0.2.0 walked. This release replaces AX-tree traversal with window capture, Apple Vision OCR and 2D layout detection, supports all four UI presets, moves to the `mcp` 2.3 SDK with a reworked tool surface, and ships a plugin and skill for three coding agents.',
       zh: '微信 4.x 隐藏了 0.2.0 所依赖的内部控件树。这一版用窗口截图、Apple Vision OCR 和二维布局检测取代了 AX 树遍历，支持全部四种界面组合，升级到 `mcp` 2.3 SDK 并重做了工具接口，同时为三种 coding agent 提供 Plugin 和 skill。',
     },
-    install: 'pip install -U wechat-mcp-server',
+    install: 'pip install wechat-mcp-server==0.3.0',
     groups: [
       {
         heading: { en: 'Vision engine', zh: 'Vision 引擎' },
@@ -190,8 +252,8 @@ export const releases: Release[] = [
         heading: { en: 'Note', zh: '说明' },
         items: [
           {
-            en: 'Still built on the Accessibility tree, which WeChat 4.x hides. On WeChat 4.x use 0.3.0.',
-            zh: '仍然基于无障碍控件树，而微信 4.x 把它隐藏了。微信 4.x 请使用 0.3.0。',
+            en: 'Still built on the Accessibility tree, which WeChat 4.x hides. On WeChat 4.x use 0.3.1.',
+            zh: '仍然基于无障碍控件树，而微信 4.x 把它隐藏了。微信 4.x 请使用 0.3.1。',
           },
         ],
       },

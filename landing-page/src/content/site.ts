@@ -1,6 +1,6 @@
 import type { L10n } from '../prefs'
 
-export const VERSION = '0.3.0'
+export const VERSION = '0.3.1'
 
 export const links = {
   github: 'https://github.com/BiboyQG/WeChat-MCP',
@@ -43,8 +43,8 @@ export const hero = {
     zh: 'WeChat MCP 改为直接读窗口画面。',
   },
   summary: {
-    en: 'Earlier releases walked WeChat’s `AXUIElement` hierarchy and broke when 4.x stopped exposing it. v0.3.0 captures the WeChat window by `CGWindowID`, reads it with two passes of Apple `Vision` OCR, locates the panes and message bubbles from the pixels, and sends input through `CGEvent`. All of it runs on your Mac.',
-    zh: '此前的版本靠遍历微信的 `AXUIElement` 控件层级工作，4.x 不再暴露这棵树之后就失效了。v0.3.0 按 `CGWindowID` 单独截取微信窗口，用 Apple `Vision` 做两遍 OCR，从像素里定位分栏和消息气泡，再通过 `CGEvent` 合成点击与键盘输入。全部在本机完成。',
+    en: 'Earlier releases walked WeChat’s `AXUIElement` hierarchy and broke when 4.x stopped exposing it. WeChat MCP captures the WeChat window by `CGWindowID`, reads it with Apple `Vision` OCR, locates the panes and message bubbles from the pixels, and sends input through `CGEvent`. All of it runs on your Mac.',
+    zh: '此前的版本靠遍历微信的 `AXUIElement` 控件层级工作，4.x 不再暴露这棵树之后就失效了。WeChat MCP 按 `CGWindowID` 单独截取微信窗口，用 Apple `Vision` 做 OCR，从像素里定位分栏和消息气泡，再通过 `CGEvent` 合成点击与键盘输入。全部在本机完成。',
   },
 } satisfies Record<string, L10n>
 
@@ -99,8 +99,8 @@ export const pipeline = {
       readout: '4 dividers · 3 bubbles · 3 skipped',
       title: { en: '2D layout and bubble segmentation', zh: '二维布局与气泡分割' },
       body: {
-        en: 'Finds the dividers between the three panes, then segments solid bubbles and white or dark cards inside `message_area`. Timestamps drawn on the bare canvas and group sender names are left out. Each bubble is `ME`, `OTHER` or `UNKNOWN`, decided from green fill, avatar side and horizontal margins, in Dark and Light themes alike.',
-        zh: '先找出三栏之间的分隔线，再在 `message_area` 里分割实色气泡和白色、深色卡片。直接画在背景上的时间戳、群聊里的发送者名字不算消息。每个气泡按绿色填充、头像在哪一侧、左右边距判定为 `ME`、`OTHER` 或 `UNKNOWN`，深色、浅色主题都适用。',
+        en: 'Finds the dividers between `sidebar_list`, `message_area` and `composer_area` wherever you have dragged them, then segments solid bubbles and white or dark cards inside `message_area`. Timestamps drawn on the bare canvas and group sender names are left out. Each bubble is `ME`, `OTHER` or `UNKNOWN`, decided from green fill, avatar side and horizontal margins, in Dark and Light themes alike.',
+        zh: '不管 `sidebar_list`、`message_area` 和 `composer_area` 之间的分隔线被拖到什么比例，先找出各栏边界，再在 `message_area` 里分割实色气泡和白色、深色卡片。直接画在背景上的时间戳、群聊里的发送者名字不算消息。每个气泡按绿色填充、头像在哪一侧、左右边距判定为 `ME`、`OTHER` 或 `UNKNOWN`，深色、浅色主题都适用。',
       },
     },
     {
@@ -108,17 +108,17 @@ export const pipeline = {
       readout: 'accurate · zh-Hans zh-Hant en-US + en-US',
       title: { en: 'Dual-pass Apple Vision OCR', zh: '两遍 Apple Vision OCR' },
       body: {
-        en: 'One `VNImageRequestHandler` call carries two Accurate-level requests: one recognizes `zh-Hans`, `zh-Hant` and `en-US` together, the other is `en-US` only and refines the Latin text.',
-        zh: '一次 `VNImageRequestHandler` 调用里带两个 Accurate 级别的请求：一个同时识别 `zh-Hans`、`zh-Hant`、`en-US`，另一个只用 `en-US`，用来校正拉丁字符。',
+        en: 'An Accurate `VNRecognizeTextRequest` recognizes `zh-Hans`, `zh-Hant` and `en-US` together; when Latin tokens or URLs appear, an `en-US` pass refines them so case-sensitive document links stay intact and soft-wrapped URLs inside a bubble unwrap back into one line.',
+        zh: '一个 Accurate 级别的 `VNRecognizeTextRequest` 同时识别 `zh-Hans`、`zh-Hant`、`en-US`；画面里出现拉丁字符或链接时再跑一遍 `en-US` 校正，保留区分大小写的文档链接 ID，并把气泡内自动折行的长链接拼回同一行。',
       },
     },
     {
       api: 'CGEvent · NSPasteboard',
-      readout: '16 bands · Pearson r · Δy → sign, px/line',
+      readout: '16 bands · Pearson r · pixel scroll & restore',
       title: { en: 'Calibrated scroll and lossless input', zh: '滚动自动校准与无损输入' },
       body: {
-        en: 'Before paging back, the server measures what a wheel event actually does: a 16-band row profile of the message area is compared before and after with Pearson cross-correlation, which gives scroll direction and gain. That covers Natural Scrolling, Mos and LinearMouse. Text is pasted through `NSPasteboard` with the previous clipboard contents snapshotted and restored. Moments photos are staged as numbered files and picked in the `NSOpenPanel` list view, so they attach in order.',
-        zh: '向上翻历史之前，先测一次滚轮事件的实际效果：对消息区做 16 段行亮度剖面，滚动前后用 Pearson 互相关比对，得到滚动方向和增益。系统的自然滚动、Mos、LinearMouse 都能适配。文字通过 `NSPasteboard` 粘贴，粘贴前快照剪贴板、之后原样恢复。朋友圈图片先按序号编好文件名，再在 `NSOpenPanel` 的列表视图里选取，保证按顺序附上。',
+        en: 'Before paging back, a 16-band row profile of the message area is compared before and after a probe scroll with Pearson cross-correlation to calibrate scroll direction and pixel gain (Natural Scrolling, Mos and LinearMouse included), and the chat is scrolled back to the bottom once reading finishes. Text is pasted through `NSPasteboard` with the previous clipboard snapshotted and restored; Moments photos are staged as numbered files and picked in the `NSOpenPanel` list view in order.',
+        zh: '向上翻历史之前，先对消息区做 16 段行亮度剖面并用 Pearson 互相关比对滚动前后画面，校准像素滚轮的方向和增益（系统的自然滚动、Mos、LinearMouse 都能适配），读完历史后再自动滚回会话底部。文字通过 `NSPasteboard` 粘贴，粘贴前快照剪贴板、之后原样恢复；朋友圈图片按序号编好文件名后在 `NSOpenPanel` 列表视图里按顺序选取。',
       },
     },
   ],
@@ -176,8 +176,8 @@ export const requirements = {
     supported: { en: 'Supported', zh: '支持' },
     items: [
       {
-        en: 'Any window size, down to `500×444` where the sidebar shows avatars only',
-        zh: '任意窗口尺寸，最小到 `500×444`（侧栏只剩头像）',
+        en: 'Any window size down to `500×444` (avatar-only sidebar), and any splitter position between `sidebar_list`, `message_area` and `composer_area`',
+        zh: '任意窗口尺寸（最小到侧栏只剩头像的 `500×444`），以及 `sidebar_list`、`message_area`、`composer_area` 之间任意分栏比例',
       },
       {
         en: 'Secondary displays, including negative screen coordinates',
@@ -213,8 +213,8 @@ export const faq = {
         zh: 'macOS 有辅助功能 API，为什么还要用 OCR？',
       },
       a: {
-        en: 'WeChat 4.x hides its internal widget tree from `AXUIElement` queries, so the session list, message list and input field can no longer be found that way. Releases up to 0.2.0 depended on that tree and stopped working. 0.3.0 still uses Accessibility for what the OS itself provides (activating the window, reading `AXWindow` and `AXMenuBar` attributes) and takes everything inside the window from pixels.',
-        zh: '微信 4.x 把内部控件树对 `AXUIElement` 查询隐藏了，会话列表、消息列表和输入框都没法再通过它找到。0.2.0 及更早的版本依赖这棵树，所以失效了。0.3.0 仍然用辅助功能做系统层面的事（激活窗口、读取 `AXWindow` 和 `AXMenuBar` 属性），窗口里面的内容全部从像素里得到。',
+        en: 'WeChat 4.x hides its internal widget tree from `AXUIElement` queries, so the session list, message list and input field can no longer be found that way. Releases up to 0.2.0 depended on that tree and stopped working. 0.3.x still uses Accessibility for what the OS itself provides (activating the window, reading `AXWindow` and `AXMenuBar` attributes) and takes everything inside the window from pixels.',
+        zh: '微信 4.x 把内部控件树对 `AXUIElement` 查询隐藏了，会话列表、消息列表和输入框都没法再通过它找到。0.2.0 及更早的版本依赖这棵树，所以失效了。0.3 起仍然用辅助功能做系统层面的事（激活窗口、读取 `AXWindow` 和 `AXMenuBar` 属性），窗口里面的内容全部从像素里得到。',
       },
     },
     {

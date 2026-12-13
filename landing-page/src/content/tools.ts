@@ -11,6 +11,7 @@ type ToolParam = {
 type Tool = {
   name: string
   kind: 'read' | 'action'
+  annotation?: string
   signature: string
   summary: L10n
   params: ToolParam[]
@@ -21,7 +22,7 @@ type Tool = {
 const callLabel: L10n = { en: 'Call', zh: '调用' }
 const returnsLabel: L10n = { en: 'Returns', zh: '返回' }
 
-// Signatures, defaults and result shapes follow src/wechat_mcp/mcp_server.py at v0.3.0.
+// Signatures, defaults and result shapes follow src/wechat_mcp/mcp_server.py at v0.3.1.
 export const tools: Tool[] = [
   {
     name: 'list_recent_chats',
@@ -127,10 +128,13 @@ export const tools: Tool[] = [
     signature: `reply_to_messages_by_chat(
     chat_name: str,
     reply_message: str | list[str] | None = None,
+    quote_message: str | None = None,
+    quote_sender: Literal["ME", "OTHER", "UNKNOWN"] | None = None,
+    quote_occurrence: int = 1,
 ) -> dict`,
     summary: {
-      en: 'Opens the chat and sends. A `str` is one bubble, a `list[str]` is several bubbles sent in order within one call, and `None` only opens the chat. `chat_name` is required so a reply cannot land in whichever chat happens to be open.',
-      zh: '打开会话并发送。`str` 发一个气泡，`list[str]` 在一次调用里按顺序发多个气泡，`None` 只打开会话不发送。`chat_name` 必填，避免回复发到碰巧打开着的别的会话里。',
+      en: 'Opens the chat and sends, optionally quoting an earlier bubble. A `str` is one bubble, a `list[str]` is several bubbles sent in order within one call (when `quote_message` is set, the first bubble carries the quote and the rest follow), and `None` only opens the chat. `chat_name` is required so a reply cannot land in whichever chat happens to be open.',
+      zh: '打开会话并发送，也可以引用会话里更早的一条消息。`str` 发一个气泡，`list[str]` 在一次调用里按顺序发多个气泡（传了 `quote_message` 时，第一个气泡带引用，其余紧接着发出），`None` 只打开会话不发送。`chat_name` 必填，避免回复发到碰巧打开着的别的会话里。',
     },
     params: [
       {
@@ -147,8 +151,35 @@ export const tools: Tool[] = [
         type: 'str | list[str] | None',
         fallback: 'None',
         note: {
-          en: 'Empty strings are dropped. Each remaining string is pasted and sent with Return as its own message.',
-          zh: '空字符串会被丢弃。其余每个字符串各自粘贴、按回车，作为单独一条消息发出。',
+          en: 'Empty strings are dropped. Each remaining string is pasted and sent with Return as its own message. Must be non-empty when `quote_message` is set.',
+          zh: '空字符串会被丢弃。其余每个字符串各自粘贴、按回车，作为单独一条消息发出。传了 `quote_message` 时不能为空。',
+        },
+      },
+      {
+        name: 'quote_message',
+        type: 'str | None',
+        fallback: 'None',
+        note: {
+          en: 'Exact text or a distinctive substring of the bubble to quote through WeChat’s native right-click `Quote` menu. Short tokens (up to 4 ASCII chars like `"ok"` or 2 CJK chars like `"好的"`) match full bubble text only.',
+          zh: '要通过微信原生右键「引用」菜单引用的气泡完整文字或有区分度的子串。短词（不超过 4 个 ASCII 字符如 `"ok"`，或 2 个中文字符如 `"好的"`）只匹配整条气泡文本。',
+        },
+      },
+      {
+        name: 'quote_sender',
+        type: '"ME" | "OTHER" | "UNKNOWN" | None',
+        fallback: 'None',
+        note: {
+          en: 'Restricts quote matching to bubbles from one sender side when both sides said the same thing.',
+          zh: '双方说过相同内容时，限定只匹配某一侧的气泡。',
+        },
+      },
+      {
+        name: 'quote_occurrence',
+        type: 'int',
+        fallback: '1',
+        note: {
+          en: '1-based index counting from newest to oldest (`1` quotes the most recent match, `2` the one before it).',
+          zh: '从新往旧数的 1 起始序号（`1` 引用最近的一条匹配，`2` 引用再早一条）。',
         },
       },
     ],
@@ -162,6 +193,164 @@ export const tools: Tool[] = [
   "sent": true,
   "sent_count": 2,
   "sent_messages": ["可以", "我三点前到"]
+}`,
+      },
+      {
+        label: { en: 'Quoted reply', zh: '引用回复' },
+        code: `reply_to_messages_by_chat(
+    "产品周会",
+    "收到，今晚前把这一版补齐",
+    quote_message="记得带 Q3 数据",
+    quote_sender="OTHER",
+)
+# ->
+{
+  "ok": true,
+  "chat_name": "产品周会",
+  "sent": true,
+  "sent_count": 1,
+  "sent_messages": ["收到，今晚前把这一版补齐"],
+  "quoted": { "sender": "OTHER", "text": "记得带 Q3 数据" }
+}`,
+      },
+    ],
+  },
+  {
+    name: 'edit_contact_info',
+    kind: 'action',
+    annotation: 'read_only_hint=False · destructive_hint=False · idempotent_hint=True · open_world_hint=False',
+    signature: `edit_contact_info(
+    chat_name: str,
+    remark: str | None = None,
+    description: str | None = None,
+) -> dict`,
+    summary: {
+      en: 'Opens a 1-on-1 contact’s `Chat Info` drawer and edits their local remark (`备注`) and/or description (`描述`). Pass `None` to leave a field untouched or `""` to clear it.',
+      zh: '打开单聊联系人的「聊天信息」抽屉，修改本地备注（`remark`）和/或描述（`description`）。传 `None` 保持原样，传 `""` 清空该字段。',
+    },
+    params: [
+      {
+        name: 'chat_name',
+        type: 'str',
+        fallback: null,
+        note: {
+          en: 'Current exact display name of the 1-on-1 contact. Rejects groups with `chat_type_mismatch`.',
+          zh: '单聊联系人当前的完整显示名。误传群聊名时会返回 `chat_type_mismatch`。',
+        },
+      },
+      {
+        name: 'remark',
+        type: 'str | None',
+        fallback: 'None',
+        note: {
+          en: 'New local remark, `""` to reset back to the contact’s WeChat nickname, or `None` to leave unchanged.',
+          zh: '新的本地备注名；传 `""` 恢复为对方原微信昵称，传 `None` 不修改。',
+        },
+      },
+      {
+        name: 'description',
+        type: 'str | None',
+        fallback: 'None',
+        note: {
+          en: 'New contact description note, `""` to clear, or `None` to leave unchanged.',
+          zh: '新的描述说明；传 `""` 清空，传 `None` 不修改。',
+        },
+      },
+    ],
+    note: {
+      en: 'Changing `remark` changes how WeChat titles the chat header and sidebar row. Use the returned `chat_name` in subsequent calls for that contact.',
+      zh: '修改 `remark` 会改变微信顶栏和侧栏里显示的会话名。后续再操作这位联系人时，使用返回值里的 `chat_name`。',
+    },
+    examples: [
+      {
+        label: callLabel,
+        code: `edit_contact_info(
+    "Lin Wei",
+    remark="Lin Wei · 设计",
+    description="负责移动端改版",
+)`,
+      },
+      {
+        label: returnsLabel,
+        code: `{
+  "ok": true,
+  "chat_type": "contact",
+  "previous_chat_name": "Lin Wei",
+  "chat_name": "Lin Wei · 设计",
+  "display_name_changed": true,
+  "updated_fields": ["remark", "description"],
+  "remark": "Lin Wei · 设计",
+  "description": "负责移动端改版"
+}`,
+      },
+    ],
+  },
+  {
+    name: 'edit_group_chat_info',
+    kind: 'action',
+    annotation: 'read_only_hint=False · destructive_hint=False · idempotent_hint=True · open_world_hint=True',
+    signature: `edit_group_chat_info(
+    chat_name: str,
+    group_remark: str | None = None,
+    my_alias_in_group: str | None = None,
+) -> dict`,
+    summary: {
+      en: 'Opens a group chat’s `Chat Info` drawer and edits your private local remark for the group (`group_remark`) and/or your own nickname inside that group (`my_alias_in_group`). The public `Group Name` and `Group Notice` are excluded by a vertical zone guard and modal abort check so they are never modified.',
+      zh: '打开群聊的「聊天信息」抽屉，修改仅自己可见的群聊本地备注（`group_remark`）和/或你在本群的昵称（`my_alias_in_group`）。对公开的「群聊名称」和「群公告」设有区域隔离与弹窗中止保护，绝不会改动公开群名。',
+    },
+    params: [
+      {
+        name: 'chat_name',
+        type: 'str',
+        fallback: null,
+        note: {
+          en: 'Current exact display name of the group chat. Rejects 1-on-1 contacts with `chat_type_mismatch`.',
+          zh: '群聊当前的完整显示名。误传单聊联系人时会返回 `chat_type_mismatch`。',
+        },
+      },
+      {
+        name: 'group_remark',
+        type: 'str | None',
+        fallback: 'None',
+        note: {
+          en: 'Private local alias for the group (visible only on your client), `""` to clear, or `None` to leave unchanged.',
+          zh: '仅在你本机可见的群聊备注名；传 `""` 清空，传 `None` 不修改。',
+        },
+      },
+      {
+        name: 'my_alias_in_group',
+        type: 'str | None',
+        fallback: 'None',
+        note: {
+          en: 'Your own display alias seen by members of this group, `""` to clear, or `None` to leave unchanged.',
+          zh: '群成员看到的你在本群的昵称；传 `""` 清空，传 `None` 不修改。',
+        },
+      },
+    ],
+    note: {
+      en: 'If `group_remark` changes, WeChat displays the local remark as the chat’s title; pass the returned `chat_name` on subsequent calls.',
+      zh: '修改 `group_remark` 后，微信会用该本地备注作为会话标题；后续调用请传入返回的 `chat_name`。',
+    },
+    examples: [
+      {
+        label: callLabel,
+        code: `edit_group_chat_info(
+    "598-FinalProj",
+    group_remark="CS598 系统项目群",
+    my_alias_in_group="Banghao",
+)`,
+      },
+      {
+        label: returnsLabel,
+        code: `{
+  "ok": true,
+  "chat_type": "group",
+  "previous_chat_name": "598-FinalProj",
+  "chat_name": "CS598 系统项目群",
+  "display_name_changed": true,
+  "updated_fields": ["group_remark", "my_alias_in_group"],
+  "group_remark": "CS598 系统项目群",
+  "my_alias_in_group": "Banghao"
 }`,
       },
     ],
@@ -335,10 +524,10 @@ export const annotations = {
 }
 
 export const toolsCopy = {
-  title: { en: 'Five tools', zh: '五个工具' },
+  title: { en: 'Seven tools', zh: '七个工具' },
   lede: {
-    en: 'Two read and three act. Every result is a dict with `ok`; a failure adds an `error_code` an agent can branch on.',
-    zh: '两个只读，三个会操作界面。每个返回值都是带 `ok` 的 dict，失败时附带 `error_code`，agent 可以据此分支。',
+    en: 'Two read and five act. Every result is a dict with `ok`; a failure adds an `error_code` an agent can branch on.',
+    zh: '两个只读，五个会操作界面。每个返回值都是带 `ok` 的 dict，失败时附带 `error_code`，agent 可以据此分支。',
   },
   tablist: { en: 'Tool', zh: '工具' },
   kind: {
@@ -367,8 +556,8 @@ export const toolsCopy = {
     {
       term: { en: 'Server instructions', zh: '服务器级 instructions' },
       body: {
-        en: 'Workflow `instructions` are sent at initialization: list chats first, fetch before replying, page with `next_offset`, choose from `candidates` on a miss.',
-        zh: '初始化时下发一段工作流 `instructions`：先列出会话，回复前先读消息，用 `next_offset` 翻页，名字没匹配上就从 `candidates` 里选。',
+        en: 'Workflow `instructions` are sent at initialization: list chats first, fetch before replying, page with `next_offset`, quote specific bubbles with `quote_message`, and use the returned `chat_name` after updating a remark.',
+        zh: '初始化时下发一段工作流 `instructions`：先列出会话，回复前先读消息，用 `next_offset` 翻页，用 `quote_message` 引用具体气泡，修改备注后改用返回的 `chat_name`。',
       },
     },
   ],
@@ -413,8 +602,8 @@ export const skill = {
     {
       term: { en: 'Write like IM', zh: '按聊天的口吻写' },
       body: {
-        en: 'Match the language and register of recent bubbles. No surrounding quotes, speaker labels or Markdown. Two or three short thoughts go out as a `list[str]`.',
-        zh: '语言和语气跟着最近几条气泡走。不加引号、不加说话人前缀、不用 Markdown。两三句短话用 `list[str]` 分成几个气泡发。',
+        en: 'Match the language and register of recent bubbles. No surrounding quotes, speaker labels or Markdown. Two or three short thoughts go out as a `list[str]`, and `quote_message` quotes an earlier bubble when context has moved on.',
+        zh: '语言和语气跟着最近几条气泡走。不加引号、不加说话人前缀、不用 Markdown。两三句短话用 `list[str]` 分成几个气泡发；上下文隔了几条时用 `quote_message` 引用原消息。',
       },
     },
     {

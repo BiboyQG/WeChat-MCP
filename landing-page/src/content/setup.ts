@@ -53,8 +53,8 @@ export const setupTabs: SetupTab[] = [
     },
     blocks: [{ label: { en: 'Prompt', zh: '提示词' }, kind: 'prompt', code: agentPrompt }],
     note: {
-      en: '0.3.0 is on PyPI as `wechat-mcp-server`, and `uvx --from wechat-mcp-server wechat-mcp` runs that release. The prompt follows README.md, whose commands use `uvx --from git+https://github.com/BiboyQG/WeChat-MCP wechat-mcp` and build from `master`.',
-      zh: '0.3.0 已发布到 PyPI，包名 `wechat-mcp-server`，`uvx --from wechat-mcp-server wechat-mcp` 运行的就是这个发布版。提示词按 README.md 执行，其中的命令用 `uvx --from git+https://github.com/BiboyQG/WeChat-MCP wechat-mcp`，从 `master` 构建。',
+      en: '0.3.1 is on PyPI as `wechat-mcp-server`, and `uvx --from wechat-mcp-server wechat-mcp` runs that release. The prompt follows README.md, whose commands use `uvx --from git+https://github.com/BiboyQG/WeChat-MCP wechat-mcp` and build from `master`.',
+      zh: '0.3.1 已发布到 PyPI，包名 `wechat-mcp-server`，`uvx --from wechat-mcp-server wechat-mcp` 运行的就是这个发布版。提示词按 README.md 执行，其中的命令用 `uvx --from git+https://github.com/BiboyQG/WeChat-MCP wechat-mcp`，从 `master` 构建。',
     },
   },
   {

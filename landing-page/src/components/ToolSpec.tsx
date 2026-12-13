@@ -52,7 +52,7 @@ export function ToolSpec({ lang }: { lang: Lang }) {
               <span className="tool-kind" data-kind={tool.kind}>
                 {toolsCopy.kind[tool.kind][lang]}
               </span>
-              <code>{annotations[tool.kind]}</code>
+              <code>{tool.annotation ?? annotations[tool.kind]}</code>
             </p>
 
             <h3 className="label">{toolsCopy.parameters[lang]}</h3>
