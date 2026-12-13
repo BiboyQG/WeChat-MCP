@@ -139,6 +139,7 @@ def test_mcp_v2_tools_annotations_schemas_and_ergonomics(
             assert "quote_message" in reply_props
             assert "quote_sender" in reply_props
             assert "quote_occurrence" in reply_props
+            assert "file_paths" in reply_props
             assert "group_name" not in by_name["edit_group_chat_info"].input_schema["properties"]
 
             # Read-only vs local/open-world action annotations
@@ -327,6 +328,100 @@ def test_mcp_v2_tools_annotations_schemas_and_ergonomics(
                 "sent_messages": ["Agreed", "Will follow up"],
                 "quoted": {"sender": "OTHER", "text": "bench + method"},
             }
+
+            # 5b. File sending via reply_to_messages_by_chat (file-only, quoted+files, partial failure)
+            tmp_a = Path(__file__).resolve()
+            monkeypatch.setattr(
+                server_mod,
+                "ensure_composer_ready_for_files",
+                lambda **_kw: None,
+            )
+            monkeypatch.setattr(
+                server_mod,
+                "send_files",
+                lambda files, after_text_send=False: [str(p) for p in files],
+            )
+            r_file_only = _extract_payload(
+                await client.call_tool(
+                    "reply_to_messages_by_chat",
+                    {"chat_name": "file transfer", "file_paths": str(tmp_a)},
+                )
+            )
+            assert r_file_only == {
+                "ok": True,
+                "chat_name": "File Transfer",
+                "sent": True,
+                "sent_count": 1,
+                "sent_messages": [],
+                "sent_files": [str(tmp_a)],
+            }
+
+            r_quote_no_text_with_file = _extract_payload(
+                await client.call_tool(
+                    "reply_to_messages_by_chat",
+                    {
+                        "chat_name": "file transfer",
+                        "quote_message": "bench + method",
+                        "file_paths": [str(tmp_a)],
+                    },
+                )
+            )
+            assert r_quote_no_text_with_file["ok"] is False
+            assert r_quote_no_text_with_file["error_code"] == "invalid_argument"
+            assert r_quote_no_text_with_file["sent"] is False
+            assert r_quote_no_text_with_file["sent_files"] == []
+
+            r_quote_and_file = _extract_payload(
+                await client.call_tool(
+                    "reply_to_messages_by_chat",
+                    {
+                        "chat_name": "file transfer",
+                        "reply_message": "See attached test script",
+                        "quote_message": "bench + method",
+                        "file_paths": [str(tmp_a)],
+                    },
+                )
+            )
+            assert r_quote_and_file == {
+                "ok": True,
+                "chat_name": "File Transfer",
+                "sent": True,
+                "sent_count": 2,
+                "sent_messages": ["See attached test script"],
+                "quoted": {"sender": "OTHER", "text": "bench + method"},
+                "sent_files": [str(tmp_a)],
+            }
+
+            # Partial failure after quoted text + first file already sent preserves full progress ledger!
+            def _fail_second_file(files, after_text_send=False):
+                assert after_text_send is True
+                raise reply_mod.FileSendError(
+                    "file_rejected_by_wechat",
+                    "File exceeds size limit",
+                    sent_files=[str(files[0])],
+                    failed_file=str(files[1]),
+                )
+
+            monkeypatch.setattr(server_mod, "send_files", _fail_second_file)
+            r_partial = _extract_payload(
+                await client.call_tool(
+                    "reply_to_messages_by_chat",
+                    {
+                        "chat_name": "file transfer",
+                        "reply_message": "Sending 2 files",
+                        "quote_message": "bench + method",
+                        "file_paths": [str(tmp_a), str(tmp_a)],
+                    },
+                )
+            )
+            assert r_partial["ok"] is False
+            assert r_partial["error_code"] == "file_rejected_by_wechat"
+            assert r_partial["sent"] is True
+            assert r_partial["sent_count"] == 2
+            assert r_partial["sent_messages"] == ["Sending 2 files"]
+            assert r_partial["sent_files"] == [str(tmp_a)]
+            assert r_partial["failed_file"] == str(tmp_a)
+            assert r_partial["quoted"] == {"sender": "OTHER", "text": "bench + method"}
 
             # 6. edit_contact_info & edit_group_chat_info validation via MCP client
             r_no_fields = _extract_payload(

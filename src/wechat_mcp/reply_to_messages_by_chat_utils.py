@@ -2,11 +2,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
+import errno
 import math
+import os
+from pathlib import Path
 import re
+import stat
 import time
+from typing import Any, Literal
 
 from PIL import Image, ImageChops, ImageDraw
+import Quartz
 
 from .fetch_messages_by_chat_utils import (
     LocatedChatMessage,
@@ -22,18 +28,25 @@ from .fetch_messages_by_chat_utils import (
 )
 from .logging_config import logger
 from .wechat_accessibility import (
+    KEY_RETURN,
+    KEY_V,
+    KEY_Z,
     activate_wechat,
     clear_focused_text,
     click_screen_point,
     compute_scroll_lines,
+    count_wechat_green_in_rect,
     get_or_capture_main_window,
     matches_menu_label,
     paste_text,
     poll_until,
     post_scroll,
+    preserve_general_pasteboard,
     press_escape,
     press_return,
     right_click_screen_point,
+    send_key_with_modifiers,
+    write_file_urls_to_pasteboard,
 )
 from .wechat_vision import (
     OCRTextBox,
@@ -48,6 +61,7 @@ from .wechat_vision import (
     find_box_matching_phrases,
     find_main_wechat_window,
     list_wechat_overlay_windows,
+    list_wechat_windows,
     ocr_region,
     signatures_match,
 )
@@ -124,7 +138,7 @@ def compute_composer_input_point(composer_area: Rect) -> tuple[float, float]:
 
 
 _SEND_BUTTON_TEXT_RE = re.compile(
-    r"^(?:send|发送)(?:\s*[（(][sS][)）])?$", re.IGNORECASE
+    r"^(?:send|发送)(?:\s*[（(][^）)]{1,8}[)）])?$", re.IGNORECASE
 )
 
 
@@ -2274,3 +2288,1375 @@ def send_quoted_messages(
                     "Failed to restore chat scroll position after aborted quote reply: %s",
                     cleanup_exc,
                 )
+
+
+MAX_REPLY_FILES = 9
+
+_MODAL_SEND_RE = re.compile(
+    r"^(?:send|发送)(?:\s*[（(]\s*(?:\d+|[sS]|⌘↩)\s*[)）])?$", re.IGNORECASE
+)
+_MODAL_CANCEL_LABELS = frozenset({"cancel", "取消"})
+_MODAL_DISMISS_LABELS = frozenset(
+    {
+        "ok",
+        "got it",
+        "confirm",
+        "close",
+        "确定",
+        "我知道了",
+        "知道了",
+        "好的",
+        "关闭",
+    }
+)
+_MODAL_CONFIRM_HEADER_PHRASES = (
+    "send to:",
+    "send to：",
+    "发送给:",
+    "发送给：",
+    "分别发送给",
+)
+_FILE_REJECT_PHRASES = (
+    "cannot send",
+    "unable to share",
+    "error while sending",
+    "size of 0 kb",
+    "not in each other's contacts",
+    "exceeds the limit",
+    "files larger than",
+    "videos longer than",
+    "不能发送",
+    "无法发送",
+    "暂无法添加",
+    "暂不支持",
+    "超出限制",
+    "大小达到上限",
+    "未能添加",
+    "不能再发送消息",
+    "无法在已退出的群聊",
+    "无法添加文件夹",
+)
+
+
+@dataclass
+class FileSendError(RuntimeError):
+    """Structured error raised when validating, pasting, or sending chat files fails."""
+
+    error_code: str
+    message: str
+    sent_files: list[str] = field(default_factory=list)
+    failed_file: str | None = None
+
+    def __str__(self) -> str:
+        return self.message
+
+
+@dataclass(frozen=True)
+class _PasteModalHit:
+    """Classified file-paste confirmation or rejection dialog with button screen coordinates."""
+
+    kind: Literal["confirm", "error"]
+    window_id: int | None
+    action_point: tuple[float, float] | None
+    cancel_point: tuple[float, float] | None
+    error_message: str | None = None
+
+
+def validate_reply_file_paths(
+    file_paths: Any,
+) -> tuple[list[Path], bool]:
+    """
+    Validate and canonicalize optional `file_paths` upfront before any GUI action.
+
+    Returns `(resolved_paths, has_file_request)`:
+    - `None`, `""`, or `[]` -> `([], False)`
+    - Non-empty string or `1..9` regular non-empty readable files -> `([Path, ...], True)`
+    - Invalid types, empty list items, `> 9` files, missing/broken paths, directories,
+      macOS bundles, special files, 0-byte files, or unreadable files raise `FileSendError`.
+    """
+    if file_paths is None:
+        return ([], False)
+    if isinstance(file_paths, str):
+        if not file_paths.strip():
+            return ([], False)
+        raw_list = [file_paths.strip()]
+    elif isinstance(file_paths, list):
+        if len(file_paths) == 0:
+            return ([], False)
+        if not all(isinstance(p, str) and p.strip() for p in file_paths):
+            raise FileSendError(
+                "invalid_argument",
+                "Each item in file_paths must be a non-empty file path string",
+            )
+        raw_list = [p.strip() for p in file_paths]
+    else:
+        raise FileSendError(
+            "invalid_argument",
+            "file_paths must be a file path string, list of file path strings, or None",
+        )
+
+    if len(raw_list) > MAX_REPLY_FILES:
+        raise FileSendError(
+            "invalid_argument",
+            f"reply_to_messages_by_chat allows at most {MAX_REPLY_FILES} files per call "
+            f"(got {len(raw_list)}).",
+        )
+
+    resolved: list[Path] = []
+    for raw_path in raw_list:
+        expanded = Path(raw_path).expanduser()
+        try:
+            real_path = expanded.resolve(strict=True)
+        except FileNotFoundError as exc:
+            if expanded.is_symlink():
+                raise FileSendError(
+                    "file_not_found",
+                    f"Broken symbolic link (target does not exist): {raw_path}",
+                    failed_file=raw_path,
+                ) from exc
+            raise FileSendError(
+                "file_not_found",
+                f"File does not exist: {raw_path}",
+                failed_file=raw_path,
+            ) from exc
+        except (RuntimeError, OSError) as exc:
+            if isinstance(exc, OSError) and exc.errno == errno.ENOENT:
+                raise FileSendError(
+                    "file_not_found",
+                    f"File does not exist: {raw_path}",
+                    failed_file=raw_path,
+                ) from exc
+            raise FileSendError(
+                "invalid_file",
+                f"Could not resolve file path {raw_path}: {exc}",
+                failed_file=raw_path,
+            ) from exc
+
+        try:
+            st = real_path.stat()
+        except OSError as exc:
+            raise FileSendError(
+                "invalid_file",
+                f"Could not stat file {raw_path}: {exc}",
+                failed_file=raw_path,
+            ) from exc
+
+        if stat.S_ISDIR(st.st_mode):
+            raise FileSendError(
+                "invalid_file",
+                f"Cannot send a directory or macOS package bundle directly ({raw_path}); "
+                "compress it into a .zip archive first.",
+                failed_file=raw_path,
+            )
+        if not stat.S_ISREG(st.st_mode):
+            raise FileSendError(
+                "invalid_file",
+                f"Path is not a regular file: {raw_path}",
+                failed_file=raw_path,
+            )
+        if st.st_size <= 0:
+            raise FileSendError(
+                "invalid_file",
+                f"Cannot send an empty (0-byte) file: {raw_path}",
+                failed_file=raw_path,
+            )
+        if not os.access(real_path, os.R_OK):
+            raise FileSendError(
+                "invalid_file",
+                f"File is not readable: {raw_path}",
+                failed_file=raw_path,
+            )
+        resolved.append(real_path)
+
+    return (resolved, True)
+
+
+def _padded_quote_exclusion(chip: Rect | None) -> Rect | None:
+    if chip is None:
+        return None
+    return Rect(
+        max(0.0, chip.x - 3.0),
+        max(0.0, chip.y - 3.0),
+        chip.width + 6.0,
+        chip.height + 6.0,
+    )
+
+
+def _try_detect_layout(image_1x: Image.Image) -> Any | None:
+    try:
+        return detect_main_window_layout(image_1x)
+    except (RuntimeError, ValueError):
+        return None
+
+
+def _sample_header_strip_bg_sum(image_1x: Image.Image, ref_comp: Rect) -> int:
+    """
+    Sample median `R+G+B` across the upper chat-header strip (`y=6..38`, outside
+    `composer_area`), which dims under window-wide modal scrims while staying
+    invariant when wide thumbnails or file cards are pasted inside `composer_area`.
+    """
+    w, h = image_1x.size
+    if w <= 32 or h <= 44:
+        return 0
+    rgb = image_1x if image_1x.mode == "RGB" else image_1x.convert("RGB")
+    px = rgb.load()
+    if px is None:
+        return 0
+    x0 = max(4, min(w - 8, int(ref_comp.x) + 14))
+    x1 = max(x0 + 4, min(w - 4, int(ref_comp.right) - 42))
+    y0 = 6
+    y1 = min(h - 4, 38)
+    sums: list[int] = []
+    x_step = max(2, (x1 - x0) // 16)
+    for sy in (y0, (y0 + y1) // 2, y1):
+        for sx in range(x0, x1, x_step):
+            r, g, b = px[sx, sy]
+            sums.append(r + g + b)
+    if not sums:
+        return 0
+    sums.sort()
+    return sums[len(sums) // 2]
+
+
+def _in_window_sheet_zone(bounds_w: float, bounds_h: float, ref_comp: Rect) -> Rect:
+    top_y = bounds_h * 0.10
+    bot_y = max(top_y + 80.0, min(bounds_h * 0.86, ref_comp.bottom - 46.0))
+    return Rect(bounds_w * 0.14, top_y, bounds_w * 0.72, bot_y - top_y).clamp(
+        bounds_w, bounds_h
+    )
+
+
+def ensure_composer_ready_for_files(
+    *, preserve_quote_chip_for_quote_reply: bool = False
+) -> None:
+    """
+    Verify the target chat's composer has no unsent user draft before pasting files
+    (dismissing any orphan stale quote chip only after confirming no text draft exists)
+    so pressing Return never accidentally sends an unfinished user draft or destroys
+    a user's in-progress quoted draft.
+    """
+    pid, snap, layout = get_or_capture_main_window(
+        activate_fn=activate_wechat,
+        find_window_fn=find_main_wechat_window,
+        capture_fn=capture_window,
+        layout_fn=detect_main_window_layout,
+    )
+    if layout.composer_area is None:
+        raise FileSendError(
+            "composer_not_found",
+            "Could not detect an open WeChat chat composer area on screen",
+        )
+    comp = layout.composer_area
+    stale_chip = detect_composer_quote_chip(snap.image_1x, comp)
+    chip_ex = _padded_quote_exclusion(stale_chip)
+
+    if composer_has_unsent_content(snap.image_1x, comp, exclude_rect=chip_ex):
+        time.sleep(0.15)
+        snap2 = capture_window(find_main_wechat_window(pid))
+        lay2 = _try_detect_layout(snap2.image_1x)
+        comp2 = (
+            lay2.composer_area
+            if lay2 is not None and lay2.composer_area is not None
+            else comp
+        )
+        chip2 = detect_composer_quote_chip(snap2.image_1x, comp2)
+        if composer_has_unsent_content(
+            snap2.image_1x, comp2, exclude_rect=_padded_quote_exclusion(chip2)
+        ):
+            raise FileSendError(
+                "composer_has_draft",
+                "Target chat composer already contains an unsent draft; send or clear it "
+                "before sending files so the draft is not accidentally sent.",
+            )
+        snap = snap2
+        comp = comp2
+        stale_chip = chip2
+
+    if stale_chip is not None and not preserve_quote_chip_for_quote_reply:
+        cleared = _dismiss_quote_chip_on_snapshot(pid, snap, comp, stale_chip)
+        if cleared is None:
+            raise FileSendError(
+                "composer_has_draft",
+                "Target chat composer has an attached quote preview that could not be "
+                "dismissed; clear the composer before sending files.",
+            )
+
+
+def _snapshot_wechat_window_ids(pid: int) -> set[int]:
+    ids = {w["window_id"] for w in list_wechat_windows(pid)}
+    ids.update(
+        w["window_id"]
+        for w in list_wechat_overlay_windows(
+            pid, min_width=100.0, min_height=50.0, include_aux_layer0=True
+        )
+    )
+    return ids
+
+
+def _list_new_modal_windows(
+    pid: int, main_bounds: Rect, exclude_ids: set[int]
+) -> list[dict[str, Any]]:
+    by_id: dict[int, dict[str, Any]] = {}
+    for w in list_wechat_windows(pid):
+        if w["window_id"] not in exclude_ids:
+            by_id[w["window_id"]] = w
+    for w in list_wechat_overlay_windows(
+        pid,
+        min_width=120.0,
+        min_height=60.0,
+        include_aux_layer0=True,
+        exclude_window_ids=exclude_ids,
+    ):
+        by_id[w["window_id"]] = w
+
+    candidates: list[tuple[float, dict[str, Any]]] = []
+    for win in by_id.values():
+        b: Rect = win["bounds"]
+        if not (120.0 <= b.width <= 900.0 and 60.0 <= b.height <= 800.0):
+            continue
+        dx = max(0.0, b.x - main_bounds.right, main_bounds.x - b.right)
+        dy = max(0.0, b.y - main_bounds.bottom, main_bounds.y - b.bottom)
+        dist = (dx * dx + dy * dy) ** 0.5
+        if dist <= 240.0:
+            candidates.append((dist, win))
+    candidates.sort(key=lambda pair: pair[0])
+    return [w for _, w in candidates]
+
+
+def _classify_paste_modal_boxes(
+    snap: WindowSnapshot,
+    boxes: list[OCRTextBox],
+    region_bounds: Rect,
+    *,
+    in_main_window: bool,
+    scrim: bool = True,
+    ref_comp: Rect | None = None,
+) -> _PasteModalHit | None:
+    if not boxes:
+        return None
+    bottom_min_y = (
+        region_bounds.y + region_bounds.height * 0.25
+        if in_main_window
+        else region_bounds.y + region_bounds.height * 0.45
+    )
+    send_boxes = [
+        b
+        for b in boxes
+        if b.rect.center[1] >= bottom_min_y
+        and _MODAL_SEND_RE.match(b.text.strip()) is not None
+    ]
+    cancel_boxes = [
+        b
+        for b in boxes
+        if b.rect.center[1] >= bottom_min_y
+        and b.text.strip().casefold() in _MODAL_CANCEL_LABELS
+    ]
+    dismiss_boxes = [
+        b
+        for b in boxes
+        if b.rect.center[1] >= bottom_min_y
+        and b.text.strip().casefold() in _MODAL_DISMISS_LABELS
+    ]
+    win_id = None if in_main_window else snap.window_id
+
+    if in_main_window:
+        header_boxes = [
+            b
+            for b in boxes
+            if any(p in b.text.casefold() for p in _MODAL_CONFIRM_HEADER_PHRASES)
+        ]
+        paired_buttons: list[tuple[float, OCRTextBox, OCRTextBox]] = []
+        for c_box in cancel_boxes:
+            for s_box in send_boxes:
+                if (
+                    abs(s_box.rect.center[1] - c_box.rect.center[1]) <= 18.0
+                    and 12.0 <= abs(s_box.rect.center[0] - c_box.rect.center[0]) <= 280.0
+                ):
+                    row_cy = (s_box.rect.center[1] + c_box.rect.center[1]) * 0.5
+                    if header_boxes:
+                        valid_dy = [
+                            row_cy - hb.rect.center[1]
+                            for hb in header_boxes
+                            if 16.0 <= (row_cy - hb.rect.center[1]) <= 340.0
+                        ]
+                        if valid_dy:
+                            paired_buttons.append((min(valid_dy), s_box, c_box))
+                    elif scrim:
+                        paired_buttons.append(
+                            (abs(row_cy - region_bounds.center[1]), s_box, c_box)
+                        )
+        if paired_buttons:
+            _, best_s, best_c = min(paired_buttons, key=lambda item: item[0])
+            return _PasteModalHit(
+                "confirm",
+                win_id,
+                snap.rect_to_screen_center(best_s.rect),
+                snap.rect_to_screen_center(best_c.rect),
+            )
+
+        if header_boxes and send_boxes:
+            hdr_sends: list[tuple[float, OCRTextBox]] = []
+            for hb in header_boxes:
+                for sb in send_boxes:
+                    dy = sb.rect.center[1] - hb.rect.center[1]
+                    if (
+                        16.0 <= dy <= 340.0
+                        and abs(sb.rect.center[0] - hb.rect.center[0]) <= 240.0
+                    ):
+                        hdr_sends.append((dy, sb))
+            if hdr_sends:
+                _, best_s = min(hdr_sends, key=lambda item: item[0])
+                return _PasteModalHit(
+                    "confirm",
+                    win_id,
+                    snap.rect_to_screen_center(best_s.rect),
+                    None,
+                )
+
+        reject_boxes = [
+            b
+            for b in boxes
+            if any(p in b.text.casefold() for p in _FILE_REJECT_PHRASES)
+        ]
+        if reject_boxes:
+            w = snap.bounds.width
+            comp_cx = ref_comp.center[0] if ref_comp is not None else w * 0.5
+            min_cx = min(w * 0.5, comp_cx) - 64.0
+            max_cx = max(w * 0.5, comp_cx) + 64.0
+            if not scrim and ref_comp is not None and ref_comp.width >= 300.0:
+                min_cx = max(min_cx, ref_comp.x + 96.0)
+                max_cx = min(max_cx, ref_comp.right - 96.0)
+
+            close_cands = dismiss_boxes + cancel_boxes
+            matched_err: list[tuple[float, OCRTextBox, str]] = []
+            for rb in reject_boxes:
+                for cb in close_cands:
+                    dy = cb.rect.center[1] - rb.rect.center[1]
+                    if not (16.0 <= dy <= 220.0):
+                        continue
+                    if abs(cb.rect.center[0] - rb.rect.center[0]) > 160.0:
+                        continue
+                    if not scrim and not (min_cx <= cb.rect.center[0] <= max_cx):
+                        continue
+                    matched_err.append((dy, cb, rb.text.strip()))
+            if matched_err:
+                _, best_close, err_txt = min(matched_err, key=lambda item: item[0])
+                close_pt = snap.rect_to_screen_center(best_close.rect)
+                return _PasteModalHit("error", win_id, close_pt, close_pt, err_txt)
+        return None
+
+    send_box = max(send_boxes, key=lambda b: b.rect.y) if send_boxes else None
+    cancel_box = max(cancel_boxes, key=lambda b: b.rect.y) if cancel_boxes else None
+    dismiss_box = max(dismiss_boxes, key=lambda b: b.rect.y) if dismiss_boxes else None
+    has_confirm_header = (
+        find_box_matching_phrases(boxes, _MODAL_CONFIRM_HEADER_PHRASES) is not None
+    )
+    reject_phrase = find_box_matching_phrases(boxes, _FILE_REJECT_PHRASES)
+
+    if reject_phrase is not None:
+        close_box = dismiss_box or cancel_box
+        close_pt = (
+            snap.rect_to_screen_center(close_box.rect)
+            if close_box is not None
+            else None
+        )
+        return _PasteModalHit("error", win_id, close_pt, close_pt, reject_phrase)
+
+    if send_box is not None and (
+        cancel_box is not None or has_confirm_header or dismiss_box is None
+    ):
+        return _PasteModalHit(
+            "confirm",
+            win_id,
+            snap.rect_to_screen_center(send_box.rect),
+            (
+                snap.rect_to_screen_center(cancel_box.rect)
+                if cancel_box is not None
+                else None
+            ),
+        )
+
+    if dismiss_box is not None and send_box is None and cancel_box is None:
+        body_parts = [
+            b.text.strip()
+            for b in boxes
+            if b is not dismiss_box and b.text.strip()
+        ]
+        summary = " ".join(body_parts).strip()[:200] or "WeChat rejected the pasted file."
+        dismiss_pt = snap.rect_to_screen_center(dismiss_box.rect)
+        return _PasteModalHit("error", win_id, dismiss_pt, dismiss_pt, summary)
+
+    return None
+
+
+def _composer_send_button_roi(composer_area: Rect) -> Rect:
+    x0 = max(
+        composer_area.x + composer_area.width * 0.58,
+        composer_area.right - 120.0,
+    )
+    y0 = max(composer_area.y + 10.0, composer_area.bottom - 42.0)
+    w = max(16.0, composer_area.right - 4.0 - x0)
+    h = max(12.0, composer_area.bottom - 4.0 - y0)
+    return Rect(x0, y0, w, h)
+
+
+def _count_send_button_green(image_1x: Image.Image, composer_area: Rect) -> int:
+    roi = _composer_send_button_roi(composer_area)
+    hits, _ = count_wechat_green_in_rect(image_1x, roi, step_x=2, step_y=2)
+    return hits
+
+
+def _has_low_contrast_inline_thumbnail_or_shifted_caret(
+    image_1x: Image.Image, composer_area: Rect
+) -> bool:
+    """
+    Detect subtle inline thumbnails whose RGB fill nearly matches composer background
+    (e.g. pure-white `#FFFFFF` on Light Mode `(250,250,250)` or dark thumbnails on
+    `(30,30,31)`, including compact `<58pt` composers) or a vertical caret shifted
+    right past an inline object (`cx >= 26`), while ignoring empty home carets,
+    transient `[ABC]`/`[中]` IME capsules, and dim hover placeholders.
+    """
+    w, h = image_1x.size
+    if w <= 16 or h <= 16:
+        return False
+    clamped = composer_area.clamp(float(w), float(h))
+    x0, y0, x1, y1 = _composer_editor_crop_bounds(w, h, clamped)
+    cw = x1 - x0
+    ch = y1 - y0
+    if cw < 32 or ch < 6:
+        return False
+
+    rgb = image_1x if image_1x.mode == "RGB" else image_1x.convert("RGB")
+    bg_rgb = _estimate_composer_background(rgb, clamped)
+    crop = rgb.crop((x0, y0, x1, y1))
+    bg_im = Image.new("RGB", (cw, ch), bg_rgb)
+
+    # First rule out standard hover placeholder or left home caret + IME capsule.
+    hi_bbox = _diff_foreground_bbox(crop, bg_im, 18)
+    if hi_bbox is not None:
+        if _is_empty_hover_placeholder(rgb, clamped, crop, bg_rgb, hi_bbox, [], False):
+            return False
+        raw = crop.tobytes()
+        stride = cw * 3
+        bg_r, bg_g, bg_b = bg_rgb
+        hi_cols: list[tuple[int, int, int, int, list[int], int, int]] = []
+        for cx_i in range(hi_bbox[0], hi_bbox[2]):
+            col_off = cx_i * 3
+            diffs = [0] * ch
+            cy_min = -1
+            cy_max = -1
+            peak = 0
+            peak_y = 0
+            for cy_i in range(hi_bbox[3]):
+                off = cy_i * stride + col_off
+                d = max(
+                    abs(raw[off] - bg_r),
+                    abs(raw[off + 1] - bg_g),
+                    abs(raw[off + 2] - bg_b),
+                )
+                diffs[cy_i] = d
+                if d >= 18:
+                    if cy_min < 0:
+                        cy_min = cy_i
+                    cy_max = cy_i
+                    if d > peak:
+                        peak = d
+                        peak_y = cy_i
+            if cy_min >= 0:
+                hi_cols.append((cx_i, cy_min, cy_max, peak, diffs, 1, peak_y))
+        if hi_cols:
+            if _is_caret_with_transient_ime_capsule(rgb, clamped, hi_cols, ch):
+                return False
+            if (
+                hi_cols[0][0] >= 26
+                and _is_single_vertical_caret_cluster(hi_cols, crop_height=ch)
+            ):
+                return True
+
+    # Check low-contrast (`thresh=4`) solid thumbnail rectangle outside home-caret strip x < 14.
+    home_ex = [(0, 0, min(cw, 14), ch)]
+    low_bbox = _diff_foreground_bbox(crop, bg_im, 4, home_ex)
+    if low_bbox is None:
+        return False
+    lbx0, lby0, lbx1, lby1 = low_bbox
+    min_h = min(12, max(5, ch - 2))
+    if (lbx1 - lbx0) < 14 or (lby1 - lby0) < min_h:
+        return False
+
+    diff_im = ImageChops.difference(crop.crop(low_bbox), bg_im.crop(low_bbox))
+    lut = ([0] * 4 + [255] * 252) * 3
+    r_ch, g_ch, b_ch = diff_im.point(lut).split()
+    mask = ImageChops.lighter(ImageChops.lighter(r_ch, g_ch), b_ch)
+    active_px = mask.histogram()[255]
+    return active_px >= max(36, int((lbx1 - lbx0) * (lby1 - lby0) * 0.30))
+
+
+def _detect_inline_signals(
+    before_comp: Rect,
+    before_green: int,
+    cur_snap: WindowSnapshot,
+    cur_comp: Rect,
+) -> set[str]:
+    signals: set[str] = set()
+    if (
+        cur_comp.height >= before_comp.height + 4.0
+        or cur_comp.y <= before_comp.y - 4.0
+    ):
+        signals.add("height")
+    if composer_has_unsent_content(cur_snap.image_1x, cur_comp):
+        signals.add("content")
+    cur_green = _count_send_button_green(cur_snap.image_1x, cur_comp)
+    if cur_green >= 20 and (cur_green - before_green) >= 14:
+        signals.add("send_green")
+    if "content" not in signals and _has_low_contrast_inline_thumbnail_or_shifted_caret(
+        cur_snap.image_1x, cur_comp
+    ):
+        signals.add("low_contrast")
+    return signals
+
+
+def _has_substantive_inline_signals(
+    cur_sigs: set[str], arrival_signals: set[str] | None = None
+) -> bool:
+    if "content" in cur_sigs:
+        return True
+    if arrival_signals is None:
+        return bool(cur_sigs)
+    if "send_green" in arrival_signals and "send_green" in cur_sigs:
+        return True
+    if "low_contrast" in arrival_signals and "low_contrast" in cur_sigs:
+        return True
+    if arrival_signals == {"height"} and "height" in cur_sigs:
+        return True
+    return False
+
+
+def _detect_paste_modal_or_scrim(
+    pid: int,
+    pre_win_ids: set[int],
+    before_header_sum: int,
+    before_comp: Rect,
+    *,
+    before_green: int = 0,
+    before_sheet_sig: bytes | None = None,
+    sheet_ocr_cache: dict[tuple[bytes, bool], _PasteModalHit | None] | None = None,
+    skip_sheet_probe_on_inline: bool = True,
+    cur_snap: WindowSnapshot | None = None,
+    cur_layout: Any | None = None,
+) -> tuple[_PasteModalHit | None, bool, WindowSnapshot | None, Any]:
+    """
+    Inspect external WeChat dialogs first (tolerating transient TOCTOU window closure),
+    then capture the main window and check whether an in-window modal sheet/scrim is
+    dimming, occluding, or appearing inside the central chat pane.
+    """
+    main_win = find_main_wechat_window(pid)
+    for modal_win in _list_new_modal_windows(pid, main_win["bounds"], pre_win_ids):
+        try:
+            m_snap = capture_window(modal_win)
+        except RuntimeError as exc:
+            if "screen recording" in str(exc).lower():
+                raise
+            continue
+        m_boxes = ocr_region(m_snap)
+        hit = _classify_paste_modal_boxes(
+            m_snap,
+            m_boxes,
+            Rect(0.0, 0.0, m_snap.bounds.width, m_snap.bounds.height),
+            in_main_window=False,
+        )
+        if hit is not None:
+            return (hit, True, cur_snap, cur_layout)
+
+    snap = cur_snap if cur_snap is not None else capture_window(main_win)
+    layout = (
+        cur_layout
+        if cur_layout is not None
+        else _try_detect_layout(snap.image_1x)
+    )
+    cur_header_sum = _sample_header_strip_bg_sum(snap.image_1x, before_comp)
+    header_darkened = (
+        before_header_sum > 0 and (before_header_sum - cur_header_sum) >= 12
+    )
+    scrim = (
+        layout is None
+        or layout.chat_header is None
+        or layout.composer_area is None
+        or header_darkened
+    )
+    w = snap.bounds.width
+    h = snap.bounds.height
+    sheet_zone = _in_window_sheet_zone(w, h, before_comp)
+
+    def _eval_sheet_ocr(is_scrim: bool) -> _PasteModalHit | None:
+        sig = compute_region_signature(snap.image_1x, sheet_zone)
+        cache_key = (sig, is_scrim)
+        if sheet_ocr_cache is not None and cache_key in sheet_ocr_cache:
+            return sheet_ocr_cache[cache_key]
+        sheet_boxes = ocr_region(snap, sheet_zone)
+        res = _classify_paste_modal_boxes(
+            snap,
+            sheet_boxes,
+            sheet_zone,
+            in_main_window=True,
+            scrim=is_scrim,
+            ref_comp=before_comp,
+        )
+        if sheet_ocr_cache is not None and sig:
+            sheet_ocr_cache[cache_key] = res
+        return res
+
+    if scrim:
+        return (_eval_sheet_ocr(True), True, snap, layout)
+
+    if before_sheet_sig:
+        cur_comp = layout.composer_area if layout.composer_area is not None else before_comp
+        should_probe = (not skip_sheet_probe_on_inline) or (
+            not _detect_inline_signals(before_comp, before_green, snap, cur_comp)
+        )
+        if should_probe:
+            cur_sheet_sig = compute_region_signature(snap.image_1x, sheet_zone)
+            if not signatures_match(
+                cur_sheet_sig,
+                before_sheet_sig,
+                max_mean_diff=0.12,
+                max_channel_diff=16,
+            ):
+                sheet_hit = _eval_sheet_ocr(False)
+                if sheet_hit is not None:
+                    return (sheet_hit, True, snap, layout)
+
+    return (None, False, snap, layout)
+
+
+def _dismiss_modal_hit(hit: _PasteModalHit) -> None:
+    if hit.cancel_point is not None:
+        click_screen_point(*hit.cancel_point)
+    elif hit.action_point is not None and hit.kind == "error":
+        click_screen_point(*hit.action_point)
+    else:
+        press_escape()
+    time.sleep(0.16)
+
+
+def _locate_active_composer_send_button(
+    snap: WindowSnapshot, composer_area: Rect
+) -> tuple[float, float] | None:
+    """
+    Locate the bottom-right composer `Send` / `发送` button center in global screen
+    coordinates via ROI OCR or active WeChat-green button centroid fallback.
+    """
+    roi = _composer_send_button_roi(composer_area)
+    boxes = ocr_region(snap, roi)
+    send_hits = [
+        b
+        for b in boxes
+        if roi.contains_point(*b.rect.center)
+        and _SEND_BUTTON_TEXT_RE.match(b.text.strip())
+    ]
+    if send_hits:
+        best = max(send_hits, key=lambda b: b.rect.y)
+        return snap.rect_to_screen_center(best.rect)
+
+    w, h = snap.image_1x.size
+    clamped = roi.clamp(float(w), float(h))
+    x0, y0 = max(0, int(clamped.x)), max(0, int(clamped.y))
+    x1, y1 = min(w, int(clamped.right)), min(h, int(clamped.bottom))
+    if x1 <= x0 or y1 <= y0:
+        return None
+    crop = snap.image_1x.crop((x0, y0, x1, y1))
+    rgb = crop if crop.mode == "RGB" else crop.convert("RGB")
+    raw = rgb.tobytes()
+    cw, ch = rgb.size
+    stride = cw * 3
+    gx_sum = 0.0
+    gy_sum = 0.0
+    g_cnt = 0
+    for yy in range(ch):
+        roff = yy * stride
+        for xx in range(cw):
+            off = roff + xx * 3
+            if (raw[off + 1] - raw[off]) >= 35 and (raw[off + 1] - raw[off + 2]) >= 20:
+                gx_sum += x0 + xx
+                gy_sum += y0 + yy
+                g_cnt += 1
+    if g_cnt >= 20:
+        return snap.to_screen_point(gx_sum / g_cnt, gy_sum / g_cnt)
+    return None
+
+
+def _cleanup_unsent_inline_file(
+    pid: int,
+    pre_win_ids: set[int],
+    before_comp: Rect | None = None,
+    before_green: int = 0,
+    arrival_signals: set[str] | None = None,
+) -> None:
+    """
+    Clean up an unsent pasted attachment when `send_files` aborts mid-file.
+    Safe to clear the composer because `ensure_composer_ready_for_files` guarantees
+    no pre-existing user draft was present before file sending began.
+    """
+    try:
+        main_win = find_main_wechat_window(pid)
+        for _ in range(2):
+            if not _list_new_modal_windows(pid, main_win["bounds"], pre_win_ids):
+                break
+            press_escape()
+            time.sleep(0.12)
+
+        snap = capture_window(find_main_wechat_window(pid))
+        layout = _try_detect_layout(snap.image_1x)
+        comp = (
+            layout.composer_area
+            if layout is not None and layout.composer_area is not None
+            else before_comp
+        )
+        if comp is None:
+            return
+        ref_before = before_comp if before_comp is not None else comp
+        if not _has_substantive_inline_signals(
+            _detect_inline_signals(ref_before, before_green, snap, comp),
+            arrival_signals,
+        ):
+            return
+
+        lx, ly = compute_composer_input_point(comp)
+        click_screen_point(*snap.to_screen_point(lx, ly))
+        time.sleep(0.06)
+        send_key_with_modifiers(KEY_Z, Quartz.kCGEventFlagMaskCommand)
+        time.sleep(0.10)
+
+        snap2 = capture_window(find_main_wechat_window(pid))
+        lay2 = _try_detect_layout(snap2.image_1x)
+        comp2 = (
+            lay2.composer_area
+            if lay2 is not None and lay2.composer_area is not None
+            else comp
+        )
+        if _has_substantive_inline_signals(
+            _detect_inline_signals(ref_before, before_green, snap2, comp2),
+            arrival_signals,
+        ):
+            clear_focused_text()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Cleanup of unsent file attachment skipped: %s", exc)
+
+
+def _confirm_and_wait_modal_send(
+    pid: int,
+    modal_hit: _PasteModalHit,
+    pre_win_ids: set[int],
+    before_header_sum: int,
+    before_comp: Rect,
+    file_str: str,
+    sent_files: list[str],
+    *,
+    before_green: int = 0,
+    before_sheet_sig: bytes | None = None,
+    sheet_ocr_cache: dict[tuple[bytes, bool], _PasteModalHit | None] | None = None,
+) -> None:
+    if modal_hit.action_point is not None:
+        click_screen_point(*modal_hit.action_point)
+    else:
+        press_return()
+
+    rejected: list[_PasteModalHit] = []
+    latest_confirm: list[_PasteModalHit] = [modal_hit]
+
+    def _probe_closed() -> bool | None:
+        hit, scrim, _, _ = _detect_paste_modal_or_scrim(
+            pid,
+            pre_win_ids,
+            before_header_sum,
+            before_comp,
+            before_green=before_green,
+            before_sheet_sig=before_sheet_sig,
+            sheet_ocr_cache=sheet_ocr_cache,
+            skip_sheet_probe_on_inline=False,
+        )
+        if hit is not None:
+            if hit.kind == "error":
+                rejected.append(hit)
+                return True
+            latest_confirm[0] = hit
+            return None
+        if modal_hit.window_id is not None:
+            still_open = any(
+                w["window_id"] == modal_hit.window_id
+                for w in _list_new_modal_windows(
+                    pid, find_main_wechat_window(pid)["bounds"], pre_win_ids
+                )
+            )
+            return None if still_open else True
+        return None if scrim else True
+
+    closed = poll_until(_probe_closed, timeout=3.0, interval=0.10, sleep_first=True)
+    if rejected:
+        err_hit = rejected[0]
+        _dismiss_modal_hit(err_hit)
+        raise FileSendError(
+            "file_rejected_by_wechat",
+            f"WeChat rejected file {file_str}: {err_hit.error_message}",
+            sent_files=list(sent_files),
+            failed_file=file_str,
+        )
+    if not closed:
+        _dismiss_modal_hit(latest_confirm[0])
+        raise FileSendError(
+            "file_send_failed",
+            f"WeChat file confirmation dialog remained open after clicking Send for {file_str}.",
+            sent_files=list(sent_files),
+            failed_file=file_str,
+        )
+
+    time.sleep(0.12)
+    post_hit, _, _, _ = _detect_paste_modal_or_scrim(
+        pid,
+        pre_win_ids,
+        before_header_sum,
+        before_comp,
+        before_green=before_green,
+        before_sheet_sig=before_sheet_sig,
+        sheet_ocr_cache=sheet_ocr_cache,
+        skip_sheet_probe_on_inline=False,
+    )
+    if post_hit is not None and post_hit.kind == "error":
+        _dismiss_modal_hit(post_hit)
+        raise FileSendError(
+            "file_rejected_by_wechat",
+            f"WeChat rejected file {file_str}: {post_hit.error_message}",
+            sent_files=list(sent_files),
+            failed_file=file_str,
+        )
+
+
+def send_files(
+    file_paths: list[Path],
+    *,
+    after_text_send: bool = False,
+) -> list[str]:
+    """
+    Send `1..9` validated local files/images sequentially into the currently open
+    WeChat chat via lossless `NSPasteboard` `NSURL` paste, handling both inline
+    composer insertion and confirmation/rejection dialogs across Dark/Light Mode,
+    English/Chinese UI, and arbitrary window sizes.
+    """
+    if not file_paths:
+        return []
+
+    pid = activate_wechat()
+    sent_files: list[str] = []
+    prefer_send_button = False
+
+    if after_text_send:
+        def _probe_text_drained() -> bool | None:
+            s = capture_window(find_main_wechat_window(pid))
+            lay = _try_detect_layout(s.image_1x)
+            if lay is None or lay.composer_area is None:
+                return None
+            return (
+                True
+                if not composer_has_unsent_content(s.image_1x, lay.composer_area)
+                else None
+            )
+
+        drained = poll_until(_probe_text_drained, timeout=0.80, interval=0.08)
+        if not drained:
+            drain_snap = capture_window(find_main_wechat_window(pid))
+            drain_lay = _try_detect_layout(drain_snap.image_1x)
+            if drain_lay is not None and drain_lay.composer_area is not None:
+                if composer_has_unsent_content(
+                    drain_snap.image_1x, drain_lay.composer_area
+                ):
+                    send_pt = _locate_active_composer_send_button(
+                        drain_snap, drain_lay.composer_area
+                    )
+                    if send_pt is not None:
+                        click_screen_point(*send_pt)
+                        prefer_send_button = True
+                    else:
+                        send_key_with_modifiers(
+                            KEY_RETURN, Quartz.kCGEventFlagMaskCommand
+                        )
+                    drained = poll_until(
+                        _probe_text_drained,
+                        timeout=1.00,
+                        interval=0.08,
+                        sleep_first=True,
+                    )
+                else:
+                    drained = True
+            if not drained:
+                raise FileSendError(
+                    "composer_has_draft",
+                    "Preceding text message remained unsent in WeChat composer before "
+                    "pasting files; aborted to avoid dropping file attachments.",
+                    sent_files=[],
+                    failed_file=str(file_paths[0]),
+                )
+
+    for idx, path in enumerate(file_paths):
+        file_str = str(path)
+        pre_win_ids = _snapshot_wechat_window_ids(pid)
+        needs_inline_cleanup = False
+        before_comp: Rect | None = None
+        before_green = 0
+        arrival_signals: set[str] = set()
+        try:
+            init_snap = capture_window(find_main_wechat_window(pid))
+            init_layout = _try_detect_layout(init_snap.image_1x)
+            if init_layout is None or init_layout.composer_area is None:
+                raise FileSendError(
+                    "composer_not_found",
+                    "Could not detect an open WeChat chat composer area on screen",
+                    sent_files=list(sent_files),
+                    failed_file=file_str,
+                )
+
+            in_lx, in_ly = compute_composer_input_point(init_layout.composer_area)
+            click_screen_point(*init_snap.to_screen_point(in_lx, in_ly))
+            time.sleep(0.08)
+
+            before_snap = capture_window(find_main_wechat_window(pid))
+            before_layout = _try_detect_layout(before_snap.image_1x)
+            before_comp = (
+                before_layout.composer_area
+                if before_layout is not None and before_layout.composer_area is not None
+                else init_layout.composer_area
+            )
+            before_header_sum = _sample_header_strip_bg_sum(
+                before_snap.image_1x, before_comp
+            )
+            before_green = _count_send_button_green(before_snap.image_1x, before_comp)
+            before_sheet_sig = compute_region_signature(
+                before_snap.image_1x,
+                _in_window_sheet_zone(
+                    before_snap.bounds.width, before_snap.bounds.height, before_comp
+                ),
+            )
+            sheet_ocr_cache: dict[tuple[bytes, bool], _PasteModalHit | None] = {}
+
+            logger.info(
+                "Pasting file %d/%d (%s) into WeChat composer",
+                idx + 1,
+                len(file_paths),
+                path.name,
+            )
+
+            arrival_modal: _PasteModalHit | None = None
+
+            with preserve_general_pasteboard() as pb:
+                if not write_file_urls_to_pasteboard(pb, [path]):
+                    raise FileSendError(
+                        "file_paste_failed",
+                        f"Could not write file URL onto macOS pasteboard: {file_str}",
+                        sent_files=list(sent_files),
+                        failed_file=file_str,
+                    )
+                time.sleep(0.06)
+
+                for attempt in range(2):
+                    if attempt > 0:
+                        ref_snap = capture_window(find_main_wechat_window(pid))
+                        ref_lay = _try_detect_layout(ref_snap.image_1x)
+                        ref_comp = (
+                            ref_lay.composer_area
+                            if ref_lay is not None and ref_lay.composer_area is not None
+                            else before_comp
+                        )
+                        hit_pre, scrim_pre, _, _ = _detect_paste_modal_or_scrim(
+                            pid,
+                            pre_win_ids,
+                            before_header_sum,
+                            before_comp,
+                            before_green=before_green,
+                            before_sheet_sig=before_sheet_sig,
+                            sheet_ocr_cache=sheet_ocr_cache,
+                            cur_snap=ref_snap,
+                            cur_layout=ref_lay,
+                        )
+                        if hit_pre is not None:
+                            arrival_modal = hit_pre
+                            break
+                        if scrim_pre:
+                            break
+                        sigs_pre = _detect_inline_signals(
+                            before_comp, before_green, ref_snap, ref_comp
+                        )
+                        if sigs_pre:
+                            arrival_signals = sigs_pre
+                            break
+                        rlx, rly = compute_composer_input_point(ref_comp)
+                        click_screen_point(*ref_snap.to_screen_point(rlx, rly))
+                        time.sleep(0.08)
+
+                    send_key_with_modifiers(KEY_V, Quartz.kCGEventFlagMaskCommand)
+
+                    def _probe_arrival() -> bool | None:
+                        nonlocal arrival_modal, arrival_signals
+                        hit, scrim, cur_s, cur_l = _detect_paste_modal_or_scrim(
+                            pid,
+                            pre_win_ids,
+                            before_header_sum,
+                            before_comp,
+                            before_green=before_green,
+                            before_sheet_sig=before_sheet_sig,
+                            sheet_ocr_cache=sheet_ocr_cache,
+                        )
+                        if hit is not None:
+                            arrival_modal = hit
+                            return True
+                        if scrim or cur_s is None:
+                            return None
+                        cur_c = (
+                            cur_l.composer_area
+                            if cur_l is not None and cur_l.composer_area is not None
+                            else before_comp
+                        )
+                        sigs = _detect_inline_signals(
+                            before_comp, before_green, cur_s, cur_c
+                        )
+                        if sigs:
+                            arrival_signals = sigs
+                            return True
+                        return None
+
+                    arrived = poll_until(
+                        _probe_arrival,
+                        timeout=1.20 if attempt == 0 else 1.40,
+                        interval=0.09,
+                        sleep_first=True,
+                    )
+                    if arrived:
+                        break
+
+            if arrival_modal is not None:
+                if arrival_modal.kind == "error":
+                    _dismiss_modal_hit(arrival_modal)
+                    raise FileSendError(
+                        "file_rejected_by_wechat",
+                        f"WeChat rejected file {file_str}: {arrival_modal.error_message}",
+                        sent_files=list(sent_files),
+                        failed_file=file_str,
+                    )
+                _confirm_and_wait_modal_send(
+                    pid,
+                    arrival_modal,
+                    pre_win_ids,
+                    before_header_sum,
+                    before_comp,
+                    file_str,
+                    sent_files,
+                    before_green=before_green,
+                    before_sheet_sig=before_sheet_sig,
+                    sheet_ocr_cache=sheet_ocr_cache,
+                )
+            elif arrival_signals:
+                needs_inline_cleanup = True
+                delayed_modal: list[_PasteModalHit] = []
+
+                def _inline_cleared(cur_sigs: set[str]) -> bool:
+                    return not _has_substantive_inline_signals(
+                        cur_sigs, arrival_signals
+                    )
+
+                def _probe_inline_sent() -> bool | None:
+                    hit, scrim, cur_s, cur_l = _detect_paste_modal_or_scrim(
+                        pid,
+                        pre_win_ids,
+                        before_header_sum,
+                        before_comp,
+                        before_green=before_green,
+                        before_sheet_sig=before_sheet_sig,
+                        sheet_ocr_cache=sheet_ocr_cache,
+                        skip_sheet_probe_on_inline=False,
+                    )
+                    if hit is not None:
+                        delayed_modal.append(hit)
+                        return True
+                    if scrim or cur_s is None:
+                        return None
+                    cur_c = (
+                        cur_l.composer_area
+                        if cur_l is not None and cur_l.composer_area is not None
+                        else before_comp
+                    )
+                    cur_sigs = _detect_inline_signals(
+                        before_comp, before_green, cur_s, cur_c
+                    )
+                    return True if _inline_cleared(cur_sigs) else None
+
+                sent_inline = False
+                if not prefer_send_button:
+                    press_return()
+                    res1 = poll_until(
+                        _probe_inline_sent,
+                        timeout=1.20,
+                        interval=0.09,
+                        sleep_first=True,
+                    )
+                    if delayed_modal:
+                        m_hit = delayed_modal[0]
+                        if m_hit.kind == "error":
+                            _dismiss_modal_hit(m_hit)
+                            raise FileSendError(
+                                "file_rejected_by_wechat",
+                                f"WeChat rejected file {file_str}: {m_hit.error_message}",
+                                sent_files=list(sent_files),
+                                failed_file=file_str,
+                            )
+                        _confirm_and_wait_modal_send(
+                            pid,
+                            m_hit,
+                            pre_win_ids,
+                            before_header_sum,
+                            before_comp,
+                            file_str,
+                            sent_files,
+                            before_green=before_green,
+                            before_sheet_sig=before_sheet_sig,
+                            sheet_ocr_cache=sheet_ocr_cache,
+                        )
+                        sent_inline = True
+                    elif res1:
+                        sent_inline = True
+
+                if not sent_inline:
+                    # Verify attachment is still present before triggering fallback once.
+                    chk_hit, chk_scrim, chk_snap, chk_lay = _detect_paste_modal_or_scrim(
+                        pid,
+                        pre_win_ids,
+                        before_header_sum,
+                        before_comp,
+                        before_green=before_green,
+                        before_sheet_sig=before_sheet_sig,
+                        sheet_ocr_cache=sheet_ocr_cache,
+                        skip_sheet_probe_on_inline=False,
+                    )
+                    if chk_hit is not None:
+                        if chk_hit.kind == "error":
+                            _dismiss_modal_hit(chk_hit)
+                            raise FileSendError(
+                                "file_rejected_by_wechat",
+                                f"WeChat rejected file {file_str}: {chk_hit.error_message}",
+                                sent_files=list(sent_files),
+                                failed_file=file_str,
+                            )
+                        _confirm_and_wait_modal_send(
+                            pid,
+                            chk_hit,
+                            pre_win_ids,
+                            before_header_sum,
+                            before_comp,
+                            file_str,
+                            sent_files,
+                            before_green=before_green,
+                            before_sheet_sig=before_sheet_sig,
+                            sheet_ocr_cache=sheet_ocr_cache,
+                        )
+                        sent_inline = True
+                    elif not chk_scrim and chk_snap is not None:
+                        chk_comp = (
+                            chk_lay.composer_area
+                            if chk_lay is not None and chk_lay.composer_area is not None
+                            else before_comp
+                        )
+                        rem_sigs = _detect_inline_signals(
+                            before_comp, before_green, chk_snap, chk_comp
+                        )
+                        if _inline_cleared(rem_sigs):
+                            sent_inline = True
+                        else:
+                            send_pt = _locate_active_composer_send_button(
+                                chk_snap, chk_comp
+                            )
+                            if send_pt is not None:
+                                click_screen_point(*send_pt)
+                                prefer_send_button = True
+                            else:
+                                send_key_with_modifiers(
+                                    KEY_RETURN, Quartz.kCGEventFlagMaskCommand
+                                )
+                            delayed_modal.clear()
+                            res2 = poll_until(
+                                _probe_inline_sent,
+                                timeout=1.60,
+                                interval=0.10,
+                                sleep_first=True,
+                            )
+                            if delayed_modal:
+                                m_hit2 = delayed_modal[0]
+                                if m_hit2.kind == "error":
+                                    _dismiss_modal_hit(m_hit2)
+                                    raise FileSendError(
+                                        "file_rejected_by_wechat",
+                                        f"WeChat rejected file {file_str}: {m_hit2.error_message}",
+                                        sent_files=list(sent_files),
+                                        failed_file=file_str,
+                                    )
+                                _confirm_and_wait_modal_send(
+                                    pid,
+                                    m_hit2,
+                                    pre_win_ids,
+                                    before_header_sum,
+                                    before_comp,
+                                    file_str,
+                                    sent_files,
+                                    before_green=before_green,
+                                    before_sheet_sig=before_sheet_sig,
+                                    sheet_ocr_cache=sheet_ocr_cache,
+                                )
+                                sent_inline = True
+                            elif res2:
+                                sent_inline = True
+
+                if not sent_inline:
+                    raise FileSendError(
+                        "file_send_failed",
+                        f"File attachment remained unsent in WeChat composer for {file_str}; "
+                        "aborted and cleaned up composer.",
+                        sent_files=list(sent_files),
+                        failed_file=file_str,
+                    )
+                needs_inline_cleanup = False
+            else:
+                raise FileSendError(
+                    "file_paste_failed",
+                    f"WeChat composer did not accept pasted file {file_str}.",
+                    sent_files=list(sent_files),
+                    failed_file=file_str,
+                )
+
+            sent_files.append(file_str)
+            logger.info(
+                "Sent file %d/%d: %s", idx + 1, len(file_paths), file_str
+            )
+            if idx + 1 < len(file_paths):
+                time.sleep(0.24)
+        except FileSendError:
+            if needs_inline_cleanup:
+                _cleanup_unsent_inline_file(
+                    pid,
+                    pre_win_ids,
+                    before_comp,
+                    before_green,
+                    arrival_signals,
+                )
+            raise
+        except Exception as exc:
+            if needs_inline_cleanup:
+                _cleanup_unsent_inline_file(
+                    pid,
+                    pre_win_ids,
+                    before_comp,
+                    before_green,
+                    arrival_signals,
+                )
+            raise FileSendError(
+                "unexpected_error",
+                str(exc),
+                sent_files=list(sent_files),
+                failed_file=file_str,
+            ) from exc
+
+    return sent_files

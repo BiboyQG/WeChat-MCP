@@ -2,10 +2,11 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 import re
 import threading
 import time
-from typing import Any, Callable, Iterator, Literal, TypeVar
+from typing import Any, Callable, Iterator, Literal, Sequence, TypeVar
 
 import AppKit
 from ApplicationServices import (
@@ -61,6 +62,7 @@ WECHAT_BUNDLE_ID = "com.tencent.xinWeChat"
 KEY_A = 0
 KEY_F = 3
 KEY_G = 5
+KEY_Z = 6
 KEY_V = 9
 KEY_W = 13
 KEY_1 = 18
@@ -876,15 +878,45 @@ def _restore_pasteboard(pb: Any, saved: list[list[tuple[str, Any]]]) -> None:
         pb.writeObjects_(restored_items)
 
 
+@contextmanager
+def preserve_general_pasteboard(pb: Any | None = None) -> Iterator[Any]:
+    """
+    Snapshot `pb` (defaulting to `NSPasteboard.generalPasteboard()`) on entry and
+    restore all original items (or clear if originally empty) unconditionally on exit.
+    """
+    target_pb = AppKit.NSPasteboard.generalPasteboard() if pb is None else pb
+    saved_items = _snapshot_pasteboard(target_pb)
+    try:
+        yield target_pb
+    finally:
+        _restore_pasteboard(target_pb, saved_items)
+
+
+def write_file_urls_to_pasteboard(
+    pb: Any, file_paths: Sequence[Path | str]
+) -> bool:
+    """
+    Write one or more resolved local file `NSURL` objects onto `pb`, allowing
+    macOS `pasteboardd` to grant sandbox read access to WeChat while preserving
+    original filenames.
+    """
+    urls = [
+        AppKit.NSURL.fileURLWithPath_isDirectory_(str(Path(p)), False)
+        for p in file_paths
+    ]
+    if not urls:
+        return False
+    pb.clearContents()
+    return bool(pb.writeObjects_(urls))
+
+
 def paste_text(text: str, select_all: bool = False) -> None:
     """
     Paste text into the currently focused WeChat input via NSPasteboard + Cmd+V,
     restoring all original pasteboard items (or clearing if originally empty).
     """
     invalidate_main_window_cache()
-    pb = AppKit.NSPasteboard.generalPasteboard()
-    saved_items = _snapshot_pasteboard(pb)
-    try:
+    with preserve_general_pasteboard() as pb:
         pb.clearContents()
         pb.setString_forType_(text, AppKit.NSPasteboardTypeString)
         time.sleep(0.06)
@@ -893,8 +925,6 @@ def paste_text(text: str, select_all: bool = False) -> None:
             time.sleep(0.05)
         send_key_with_modifiers(KEY_V, kCGEventFlagMaskCommand)  # Cmd+V
         time.sleep(0.12)
-    finally:
-        _restore_pasteboard(pb, saved_items)
 
 
 def clear_focused_text() -> None:

@@ -23,9 +23,13 @@ from .get_chat_info_utils import get_chat_info_for_open_chat
 from .logging_config import logger
 from .publish_moment_utils import publish_moment as _publish_moment
 from .reply_to_messages_by_chat_utils import (
+    FileSendError,
     QuoteReplyError,
+    ensure_composer_ready_for_files,
+    send_files,
     send_messages,
     send_quoted_messages,
+    validate_reply_file_paths,
 )
 from .wechat_accessibility import (
     get_current_chat_name,
@@ -55,7 +59,8 @@ _SERVER_INSTRUCTIONS = (
     "(3) When error_code is 'chat_not_found', pick an exact display name from candidates (or ask the user to "
     "disambiguate) instead of guessing. "
     "(4) Keep replies natural for instant messaging (no surrounding quotes or speaker prefixes); pass a "
-    "list[str] to reply_to_messages_by_chat when sending multiple short bubbles in one turn, and set "
+    "list[str] to reply_to_messages_by_chat when sending multiple short bubbles in one turn, pass "
+    "file_paths (1..9 local file/image paths) when sending images, PDFs, documents, or archives, and set "
     "quote_message (with optional quote_sender / quote_occurrence) when quoting a specific earlier message. "
     "(5) Use get_chat_info(chat_name) for read-only contact/group metadata (member count, group notice, "
     "group remark, my alias, visible members, or contact WeChat ID/nickname/remark/description/tags), "
@@ -120,14 +125,22 @@ def _reply_failure(
     error_code: str,
     error: str,
     extra: dict[str, Any] | None = None,
+    *,
+    sent_messages: list[str] | None = None,
+    sent_files: list[str] | None = None,
+    include_sent_files: bool = False,
 ) -> dict[str, Any]:
-    merged_extra = {
+    sm = list(sent_messages) if sent_messages else []
+    sf = list(sent_files) if sent_files else []
+    merged_extra: dict[str, Any] = {
         **(extra or {}),
         "chat_name": chat_name,
-        "sent": False,
-        "sent_count": 0,
-        "sent_messages": [],
+        "sent": bool(sm or sf),
+        "sent_count": len(sm) + len(sf),
+        "sent_messages": sm,
     }
+    if include_sent_files or bool(sf):
+        merged_extra["sent_files"] = sf
     merged_extra.pop("ok", None)
     merged_extra.pop("error_code", None)
     merged_extra.pop("error", None)
@@ -453,10 +466,11 @@ def reply_to_messages_by_chat(
     quote_message: str | None = None,
     quote_sender: Literal["ME", "OTHER", "UNKNOWN"] | None = None,
     quote_occurrence: int = 1,
+    file_paths: str | list[str] | None = None,
 ) -> dict[str, Any]:
     """
-    Open a WeChat chat and optionally send one or multiple sequential reply bubbles,
-    with optional quote-reply targeting an earlier message in the chat.
+    Open a WeChat chat and optionally send one or multiple sequential reply bubbles
+    and/or local files/images, with optional quote-reply targeting an earlier message.
 
     Args:
     - `chat_name`: Exact contact or group display name (required to prevent sending to
@@ -466,27 +480,45 @@ def reply_to_messages_by_chat(
       - `list[str]`: send multiple short conversational bubbles in order within a single
         tool call (when `quote_message` is set, the first bubble carries the quote and
         remaining bubbles send right after it).
-      - `None` or empty: open/focus `chat_name` without sending any message (invalid
-        when `quote_message` is set).
+      - `None` or empty: open/focus `chat_name` without sending text (or send only
+        `file_paths` when `file_paths` is provided; invalid when `quote_message` is set).
     - `quote_message`: Optional text (exact message or distinctive substring from
-      `fetch_messages_by_chat`) of the message bubble to quote. Short tokens (`<=4` ASCII
-      chars like `"ok"` or `<=2` CJK chars like `"好的"`) match full bubble text only.
+      `fetch_messages_by_chat`) of the message bubble to quote. Requires non-empty
+      `reply_message` (when also sending `file_paths`, include a short text caption so
+      the quoted text bubble sends first, followed by each file). Short tokens (`<=4`
+      ASCII chars like `"ok"` or `<=2` CJK chars like `"好的"`) match full bubble text only.
     - `quote_sender`: Optional sender role filter (`"ME"`, `"OTHER"`, or `"UNKNOWN"`) to
       disambiguate repeated messages (pass `"OTHER"` for any contact or group member, not
       a member nickname).
     - `quote_occurrence`: `1`-based match index scanning newest-to-oldest (`1` = most
       recent matching bubble, `2` = second most recent).
+    - `file_paths`: Optional local file path (`str`) or list of `1..9` local file paths
+      (`list[str]`) to send sequentially into the chat (images, PDFs, documents, code,
+      archives, audio/video; symbolic links resolve to their target canonical path).
+      When combined with `reply_message`, text bubbles are sent first followed by files.
+      Refuses with `error_code="composer_has_draft"` if the target composer already has
+      an unsent user draft so unfinished drafts are never accidentally sent.
 
     Returns a dict with `ok`, `chat_name`, `sent`, `sent_count`, and `sent_messages`
-    (plus `quoted` — carrying sparse `sender_name` on group `"OTHER"` quotes — when
-    `quote_message` is used, or `ok=False, error_code=...` on error).
+    (plus sparse `sent_files` when `file_paths` is provided, and sparse `quoted` —
+    carrying sparse `sender_name` on group `"OTHER"` quotes — when `quote_message` is
+    used, or `ok=False, error_code=...` with accurate partial `sent_*` progress on error).
     """
     with _run_serialized():
         logger.info(
-            "Tool reply_to_messages_by_chat called for chat=%r (has_reply=%s, has_quote=%s)",
+            "Tool reply_to_messages_by_chat called for chat=%r (has_reply=%s, has_quote=%s, has_files=%s)",
             chat_name,
             bool(reply_message),
             quote_message is not None,
+            bool(file_paths),
+        )
+        effective_chat: Any = chat_name
+        sent_messages: list[str] = []
+        sent_files: list[str] = []
+        quoted_info: dict[str, str] | None = None
+        has_file_request = file_paths is not None and not (
+            (isinstance(file_paths, str) and not file_paths.strip())
+            or (isinstance(file_paths, list) and len(file_paths) == 0)
         )
         try:
             if not isinstance(chat_name, str) or not chat_name.strip():
@@ -494,6 +526,7 @@ def reply_to_messages_by_chat(
                     chat_name,
                     "invalid_argument",
                     "chat_name must be a non-empty string",
+                    include_sent_files=has_file_request,
                 )
 
             if reply_message is None:
@@ -509,7 +542,10 @@ def reply_to_messages_by_chat(
                     chat_name,
                     "invalid_argument",
                     "reply_message must be a string, list of strings, or None",
+                    include_sent_files=has_file_request,
                 )
+
+            resolved_files, has_file_request = validate_reply_file_paths(file_paths)
 
             if quote_message is not None:
                 if not isinstance(quote_message, str) or not quote_message.strip():
@@ -517,12 +553,20 @@ def reply_to_messages_by_chat(
                         chat_name,
                         "invalid_argument",
                         "quote_message must be a non-empty string when provided",
+                        include_sent_files=has_file_request,
                     )
                 if not bubbles:
+                    msg = (
+                        "reply_message must be non-empty when quote_message is provided "
+                        "(include a short reply_message caption alongside file_paths when quoting)"
+                        if resolved_files
+                        else "reply_message must be non-empty when quote_message is provided"
+                    )
                     return _reply_failure(
                         chat_name,
                         "invalid_argument",
-                        "reply_message must be non-empty when quote_message is provided",
+                        msg,
+                        include_sent_files=has_file_request,
                     )
                 if quote_sender is not None and quote_sender not in (
                     "ME",
@@ -533,6 +577,7 @@ def reply_to_messages_by_chat(
                         chat_name,
                         "invalid_argument",
                         "quote_sender must be 'ME', 'OTHER', 'UNKNOWN', or None",
+                        include_sent_files=has_file_request,
                     )
                 if (
                     not isinstance(quote_occurrence, int)
@@ -543,6 +588,7 @@ def reply_to_messages_by_chat(
                         chat_name,
                         "invalid_argument",
                         "quote_occurrence must be an integer >= 1",
+                        include_sent_files=has_file_request,
                     )
 
             resolved_chat, err_payload = _resolve_or_open_chat(chat_name)
@@ -553,6 +599,13 @@ def reply_to_messages_by_chat(
                     str(err_dict.get("error_code", "chat_not_found")),
                     str(err_dict.get("error", f"Could not open chat {chat_name!r}")),
                     extra=err_dict,
+                    include_sent_files=has_file_request,
+                )
+            effective_chat = resolved_chat
+
+            if resolved_files:
+                ensure_composer_ready_for_files(
+                    preserve_quote_chip_for_quote_reply=(quote_message is not None)
                 )
 
             if quote_message is not None:
@@ -562,38 +615,78 @@ def reply_to_messages_by_chat(
                     quote_sender=quote_sender,
                     quote_occurrence=quote_occurrence,
                 )
-                return {
-                    "ok": True,
-                    "chat_name": resolved_chat,
-                    "sent": bool(sent_messages),
-                    "sent_count": len(sent_messages),
-                    "sent_messages": sent_messages,
-                    "quoted": quoted_info,
-                }
+            elif bubbles:
+                sent_messages = send_messages(bubbles)
 
-            sent_messages = send_messages(bubbles) if bubbles else []
-            return {
+            if resolved_files:
+                sent_files = send_files(
+                    resolved_files, after_text_send=bool(sent_messages)
+                )
+
+            result: dict[str, Any] = {
                 "ok": True,
                 "chat_name": resolved_chat,
-                "sent": bool(sent_messages),
-                "sent_count": len(sent_messages),
+                "sent": bool(sent_messages or sent_files),
+                "sent_count": len(sent_messages) + len(sent_files),
                 "sent_messages": sent_messages,
             }
+            if quoted_info is not None:
+                result["quoted"] = quoted_info
+            if has_file_request:
+                result["sent_files"] = sent_files
+            return result
+        except FileSendError as f_exc:
+            logger.warning(
+                "File send failed for chat=%r (%s): %s",
+                effective_chat,
+                f_exc.error_code,
+                f_exc.message,
+            )
+            extra_err: dict[str, Any] = {}
+            if quoted_info is not None:
+                extra_err["quoted"] = quoted_info
+            if f_exc.failed_file is not None:
+                extra_err["failed_file"] = f_exc.failed_file
+            return _reply_failure(
+                effective_chat,
+                f_exc.error_code,
+                f_exc.message,
+                extra=extra_err,
+                sent_messages=sent_messages,
+                sent_files=f_exc.sent_files,
+                include_sent_files=True,
+            )
         except QuoteReplyError as q_exc:
             logger.warning(
                 "Quote reply failed for chat=%r (%s): %s",
-                chat_name,
+                effective_chat,
                 q_exc.error_code,
                 q_exc.message,
             )
-            return _reply_failure(chat_name, q_exc.error_code, q_exc.message)
+            return _reply_failure(
+                effective_chat,
+                q_exc.error_code,
+                q_exc.message,
+                sent_messages=sent_messages,
+                sent_files=sent_files,
+                include_sent_files=has_file_request,
+            )
         except Exception as exc:
             logger.exception(
                 "Error in reply_to_messages_by_chat for chat=%r: %s",
-                chat_name,
+                effective_chat,
                 exc,
             )
-            return _reply_failure(chat_name, "unexpected_error", str(exc))
+            extra_unexp = {"quoted": quoted_info} if quoted_info is not None else None
+            return _reply_failure(
+                effective_chat,
+                "unexpected_error",
+                str(exc),
+                extra=extra_unexp,
+                sent_messages=sent_messages,
+                sent_files=sent_files,
+                include_sent_files=has_file_request,
+            )
 
 
 @mcp.tool(annotations=_LOCAL_EDIT_ANNOTATIONS)

@@ -124,7 +124,7 @@ wechat-mcp --transport sse --host 127.0.0.1 --port 8000
 - **`list_recent_chats`** - 零点击只读分拣当前打开会话与左侧最近会话（含未读数字/免打扰红点、`@我`、草稿标记、时间、消息预览，支持 `limit` / `unread_only` 侧栏滚动并自动回顶）
 - **`fetch_messages_by_chat`** - 支持 `limit` / `offset` 无重复翻页获取聊天消息（群聊 `"OTHER"` 气泡稀疏附带 `sender_name`），默认自动展开合并转发聊天记录（`expand_forwarded=True`，省略 `chat_name` 时直接读取当前活跃会话）
 - **`get_chat_info`** - 只读读取联系人、群聊或内置会话详情（群人数、公共群名、只读群公告摘要、群本地备注、我的群昵称、可见成员列表，或联系人微信号、原昵称、备注、描述、标签、地区、来源及免打扰/置顶开关，自动关闭抽屉）
-- **`reply_to_messages_by_chat`** - 打开指定会话并发送单条、`list[str]` 多条连续气泡或引用指定历史消息（`quote_message`、`quote_sender`、`quote_occurrence`）的回复
+- **`reply_to_messages_by_chat`** - 打开指定会话并发送单条、`list[str]` 多条连续气泡、`1..9` 个本地文件/图片（`file_paths`），或引用指定历史消息（`quote_message`、`quote_sender`、`quote_occurrence`）的回复
 - **`edit_contact_info`** - 修改或清空单聊联系人的备注（`remark`）与描述（`description`）
 - **`edit_group_chat_info`** - 修改或清空群聊的本地备注（`group_remark`，仅自己可见，不改动公共群名）与自己在群里的昵称（`my_alias_in_group`）
 - **`add_contact_by_wechat_id`** - 通过微信号/手机号搜索并发送好友申请（支持验证语、备注及朋友圈权限配置）

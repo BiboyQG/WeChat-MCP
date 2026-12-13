@@ -52,17 +52,18 @@ Inspects read-only metadata for the currently open chat (`chat_name=null`) or a 
 
 ### `reply_to_messages_by_chat`
 
-**Signature**: `reply_to_messages_by_chat(chat_name: str, reply_message: str | list[str] | null = null, quote_message: str | null = null, quote_sender: "ME" | "OTHER" | "UNKNOWN" | null = null, quote_occurrence: int = 1) -> dict`
+**Signature**: `reply_to_messages_by_chat(chat_name: str, reply_message: str | list[str] | null = null, quote_message: str | null = null, quote_sender: "ME" | "OTHER" | "UNKNOWN" | null = null, quote_occurrence: int = 1, file_paths: str | list[str] | null = null) -> dict`
 
-Ensures `chat_name` is open (reusing the active chat case-insensitively) and sends a single message bubble (`str`), multiple sequential bubbles in one call (`list[str]`), or opens the chat without sending (`null` / empty). When `quote_message` is provided, scrolls upward if needed to locate the `quote_occurrence`-th newest matching bubble (optionally filtered by `quote_sender` role `"ME" | "OTHER" | "UNKNOWN"` — always pass `"OTHER"` rather than a group member's `sender_name`), attaches it via WeChat's right-click `Quote` / `引用` context menu, sends the first bubble with the quote, and sends any remaining bubbles sequentially. Returns (with the optional `"quoted"` field included when `quote_message` is provided, carrying sparse `"sender_name"` on group `"OTHER"` quotes):
+Ensures `chat_name` is open (reusing the active chat case-insensitively) and sends a single message bubble (`str`), multiple sequential bubbles in one call (`list[str]`), `1..9` local files/images (`file_paths` — images, PDFs, documents, archives, code, or media pasted via lossless `NSPasteboard` `NSURL` preserving original filenames; refuses with `error_code="composer_has_draft"` if an unsent user draft is already in the composer), or opens the chat without sending (`null` / empty). When both `reply_message` and `file_paths` are provided, text bubbles send first followed by files in exact list order. When `quote_message` is provided (requires non-empty `reply_message`), scrolls upward if needed to locate the `quote_occurrence`-th newest matching bubble (optionally filtered by `quote_sender` role `"ME" | "OTHER" | "UNKNOWN"` — always pass `"OTHER"` rather than a group member's `sender_name`), attaches it via WeChat's right-click `Quote` / `引用` context menu, sends the first bubble with the quote, and sends any remaining bubbles and `file_paths` sequentially. Returns (with sparse `"sent_files"` when `file_paths` is provided and sparse `"quoted"` — carrying sparse `"sender_name"` on group `"OTHER"` quotes — when `quote_message` is provided):
 
 ```json
 {
   "ok": true,
   "chat_name": "Resolved chat title",
   "sent": true,
-  "sent_count": 2,
+  "sent_count": 3,
   "sent_messages": ["First bubble", "Second bubble"],
+  "sent_files": ["/absolute/path/to/report.pdf"],
   "quoted": {
     "sender": "OTHER",
     "sender_name": "Group member nickname (sparse: group OTHER only)",
@@ -142,7 +143,7 @@ Holds the shared `CGEvent` input synthesis, clipboard management, OS-level windo
 
 - `click_screen_point(cx, cy)` / `right_click_screen_point(cx, cy)` / `long_press_screen_point(cx, cy, hold_seconds)` / `click_element_center(target)` - Synthesize left/right mouse clicks (including Qt context-menu hover + right-click) and long-presses
 - `send_key_with_modifiers(keycode, flags)` / `press_return()` / `press_escape()` - Keyboard input simulation
-- `paste_text(text, select_all)` / `clear_focused_text()` - Lossless `NSPasteboard` snapshot, paste, restore, and `Cmd+A` + `Delete` field clearing
+- `paste_text(text, select_all)` / `preserve_general_pasteboard()` / `write_file_urls_to_pasteboard(pb, file_paths)` / `clear_focused_text()` - Lossless `NSPasteboard` snapshot/restore, text & `NSURL` file pasting, and `Cmd+A` + `Delete` field clearing
 - `get_upward_scroll_sign(window_info, scroll_area)` / `post_scroll(center, delta_lines)` - Auto-calibrate scroll polarity (adapting to Natural Scrolling and tools such as Mos) and restore viewport position
 - `activate_wechat()` / `get_wechat_ax_app()` / `ax_get()` / `axvalue_to_point()` / `axvalue_to_size()` - Foreground WeChat and inspect OS-level `AXWindow` / `AXMenuBar` attributes
 
@@ -182,6 +183,7 @@ Contains the helpers used by `reply_to_messages_by_chat`:
 
 - `compute_composer_input_point(composer_area)` / `find_input_field()` / `send_messages(messages)` - Focus the composer text zone, paste single or multi-bubble messages via `NSPasteboard`, and synthesize `Return`.
 - `send_quoted_messages(...)` / `detect_composer_quote_chip(...)` / `score_quote_candidate(...)` / `compute_safe_bubble_right_click_point(...)` / `find_quote_menu_item(...)` - Dismiss stale composer quote pills, scroll to locate target bubbles, synthesize safe non-URL right-clicks, click `Quote` / `引用`, verify post-`Return` send completion (with single upper-line focus recovery), and clean up unsent quote state on abort.
+- `validate_reply_file_paths(file_paths)` / `ensure_composer_ready_for_files(...)` / `send_files(file_paths)` - Validate `1..9` regular non-empty local files, enforce pre-flight unsent-draft safety (`composer_has_draft`), paste `NSURL` items while preserving the user's clipboard until visual arrival, and confirm inline or modal file sends across Dark/Light Mode and custom `Send` shortcuts.
 
 #### `src/wechat_mcp/get_chat_info_utils.py` & `src/wechat_mcp/edit_chat_info_utils.py`
 
