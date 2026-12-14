@@ -14,4 +14,4 @@ Bundles the `wechat-mcp` MCP server (`uvx --from git+https://github.com/BiboyQG/
 - **Antigravity (`agy`)**: `agy plugin install ./plugins/wechat-mcp`
 - **Codex**: `codex mcp add wechat-mcp -- uvx --from git+https://github.com/BiboyQG/WeChat-MCP wechat-mcp` and copy `skills/wechat/SKILL.md` to `~/.agents/skills/wechat/SKILL.md`
 
-See the main repository [README](../../README.md) for full tool documentation.
+See the main repository [README](../../README.md) for an overview and the [Detailed Guide](../../docs/detailed-guide.md) for the full tool reference.

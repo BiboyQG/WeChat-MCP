@@ -1,39 +1,216 @@
-# WeChat MCP Server - Detailed Guide
+# WeChat MCP: Detailed Guide
 
-This document provides detailed information about the WeChat MCP server implementation, architecture, and usage.
+Reference for the `wechat-mcp` server: setup, transports, configuration, the tool API, architecture, and troubleshooting. For a short introduction, see the [README](../README.md) ([中文](README_zh.md)).
+
+## Contents
+
+- [Overview](#overview)
+- [Setup](#setup): [requirements](#requirements), [install](#install), [permissions](#permissions)
+- [Running the server](#running-the-server)
+- [Configuration](#configuration)
+- [Tools](#tools)
+  - Read: [`list_recent_chats`](#list_recent_chats), [`fetch_messages_by_chat`](#fetch_messages_by_chat), [`search_chat_messages`](#search_chat_messages), [`get_chat_info`](#get_chat_info), [`download_chat_media`](#download_chat_media)
+  - Write: [`reply_to_messages_by_chat`](#reply_to_messages_by_chat), [`forward_message_by_chat`](#forward_message_by_chat), [`edit_contact_info`](#edit_contact_info), [`edit_group_chat_info`](#edit_group_chat_info), [`add_contact_by_wechat_id`](#add_contact_by_wechat_id), [`publish_moment`](#publish_moment)
+- [Architecture](#architecture)
+- [Development](#development)
+- [Troubleshooting](#troubleshooting)
 
 ## Overview
 
-Because WeChat 4.x for Mac hides its internal macOS Accessibility (`AXUIElement`) widget hierarchy, this project automates WeChat using native single-window `CGWindowListCreateImage` screen capture, Apple `Vision` (`VNRecognizeTextRequest` Accurate CJK + English refinement) OCR, dynamic 2D layout & bubble segmentation, and `CGEvent` / Accessibility input synthesis. It adapts automatically to arbitrary window dimensions, multi-monitor negative screen coordinates, tiling window managers (such as AeroSpace), and scroll-wheel reversers (such as Mos or LinearMouse).
+WeChat 4.x for Mac hides its internal macOS Accessibility (`AXUIElement`) widget hierarchy, so this project automates WeChat from the window itself, in four stages:
 
-> **Supported UI presets**: WeChat for Mac (`4.x+`) across **English** and **Simplified Chinese (`简体中文`)** UI languages in both **Dark Mode** and **Light Mode** (all 4 combinations, with full CJK + English OCR for chat titles, contacts, and messages).
+1. **Capture.** Single-window `CGWindowListCreateImage` screenshots by `CGWindowID`, at native Retina resolution.
+2. **Segment.** Dynamic 2D detection of the window layout (nav rail, chat list, chat header, message area, composer) and of message bubbles, voice bars, and cards.
+3. **Read.** Apple `Vision` OCR (`VNRecognizeTextRequest`, Accurate, CJK with an English refinement pass).
+4. **Act.** Synthetic mouse, scroll-wheel, and keyboard input through `CGEvent`, with text and files pasted through `NSPasteboard`.
 
-## Tools exposed to MCP clients
+The server adapts automatically to arbitrary window dimensions, multi-monitor negative screen coordinates, tiling window managers (such as AeroSpace), and scroll-wheel reversers (such as Mos or LinearMouse).
 
-The server is implemented in `src/wechat_mcp/mcp_server.py` (using `MCPServer` from `mcp 2.x` with `ToolAnnotations`, server-level workflow `instructions`, and a worker-thread GUI mutex) and exposes eleven `@mcp.tool()` functions:
+## Setup
+
+### Requirements
+
+- macOS. The server depends on Apple Vision, Quartz `CGWindow` capture, and the Accessibility APIs, so Windows and Linux are not supported.
+- WeChat for Mac `4.x+` (`com.tencent.xinWeChat`), running and signed in. English and Simplified Chinese (`简体中文`) UI are supported in both Dark Mode and Light Mode (all 4 combinations, with full CJK + English OCR for chat titles, contacts, and messages).
+- Python 3.12+, or [`uv`](https://docs.astral.sh/uv/), which supplies it:
+
+  ```bash
+  curl -LsSf https://astral.sh/uv/install.sh | sh
+  ```
+
+- The two macOS [permissions](#permissions) below.
+
+### Install
+
+The README has the setup commands for [Claude Code, Codex, and Antigravity](../README.md#quick-setup), a prompt that lets the agent run them itself, and the raw `mcpServers` JSON for other MCP clients. Other ways to install:
+
+| Case | Command |
+| --- | --- |
+| Claude Code, from inside a session | `/plugin install wechat-mcp --marketplace BiboyQG/WeChat-MCP` |
+| Antigravity, from a local clone | `agy plugin install ./plugins/wechat-mcp` |
+| PyPI release, without installing | `uvx --from wechat-mcp-server wechat-mcp` |
+| PyPI release, installed | `pip install wechat-mcp-server` or `uv tool install wechat-mcp-server`, then run `wechat-mcp` |
+
+### Permissions
+
+Grant both permissions to the app that launches the server, which is your terminal or MCP host app (Terminal.app, iTerm2, Ghostty, Claude, and so on), in **System Settings > Privacy & Security**:
+
+| Permission | Used for |
+| --- | --- |
+| **Accessibility** | Synthetic mouse, scroll-wheel, and keyboard input through `CGEvent`, and window management |
+| **Screen & System Audio Recording** | Single-window `CGWindow` capture |
+
+Restart the app after changing either one so macOS applies it.
+
+To check both from the shell:
+
+```bash
+uvx --from git+https://github.com/BiboyQG/WeChat-MCP python -c "import Quartz, ApplicationServices as AS; print('Accessibility:', bool(AS.AXIsProcessTrusted()), 'ScreenRecording:', bool(Quartz.CGPreflightScreenCaptureAccess()))"
+```
+
+Both values should be `True`. Run the check from the same terminal or host app that launches the server, because macOS grants these permissions per app.
+
+## Running the server
+
+MCP clients normally start the server themselves over stdio. To run it by hand:
+
+```bash
+# stdio (default)
+wechat-mcp --transport stdio
+
+# Streamable HTTP
+wechat-mcp --transport streamable-http --host 127.0.0.1 --port 8000
+
+# Server-Sent Events
+wechat-mcp --transport sse --host 127.0.0.1 --port 8000
+
+# Protocol debugging
+wechat-mcp --mcp-debug --transport stdio
+```
+
+Without an install, prefix the command with `uvx --from git+https://github.com/BiboyQG/WeChat-MCP`. From a clone, use `uv run wechat-mcp`.
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--transport` | `stdio` | `stdio`, `streamable-http`, or `sse` |
+| `--host` | `127.0.0.1` | Bind host for `streamable-http` and `sse` |
+| `--port` | `8000` | Bind port for `streamable-http` and `sse` |
+| `--mcp-debug` | off | DEBUG-level logs, with function names and line numbers, for the server and the `mcp`, `anyio`, `httpx`, and `httpcore` loggers |
+
+Tool calls run one at a time. A single lock guards all WeChat window and clipboard interaction, so concurrent calls from a client queue up instead of interleaving.
+
+## Configuration
+
+| Environment variable | Default | Effect |
+| --- | --- | --- |
+| `WECHAT_MCP_LOG_DIR` | `logs` under the current working directory | Directory for `wechat_mcp.log`. When the working directory is read-only, the server falls back to `~/Library/Logs/wechat_mcp`. |
+| `WECHAT_MCP_DOWNLOAD_DIR` | `~/Library/Caches/wechat_mcp/downloads` | Default `output_dir` for [`download_chat_media`](#download_chat_media). |
+
+Logging goes to two places:
+
+- A rotating file (`RotatingFileHandler`, `5 MB` per file, 3 backups) at DEBUG level.
+- The terminal (stderr) at INFO level.
+
+## Tools
+
+The server exposes eleven tools: five that read and six that send or edit.
+
+### Conventions
+
+**Results.** Every tool returns a JSON object with `ok`. A failure looks like `{"ok": false, "error_code": "...", "error": "..."}` plus context keys such as `chat_name`. Error codes shared by several tools:
+
+| `error_code` | Meaning |
+| --- | --- |
+| `invalid_argument` | An argument has the wrong type or is out of range. |
+| `chat_not_found` | No exact match for the chat name. The payload carries `candidates`. |
+| `no_active_chat` | The chat name was omitted and no chat is open in WeChat. |
+| `unexpected_error` | Any other exception. `error` holds its message. |
+
+**Chat names.** `fetch_messages_by_chat`, `get_chat_info`, `download_chat_media`, `reply_to_messages_by_chat`, and `forward_message_by_chat` (for its source chat) resolve a chat name the same way. The open chat is reused when its title matches case-insensitively. Otherwise the tool looks in the sidebar, then in global search, where it prefers an **exact name match** in `"Contacts"`, then `"Group Chats"`, and ignores `"Chat History"`, `"Official Accounts"`, and `"More"`. On a miss it returns:
+
+```text
+{"ok": false, "error_code": "chat_not_found", "candidates": {"contacts": [...], "group_chats": [...]}}
+```
+
+with up to 15 candidates per category. Pick an exact display name from `candidates` or ask the user. Opening a chat marks it read in WeChat.
+
+**Sender roles.** `sender` is `"ME"`, `"OTHER"`, or `"UNKNOWN"` (centered system cards and service notifications). Role filters such as `quote_sender` take these values, never a member nickname.
+
+**Annotations.** Each tool declares MCP `ToolAnnotations`. They are hints to the client, and what a client does with them is up to the client. `destructiveHint` is `false` for all of them.
+
+| Tools | `readOnlyHint` | `idempotentHint` | `openWorldHint` |
+| --- | --- | --- | --- |
+| `list_recent_chats`, `fetch_messages_by_chat`, `search_chat_messages`, `get_chat_info` | true | true | false |
+| `download_chat_media` | false | false | false |
+| `edit_contact_info` | false | true | false |
+| `edit_group_chat_info` | false | true | true |
+| `reply_to_messages_by_chat`, `forward_message_by_chat`, `add_contact_by_wechat_id`, `publish_moment` | false | false | true |
 
 ### `list_recent_chats`
 
-**Signature**: `list_recent_chats(limit: int | null = null, unread_only: bool = false) -> dict`
+```text
+list_recent_chats(limit: int | null = null, unread_only: bool = false) -> dict
+```
 
-Performs zero-click read-only inbox triage on WeChat's main window (never clicking into sessions, so unread badges remain intact). With default arguments (`limit=null, unread_only=false`), captures a single instant frame with zero scrolling; when `limit` (`1..100`) or `unread_only=true` needs sessions below the visible fold, scrolls the left sidebar downward and rewinds it back to the top in `finally`.
+Zero-click, read-only inbox triage on WeChat's main window. It never clicks into a session, so unread badges remain intact. With default arguments it captures a single frame and does not scroll. When `limit` or `unread_only=true` needs sessions below the visible fold, it scrolls the left sidebar downward and rewinds it to the top in `finally`.
 
-Returns `{"ok": true, "current_chat": str | null, "sidebar_collapsed": bool, "recent_chats": list[dict], "returned_count": int, "scanned_count": int, "has_more": bool}` where each session entry in `recent_chats` contains:
-- Fixed keys: `{"chat_name": str, "time": str | null, "preview": str | null, "unread": bool}` (`preview` preserves original `[Draft]` / `[Someone@me]` / `[N messages]` text)
-- Sparse optional keys (present only when active): `"unread_badge": "number" | "dot"`, `"unread_count": int`, `"unread_count_capped": true`, `"mentioned_me": true`, `"has_draft": true`.
+Parameters:
+
+- `limit` (`1..100`, default `null`): maximum number of sessions to return. With `null` it returns every session visible on the first screen, or with `unread_only=true` every unread session found within the bounded top inbox scan.
+- `unread_only`: return only sessions with `unread=true` (numeric red badges, muted red dots, or `[Someone@me]` / `[有人@我]`), scanning past pinned read sessions at the top of the sidebar if needed.
+
+Returns:
+
+```text
+{
+  "ok": true,
+  "current_chat": str | null,     # active chat title, null when no chat pane is open
+  "sidebar_collapsed": bool,      # true in avatar-only sidebar mode (<110pt)
+  "recent_chats": [...],          # ordered top to bottom
+  "returned_count": int,
+  "scanned_count": int,           # unique sessions inspected across frames
+  "has_more": bool                # more sessions exist below the returned range
+}
+```
+
+Each entry in `recent_chats` contains:
+
+- Fixed keys: `{"chat_name": str, "time": str | null, "preview": str | null, "unread": bool}`. `preview` preserves the original `[Draft]` / `[Someone@me]` / `[N messages]` text.
+- Sparse keys, present only when active: `"unread_badge": "number" | "dot"`, `"unread_count": int`, `"unread_count_capped": true`, `"mentioned_me": true`, `"has_draft": true`.
 
 ### `fetch_messages_by_chat`
 
-**Signature**: `fetch_messages_by_chat(chat_name: str | null = null, limit: int = 50, offset: int = 0, expand_forwarded: bool = true, transcribe_voice: bool = true) -> dict`
+```text
+fetch_messages_by_chat(chat_name: str | null = null, limit: int = 50, offset: int = 0,
+                       expand_forwarded: bool = true, transcribe_voice: bool = true) -> dict
+```
 
-Opens the chat for `chat_name` (or reads the currently open chat when `chat_name` is omitted; active-chat matching is case-insensitive). When using global search it prefers an **exact name match** in `"Contacts"`, then `"Group Chats"`, ignoring `"Chat History"`, `"Official Accounts"`, or `"More"`. On miss it returns `{"ok": false, "error_code": "chat_not_found", "candidates": {"contacts": [...], "group_chats": [...]}}`.
+Opens the chat for `chat_name`, or reads the currently open chat when `chat_name` is omitted, and returns one page of top-level messages ordered oldest to newest.
 
-Once open, it fetches up to `limit` (`1..200`) top-level messages skipping the newest `offset` (`>= 0`) top-level messages from the bottom, returning `{"ok": true, "chat_name": "...", "messages": [...], "returned_count": n, "offset": offset, "limit": limit, "has_more": bool, "next_offset": int | null}` so agents can page backward (`offset=next_offset`) without duplicating newer messages already in their context window.
+Parameters:
 
-- **Forwarded `Chat History` bundles (`expand_forwarded=true` by default)**: any forwarded multi-message (`Chat History` / `聊天记录`) card inside the returned `[offset, offset + limit)` slice is opened in its popup viewer, parsed into chronological `forwarded_messages` (`[{"sender", "time", "text"}]`, plus `"is_forwarded": true` on nested forwarded cards), and closed automatically while still counting as 1 top-level message for pagination.
-- **Native voice-message transcription (`transcribe_voice=true` by default)**: detects `ME` and `OTHER` voice bars (`1"`..`60"` across Dark/Light Mode, CJK/English UI, narrow panes, and font scales), fuses any already-expanded neutral transcript (and optional WeChat translation) sub-bubbles into 1 top-level message, and right-clicks unexpanded voice bars in the returned `[offset, offset + limit)` page to trigger WeChat's native `Audio to Text` / `语音转文字` (polling zero-OCR 1x geometry until streaming text stabilizes, then reading via Retina 2x OCR or lossless `'transcribe'` `Copy`). Never left-clicks voice bars and never plays audio out loud; note that WeChat natively clears the voice bubble's unread red dot and persists the expanded transcript when converting (pass `transcribe_voice=false` to keep voice red dots untouched and return `"[Voice 18\"]"` placeholders with zero clicks).
+- `chat_name`: exact display name of the contact or group. Omit it to read whichever chat is open.
+- `limit` (`1..200`, default `50`): maximum number of top-level messages in this page.
+- `offset` (`>= 0`, default `0`): number of newest top-level messages at the bottom of the chat to skip. After a call with `limit=50, offset=0`, pass `offset=next_offset` to get the preceding 50 without repeating messages already in the agent's context. A forwarded `Chat History` card, or a voice message with its transcript, always counts as 1 top-level message.
+- `expand_forwarded` (default `true`): any forwarded multi-message (`Chat History` / `聊天记录`) card inside the returned `[offset, offset + limit)` slice is opened in its popup viewer, parsed into chronological `forwarded_messages`, and closed automatically. Pass `false` to skip this during fast multi-chat triage.
+- `transcribe_voice` (default `true`): voice messages in the returned page are transcribed through WeChat's native `Audio to Text` / `语音转文字`. See [Voice messages](#voice-messages). Pass `false` to keep voice red dots untouched and get `"[Voice 18\"]"` placeholders with zero clicks.
 
-Each ordinary message in `"messages"` is:
+Returns:
+
+```text
+{
+  "ok": true,
+  "chat_name": str,               # resolved chat title
+  "messages": [...],              # oldest -> newest
+  "returned_count": int,
+  "offset": int,
+  "limit": int,
+  "has_more": bool,               # older messages exist above this page
+  "next_offset": int | null       # pass as offset on the next call when has_more is true
+}
+```
+
+Each ordinary message in `messages` is:
 
 ```json
 {
@@ -43,7 +220,17 @@ Each ordinary message in `"messages"` is:
 }
 ```
 
-Voice messages include sparse voice metadata keys (`"text"` holds the pure transcript when `voice_transcribed=true`, so `reply_to_messages_by_chat(quote_message=...)` works directly on short spoken replies):
+`sender_name` is omitted in 1:1 chats, on `"ME"` / `"UNKNOWN"` bubbles, and when group nicknames are hidden.
+
+An expanded forwarded card also carries `forwarded_title`, `forwarded_messages` (`[{"sender", "time", "text"}]`, plus `"is_forwarded": true` on nested forwarded cards), and `forwarded_truncated`.
+
+#### Voice messages
+
+With `transcribe_voice=true`, the tool detects `ME` and `OTHER` voice bars (`1"`..`60"` across Dark/Light Mode, CJK/English UI, narrow panes, and font scales) and fuses any already-expanded neutral transcript (and optional WeChat translation) sub-bubbles into 1 top-level message. For unexpanded voice bars in the returned `[offset, offset + limit)` page, it right-clicks the bar to trigger WeChat's native `Audio to Text` / `语音转文字`, polls zero-OCR 1x geometry until the streaming text stabilizes, then reads the transcript via Retina 2x OCR or lossless `'transcribe'` `Copy`.
+
+It never left-clicks voice bars and never plays audio out loud. WeChat itself clears the voice bubble's unread red dot and keeps the transcript expanded when converting.
+
+Voice messages include sparse voice metadata keys. `text` holds the pure transcript when `voice_transcribed=true`, so `reply_to_messages_by_chat(quote_message=...)` works directly on short spoken replies:
 
 ```json
 {
@@ -55,41 +242,136 @@ Voice messages include sparse voice metadata keys (`"text"` holds the pure trans
 }
 ```
 
-Internally, `fetch_messages_by_chat` auto-calibrates scroll-wheel polarity and pixels-per-line gain using 16-band 2D row-profile cross-correlation (supporting both native macOS scrolling and third-party smooth/reverse wheel tools such as Mos), segments 2D message bubbles and cards while excluding bare timestamps and associating group sender headers above `"OTHER"` bubbles (omitting `"sender_name"` in 1:1 chats, `"ME"` / `"UNKNOWN"` bubbles, or when group nicknames are hidden), and merges newly revealed history frames via semi-global suffix-to-prefix sequence alignment.
+`voice_duration_sec` is present when the duration is legible; otherwise the placeholder is `"[Voice]"`. A failed conversion adds `"voice_error": str`.
+
+#### How pages are assembled
+
+Internally, `fetch_messages_by_chat` auto-calibrates scroll-wheel polarity and pixels-per-line gain using 16-band 2D row-profile cross-correlation (supporting both native macOS scrolling and third-party smooth/reverse wheel tools such as Mos), segments 2D message bubbles and cards while excluding bare timestamps and associating group sender headers above `"OTHER"` bubbles, and merges newly revealed history frames via semi-global suffix-to-prefix sequence alignment.
 
 ### `search_chat_messages`
 
-**Signature**: `search_chat_messages(query: str, chat_name: str | null = null, limit: int = 20, offset: int = 0, max_chats: int = 5) -> dict`
+```text
+search_chat_messages(query: str, chat_name: str | null = null, limit: int = 20,
+                     offset: int = 0, max_chats: int = 5) -> dict
+```
 
-Searches WeChat's local full-text chat history across all conversations (`chat_name=null`) or within a single conversation (`chat_name="..."`) via `Cmd+F` (`Chat History` / `聊天记录`) → WeChat's standalone `Search chat history` (`SearchMsgWindow`) window, closing any newly opened search window automatically in `finally`:
+Searches WeChat's local full-text chat history across all conversations (`chat_name=null`) or within a single conversation (`chat_name="..."`) via `Cmd+F` (`Chat History` / `聊天记录`) and WeChat's standalone `Search chat history` (`SearchMsgWindow`) window. Any search window it opened is closed in `finally`.
+
+Parameters:
+
+- `query` (required): non-empty keyword or phrase.
+- `chat_name`: exact display name of a contact or group to restrict the search to. Omit it to search globally.
+- `limit` (`1..100`, default `20`): maximum number of matched messages to return.
+- `offset` (`>= 0`, default `0`): number of newest matches to skip when paginating within one chat. `offset > 0` requires `chat_name`.
+- `max_chats` (`0..20`, default `5`): in global mode, the maximum number of matching sessions to expand for message details.
+
+Behavior:
 
 - **100% unread-safe read-only operation**: never calls `open_chat_for_contact`, never clicks `Contacts` / `Group Chats` rows or the right-pane `Enter` / `进入聊天` button, and enforces monotonic single-click spacing on left-pane session switches so the main WeChat window's active chat and unread red badges stay completely untouched.
-- **Ordering (`"order": "newest_first"`)**: returns matches in reverse chronological order (`newest -> oldest`), contrasting explicitly with `fetch_messages_by_chat` (`oldest -> newest`).
-- **Global fair-share quota & single-chat `offset` pagination**: in global mode (`chat_name=null`), scans up to `max(20, max_chats)` matching sessions into `matched_chats` and distributes `limit` fairly across up to `max_chats` sessions (rolling unused quota forward; pass `max_chats=0` for a fast session-only index). In single-chat mode (`chat_name="..."`), supports `offset >= 0` (`next_offset`) pagination and zero-click existence verification (`ok=true, total_matches=0` when the chat exists with zero hits vs `error_code="chat_not_found"` with `candidates={"contacts": [...], "group_chats": [...]}`).
+- **Ordering (`"order": "newest_first"`)**: returns matches in reverse chronological order (`newest -> oldest`), the opposite of `fetch_messages_by_chat` (`oldest -> newest`).
+- **Global fair-share quota**: in global mode, scans up to `max(20, max_chats)` matching sessions into `matched_chats` and distributes `limit` fairly across up to `max_chats` sessions, rolling unused quota forward, so a single high-volume group does not starve other matches. Pass `max_chats=0` for a fast session-only index.
+- **Single-chat pagination**: with `chat_name` set, supports `offset >= 0` (`next_offset`) pagination and zero-click existence verification. A chat that exists with zero hits returns `ok=true, total_matches=0`; a chat that does not exist returns `error_code="chat_not_found"` with `candidates`.
+
+Returns:
+
+```text
+{
+  "ok": true,
+  "query": str,                   # normalized query
+  "scope": "global" | "chat",
+  "order": "newest_first",
+  "chat_name": str,               # only when scope == "chat"
+  "total_matches": int,           # only when scope == "chat"
+  "matches": [{"chat_name": str, "sender": str, "time": str | null, "text": str}],
+  "matched_chats": [{"chat_name": str, "match_count"?: int, "returned_count"?: int, ...}],
+  "returned_count": int,
+  "offset": int,
+  "limit": int,
+  "has_more": bool,
+  "next_offset": int | null
+}
+```
+
+`matches` are ordered newest to oldest within each session.
 
 ### `get_chat_info`
 
-**Signature**: `get_chat_info(chat_name: str | null = null) -> dict`
+```text
+get_chat_info(chat_name: str | null = null) -> dict
+```
 
-Inspects read-only metadata for the currently open chat (`chat_name=null`) or a named contact/group/built-in session via WeChat's `Chat Info` (`...`) drawer (and the 1-on-1 Contact Profile Card), closing any opened drawer or profile card automatically in `finally`:
+Inspects read-only metadata for the currently open chat (`chat_name=null`) or a named contact, group, or built-in session via WeChat's `Chat Info` (`...`) drawer and, for 1-on-1 chats, the Contact Profile Card. Any drawer or profile card it opened is closed in `finally`. Naming a chat that is not open switches WeChat to that session; no settings or messages are modified.
 
-- **Group chats (`chat_type="group"`)**: returns `member_count`, `group_name`, `group_notice` (read-only drawer preview; never clicks `Group Notice` to avoid opening editable admin dialogs), `group_notice_truncated`, `group_remark`, `my_alias_in_group`, `members` (4-column grid captions), `members_truncated`, `mute_notifications`, `pin_to_top`, and `display_member_names` (scrolling tall drawers on compact windows if needed).
+The payload depends on `chat_type`:
+
+- **Group chats (`chat_type="group"`)**: `member_count`, `group_name`, `group_notice` (read-only drawer preview; the tool never clicks `Group Notice`, to avoid opening editable admin dialogs), `group_notice_truncated`, `group_remark`, `my_alias_in_group`, `members` (4-column grid captions), `members_truncated`, `mute_notifications`, `pin_to_top`, and `display_member_names`. Tall drawers on compact windows are scrolled if needed.
 - **1-on-1 contacts (`chat_type="contact"`)**: opens the slot-0 Contact Profile Card in strictly zero-secondary-click read-only mode to extract `nickname`, `wechat_id`, `remark`, `description`, `tags` (`list[str]`), `region`, `source`, `mute_notifications`, and `pin_to_top`.
-- **Built-in / drawerless sessions (`chat_type="builtin"`)**: returns `{"ok": true, "chat_name": "...", "chat_type": "builtin", "drawer_available": bool, "mute_notifications": bool | null, "pin_to_top": bool | null}` with zero unnecessary clicks on `"File Transfer"` / `"WeChat Team"`.
+- **Built-in / drawerless sessions (`chat_type="builtin"`)**, such as `"File Transfer"` / `"WeChat Team"`: `{"ok": true, "chat_name": "...", "chat_type": "builtin", "drawer_available": bool, "mute_notifications": bool | null, "pin_to_top": bool | null}`, with zero unnecessary clicks.
 
 ### `download_chat_media`
 
-**Signature**: `download_chat_media(chat_name: str | null = null, query: str | null = null, media_type: "any" | "image" | "file" = "any", sender: "ME" | "OTHER" | "UNKNOWN" | null = null, occurrence: int = 1, output_dir: str | null = null) -> dict`
+```text
+download_chat_media(chat_name: str | null = null, query: str | null = null,
+                    media_type: "any" | "image" | "file" = "any",
+                    sender: "ME" | "OTHER" | "UNKNOWN" | null = null,
+                    occurrence: int = 1, output_dir: str | null = null) -> dict
+```
 
-Saves an image bubble (photo, GIF, or screenshot) or file attachment card from `chat_name` (or the currently open chat when `chat_name` is omitted) to `output_dir` (defaulting to `WECHAT_MCP_DOWNLOAD_DIR` when set, else `~/Library/Caches/wechat_mcp/downloads`, allocating collision-safe `<stem>_1<ext>` filenames without overwriting existing files).
+Saves an image bubble (photo, GIF, or screenshot) or file attachment card from `chat_name`, or from the currently open chat when `chat_name` is omitted, to a local directory, so multimodal agents and local tools can inspect it directly.
 
-Scans newest-to-oldest (`occurrence` is `1`-based from the bottom of chat history, scrolling upward if needed and restoring the viewport to the bottom in `finally`), verifies the bubble type against WeChat's right-click context menu (automatically excluding stickers, videos, and voice bars), and extracts the highest locally cached resolution via fast security-scoped `NSURL` / pasteboard bitmap copy with automatic fallback to macOS `NSSavePanel` (`Save as…` / `Download to...` into an isolated staging directory when App Sandbox container TCC restricts direct file reads or when cloud files have not yet been downloaded). Returns `{"ok": true, "chat_name": "...", "saved_path": "/abs/path", "filename": "...", "media_type": "image" | "file", "mime_type": "...", "size_bytes": int, "sender": "ME" | "OTHER" | "UNKNOWN", "matched_text": str | null}` plus sparse `sender_name` (group `"OTHER"`), `width`/`height` (`"image"`), and `original_filename` (when sanitized or renamed).
+Parameters:
+
+- `chat_name`: exact display name of the contact or group. Omit it to use the open chat.
+- `query`: filename, file extension (for example `".pdf"`), or visible text inside a file card or text-bearing screenshot. Omit it to match any media bubble, including textless photos.
+- `media_type`: `"any"` (default, image bubbles or file cards), `"image"` (photos, GIFs, screenshots), or `"file"` (file attachment cards). Stickers, videos, and voice bars are excluded automatically.
+- `sender`: optional sender role filter.
+- `occurrence`: `1`-based match index scanning newest to oldest (`1` is the most recent match).
+- `output_dir`: destination directory. Defaults to `WECHAT_MCP_DOWNLOAD_DIR` when set, else `~/Library/Caches/wechat_mcp/downloads`. Filenames are allocated collision-safe as `<stem>_1<ext>`, without overwriting existing files.
+
+The tool scans newest to oldest, scrolling upward if needed and restoring the viewport to the bottom in `finally`. It verifies the bubble type against WeChat's right-click context menu, then extracts the highest locally cached resolution via fast security-scoped `NSURL` / pasteboard bitmap copy. It falls back automatically to macOS `NSSavePanel` (`Save as…` / `Download to...` into an isolated staging directory) when App Sandbox container TCC restricts direct file reads or when cloud files have not yet been downloaded.
+
+Returns:
+
+```text
+{
+  "ok": true,
+  "chat_name": str,
+  "saved_path": "/abs/path",
+  "filename": str,
+  "media_type": "image" | "file",
+  "mime_type": str,
+  "size_bytes": int,
+  "sender": "ME" | "OTHER" | "UNKNOWN",
+  "matched_text": str | null
+}
+```
+
+plus sparse `sender_name` (group `"OTHER"`), `width` / `height` (`"image"`), and `original_filename` (when sanitized or renamed).
 
 ### `reply_to_messages_by_chat`
 
-**Signature**: `reply_to_messages_by_chat(chat_name: str, reply_message: str | list[str] | null = null, quote_message: str | null = null, quote_sender: "ME" | "OTHER" | "UNKNOWN" | null = null, quote_occurrence: int = 1, file_paths: str | list[str] | null = null) -> dict`
+```text
+reply_to_messages_by_chat(chat_name: str, reply_message: str | list[str] | null = null,
+                          quote_message: str | null = null,
+                          quote_sender: "ME" | "OTHER" | "UNKNOWN" | null = null,
+                          quote_occurrence: int = 1,
+                          file_paths: str | list[str] | null = null) -> dict
+```
 
-Ensures `chat_name` is open (reusing the active chat case-insensitively) and sends a single message bubble (`str`), multiple sequential bubbles in one call (`list[str]`), `1..9` local files/images (`file_paths` — images, PDFs, documents, archives, code, or media pasted via lossless `NSPasteboard` `NSURL` preserving original filenames; refuses with `error_code="composer_has_draft"` if an unsent user draft is already in the composer), or opens the chat without sending (`null` / empty). When both `reply_message` and `file_paths` are provided, text bubbles send first followed by files in exact list order. When `quote_message` is provided (requires non-empty `reply_message`), scrolls upward if needed to locate the `quote_occurrence`-th newest matching bubble (optionally filtered by `quote_sender` role `"ME" | "OTHER" | "UNKNOWN"` — always pass `"OTHER"` rather than a group member's `sender_name`), attaches it via WeChat's right-click `Quote` / `引用` context menu, sends the first bubble with the quote, and sends any remaining bubbles and `file_paths` sequentially. Returns (with sparse `"sent_files"` when `file_paths` is provided and sparse `"quoted"` — carrying sparse `"sender_name"` on group `"OTHER"` quotes — when `quote_message` is provided):
+Ensures `chat_name` is open, then sends text bubbles, local files, or a quoted reply. With nothing to send, it only opens the chat.
+
+Parameters:
+
+- `chat_name` (required): exact contact or group display name. It is required so a reply cannot go to the wrong chat; call `list_recent_chats` first if you need the open chat's name.
+- `reply_message`: a `str` sends a single bubble. A `list[str]` sends multiple sequential bubbles in one call. `null` or empty opens the chat without sending text, or sends only `file_paths`.
+- `quote_message`: text of the bubble to quote, either the exact message or a distinctive substring from `fetch_messages_by_chat`. Requires a non-empty `reply_message`. The tool scrolls upward if needed to locate the `quote_occurrence`-th newest matching bubble, attaches it via WeChat's right-click `Quote` / `引用` context menu, sends the first bubble with the quote, and then sends any remaining bubbles and `file_paths` sequentially. Short tokens (`<=4` ASCII characters like `"ok"`, or `<=2` CJK characters like `"好的"`) match full bubble text only.
+- `quote_sender`: optional role filter (`"ME"`, `"OTHER"`, or `"UNKNOWN"`) to disambiguate repeated messages. Always pass `"OTHER"` rather than a group member's `sender_name`.
+- `quote_occurrence`: `1`-based match index scanning newest to oldest.
+- `file_paths`: one path or a list of `1..9` local files (images, PDFs, documents, archives, code, or media), pasted via lossless `NSPasteboard` `NSURL` so original filenames are preserved. Symbolic links resolve to their target path. When both `reply_message` and `file_paths` are provided, text bubbles send first, followed by files in exact list order. When quoting with files, include a short text caption so the quoted bubble sends first.
+
+If an unsent user draft is already in the composer, a call with `file_paths` refuses with `error_code="composer_has_draft"`, so unfinished drafts are never sent by accident.
+
+Returns, with sparse `sent_files` when `file_paths` is provided and sparse `quoted` when `quote_message` is provided (`quoted` carries sparse `sender_name` on group `"OTHER"` quotes):
 
 ```json
 {
@@ -107,72 +389,122 @@ Ensures `chat_name` is open (reusing the active chat case-insensitively) and sen
 }
 ```
 
+On failure the payload still reports accurate partial progress in `sent`, `sent_count`, `sent_messages`, and `sent_files`. A failed file send adds `failed_file`.
+
 ### `forward_message_by_chat`
 
-**Signature**: `forward_message_by_chat(to_chat_name: str | list[str], from_chat_name: str | null = null, query: str | null = null, message_type: "any" | "text" | "image" | "file" | "card" | "video" = "any", sender: "ME" | "OTHER" | "UNKNOWN" | null = null, occurrence: int = 1, leave_message: str | null = null, confirm_forward: bool = false) -> dict`
+```text
+forward_message_by_chat(to_chat_name: str | list[str], from_chat_name: str | null = null,
+                        query: str | null = null,
+                        message_type: "any" | "text" | "image" | "file" | "card" | "video" = "any",
+                        sender: "ME" | "OTHER" | "UNKNOWN" | null = null,
+                        occurrence: int = 1, leave_message: str | null = null,
+                        confirm_forward: bool = false) -> dict
+```
 
-Forwards an existing text bubble, photo/screenshot, video, file attachment card, or share/forwarded `Chat History` card from `from_chat_name` (defaulting to the currently open chat when `null`) to `1..9` target contacts or group chats (`to_chat_name`, deduplicating equivalent aliases such as `"File Transfer"` / `"文件传输助手"` automatically) via WeChat's native right-click `Forward...` → `SessionPickerWindow` modal:
+Forwards an existing text bubble, photo/screenshot, video, file attachment card, or share/forwarded `Chat History` card to `1..9` target contacts or group chats via WeChat's native right-click `Forward...` → `SessionPickerWindow` modal, without downloading and re-uploading.
 
-- **Dry-run safety gate by default (`confirm_forward=false`)**: locates the source message (scrolling upward if needed), opens `SessionPickerWindow`, searches and selects all `1..9` exact target recipients (enforcing exact primary-title matching while excluding secondary subtitles like `"Include: ..."`, action rows, and ambiguous duplicate names, and checking left checkbox green pixels + right-pane counts so an already-selected item is never toggle-unchecked), then clicks `Cancel` / `取消` without sending and returns `{"ok": true, "status": "dry_run", "forwarded": false, "dry_run": true, "requires_confirmation": true, "from_chat_name": "...", "to_chat_names": [...], "recipient_count": k, "matched_message": {...}, "leave_message": ..., "next_action": "..."}`.
-- **Confirmed send (`confirm_forward=true`)**: optionally pastes `leave_message` into `"Attach a message"` / `"给朋友留言"` (without pressing `Return`), verifies the bottom green confirm button count (`Send` / `发送` / `傳送` for 1 recipient or `Send To (N)` / `分别发送(N)` with `N == recipient_count`), clicks Send, confirms modal closure while checking for WeChat rejection alerts (such as contact-card-to-group restrictions), and restores the source chat viewport and clipboard in `finally`. Voice messages return `error_code="voice_not_forwardable"` with instructions to transcribe via `fetch_messages_by_chat(transcribe_voice=true)` and send via `reply_to_messages_by_chat`.
+Parameters:
+
+- `to_chat_name` (required): one exact display name or a list of `1..9`. Equivalent aliases such as `"File Transfer"` / `"文件传输助手"` are deduplicated automatically.
+- `from_chat_name`: source contact or group. Omit it to forward from the currently open chat.
+- `query`: text, filename, or card-title keyword that identifies the source message. Short tokens (`<=4` ASCII / `<=2` CJK) match full bubble text only. Omit it to take the `occurrence`-th most recent message matching `message_type` and `sender`, for example `message_type="image", occurrence=1` for the newest photo.
+- `message_type`: `"any"` (default), `"text"`, `"image"`, `"file"`, `"card"` (links, Mini Programs, Official Accounts, Contact Cards, or forwarded `Chat History` bundles), or `"video"`.
+- `sender`: optional sender role filter on the source message.
+- `occurrence`: `1`-based match index scanning newest to oldest.
+- `leave_message`: optional note sent alongside the forwarded item (`"Attach a message"` / `"给朋友留言"`).
+- `confirm_forward`: safety gate, `false` by default.
+
+The two modes:
+
+- **Dry run (`confirm_forward=false`)**: locates the source message (scrolling upward if needed), opens `SessionPickerWindow`, and searches and selects all `1..9` exact target recipients. Selection enforces exact primary-title matching, excludes secondary subtitles like `"Include: ..."`, action rows, and ambiguous duplicate names, and checks left checkbox green pixels plus right-pane counts so an already-selected item is never toggle-unchecked. It then clicks `Cancel` / `取消` without sending and returns `{"ok": true, "status": "dry_run", "forwarded": false, "dry_run": true, "requires_confirmation": true, "from_chat_name": "...", "to_chat_names": [...], "recipient_count": k, "matched_message": {...}, "leave_message": ..., "next_action": "..."}`.
+- **Confirmed send (`confirm_forward=true`)**: optionally pastes `leave_message` into `"Attach a message"` / `"给朋友留言"` (without pressing `Return`), verifies the bottom green confirm button count (`Send` / `发送` / `傳送` for 1 recipient or `Send To (N)` / `分别发送(N)` with `N == recipient_count`), clicks Send, confirms modal closure while checking for WeChat rejection alerts (such as contact-card-to-group restrictions), and restores the source chat viewport and clipboard in `finally`. `status` is `"forwarded"`.
+
+`matched_message` holds `sender`, `message_type`, and `text`, plus sparse `sender_name` and `filename`.
+
+Run with `confirm_forward=false` first, unless the user has already confirmed the exact message and recipients, then call again with `confirm_forward=true`.
+
+WeChat does not support forwarding voice messages. They return `error_code="voice_not_forwardable"`; transcribe via `fetch_messages_by_chat(transcribe_voice=true)` and send the text via `reply_to_messages_by_chat` instead.
 
 ### `edit_contact_info`
 
-**Signature**: `edit_contact_info(chat_name: str, remark: str | null = null, description: str | null = null) -> dict`
+```text
+edit_contact_info(chat_name: str, remark: str | null = null, description: str | null = null) -> dict
+```
 
-Opens the 1-on-1 contact's `Chat Info` (`...`) drawer → slot-0 contact avatar → Contact Profile / `Edit Contact` (`设置备注和标签`) form, and updates `remark` and/or `description` (`null` leaves a field unchanged; `""` clears it via `Cmd+A` + `Delete`). Returns `{"ok": true, "chat_type": "contact", "previous_chat_name": "...", "chat_name": "...", "display_name_changed": bool, "updated_fields": [...]}`.
+Opens the 1-on-1 contact's `Chat Info` (`...`) drawer → slot-0 contact avatar → Contact Profile / `Edit Contact` (`设置备注和标签`) form, and updates `remark` and/or `description`. `null` leaves a field unchanged; `""` clears it via `Cmd+A` + `Delete`. Clearing `remark` returns the contact to their original nickname.
+
+Returns `{"ok": true, "chat_type": "contact", "previous_chat_name": "...", "chat_name": "...", "display_name_changed": bool, "updated_fields": [...]}`. Use the returned `chat_name` in subsequent calls.
 
 ### `edit_group_chat_info`
 
-**Signature**: `edit_group_chat_info(chat_name: str, group_remark: str | null = null, my_alias_in_group: str | null = null) -> dict`
+```text
+edit_group_chat_info(chat_name: str, group_remark: str | null = null, my_alias_in_group: str | null = null) -> dict
+```
 
-Opens the group chat's `Chat Info` (`...`) drawer, scrolls if needed, and updates the private local `group_remark` (`Remark` / `备注` — visible only to you, with guardrails preventing any edit to the public `Group Name` / `群聊名称`) and/or `my_alias_in_group` (`My Alias in Group` / `我在本群的昵称`). Pass `null` to leave a field unchanged or `""` to clear it. Returns `{"ok": true, "chat_type": "group", "previous_chat_name": "...", "chat_name": "...", "display_name_changed": bool, "updated_fields": [...]}`.
+Opens the group chat's `Chat Info` (`...`) drawer, scrolls if needed, and updates one or both fields. Pass `null` to leave a field unchanged or `""` to clear it.
+
+- `group_remark` (`Remark` / `备注`): a private local remark, visible only to you. Guardrails prevent any edit to the public `Group Name` / `群聊名称`.
+- `my_alias_in_group` (`My Alias in Group` / `我在本群的昵称`): your own display alias in this group, visible to group members.
+
+Returns `{"ok": true, "chat_type": "group", "previous_chat_name": "...", "chat_name": "...", "display_name_changed": bool, "updated_fields": [...]}`. Use the returned `chat_name` in subsequent calls.
 
 ### `add_contact_by_wechat_id`
 
-**Signature**:\
-`add_contact_by_wechat_id(wechat_id: str, friending_msg: str | null = null, remark: str | null = null, privacy: "all" | "chats_only" = "all", hide_my_posts: bool = false, hide_their_posts: bool = false) -> dict`
+```text
+add_contact_by_wechat_id(wechat_id: str, friending_msg: str | null = null, remark: str | null = null,
+                         privacy: "all" | "chats_only" = "all",
+                         hide_my_posts: bool = false, hide_their_posts: bool = false) -> dict
+```
 
-Adds a new contact using a 6–20 character WeChat ID or bound phone number by driving WeChat’s built‑in “Add Contacts” and “Send Friend Request” flows via Vision OCR and visual control-state detection. Returns `{"ok": true, "status": "request_sent" | "added", ...}` on success, or `{"ok": false, "error_code": "already_contact" | "user_not_found" | "search_entry_not_found" | ..., "stage": "...", "error": "..."}`.
+Adds a new contact by driving WeChat's built-in "Add Contacts" and "Send Friend Request" flows via Vision OCR and visual control-state detection.
+
+Parameters:
+
+- `wechat_id` (required): the target user's 6 to 20 character WeChat ID or bound phone number.
+- `friending_msg`: optional verification greeting entered under "Send Friend Request".
+- `remark`: optional remark / alias assigned to the contact.
+- `privacy`: `"all"` (default) selects "Chats, Moments, WeRun, etc." and applies `hide_my_posts` / `hide_their_posts`. `"chats_only"` selects "Chats Only".
+- `hide_my_posts`: hide your Moments posts from this contact when `privacy == "all"`.
+- `hide_their_posts`: hide their Moments posts when `privacy == "all"`.
+
+Returns `{"ok": true, "status": "request_sent" | "added", ...}` on success, or `{"ok": false, "error_code": "already_contact" | "user_not_found" | "search_entry_not_found" | ..., "stage": "...", "error": "..."}`.
 
 ### `publish_moment`
 
-**Signature**:\
-`publish_moment(content: str = "", media_paths: list[str] | null = null, publish: bool = true) -> dict`
+```text
+publish_moment(content: str = "", media_paths: list[str] | null = null, publish: bool = true) -> dict
+```
 
-Publishes (or stages as an unposted draft when `publish=false`) a WeChat Moments post with text only, media only (`1..9` ordered images or `1` video), or both text and media:
+Publishes a WeChat Moments post with text only, media only, or both. With `publish=false` it fills in the composer and leaves the unposted draft open for review.
+
+Parameters:
+
+- `content`: text caption. Required when `media_paths` is empty, optional otherwise.
+- `media_paths`: either `1..9` image files (`.jpg`, `.jpeg`, `.png`, `.gif`, `.webp`, `.heic`, `.bmp`, `.tiff`), attached in exact list order, or `1` video file (`.mp4`, `.mov`, `.m4v`).
+- `publish`: `true` (default) clicks "Post". `false` stops at the populated composer.
+
+How it runs:
 
 - Validates `content` and `media_paths` upfront (checking file existence, non-zero size, supported extensions, no mixed image+video, and max 9 images / 1 video).
-- For text-only posts, long-presses the Moments camera button (`1.4s`) to open the text composer; for media posts, stages numbered hardlinks/copies and drives macOS's native `NSOpenPanel` (`open-panel` / `GoToWindow` / `ListView` strict ascending filename sort) so multiple photos attach in exact `media_paths` order, discarding any stale prior draft first.
-- Returns `{"ok": true, "content": content, "media_paths": [...], "media_count": k, "posted": bool}`.
+- For text-only posts, long-presses the Moments camera button (`1.4s`) to open the text composer. For media posts, stages numbered hardlinks/copies and drives macOS's native `NSOpenPanel` (`open-panel` / `GoToWindow` / `ListView` strict ascending filename sort) so multiple photos attach in exact `media_paths` order, discarding any stale prior draft first.
+
+Returns `{"ok": true, "content": content, "media_paths": [...], "media_count": k, "posted": bool}`.
 
 ## Architecture
 
-### Core Components
+The package lives in `src/wechat_mcp`. `mcp_server.py` defines the tools, `wechat_vision.py` and `wechat_accessibility.py` provide perception and input, and each tool's workflow sits in its own `*_utils.py` module.
 
-The project consists of several key modules:
+### `mcp_server.py`
 
-#### `src/wechat_mcp/mcp_server.py`
+The entry point, `wechat_mcp.mcp_server:main`, exposed as the `wechat-mcp` script. It:
 
-The main MCP server implementation that:
+- Creates the `MCPServer` instance (`mcp 2.x`) with server-level workflow `instructions`
+- Registers the eleven `@mcp.tool()` functions with their `ToolAnnotations`
+- Serializes WeChat window and clipboard interaction behind a worker-thread GUI lock
+- Handles the three transports (stdio, streamable-http, sse)
 
-- Creates an `MCPServer` server instance (`mcp 2.x`)
-- Defines the tool functions decorated with `@mcp.tool()`
-  - `list_recent_chats(limit=..., unread_only=...)`
-  - `fetch_messages_by_chat(...)`
-  - `search_chat_messages(...)`
-  - `get_chat_info(...)`
-  - `download_chat_media(...)`
-  - `reply_to_messages_by_chat(...)`
-  - `forward_message_by_chat(...)`
-  - `edit_contact_info(...)`
-  - `edit_group_chat_info(...)`
-  - `add_contact_by_wechat_id(...)`
-  - `publish_moment(...)`
-- Handles multiple transport types (stdio, streamable-http, sse)
-- Provides the main entry point via the `main()` function
-
-#### `src/wechat_mcp/wechat_vision.py`
+### `wechat_vision.py`
 
 Provides the native macOS visual perception layer replacing broken internal AX widget traversal:
 
@@ -182,7 +514,7 @@ Provides the native macOS visual perception layer replacing broken internal AX w
 - `detect_main_window_layout` - Dynamically detect the 3-pane WeChat dividers (`nav_rail`, `sidebar_search_bar`, `sidebar_list`, `chat_header`, `message_area`, `composer_area`) across arbitrary window sizes and splitter widths.
 - `compute_row_profile` / `estimate_vertical_shift` - Measure vertical scroll displacement via mean-centered Pearson cross-correlation.
 
-#### `src/wechat_mcp/wechat_accessibility.py`
+### `wechat_accessibility.py`
 
 Holds the shared `CGEvent` input synthesis, clipboard management, OS-level window activation, and Vision-backed chat navigation / search helpers:
 
@@ -202,7 +534,7 @@ Holds the shared `CGEvent` input synthesis, clipboard management, OS-level windo
 - `focus_and_type_search(text)` / `get_search_list()` / `dismiss_search_popup_if_open()` - Drive `Cmd+F` search bar and locate the `layer=3` floating search popup
 - `extract_search_entries_from_popup()` / `_select_contact_from_search_results(contact_name)` - Parse and scroll search popup sections while expanding `"View All"`
 
-#### `src/wechat_mcp/add_contact_by_wechat_id_utils.py`
+### `add_contact_by_wechat_id_utils.py`
 
 Implements the Vision-backed flow for adding contacts by WeChat ID:
 
@@ -210,14 +542,14 @@ Implements the Vision-backed flow for adding contacts by WeChat ID:
 - `_click_search_weixin_id_card()` / `_click_add_to_contacts_button(pid)` - Scroll and click the search ID card and `"Add to Contacts"` button.
 - `compute_friend_request_field_points(bounds, boxes)` / `inspect_row_control_state(image_1x, label_rect)` - Anchor text inputs on `"Send Friend Request"` and `"Alias"` headers and visually detect/toggle left checkboxes, right switches, and green checkmarks inside rounded group cards.
 
-#### `src/wechat_mcp/publish_moment_utils.py`
+### `publish_moment_utils.py`
 
 Implements the Vision + `NSOpenPanel` Accessibility flow for publishing Moments posts with text, images, or video:
 
 - `publish_moment(content="", media_paths=None, publish=True)` / `validate_moment_inputs(...)` - Support both WeChat 4.2's embedded `Discover → Moments` view (`Cmd+4`) and standalone `"Moments"` windows, long-pressing the camera button for text-only posts or selecting 1..9 ordered staged images / 1 video via macOS's native `NSOpenPanel`.
 - `locate_moments_camera_button(image_1x, is_standalone)` / `is_moments_composer_boxes(bounds, boxes)` / `_is_post_button_enabled(...)` - Locate the camera icon across light/dark cover photos, distinguish the `360x400` composer dialog from standalone timeline windows, and verify green `"Post"` button activation.
 
-#### `src/wechat_mcp/fetch_messages_by_chat_utils.py` & `src/wechat_mcp/voice_transcription_utils.py`
+### `fetch_messages_by_chat_utils.py` & `voice_transcription_utils.py`
 
 Implement multi-screen chat history extraction and native voice-message transcription:
 
@@ -225,21 +557,21 @@ Implement multi-screen chat history extraction and native voice-message transcri
 - `classify_voice_bar(...)` / `group_bubbles_with_voice_transcripts(...)` / `transcribe_voice_bubble(...)` - Detect `1"`..`60"` `ME` & `OTHER` voice bars via speaker-icon/duration/width invariants, fuse expanded neutral transcript & translation sub-bubbles into composite units before viewport clipping, trigger WeChat's right-click `Audio to Text` / `语音转文字` with zero audio playback, poll zero-OCR 1x geometry until streaming conversion settles, and extract lossless UTF-8 text via Retina 2x OCR or `'transcribe'` `Copy`.
 - `fuse_bubbles_and_ocr(...)` / `merge_older_messages(older_visible, accumulated)` / `slice_messages_page(...)` / `fetch_messages_page(limit, offset, expand_forwarded, transcribe_voice)` - Group multiline bubble OCR, attach sparse `sender_name` headers above group `OTHER` bubbles, stitch upward scroll frames via semi-global suffix-to-prefix DP alignment (preserving short voice transcripts and backfilling top-clipped headers), and slice non-overlapping pagination windows.
 
-#### `src/wechat_mcp/search_chat_messages_utils.py`
+### `search_chat_messages_utils.py`
 
 Implements zero-unread-impact local full-text chat history search via WeChat's standalone `SearchMsgWindow`:
 
 - `detect_search_msg_window_layout(...)` / `parse_search_msg_left_rows(...)` / `parse_search_detail_entries(...)` - Dynamically detect the 4-zone `SearchMsgWindow` layout across Dark/Light Mode and font-scaled window sizes, preserve `#07C160` green-highlighted matched keywords in both session titles and single-column detail rows, and parse trilingual (`EN` / `简中` / `繁中`) match counts.
 - `search_chat_messages_workflow(...)` / `verify_chat_exists_zero_click(...)` / `close_owned_search_msg_window(...)` - Drive `Cmd+F` (`Chat History`) safely into `SearchMsgWindow` with left-pane coordinate fencing, anti-double-click spacing, fair-share multi-chat quota distribution, single-chat `offset` pagination, zero-click `chat_not_found` disambiguation, and 3-stage owned-window `finally` cleanup.
 
-#### `src/wechat_mcp/download_chat_media_utils.py`
+### `download_chat_media_utils.py`
 
 Implements chat image and file attachment discovery and dual-channel local extraction:
 
 - `locate_visible_media_candidates(...)` / `classify_media_context_menu(...)` - Retain textless photo bubbles, merge split screenshot fragments, recover low-contrast avatar-anchored screenshots, classify file cards vs image bubbles, and verify downloadable targets via WeChat's right-click context menu (excluding stickers, videos, and voice bars).
 - `download_chat_media_from_open_chat(...)` / `finalize_downloaded_media_file(...)` - Scan newest-to-oldest across upward scroll frames, extract via transient security-scoped `NSURL` / pasteboard bitmap copy or `NSSavePanel` (`Save as…` / `Download to...`) staging directory fallback, place files atomically without overwriting existing names, and restore viewport/UI state unconditionally in `finally`.
 
-#### `src/wechat_mcp/reply_to_messages_by_chat_utils.py`
+### `reply_to_messages_by_chat_utils.py`
 
 Contains the helpers used by `reply_to_messages_by_chat`:
 
@@ -247,55 +579,25 @@ Contains the helpers used by `reply_to_messages_by_chat`:
 - `send_quoted_messages(...)` / `detect_composer_quote_chip(...)` / `score_quote_candidate(...)` / `compute_safe_bubble_right_click_point(...)` / `find_quote_menu_item(...)` - Dismiss stale composer quote pills, scroll to locate target bubbles, synthesize safe non-URL right-clicks, click `Quote` / `引用`, verify post-`Return` send completion (with single upper-line focus recovery), and clean up unsent quote state on abort.
 - `validate_reply_file_paths(file_paths)` / `ensure_composer_ready_for_files(...)` / `send_files(file_paths)` - Validate `1..9` regular non-empty local files, enforce pre-flight unsent-draft safety (`composer_has_draft`), paste `NSURL` items while preserving the user's clipboard until visual arrival, and confirm inline or modal file sends across Dark/Light Mode and custom `Send` shortcuts.
 
-#### `src/wechat_mcp/forward_message_by_chat_utils.py`
+### `forward_message_by_chat_utils.py`
 
 Implements dry-run-gated single and multi-recipient (`1..9`) message, media, file, and card forwarding via WeChat's `SessionPickerWindow`:
 
 - `validate_forward_arguments(...)` / `locate_visible_forward_candidates(...)` / `classify_forward_context_menu(...)` - Normalize and deduplicate `1..9` recipients, classify visible text bubbles, photos/screenshots, videos, file cards, forwarded/link cards, voice bars (`voice_not_forwardable`), and Red Packets in a single OCR pass, compute safe right-click coordinates, and locate `Forward...` / `转发...` / `轉發...`.
 - `detect_session_picker_layout(...)` / `extract_picker_left_rows(...)` / `inspect_picker_right_pane(...)` / `forward_message_from_open_chat(...)` - Discover `SessionPickerWindow` across `layer == 0` and `layer == 101` without `MAIN_WINDOW_TITLES` collision, clear `XSearchField` via `Cmd+A` + `Delete` (never `Escape`), enforce 4-layer exact recipient selection with toggle-uncheck and ambiguity guards, click `Cancel` on `confirm_forward=False` or paste `leave_message` + verify green `Send To (N)` count on `confirm_forward=True`, and restore UI/scroll/pasteboard state in `finally`.
 
-#### `src/wechat_mcp/get_chat_info_utils.py` & `src/wechat_mcp/edit_chat_info_utils.py`
+### `get_chat_info_utils.py` & `edit_chat_info_utils.py`
 
 Implement read-only inspection and write editing of contact and group chat metadata:
 
 - `get_chat_info_for_open_chat(...)` / `parse_contact_profile_card(...)` / `extract_group_drawer_members(...)` / `inspect_drawer_toggle_state(...)` - Inspect group member counts, 4-column member grids, multi-frame `Group Notice` / `Remark` / `My Alias in Group` sections, right-column switch states, and 1-on-1 Contact Profile Cards (`wechat_id`, `nickname`, `remark`, `description`, `tags`, `region`, `source`) with guaranteed `finally` drawer/overlay closure.
 - `edit_contact_info(...)` / `edit_group_chat_info(...)` - Drive the `Chat Info` (`...`) drawer, slot-0 contact profile card / `Edit Contact` (`设置备注和标签`) form, and group `Remark` / `My Alias in Group` controls across inline `QLineEdit` and modal dialog states, enforcing `Group Name` safety aborts and post-edit `chat_header` title readback.
 
-#### `src/wechat_mcp/logging_config.py`
+### `logging_config.py`
 
-Configures dual non-propagating logging:
+Configures dual non-propagating logging: a rotating file handler and a stderr console handler. Paths, levels, and `WECHAT_MCP_LOG_DIR` are described under [Configuration](#configuration).
 
-- Rotating file handler (`RotatingFileHandler`, `5 MB` × 3 backups): writes to `logs/wechat_mcp.log` (DEBUG level), automatically falling back to `~/Library/Logs/wechat_mcp/wechat_mcp.log` when the working directory is read-only
-- Console handler: writes to stderr (INFO level)
-- Customizable via `WECHAT_MCP_LOG_DIR` environment variable
-
-## Logging
-
-The project has a comprehensive logging setup:
-
-- Logs are written via a `RotatingFileHandler` (`5 MB` per file, 3 backups) to `logs/wechat_mcp.log` by default, falling back to `~/Library/Logs/wechat_mcp/wechat_mcp.log` when the current working directory is read-only
-- Logs are also sent to the terminal (stderr)
-
-You can customize the log directory via:
-
-- `WECHAT_MCP_LOG_DIR` – directory path where `.log` files should be stored (defaults to `logs` under the current working directory, with automatic fallback to `~/Library/Logs/wechat_mcp` when `cwd` is read-only)
-
-## macOS Accessibility & Screen Recording requirements
-
-Because WeChat 4.x hides its internal Accessibility tree, this project combines `CGWindow` capture + Apple `Vision` OCR with `CGEvent` / Accessibility window management:
-
-- WeChat for Mac (`com.tencent.xinWeChat`, `4.x+`) must be running (**English** or **Simplified Chinese** UI, **Dark Mode** or **Light Mode**)
-- The Python process (or the terminal / MCP host app running it) must have **both** permissions enabled in **System Settings → Privacy & Security**:
-  1. **Accessibility**
-  2. **Screen & System Audio Recording**
-
-The helper scripts and MCP tools rely on:
-
-- Single-window `CGWindowListCreateImage` screenshots and dynamic 2D layout/bubble segmentation
-- Native Apple `Vision` (`VNRecognizeTextRequest`) OCR to read chats, search popups, dialogs, and messages
-- Synthetic mouse, scroll-wheel, and keyboard `CGEvent`s to search, focus inputs, toggle controls, and send messages
-
-## Dependencies
+### Dependencies
 
 From `pyproject.toml`:
 
@@ -308,84 +610,40 @@ pillow >= 10.0.0                              # 2D layout, bubble segmentation &
 mcp[cli] >= 2.3.0                             # MCP 2.x server framework & CLI
 ```
 
-## Supported Transports
-
-The MCP server supports multiple transport protocols:
-
-- **stdio** (default) - Standard input/output for local process communication
-- **streamable-http** - HTTP-based streaming transport
-- **sse** - Server-Sent Events transport
-
-Example usage:
-
-```bash
-# stdio (default)
-wechat-mcp --transport stdio
-
-# HTTP streaming
-wechat-mcp --transport streamable-http
-
-# Server-Sent Events
-wechat-mcp --transport sse
-```
-
 ## Development
-
-For local development using `uv`:
 
 ```bash
 # Install uv
 curl -LsSf https://astral.sh/uv/install.sh | sh
 
-# Sync environment
+# Clone and install dependencies
+git clone https://github.com/BiboyQG/WeChat-MCP.git
 cd WeChat-MCP
 uv sync
 
-# Run the server
+# Run the server from the checkout
 uv run wechat-mcp --transport stdio
+
+# Run the unit tests
+uv run pytest
+```
+
+The unit tests live under `tests/` and use synthetic PIL images and fakes, so they need no WeChat window, Screen Recording, or Accessibility access.
+
+After editing plugin metadata, validate it:
+
+```bash
+agy plugin validate --strict plugins/wechat-mcp
+claude plugin validate --strict .
 ```
 
 ## Troubleshooting
 
-### Accessibility Permissions
+| Symptom | Fix |
+| --- | --- |
+| Mouse clicks, keyboard shortcuts, or `NSOpenPanel` interactions fail with accessibility permission errors | Enable **Accessibility** for your terminal or MCP host app, then restart it. See [Permissions](#permissions). |
+| `CGWindow` captures return blank frames, or WeChat windows cannot be inspected | Enable **Screen & System Audio Recording** for the same app, then restart it so macOS applies the updated screen-capture entitlement. |
+| WeChat is not found | Start WeChat and sign in before calling a tool, with its main window (`Weixin` / `微信`) visible. The bundle identifier is `com.tencent.xinWeChat`. |
+| A chat or contact is not found | Name matching is exact (case-insensitive). The server returns similar `candidates`; pick the right one from the list and retry. |
 
-If mouse clicks, keyboard shortcuts, or `NSOpenPanel` interactions fail with accessibility permission errors:
-
-1. Open **System Settings → Privacy & Security → Accessibility**
-2. Add your terminal or MCP host application (Terminal.app, iTerm2, Ghostty, Claude, etc.)
-3. Enable the checkbox for that application
-4. Restart your terminal / MCP host application
-
-### Screen & System Audio Recording Permissions
-
-If `CGWindow` captures return blank frames or fail to inspect WeChat windows:
-
-1. Open **System Settings → Privacy & Security → Screen & System Audio Recording**
-2. Add the same terminal or MCP host application
-3. Enable the checkbox for that application
-4. Restart your terminal / MCP host application so macOS applies the updated screen-capture entitlement
-
-### WeChat Not Found
-
-Make sure WeChat is running before starting the MCP server. The bundle identifier is `com.tencent.xinWeChat`.
-
-### Search Not Finding Contacts
-
-The search implementation prefers exact matches. If a contact name is not found:
-
-1. The server will return a list of similar candidates
-2. The LLM can choose the correct one from the list
-3. Make sure the contact name matches exactly (case-insensitive)
-
-## TODO
-
-- [x] Detect and switch to contact by clicking
-- [x] Scroll to get full/more history messages
-- [x] Prefer exact match in Contacts/Group Chats search results
-- [x] Add contact using WeChat ID
-- [x] Refactor wechat accessibility codebase
-- [x] Edit contact/group chat info
-- [x] Publish moment with text, images, or video
-- [ ] Fetch moments by chat name
-- [x] Support WeChat with Chinese language and Light Mode
-- [ ] Identify OTHER with explicit name
+When reporting a bug, attach the relevant lines from `logs/wechat_mcp.log` (see [Configuration](#configuration) for its location).
