@@ -2,15 +2,13 @@ import type { L10n } from '../prefs'
 
 type SetupBlock = {
   label: L10n
-  kind: 'prompt' | 'sh' | 'data'
-  code: L10n | string
+  kind: 'sh' | 'data'
+  code: string
 }
 
 export type SetupTab = {
-  id: 'agent' | 'claude' | 'codex' | 'agy' | 'json'
-  tab: L10n
-  badge?: L10n
-  lead: L10n
+  id: 'claude' | 'codex' | 'agy' | 'json'
+  tab: string
   blocks: SetupBlock[]
   note: L10n
 }
@@ -40,38 +38,20 @@ const needsUv: L10n = {
   zh: '需要先装好 `uv`：`curl -LsSf https://astral.sh/uv/install.sh | sh`',
 }
 
-const registerServer: L10n = { en: 'Register the MCP server', zh: '注册 MCP 服务器' }
+const registerServer: L10n = { en: '1. Register the MCP server', zh: '1. 注册 MCP 服务器' }
 
 export const setupTabs: SetupTab[] = [
   {
-    id: 'agent',
-    tab: { en: 'Paste to Agent', zh: '复制给 Agent' },
-    badge: { en: 'recommended', zh: '推荐' },
-    lead: {
-      en: 'Paste this into Claude Code, Codex or Antigravity. The agent pre-warms `uvx`, checks `AXIsProcessTrusted` and `CGPreflightScreenCaptureAccess`, registers `wechat-mcp`, and installs the bundled `wechat` skill for whichever of the three it is running in.',
-      zh: '把这段话粘贴给 Claude Code、Codex 或 Antigravity。Agent 会预热 `uvx`，检查 `AXIsProcessTrusted` 和 `CGPreflightScreenCaptureAccess` 两项权限，注册 `wechat-mcp`，并按它所在的环境安装内置的 `wechat` skill。',
-    },
-    blocks: [{ label: { en: 'Prompt', zh: '提示词' }, kind: 'prompt', code: agentPrompt }],
-    note: {
-      en: '0.4.0 is on PyPI as `wechat-mcp-server`, and `uvx --from wechat-mcp-server wechat-mcp` runs that release. The prompt follows README.md, whose commands use `uvx --from git+https://github.com/BiboyQG/WeChat-MCP wechat-mcp` and build from `master`.',
-      zh: '0.4.0 已发布到 PyPI，包名 `wechat-mcp-server`，`uvx --from wechat-mcp-server wechat-mcp` 运行的就是这个发布版。提示词按 README.md 执行，其中的命令用 `uvx --from git+https://github.com/BiboyQG/WeChat-MCP wechat-mcp`，从 `master` 构建。',
-    },
-  },
-  {
     id: 'claude',
-    tab: { en: 'Claude Code', zh: 'Claude Code' },
-    lead: {
-      en: 'The plugin registers the MCP server and installs the `wechat` skill in one step. Use the second command if you only want the server.',
-      zh: 'Plugin 一步完成 MCP 服务器注册和 `wechat` skill 安装。只想要服务器的话用第二条。',
-    },
+    tab: 'Claude Code',
     blocks: [
       {
-        label: { en: 'Plugin: MCP server + `wechat` skill', zh: 'Plugin：MCP 服务器 + `wechat` skill' },
+        label: { en: 'Plugin: server + `wechat` skill', zh: 'Plugin：服务器 + `wechat` skill' },
         kind: 'sh',
         code: 'claude plugin install wechat-mcp --marketplace BiboyQG/WeChat-MCP',
       },
       {
-        label: { en: 'MCP server only, user scope', zh: '只注册 MCP 服务器，user 范围' },
+        label: { en: 'Or the server alone, user scope', zh: '或者只注册服务器，user 范围' },
         kind: 'sh',
         code: 'claude mcp add -s user wechat-mcp -- uvx --from wechat-mcp-server wechat-mcp',
       },
@@ -80,11 +60,7 @@ export const setupTabs: SetupTab[] = [
   },
   {
     id: 'codex',
-    tab: { en: 'Codex', zh: 'Codex' },
-    lead: {
-      en: 'Codex takes the server and the skill as two separate steps.',
-      zh: 'Codex 需要分两步：注册服务器，再安装 skill。',
-    },
+    tab: 'Codex',
     blocks: [
       {
         label: registerServer,
@@ -93,8 +69,8 @@ export const setupTabs: SetupTab[] = [
       },
       {
         label: {
-          en: 'Install the skill to `~/.agents/skills/wechat/SKILL.md`',
-          zh: '把 skill 装到 `~/.agents/skills/wechat/SKILL.md`',
+          en: '2. Install the skill to `~/.agents/skills/wechat/SKILL.md`',
+          zh: '2. 把 skill 装到 `~/.agents/skills/wechat/SKILL.md`',
         },
         kind: 'sh',
         code: installSkill('~/.agents/skills/wechat'),
@@ -104,11 +80,7 @@ export const setupTabs: SetupTab[] = [
   },
   {
     id: 'agy',
-    tab: { en: 'Antigravity', zh: 'Antigravity' },
-    lead: {
-      en: 'The same two steps with `agy`. From a local clone of the repository, `agy plugin install` does both at once.',
-      zh: '用 `agy` 走同样的两步。如果已经把仓库克隆到本地，`agy plugin install` 可以一步完成。',
-    },
+    tab: 'Antigravity',
     blocks: [
       {
         label: registerServer,
@@ -117,16 +89,16 @@ export const setupTabs: SetupTab[] = [
       },
       {
         label: {
-          en: 'Install the skill to `~/.gemini/config/skills/wechat/SKILL.md`',
-          zh: '把 skill 装到 `~/.gemini/config/skills/wechat/SKILL.md`',
+          en: '2. Install the skill to `~/.gemini/config/skills/wechat/SKILL.md`',
+          zh: '2. 把 skill 装到 `~/.gemini/config/skills/wechat/SKILL.md`',
         },
         kind: 'sh',
         code: installSkill('~/.gemini/config/skills/wechat'),
       },
       {
         label: {
-          en: 'Or, inside a local clone: server + skill',
-          zh: '或者在本地克隆的仓库里：服务器 + skill',
+          en: 'Or both, inside a local clone',
+          zh: '或者在本地克隆的仓库里一步完成',
         },
         kind: 'sh',
         code: 'agy plugin install ./plugins/wechat-mcp',
@@ -136,14 +108,13 @@ export const setupTabs: SetupTab[] = [
   },
   {
     id: 'json',
-    tab: { en: 'MCP JSON', zh: 'MCP JSON' },
-    lead: {
-      en: 'For Claude Desktop, or any MCP client that reads an `mcpServers` block.',
-      zh: '用于 Claude Desktop，或任何读取 `mcpServers` 配置的 MCP 客户端。',
-    },
+    tab: 'MCP JSON',
     blocks: [
       {
-        label: { en: '`mcpServers` entry', zh: '`mcpServers` 配置项' },
+        label: {
+          en: '`mcpServers` entry for Claude Desktop or any client that reads one',
+          zh: '`mcpServers` 配置项，用于 Claude Desktop 或其他读取它的客户端',
+        },
         kind: 'data',
         code: `{
   "mcpServers": {
@@ -161,6 +132,22 @@ export const setupTabs: SetupTab[] = [
     },
   },
 ]
+
+// The same setup done by the agent itself: one prompt, copied from a bar under the tabs.
+export const agentSetup = {
+  title: { en: 'Let your agent set itself up', zh: '让 Agent 自动完成配置' },
+  copy: { en: 'Copy setup prompt', zh: '复制配置指令' },
+  toggle: { en: 'View prompt', zh: '查看指令' },
+  label: {
+    en: 'Paste into Claude Code, Codex or Antigravity',
+    zh: '粘贴给 Claude Code、Codex 或 Antigravity',
+  },
+  prompt: agentPrompt,
+  note: {
+    en: 'The agent pre-warms `uvx`, checks `AXIsProcessTrusted` and `CGPreflightScreenCaptureAccess`, registers `wechat-mcp`, and installs the bundled `wechat` skill for whichever of the three it is running in. The prompt follows README.md, whose commands use `uvx --from git+https://github.com/BiboyQG/WeChat-MCP wechat-mcp` and build from `master`; `uvx --from wechat-mcp-server wechat-mcp` runs the latest release on PyPI.',
+    zh: 'Agent 会预热 `uvx`，检查 `AXIsProcessTrusted` 和 `CGPreflightScreenCaptureAccess` 两项权限，注册 `wechat-mcp`，并按它所在的环境安装内置的 `wechat` skill。指令按 README.md 执行，其中的命令用 `uvx --from git+https://github.com/BiboyQG/WeChat-MCP wechat-mcp`，从 `master` 构建；`uvx --from wechat-mcp-server wechat-mcp` 运行的是 PyPI 上的最新发布版。',
+  },
+} satisfies Record<string, L10n>
 
 export const setupLabels = {
   heading: { en: 'Quick setup', zh: '快速接入' },

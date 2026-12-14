@@ -27,72 +27,72 @@ export const releases: Release[] = [
     version: '0.4.0',
     date: '2026-12-14',
     title: {
-      en: 'Complete multimodal WeChat office assistant (11 MCP tools)',
-      zh: '完整的多模态微信办公助理（11 个 MCP 工具）',
+      en: 'Images and files, voice transcription, history search, forwarding',
+      zh: '图片与文件收发、语音转文字、聊天记录搜索、转发',
     },
     summary: {
-      en: 'Upgrades agents on WeChat from plain-text chat reading and writing into a full 11-tool multimodal office assistant: download chat images and file attachments locally, send local files and images, silently transcribe voice notes, expand forwarded `Chat History` bundles, triage unread badges and search local full-text history with zero unread side effects, inspect contact and group profiles, and forward messages or files behind a dry-run safety gate.',
-      zh: '把微信上的 Agent 从「纯文本读写」升级为拥有 11 个工具的完整多模态办公助理：下载聊天图片与文件到本地、发送本地文件与图片、静音原生语音转文字、展开合并转发的「聊天记录」、在不清除红点的前提下分拣未读会话并检索本地全量聊天记录、只读查看联系人与群聊资料，以及默认带预检确认门控的原样转发。',
+      en: 'Grows the server from seven tools to eleven, so an agent can work with more than plain text. It downloads chat images and files, sends local ones, has WeChat transcribe voice notes without playing them, expands forwarded `Chat History` cards, triages unread chats and searches local history without clearing a badge, reads contact and group info, and forwards messages with a dry run by default.',
+      zh: '工具从七个增加到十一个，Agent 能处理的不再只有纯文字：下载聊天里的图片和文件，发送本地文件和图片，让微信转写语音条而不播放声音，展开合并转发的「聊天记录」，分拣未读会话、搜索本地聊天记录时不消除任何红点，查看联系人与群聊资料，转发消息时默认先预检。',
     },
     install: 'pip install -U wechat-mcp-server',
     groups: [
       {
         heading: {
-          en: 'Media, files, voice and forwarded bundles',
-          zh: '图片与文件收发、语音转写与合并转发展开',
+          en: 'Images, files, voice and forwarded chat history',
+          zh: '图片、文件、语音与合并转发',
         },
         items: [
           {
-            en: 'New `download_chat_media(chat_name=None, query=None, media_type="any", sender=None, occurrence=1, output_dir=None)`: exports image bubbles (photos, GIFs, screenshots — including textless photos and low-contrast avatar-anchored screenshots) and file attachment cards to collision-safe local paths via security-scoped clipboard copy with automatic `NSSavePanel` fallback, returning `saved_path`, `mime_type`, `size_bytes` and image `width`/`height`.',
-            zh: '新增 `download_chat_media(chat_name=None, query=None, media_type="any", sender=None, occurrence=1, output_dir=None)`：通过安全作用域剪贴板复制与 `NSSavePanel` 自动回退，把图片气泡（照片、GIF、截图，含无字照片与靠头像锚定的低对比截图）和文件卡片保存到不重名的本地路径，返回 `saved_path`、`mime_type`、`size_bytes` 及图片 `width`/`height`。',
+            en: 'New `download_chat_media(chat_name=None, query=None, media_type="any", sender=None, occurrence=1, output_dir=None)`: saves an image bubble (photo, GIF or screenshot, including photos with no text and low-contrast screenshots located from the avatar) or a file card to a local path, without overwriting an existing file. It copies the original file through the clipboard as a security-scoped `NSURL`, falls back to `NSSavePanel`, and returns `saved_path`, `mime_type`, `size_bytes`, and `width`/`height` for images.',
+            zh: '新增 `download_chat_media(chat_name=None, query=None, media_type="any", sender=None, occurrence=1, output_dir=None)`：把图片气泡（照片、GIF、截图，包括没有文字的照片和靠头像定位的低对比度截图）或文件卡片保存到本地路径，不覆盖已有文件。原文件以安全作用域 `NSURL` 的形式经剪贴板复制取出，失败时改用 `NSSavePanel`；返回 `saved_path`、`mime_type`、`size_bytes`，图片另带 `width`/`height`。',
           },
           {
-            en: '`reply_to_messages_by_chat(..., file_paths=None)` sends `1..9` local files or images sequentially through lossless `NSPasteboard` `NSURL` attachments (preserving original filenames and restoring clipboard contents), with pre-flight unsent-draft protection (`composer_has_draft`) and a `sent_files` return field.',
-            zh: '`reply_to_messages_by_chat(..., file_paths=None)` 支持通过无损 `NSPasteboard` `NSURL` 按顺序发送 `1..9` 个本地文件或图片（保留原文件名并恢复用户剪贴板），带未发草稿保护（`composer_has_draft`）并返回 `sent_files`。',
+            en: '`reply_to_messages_by_chat(..., file_paths=None)` sends `1..9` local files or images in order. Each one is pasted as an `NSURL` through `NSPasteboard`, which keeps the original filename, and the clipboard is restored afterwards. When the input box already holds an unsent draft the call stops with `composer_has_draft`. The paths that were sent come back in `sent_files`.',
+            zh: '`reply_to_messages_by_chat(..., file_paths=None)` 按顺序发送 `1..9` 个本地文件或图片：每个文件以 `NSURL` 形式经 `NSPasteboard` 粘贴，保留原文件名，之后恢复剪贴板。输入框里已有未发出的草稿时，返回 `composer_has_draft` 并停止。已发出的路径放在 `sent_files` 里返回。',
           },
           {
-            en: '`fetch_messages_by_chat(..., transcribe_voice=True)` detects `1"` to `60"` `ME` and `OTHER` voice bars and reads or triggers WeChat’s native `Audio to Text` / `语音转文字` transcript with zero audio playback, returning pure spoken text in `text` alongside `is_voice=True`, `voice_transcribed` and `voice_duration_sec` (compatible with `quote_message`; pass `transcribe_voice=False` to leave unread voice red dots untouched).',
-            zh: '`fetch_messages_by_chat(..., transcribe_voice=True)` 识别 `1"` 到 `60"` 的双方语音条，在不外放任何声音的前提下触发或读取微信原生「语音转文字」结果，在 `text` 中返回纯口语文本并附带 `is_voice=True`、`voice_transcribed`、`voice_duration_sec`（可直接配合 `quote_message` 引用回复；传 `transcribe_voice=False` 可保留语音未读红点）。',
+            en: '`fetch_messages_by_chat(..., transcribe_voice=True)` finds `1"` to `60"` voice bars from either side and reads, or triggers, WeChat’s own `Audio to Text` / `语音转文字` transcript without playing audio. The transcript is returned in `text` with `is_voice=True`, `voice_transcribed` and `voice_duration_sec`, and can be quoted with `quote_message`. Pass `transcribe_voice=False` to leave the unread red dot on voice bars.',
+            zh: '`fetch_messages_by_chat(..., transcribe_voice=True)` 识别双方 `1"` 到 `60"` 的语音条，读取或触发微信自带的「语音转文字」，不播放声音。转写结果放在 `text` 里，并带 `is_voice=True`、`voice_transcribed`、`voice_duration_sec`，可以用 `quote_message` 引用。传 `transcribe_voice=False` 可保留语音条上的未读红点。',
           },
           {
-            en: '`fetch_messages_by_chat(..., expand_forwarded=True)` automatically opens forwarded `Chat History` / `聊天记录` cards inside the requested `[offset, offset + limit)` page, extracts chronological `forwarded_messages` (`[{"sender", "time", "text"}]`) and closes the viewer while counting each card as one top-level item for `limit`/`offset`.',
-            zh: '`fetch_messages_by_chat(..., expand_forwarded=True)` 自动打开当前 `[offset, offset + limit)` 分页内的合并转发「聊天记录」卡片，提取按时间排列的 `forwarded_messages`（`[{"sender", "time", "text"}]`）并关闭弹窗，每张转发卡片仍按 1 条顶层消息计入 `limit`/`offset`。',
+            en: '`fetch_messages_by_chat(..., expand_forwarded=True)` opens each forwarded `Chat History` / `聊天记录` card inside the requested `[offset, offset + limit)` page, reads its messages in order into `forwarded_messages` (`[{"sender", "time", "text"}]`) and closes the viewer. A card still counts as one top-level message for `limit` and `offset`.',
+            zh: '`fetch_messages_by_chat(..., expand_forwarded=True)` 打开当前 `[offset, offset + limit)` 分页内每张合并转发的「聊天记录」卡片，按顺序把其中的消息读进 `forwarded_messages`（`[{"sender", "time", "text"}]`），然后关闭查看窗口。每张卡片在 `limit` 和 `offset` 里仍只算一条顶层消息。',
           },
         ],
       },
       {
         heading: {
-          en: 'Zero-unread-impact triage, local search and chat metadata',
-          zh: '零红点副作用的未读分拣、本地检索与会话资料',
+          en: 'Unread triage, local search and chat info',
+          zh: '未读分拣、本地搜索与会话资料',
         },
         items: [
           {
-            en: '`list_recent_chats(limit=None, unread_only=False)` performs zero-click inbox triage: distinguishes numeric unread badges from muted red dots (`unread_badge`, `unread_count`), detects `[Someone@me]` (`mentioned_me`) and `[Draft]` (`has_draft`), captures timestamps and previews, and scrolls the sidebar downward with automatic top rewind when deeper rows are requested.',
-            zh: '`list_recent_chats(limit=None, unread_only=False)` 支持零点击收件箱分拣：区分数字未读角标与免打扰红点（`unread_badge`、`unread_count`），识别 `[有人@我]`（`mentioned_me`）与 `[草稿]`（`has_draft`）、时间与预览摘要，需要读取更深会话时自动向下滚动侧栏并在结束时回滚到顶部。',
+            en: '`list_recent_chats(limit=None, unread_only=False)` gains `limit` and `unread_only` and reads the inbox without clicking: numeric unread badges and the red dots on muted chats (`unread_badge`, `unread_count`), `[Someone@me]` (`mentioned_me`), `[Draft]` (`has_draft`), timestamps and previews. When rows below the visible ones are needed, it scrolls the sidebar down and then back to the top.',
+            zh: '`list_recent_chats(limit=None, unread_only=False)` 新增 `limit` 和 `unread_only` 两个参数，不点击就能读收件箱：数字未读角标和免打扰会话的红点（`unread_badge`、`unread_count`）、`[有人@我]`（`mentioned_me`）、`[草稿]`（`has_draft`）、时间和消息预览。需要可见范围以下的会话时，向下滚动侧栏，结束后滚回顶部。',
           },
           {
-            en: 'New read-only `search_chat_messages(query, chat_name=None, limit=20, offset=0, max_chats=5)`: drives WeChat’s standalone `Search chat history` (`SearchMsgWindow`) window in `newest_first` order with fair-share global multi-chat quotas (`max_chats`), single-chat `offset` pagination, `#07C160` keyword-highlight preservation, and zero unread-badge side effects.',
-            zh: '新增只读 `search_chat_messages(query, chat_name=None, limit=20, offset=0, max_chats=5)`：通过独立的「搜索聊天记录」（`SearchMsgWindow`）窗口按 `newest_first` 倒序检索，支持全局多会话公平配额（`max_chats`）、单会话 `offset` 翻页、`#07C160` 绿色高亮关键字保留，不切主窗口会话、不消除未读红点。',
+            en: 'New read-only `search_chat_messages(query, chat_name=None, limit=20, offset=0, max_chats=5)`: drives WeChat’s separate `Search chat history` window (`SearchMsgWindow`) and returns matches `newest_first`. A global search splits `limit` across up to `max_chats` chats, and a single-chat search pages with `offset`. Keywords that WeChat highlights in green (`#07C160`) stay in the returned text. The main window stays on its chat and no unread badge is cleared.',
+            zh: '新增只读 `search_chat_messages(query, chat_name=None, limit=20, offset=0, max_chats=5)`：操作微信独立的「搜索聊天记录」窗口（`SearchMsgWindow`），结果按 `newest_first` 返回。全局搜索把 `limit` 分给最多 `max_chats` 个会话，单会话搜索用 `offset` 翻页。被微信标成绿色（`#07C160`）的关键词保留在返回的文字里。主窗口停在原来的会话上，不消除任何未读角标。',
           },
           {
-            en: 'New read-only `get_chat_info(chat_name=None)`: inspects group `member_count`, `group_name`, read-only `group_notice` preview, `group_remark`, `my_alias_in_group` and 4-column `members`, or 1-on-1 contact `wechat_id`, `nickname`, `remark`, `description`, `tags`, `region` and `source`, plus `mute_notifications` and `pin_to_top`.',
-            zh: '新增只读 `get_chat_info(chat_name=None)`：查看群聊 `member_count`、`group_name`、只读 `group_notice` 预览、`group_remark`、`my_alias_in_group` 与四列 `members` 列表，或单聊联系人的 `wechat_id`、`nickname`、`remark`、`description`、`tags`、`region`、`source`，以及免打扰与置顶开关状态。',
+            en: 'New read-only `get_chat_info(chat_name=None)`: for a group it returns `member_count`, `group_name`, a `group_notice` preview, `group_remark`, `my_alias_in_group` and the visible `members`; for a 1-on-1 contact, `wechat_id`, `nickname`, `remark`, `description`, `tags`, `region` and `source`; for both, `mute_notifications` and `pin_to_top`.',
+            zh: '新增只读 `get_chat_info(chat_name=None)`：群聊返回 `member_count`、`group_name`、`group_notice` 预览、`group_remark`、`my_alias_in_group` 和可见的 `members`；单聊联系人返回 `wechat_id`、`nickname`、`remark`、`description`、`tags`、`region`、`source`；两者都带 `mute_notifications` 和 `pin_to_top`。',
           },
           {
-            en: 'Group `"OTHER"` bubbles in `fetch_messages_by_chat` (and `quoted` payloads in `reply_to_messages_by_chat`) include sparse `sender_name` attribution whenever group member nicknames are visible.',
-            zh: '群聊开启显示群成员昵称时，`fetch_messages_by_chat` 中的 `"OTHER"` 气泡以及 `reply_to_messages_by_chat` 的 `quoted` 返回体会自动附上稀疏的 `sender_name` 发言人名称。',
+            en: 'In a group where WeChat shows member names, `"OTHER"` bubbles from `fetch_messages_by_chat` and the `quoted` field of `reply_to_messages_by_chat` carry `sender_name`.',
+            zh: '群聊里微信显示成员昵称时，`fetch_messages_by_chat` 返回的 `"OTHER"` 气泡和 `reply_to_messages_by_chat` 的 `quoted` 字段带 `sender_name`。',
           },
         ],
       },
       {
         heading: {
-          en: 'Dry-run-gated native forwarding',
-          zh: '默认带预检门控的原生转发',
+          en: 'Forwarding with a dry run',
+          zh: '先预检的转发',
         },
         items: [
           {
-            en: 'New `forward_message_by_chat(to_chat_name, from_chat_name=None, query=None, message_type="any", sender=None, occurrence=1, leave_message=None, confirm_forward=False)`: forwards text bubbles, photos/screenshots, videos, file cards or link/forwarded `Chat History` cards to `1..9` contacts or groups via `SessionPickerWindow`. Defaults to `confirm_forward=False` (selects and verifies all `1..9` exact recipients in the picker, then clicks `Cancel` without sending so the user can confirm before re-calling with `confirm_forward=True`), with 4-layer exact-match and toggle-uncheck guardrails.',
-            zh: '新增 `forward_message_by_chat(to_chat_name, from_chat_name=None, query=None, message_type="any", sender=None, occurrence=1, leave_message=None, confirm_forward=False)`：通过 `SessionPickerWindow` 把文字气泡、照片/截图、视频、文件卡片或链接/合并转发卡片原样转发给 `1..9` 个联系人或群聊。默认 `confirm_forward=False`（在弹窗里勾选并核验全部 `1..9` 个精确目标后点击「取消」不真正发出，待用户确认后再以 `confirm_forward=True` 发送），内置四层精确匹配与防反选校验。',
+            en: 'New `forward_message_by_chat(to_chat_name, from_chat_name=None, query=None, message_type="any", sender=None, occurrence=1, leave_message=None, confirm_forward=False)`: forwards a text bubble, photo or screenshot, video, file card, link card or forwarded `Chat History` card to `1..9` contacts or groups through `SessionPickerWindow`. With the default `confirm_forward=False` it selects and verifies every recipient in the picker, clicks `Cancel` and sends nothing; call it again with `confirm_forward=True` once the user has confirmed. Recipients are matched by exact name only: an ambiguous match stops the call, and a recipient that is already selected is not clicked a second time.',
+            zh: '新增 `forward_message_by_chat(to_chat_name, from_chat_name=None, query=None, message_type="any", sender=None, occurrence=1, leave_message=None, confirm_forward=False)`：通过 `SessionPickerWindow` 把文字气泡、照片或截图、视频、文件卡片、链接卡片或合并转发的「聊天记录」卡片转发给 `1..9` 个联系人或群聊。默认 `confirm_forward=False`：在弹窗里勾选并核对每个接收方，点「取消」，什么都不发出；用户确认后再以 `confirm_forward=True` 调用。接收方只按完整名称匹配：有多个同名候选时停止，已经勾选的接收方不会被再点一次。',
           },
         ],
       },
@@ -132,8 +132,8 @@ export const releases: Release[] = [
         heading: { en: 'Layout and internal panes', zh: '布局与内部分栏缩放' },
         items: [
           {
-            en: 'Dividers and target geometry adapt across arbitrary `sidebar_list`, `message_area` and `composer_area` splitter combinations — from `76pt` avatar-only and `123pt` elided narrow sidebars up to wide sidebars, `97pt` short message viewports, and tall composers across `500×444` to `1080×1879` portrait and `1920×1200` windows.',
-            zh: '分隔线检测与点击几何适配 `sidebar_list`、`message_area`、`composer_area` 的任意拖拽组合——覆盖 `76pt` 纯头像折叠侧栏、`123pt` 省略号窄侧栏到宽侧栏、`97pt` 矮消息区与高输入框，以及 `500×444` 到 `1080×1879` 竖屏、`1920×1200` 窗口。',
+            en: 'Dividers and target geometry adapt across arbitrary `sidebar_list`, `message_area` and `composer_area` splitter combinations. This covers `76pt` avatar-only and `123pt` elided narrow sidebars up to wide sidebars, `97pt` short message viewports and tall composers, in windows from `500×444` to `1080×1879` portrait and `1920×1200`.',
+            zh: '分隔线检测与点击几何适配 `sidebar_list`、`message_area`、`composer_area` 的任意拖拽组合，覆盖 `76pt` 纯头像折叠侧栏、`123pt` 省略号窄侧栏到宽侧栏、`97pt` 矮消息区与高输入框，以及 `500×444` 到 `1080×1879` 竖屏、`1920×1200` 窗口。',
           },
           {
             en: 'Composer state checks ignore macOS’s inline input-source capsule and WeChat 4.2.1’s dim voice-input hover placeholder while still catching single-character drafts, and wide-sidebar `Chat Info` drawers close via `Escape` without misclicking the session list.',

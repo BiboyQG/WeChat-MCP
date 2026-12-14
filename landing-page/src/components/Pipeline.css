@@ -63,13 +63,9 @@
 }
 
 .stage-api {
-  display: block;
-  margin-top: 2px;
-  padding: 0;
-  background: none;
+  margin-top: 3px;
   color: var(--fg-3);
   font-size: 12px;
-  overflow-wrap: anywhere;
 }
 
 .stages p {
@@ -119,6 +115,9 @@
 
 .wx-readouts {
   display: grid;
+  /* The readouts share one cell; without this a one-row readout stretches to the
+     tallest one and its dividers grow with it. */
+  align-items: start;
   min-width: 0;
 }
 
@@ -127,7 +126,6 @@
   visibility: hidden;
   color: var(--fg-2);
   font-size: 11.5px;
-  line-height: 1.5;
 }
 
 .wx-readout[data-active] {

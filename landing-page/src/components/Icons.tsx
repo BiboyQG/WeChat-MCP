@@ -78,6 +78,14 @@ export function ArrowRight() {
   )
 }
 
+export function ChevronDown() {
+  return (
+    <Stroke size={14}>
+      <path d="m4 6.25 4 4 4-4" />
+    </Stroke>
+  )
+}
+
 export function PlusIcon() {
   return (
     <Stroke size={14}>

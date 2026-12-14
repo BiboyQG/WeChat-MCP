@@ -265,6 +265,11 @@
   padding-top: 6px;
 }
 
+/* Side by side, the card starts level with the headline, below the release link. */
+.hero-grid > .setup {
+  margin-top: 54px;
+}
+
 .hero-release {
   display: inline-flex;
   align-items: center;
@@ -322,6 +327,10 @@
   line-height: 1.65;
 }
 
+.hero-summary + .hero-summary {
+  margin-top: 12px;
+}
+
 .specs {
   display: grid;
   grid-template-columns: 1.5fr 1.15fr 1.15fr 1.3fr 0.6fr;
@@ -365,6 +374,10 @@
 @media (max-width: 960px) {
   .hero-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .hero-grid > .setup {
+    margin-top: 0;
   }
 
   .specs {

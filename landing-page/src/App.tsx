@@ -38,7 +38,7 @@ function App() {
   // Before paint: the :lang(zh) type rules depend on it.
   useLayoutEffect(() => {
     document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'
-    document.title = view === 'changelog' ? `${nav.changelog[lang]} · WeChat MCP` : pageTitle[lang]
+    document.title = view === 'changelog' ? `WeChat MCP ${nav.changelog[lang]}` : pageTitle[lang]
   }, [lang, view])
 
   const chooseLang = (next: Lang) => {
@@ -130,6 +130,9 @@ function App() {
                     </h1>
                     <p className="hero-summary">
                       <Rich text={hero.summary[lang]} />
+                    </p>
+                    <p className="hero-summary">
+                      <Rich text={hero.scope[lang]} />
                     </p>
                   </div>
                   <SetupWorkbench lang={lang} />

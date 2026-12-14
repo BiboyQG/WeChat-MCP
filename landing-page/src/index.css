@@ -217,6 +217,24 @@ main:focus-visible {
   line-height: 1.4;
 }
 
+/* Monospace facts in a row, with a hairline between neighbours. Each item's own left
+   border sits in its negative margin, outside the clipped box, so an item that wraps
+   onto a new row starts without a divider. */
+.tokens {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 21px;
+  overflow-x: clip;
+  font-family: var(--font-mono);
+}
+
+.tokens > * {
+  margin-left: -11px;
+  padding-left: 10px;
+  border-left: 1px solid var(--line-strong);
+  line-height: 1.35;
+}
+
 /* CJK headings: no negative tracking. The selector has to outrank the
    per-component heading rules that set the Latin tracking. */
 html:lang(zh) :is(h1, h2, h3) {

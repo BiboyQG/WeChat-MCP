@@ -15,8 +15,10 @@
   border-bottom: 1px solid var(--line);
 }
 
+/* The padding only shows once a long label wraps: one line stays inside the head's min-height. */
 .code-label {
   min-width: 0;
+  padding-block: 7px;
   color: var(--fg-2);
   font-size: 12.5px;
   line-height: 1.35;
@@ -42,6 +44,22 @@
   transition:
     background-color 0.12s,
     color 0.12s;
+}
+
+/* The idle and the confirmation label differ in width. Both sit in one cell, so the button
+   keeps the wider width and copying reflows neither the label beside it nor the page below. */
+.code-copy-label {
+  display: grid;
+  text-align: start;
+}
+
+.code-copy-label > span {
+  grid-area: 1 / 1;
+}
+
+.code-copy-label > [hidden] {
+  display: block;
+  visibility: hidden;
 }
 
 .code-copy:hover {

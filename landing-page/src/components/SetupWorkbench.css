@@ -12,16 +12,12 @@
 
 .setup-tabs [role='tab'] {
   position: relative;
-  display: inline-flex;
   flex: none;
-  align-items: baseline;
-  gap: 7px;
   height: 44px;
   padding: 0 10px;
   color: var(--fg-2);
   font-size: 13.5px;
   font-weight: 500;
-  line-height: 44px;
   white-space: nowrap;
   transition: color 0.12s;
 }
@@ -46,23 +42,10 @@
   outline-offset: -3px;
 }
 
-.setup-badge {
-  color: var(--fg-3);
-  font-family: var(--font-mono);
-  font-size: 11px;
-  font-weight: 400;
-}
-
 .setup-panel {
   display: grid;
   gap: 12px;
   padding: 16px;
-}
-
-.setup-lead {
-  color: var(--fg-2);
-  font-size: 14px;
-  line-height: 1.55;
 }
 
 .setup-note {
@@ -71,8 +54,137 @@
   line-height: 1.6;
 }
 
+/* ── Agent self-setup ───────────────────────────────────────── */
+
+.setup-agent {
+  border-top: 1px solid var(--line);
+}
+
+.setup-agent-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  padding: 10px 12px 10px 16px;
+}
+
+.setup-agent-bar h3 {
+  font-size: 13.5px;
+  font-weight: 560;
+  line-height: 1.4;
+  letter-spacing: 0;
+}
+
+.setup-agent-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* The one outlined control of the bar; the copy buttons on code blocks stay bare. */
+.setup-agent-bar .code-copy {
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--line-strong);
+  color: var(--fg);
+}
+
+.setup-agent-bar .code-copy[data-copied] {
+  color: var(--green-text);
+}
+
+.setup-agent-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 6px 0 10px;
+  border-radius: 4px;
+  color: var(--fg-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition:
+    background-color 0.12s,
+    color 0.12s;
+}
+
+/* A tap leaves :hover set on a touch screen, which would keep the toggle filled after it
+   closes, so the hover fills are limited to pointers that can hover. */
+@media (hover: hover) {
+  .setup-agent-bar .code-copy:hover {
+    background: var(--inset);
+  }
+
+  .setup-agent-toggle:hover {
+    background: var(--inset);
+    color: var(--fg);
+  }
+}
+
+.setup-agent-toggle[aria-expanded='true'] {
+  color: var(--fg);
+}
+
+.setup-agent-toggle svg {
+  transition: transform 0.2s ease;
+}
+
+.setup-agent-toggle[aria-expanded='true'] svg {
+  transform: rotate(180deg);
+}
+
+/* 0fr → 1fr animates to the prompt's own height without measuring it. */
+.setup-agent-panel {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 0.22s ease;
+}
+
+.setup-agent[data-open] .setup-agent-panel {
+  grid-template-rows: 1fr;
+}
+
+.setup-agent-panel > div {
+  min-height: 0;
+  overflow: hidden;
+}
+
+.setup-agent-body {
+  display: grid;
+  gap: 12px;
+  padding: 2px 16px 16px;
+}
+
 @media (max-width: 520px) {
   .setup-panel {
     padding: 14px 12px;
+  }
+
+  .setup-agent-bar {
+    padding-inline: 12px;
+  }
+
+  .setup-agent-body {
+    padding-inline: 12px;
+    padding-bottom: 14px;
+  }
+}
+
+/* Phones: the four tabs share one row instead of leaving the last one on a row of its own. */
+@media (max-width: 420px) {
+  .setup-tabs {
+    padding: 0 4px;
+  }
+
+  .setup-tabs [role='tab'] {
+    flex: 1 1 auto;
+    padding: 0 6px;
+    font-size: 13px;
+  }
+
+  .setup-tabs [role='tab'][aria-selected='true']::after {
+    inset-inline: 6px;
   }
 }

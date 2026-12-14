@@ -48,12 +48,16 @@ export function ToolSpec({ lang }: { lang: Lang }) {
             </p>
 
             <CodeBlock label={toolsCopy.signature[lang]} kind="data" code={tool.signature} />
-            <p className="tool-hints">
+            <div className="tool-hints">
               <span className="tool-kind" data-kind={tool.kind}>
                 {toolsCopy.kind[tool.kind][lang]}
               </span>
-              <code>{tool.annotation ?? annotations[tool.kind]}</code>
-            </p>
+              <div className="tokens">
+                {(tool.annotation ?? annotations[tool.kind]).map(hint => (
+                  <code key={hint}>{hint}</code>
+                ))}
+              </div>
+            </div>
 
             <h3 className="label">{toolsCopy.parameters[lang]}</h3>
             {tool.params.length === 0 ? (

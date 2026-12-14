@@ -11,7 +11,7 @@ type ToolParam = {
 type Tool = {
   name: string
   kind: 'read' | 'action'
-  annotation?: string
+  annotation?: string[]
   signature: string
   summary: L10n
   params: ToolParam[]
@@ -32,8 +32,8 @@ export const tools: Tool[] = [
     unread_only: bool = False,
 ) -> dict`,
     summary: {
-      en: 'Zero-click inbox triage on the main window: reads the open chat title and the sidebar’s session rows — unread numeric badges vs muted red dots, `[Someone@me]` and `[Draft]` flags, timestamps and previews — without clicking into any chat or clearing unread state. With default arguments it captures a single instant frame; when `limit` or `unread_only=True` reaches below the fold, it scrolls the sidebar downward and rewinds back to the top.',
-      zh: '对主窗口做零点击收件箱分拣：读取当前打开的会话标题以及侧栏会话行——区分数字未读角标与免打扰红点、识别 `[有人@我]` 与 `[草稿]`、提取时间和消息摘要——不点进任何会话，不消除未读状态。默认参数只截一帧；`limit` 或 `unread_only=True` 需要看更靠下的会话时，自动向下滚动侧栏并在结束时回滚到顶部。',
+      en: 'Reads the title of the open chat and the session rows in the sidebar: numeric unread badges, the red dot on a muted chat, `[Someone@me]` and `[Draft]` markers, timestamps and previews. It never clicks into a chat, so unread state stays as it was. With default arguments it captures one frame and does not scroll; when `limit` or `unread_only=True` needs rows below the visible ones, it scrolls the sidebar down and then back to the top.',
+      zh: '读取当前打开的会话标题和侧栏里的会话行：数字未读角标、免打扰会话的红点、`[有人@我]` 和 `[草稿]` 标记、时间和消息预览。全程不点进任何会话，未读状态保持原样。默认参数只截一帧、不滚动；`limit` 或 `unread_only=True` 需要可见范围以下的会话时，向下滚动侧栏，结束后滚回顶部。',
     },
     params: [
       {
@@ -51,7 +51,7 @@ export const tools: Tool[] = [
         fallback: 'False',
         note: {
           en: 'Filter `recent_chats` to sessions with `unread=True` (numeric red badges, muted red dots, or `[Someone@me]`), scanning past pinned read chats at the top if needed.',
-          zh: '只保留 `unread=True` 的会话（数字红标、免打扰红点或 `[有人@我]`），需要时自动越过顶部的已读置顶会话。',
+          zh: '只保留 `unread=True` 的会话（数字红标、免打扰红点或 `[有人@我]`），需要时越过顶部已读的置顶会话。',
         },
       },
     ],
@@ -82,7 +82,8 @@ export const tools: Tool[] = [
       "time": "18:15",
       "preview": "[5 messages] 新版归档已上传",
       "unread": true,
-      "unread_badge": "dot"
+      "unread_badge": "dot",
+      "unread_count": 5
     }
   ],
   "returned_count": 2,
@@ -103,8 +104,8 @@ export const tools: Tool[] = [
     transcribe_voice: bool = True,
 ) -> dict`,
     summary: {
-      en: 'Opens the chat from the sidebar or global search (exact-name matching in Contacts, then Group Chats) and returns one page of messages ordered oldest to newest. By default, group `"OTHER"` bubbles carry sparse `sender_name`, forwarded `Chat History` cards are expanded into `forwarded_messages`, and voice bars are silently transcribed via WeChat’s native `Audio to Text` without playing audio.',
-      zh: '从侧栏或全局搜索（按「联系人」「群聊」顺序精确匹配）打开会话，返回按从旧到新排列的一页消息。默认情况下，群聊接收气泡附带稀疏的 `sender_name`，合并转发的「聊天记录」卡片自动展开为 `forwarded_messages`，语音条通过微信原生「语音转文字」静音转写且不外放音频。',
+      en: 'Opens the chat from the sidebar, or through global search if it is not there, with exact-name matching in Contacts and then Group Chats, and returns one page of messages ordered oldest to newest. By default a forwarded `Chat History` card is opened and its messages come back as `forwarded_messages`, and a voice bar is transcribed by WeChat’s own `Audio to Text` without playing audio. In a group, `"OTHER"` bubbles carry `sender_name` when WeChat shows member names.',
+      zh: '先在侧栏里找会话，找不到再走全局搜索，按「联系人」「群聊」的顺序做名称精确匹配；返回一页消息，按从旧到新排列。默认会打开合并转发的「聊天记录」卡片，里面的消息放在 `forwarded_messages` 里返回；语音条交给微信自带的「语音转文字」转写，不播放声音。群聊里微信显示成员昵称时，对方的气泡带 `sender_name`。',
     },
     params: [
       {
@@ -136,7 +137,7 @@ export const tools: Tool[] = [
         type: 'bool',
         fallback: 'True',
         note: {
-          en: 'Opens forwarded `Chat History` / `聊天记录` bundles inside the returned `[offset, offset + limit)` slice and attaches `forwarded_title`, `forwarded_messages` and `forwarded_truncated`. Pass `False` during fast multi-chat triage.',
+          en: 'Opens forwarded `Chat History` / `聊天记录` cards inside the returned `[offset, offset + limit)` slice and attaches `forwarded_title`, `forwarded_messages` and `forwarded_truncated`. Pass `False` during fast multi-chat triage.',
           zh: '打开当前 `[offset, offset + limit)` 分页内的合并转发「聊天记录」卡片，附上 `forwarded_title`、`forwarded_messages` 与 `forwarded_truncated`。快速批量扫多会话时可传 `False`。',
         },
       },
@@ -145,8 +146,8 @@ export const tools: Tool[] = [
         type: 'bool',
         fallback: 'True',
         note: {
-          en: 'Silently reads or triggers WeChat’s native `Audio to Text` on voice bars in the returned page (`is_voice=True`, `voice_transcribed`, `voice_duration_sec`). Pass `False` to return `"[Voice 12\\"]"` placeholders and preserve unread voice red dots.',
-          zh: '对当前分页内的语音条静音读取或触发原生「语音转文字」（返回 `is_voice=True`、`voice_transcribed`、`voice_duration_sec`）。想保留语音未读红点时传 `False`，返回 `"[Voice 12\\"]"` 占位文本。',
+          en: 'Reads, or triggers, WeChat’s own `Audio to Text` transcript for each voice bar in the returned page, without playing audio. Those messages carry `is_voice=True`, `voice_transcribed` and `voice_duration_sec`. Transcribing clears the unread red dot on the voice bar; pass `False` to get `"[Voice 12\\"]"` placeholders and leave the dots alone.',
+          zh: '对当前分页内的每个语音条读取或触发微信自带的「语音转文字」，不播放声音。这些消息带 `is_voice=True`、`voice_transcribed` 和 `voice_duration_sec`。转写会消掉语音条上的未读红点；传 `False` 则返回 `"[Voice 12\\"]"` 占位文本，红点保持不变。',
         },
       },
     ],
@@ -212,8 +213,8 @@ export const tools: Tool[] = [
     max_chats: int = 5,
 ) -> dict`,
     summary: {
-      en: 'Searches WeChat’s local full-text chat history globally across all conversations or inside a single `chat_name` through WeChat’s standalone `Search chat history` (`SearchMsgWindow`) window. Completely read-only and unread-safe: never switches the main window’s active chat or clears unread red badges, and returns matches in `newest_first` order.',
-      zh: '通过微信独立的「搜索聊天记录」（`SearchMsgWindow`）窗口，在全部本地会话或指定 `chat_name` 内做全文检索。全程只读、零红点副作用：不切换主窗口当前会话，不消除未读角标，结果按 `newest_first`（从新到旧）返回。',
+      en: 'Runs a full-text search over WeChat’s local chat history, across all chats or inside one `chat_name`, through WeChat’s separate `Search chat history` window (`SearchMsgWindow`). The main window stays on the chat it was showing and no unread badge is cleared. Matches come back `newest_first`, the reverse of `fetch_messages_by_chat`.',
+      zh: '通过微信独立的「搜索聊天记录」窗口（`SearchMsgWindow`）对本地聊天记录做全文搜索，可以搜全部会话，也可以限定在一个 `chat_name` 内。主窗口停在原来的会话上，不消除任何未读角标。结果按 `newest_first`（从新到旧）返回，与 `fetch_messages_by_chat` 的顺序相反。',
     },
     params: [
       {
@@ -254,8 +255,8 @@ export const tools: Tool[] = [
         type: 'int',
         fallback: '5',
         note: {
-          en: 'In global mode (`chat_name=None`), maximum matching sessions to expand (`0..20`), splitting `limit` fairly across sessions. Pass `0` for `matched_chats` counts/previews only.',
-          zh: '全局搜索（`chat_name=None`）时最多展开的匹配会话数（`0..20`），按公平配额分配 `limit`；传 `0` 只返回 `matched_chats` 会话命中统计。',
+          en: 'In global mode (`chat_name=None`), maximum matching sessions to expand (`0..20`), splitting `limit` fairly across sessions. Pass `0` to get only the per-chat match counts and previews in `matched_chats`.',
+          zh: '全局搜索（`chat_name=None`）时最多展开的匹配会话数（`0..20`），`limit` 在这些会话之间均摊；传 `0` 只返回 `matched_chats` 里各会话的命中数和预览。',
         },
       },
     ],
@@ -302,8 +303,8 @@ export const tools: Tool[] = [
     chat_name: str | None = None,
 ) -> dict`,
     summary: {
-      en: 'Inspects read-only metadata for a group chat, 1-on-1 contact or built-in session through WeChat’s `Chat Info` (`...`) drawer (and the 1-on-1 Contact Profile Card), closing any opened drawer or popover before returning.',
-      zh: '通过「聊天信息」（`...`）抽屉（以及单聊头像资料卡）只读查看群聊、单聊联系人或内置会话的元数据，返回前自动收起打开的抽屉和资料卡。',
+      en: 'Reads the metadata of a group, a 1-on-1 contact or a built-in session from WeChat’s `Chat Info` drawer (the `...` button) and, for a contact, the profile card. It edits no setting or message and closes what it opened before returning. A `chat_name` other than the open chat makes WeChat switch to that chat first, which marks it read.',
+      zh: '从「聊天信息」抽屉（`...` 按钮）读取群聊、单聊联系人或内置会话的资料，单聊还会读头像资料卡。不修改任何设置或消息，返回前收起它打开的抽屉和资料卡。`chat_name` 不是当前会话时，会先切换到该会话，微信会把它标为已读。',
     },
     params: [
       {
@@ -346,7 +347,12 @@ export const tools: Tool[] = [
   {
     name: 'download_chat_media',
     kind: 'action',
-    annotation: 'read_only_hint=False · destructive_hint=False · idempotent_hint=False · open_world_hint=False',
+    annotation: [
+      'read_only_hint=False',
+      'destructive_hint=False',
+      'idempotent_hint=False',
+      'open_world_hint=False',
+    ],
     signature: `download_chat_media(
     chat_name: str | None = None,
     query: str | None = None,
@@ -356,8 +362,8 @@ export const tools: Tool[] = [
     output_dir: str | None = None,
 ) -> dict`,
     summary: {
-      en: 'Saves an image bubble (photo, GIF or screenshot — including textless photos) or a file attachment card from a chat to a collision-safe local file via security-scoped clipboard copy with automatic `NSSavePanel` fallback, returning `saved_path` and file metadata so a multimodal model or local tool can read it directly.',
-      zh: '通过安全作用域剪贴板复制与 `NSSavePanel` 自动回退，把会话里的图片气泡（照片、GIF、截图，含无文字照片）或文件卡片保存为不覆盖已有文件的本地路径，返回 `saved_path` 与元数据，供多模态模型或本地脚本直接读取。',
+      en: 'Saves one image bubble (a photo, GIF or screenshot, with or without text in it) or one file card from a chat to local disk and returns `saved_path` with the file’s metadata, so a multimodal model or a local tool can open the saved file directly. The original file is copied through the clipboard, with `NSSavePanel` as the fallback, and an existing file of the same name is never overwritten.',
+      zh: '把会话里的一个图片气泡（照片、GIF 或截图，有没有文字都可以）或一张文件卡片保存到本地，返回 `saved_path` 和文件元数据，多模态模型或本地工具可以直接打开这个文件。原文件通过剪贴板复制取出，失败时改用 `NSSavePanel`；本地已有同名文件时不覆盖。',
     },
     params: [
       {
@@ -375,7 +381,7 @@ export const tools: Tool[] = [
         fallback: 'None',
         note: {
           en: 'Filename, extension (such as `".pdf"` or `".xlsx"`), or OCR text inside a file card or screenshot. Omit it to match textless photos as well.',
-          zh: '文件名、扩展名（如 `".pdf"`、`".xlsx"`）或截图/文件卡片上的可见文字。不传时也能匹配无文字照片。',
+          zh: '文件名、扩展名（如 `".pdf"`、`".xlsx"`）或截图、文件卡片上的可见文字。不传时也能匹配无文字照片。',
         },
       },
       {
@@ -448,8 +454,8 @@ export const tools: Tool[] = [
     file_paths: str | list[str] | None = None,
 ) -> dict`,
     summary: {
-      en: 'Opens the chat and sends text bubbles, `1..9` local files or images, or both — optionally quoting an earlier bubble. `chat_name` is required so a reply cannot land in whichever chat happens to be open, and file sends abort with `composer_has_draft` if an unsent user draft is sitting in the input box.',
-      zh: '打开会话并发送文字气泡、`1..9` 个本地文件或图片（或先发文字再发文件），也可引用更早的一条消息。`chat_name` 必填，避免发错到碰巧打开的会话；发送文件前若检测到输入框里已有未发草稿，会返回 `composer_has_draft` 中止，不误发草稿。',
+      en: 'Opens the chat and sends text bubbles, `1..9` local files or images, or text followed by files, optionally quoting an earlier bubble. `chat_name` is required so a reply cannot land in whichever chat happens to be open. A file send stops with `composer_has_draft` when the input box already holds an unsent draft, so the draft is not sent by accident.',
+      zh: '打开会话并发送文字气泡、`1..9` 个本地文件或图片，或者先发文字再发文件，也可以引用会话里更早的一条消息。`chat_name` 必填，避免回复发到碰巧打开着的别的会话里。发文件前如果输入框里已有未发出的草稿，返回 `composer_has_draft` 并停止，草稿不会被误发。',
     },
     params: [
       {
@@ -502,14 +508,14 @@ export const tools: Tool[] = [
         type: 'str | list[str] | None',
         fallback: 'None',
         note: {
-          en: 'One local path or `1..9` local paths (images, PDFs, Office docs, archives, code, audio/video) attached via lossless `NSPasteboard` `NSURL`. When combined with `reply_message`, text sends first and files follow.',
-          zh: '单个或 `1..9` 个本地文件路径（图片、PDF、办公文档、压缩包、代码、音视频），通过无损 `NSPasteboard` `NSURL` 粘贴发送。与 `reply_message` 同时传入时先发文字再发文件。',
+          en: 'One local path, or a list of `1..9` (images, PDFs, documents, archives, code, audio or video). Each file is pasted as an `NSURL` through `NSPasteboard`, which keeps its original filename. With `reply_message`, text goes first and files follow.',
+          zh: '一个本地路径，或 `1..9` 个路径的列表（图片、PDF、文档、压缩包、代码、音视频）。每个文件以 `NSURL` 形式经 `NSPasteboard` 粘贴，保留原文件名。同时传了 `reply_message` 时先发文字，再发文件。',
         },
       },
     ],
     examples: [
       {
-        label: { en: 'Quote + file attachment', zh: '引用回复并附带文件' },
+        label: { en: 'Quote with a file attachment', zh: '引用回复并附带文件' },
         code: `reply_to_messages_by_chat(
     "产品周会",
     "核对完了，修订版放下面",
@@ -550,8 +556,8 @@ export const tools: Tool[] = [
     confirm_forward: bool = False,
 ) -> dict`,
     summary: {
-      en: 'Forwards an existing text bubble, photo/screenshot, video, file card, or link/forwarded `Chat History` card to `1..9` contacts or groups through WeChat’s native `Forward...` (`SessionPickerWindow`) dialog without re-downloading. Gated by `confirm_forward=False` by default: selects and verifies every recipient in the picker, then clicks `Cancel` so you can confirm before sending.',
-      zh: '通过微信原生右键「转发...」（`SessionPickerWindow`）弹窗，把已有的文字气泡、照片/截图、视频、文件卡片或链接/合并转发卡片原样转发给 `1..9` 个联系人或群聊，无需重新下载上传。默认 `confirm_forward=False`：在弹窗里勾选并核验所有目标接收方后点击「取消」，返回预检结果供用户确认后再真正发送。',
+      en: 'Forwards a message that is already in a chat (a text bubble, photo or screenshot, video, file card, link card or forwarded `Chat History` card) to `1..9` contacts or groups through WeChat’s own `Forward...` dialog (`SessionPickerWindow`), with no download and re-upload. The default `confirm_forward=False` is a dry run: it selects and verifies every recipient in the picker, clicks `Cancel`, and returns what it matched. Call again with `confirm_forward=True` to send.',
+      zh: '通过微信自带的「转发...」弹窗（`SessionPickerWindow`），把会话里已有的一条消息（文字气泡、照片或截图、视频、文件卡片、链接卡片或合并转发的「聊天记录」卡片）转发给 `1..9` 个联系人或群聊，不需要先下载再上传。默认 `confirm_forward=False` 只做预检：在弹窗里勾选并核对每个接收方，点「取消」，返回匹配到的消息和接收方。确认无误后再以 `confirm_forward=True` 调用，才真正发出。',
     },
     params: [
       {
@@ -586,7 +592,7 @@ export const tools: Tool[] = [
         type: '"any" | "text" | "image" | "file" | "card" | "video"',
         fallback: '"any"',
         note: {
-          en: 'Expected message kind (`"card"` covers links, Mini Programs, Official Accounts, Contact Cards and forwarded `Chat History` bundles).',
+          en: 'Expected message kind (`"card"` covers links, Mini Programs, Official Accounts, Contact Cards and forwarded `Chat History` cards).',
           zh: '限定源消息类型（`"card"` 涵盖网页链接、小程序、公众号、名片和合并转发的「聊天记录」）。',
         },
       },
@@ -655,7 +661,8 @@ export const tools: Tool[] = [
     "text": "Q4_预算表_v2.xlsx\\n47.1 KB",
     "filename": "Q4_预算表_v2.xlsx"
   },
-  "leave_message": null
+  "leave_message": null,
+  "next_action": "Ask the user to confirm forwarding \`matched_message\` to \`to_chat_names\`, then re-call \`forward_message_by_chat\` with \`confirm_forward=True\`."
 }`,
       },
     ],
@@ -663,7 +670,12 @@ export const tools: Tool[] = [
   {
     name: 'edit_contact_info',
     kind: 'action',
-    annotation: 'read_only_hint=False · destructive_hint=False · idempotent_hint=True · open_world_hint=False',
+    annotation: [
+      'read_only_hint=False',
+      'destructive_hint=False',
+      'idempotent_hint=True',
+      'open_world_hint=False',
+    ],
     signature: `edit_contact_info(
     chat_name: str,
     remark: str | None = None,
@@ -711,7 +723,7 @@ export const tools: Tool[] = [
         label: callLabel,
         code: `edit_contact_info(
     "Lin Wei",
-    remark="Lin Wei · 设计",
+    remark="Lin Wei 设计",
     description="负责移动端改版",
 )`,
       },
@@ -721,10 +733,10 @@ export const tools: Tool[] = [
   "ok": true,
   "chat_type": "contact",
   "previous_chat_name": "Lin Wei",
-  "chat_name": "Lin Wei · 设计",
+  "chat_name": "Lin Wei 设计",
   "display_name_changed": true,
   "updated_fields": ["remark", "description"],
-  "remark": "Lin Wei · 设计",
+  "remark": "Lin Wei 设计",
   "description": "负责移动端改版"
 }`,
       },
@@ -733,7 +745,12 @@ export const tools: Tool[] = [
   {
     name: 'edit_group_chat_info',
     kind: 'action',
-    annotation: 'read_only_hint=False · destructive_hint=False · idempotent_hint=True · open_world_hint=True',
+    annotation: [
+      'read_only_hint=False',
+      'destructive_hint=False',
+      'idempotent_hint=True',
+      'open_world_hint=True',
+    ],
     signature: `edit_group_chat_info(
     chat_name: str,
     group_remark: str | None = None,
@@ -964,15 +981,15 @@ export const tools: Tool[] = [
 
 // ToolAnnotations as declared in mcp_server.py.
 export const annotations = {
-  read: 'read_only_hint=True · destructive_hint=False · idempotent_hint=True · open_world_hint=False',
-  action: 'read_only_hint=False · destructive_hint=False · idempotent_hint=False · open_world_hint=True',
+  read: ['read_only_hint=True', 'destructive_hint=False', 'idempotent_hint=True', 'open_world_hint=False'],
+  action: ['read_only_hint=False', 'destructive_hint=False', 'idempotent_hint=False', 'open_world_hint=True'],
 }
 
 export const toolsCopy = {
   title: { en: 'Eleven tools', zh: '十一个工具' },
   lede: {
-    en: 'Four read and seven act — covering unread triage, local history search, voice and forwarded-bundle reading, image and file I/O, dry-run-gated forwarding, profile inspection, remarks, contacts and Moments. Every result is a dict with `ok`; a failure adds an `error_code` an agent can branch on.',
-    zh: '四个只读，七个执行本地写入或界面操作——覆盖未读分拣、本地聊天记录搜索、语音转写与合并转发展开、图片与文件收发、带预检门控的转发、资料查看、备注修改、加好友与朋友圈。每个返回值都是带 `ok` 的 dict，失败时附带 `error_code`，agent 可以据此分支。',
+    en: 'Four read and seven act. Together they cover unread triage, local history search, voice transcription, forwarded chat history, images and files in both directions, forwarding with a dry run, contact and group info, remarks, friend requests and Moments. Every result is a dict with `ok`; a failure adds an `error_code` an agent can branch on.',
+    zh: '四个只读，七个执行操作。合起来覆盖未读分拣、本地聊天记录搜索、语音转文字、合并转发的聊天记录、图片和文件的收发、先预检的转发、联系人与群聊资料、备注、加好友和朋友圈。每个返回值都是带 `ok` 的 dict，失败时附带 `error_code`，agent 可以据此分支。',
   },
   tablist: { en: 'Tool', zh: '工具' },
   kind: {
@@ -1001,8 +1018,8 @@ export const toolsCopy = {
     {
       term: { en: 'Server instructions', zh: '服务器级 instructions' },
       body: {
-        en: 'Workflow `instructions` are sent at initialization: triage unread badges or search history without clearing red dots, fetch with `next_offset` before replying, download media to inspect attachments directly, dry-run `forward_message_by_chat` before sending, and use the returned `chat_name` after changing a remark.',
-        zh: '初始化时下发工作流 `instructions`：先做不消红点的未读分拣或本地检索，回复前先读上下文并用 `next_offset` 翻页，遇到图片或文档先下载再查看，转发先走 `confirm_forward=False` 预检，修改备注后改用返回的 `chat_name`。',
+        en: 'Workflow `instructions` are sent at initialization: triage unread chats and search history without clearing badges, fetch before replying and page with `next_offset`, download media to open attachments directly, dry-run `forward_message_by_chat` before sending, and use the returned `chat_name` after changing a remark.',
+        zh: '初始化时下发一段工作流 `instructions`：分拣未读、搜索聊天记录都不消红点，回复前先读消息并用 `next_offset` 翻页，图片和文件先下载再打开，转发先用 `confirm_forward=False` 预检，修改备注后改用返回的 `chat_name`。',
       },
     },
   ],
@@ -1011,8 +1028,8 @@ export const toolsCopy = {
 export const skill = {
   title: { en: 'The plugin and the `wechat` skill', zh: 'Plugin 与 `wechat` skill' },
   body: {
-    en: '`plugins/wechat-mcp` packages the MCP server config with one skill, `skills/wechat/SKILL.md`, a concise multimodal workflow guide. An agent keeps only the skill’s name and description in context and loads the body when a request mentions WeChat, Weixin, 微信, 文件传输助手, Moments or 朋友圈.',
-    zh: '`plugins/wechat-mcp` 把 MCP 服务器配置和一个 skill 打包在一起：`skills/wechat/SKILL.md`，一份精炼的多模态工作流说明。Agent 平时只在上下文里保留它的名称和描述，用户提到 WeChat、Weixin、微信、文件传输助手、Moments 或朋友圈时才加载正文。',
+    en: '`plugins/wechat-mcp` packages the MCP server config with one skill, `skills/wechat/SKILL.md`, a short workflow guide. An agent keeps only the skill’s name and description in context and loads the body when a request mentions WeChat, Weixin, 微信, 文件传输助手, Moments or 朋友圈.',
+    zh: '`plugins/wechat-mcp` 把 MCP 服务器配置和一个 skill 打包在一起：`skills/wechat/SKILL.md`，一份简短的工作流说明。Agent 平时只在上下文里保留它的名称和描述，用户提到 WeChat、Weixin、微信、文件传输助手、Moments 或朋友圈时才加载正文。',
   },
   tree: `plugins/wechat-mcp/
 ├── .claude-plugin/plugin.json
@@ -1024,24 +1041,24 @@ export const skill = {
   treeLabel: { en: 'Bundle layout', zh: '目录结构' },
   rules: [
     {
-      term: { en: 'Triage and search without clearing unread', zh: '分拣与检索不消未读红点' },
+      term: { en: 'Triage and search without clearing unread', zh: '分拣和搜索都不消未读红点' },
       body: {
-        en: 'Use `list_recent_chats(unread_only=True)` to inspect unread badges, `@me` and previews, and `search_chat_messages(...)` (`newest_first`) to find keywords across local history before opening a chat.',
-        zh: '先用 `list_recent_chats(unread_only=True)` 查看未读角标、`@我` 与摘要，或用 `search_chat_messages(...)`（`newest_first`）跨会话检索关键词，不急着点进会话清掉红点。',
+        en: 'Call `list_recent_chats(unread_only=True)` for unread badges, `@me` markers and previews, and `search_chat_messages(...)` to find a keyword across local history, both before opening any chat, because WeChat marks a chat read once it is opened.',
+        zh: '用 `list_recent_chats(unread_only=True)` 看未读角标、`@我` 标记和消息预览，用 `search_chat_messages(...)` 跨会话搜关键词，都在点进会话之前做，因为点进会话后微信会把它标为已读。',
       },
     },
     {
-      term: { en: 'Page back without duplicates', zh: '按 `next_offset` 向前翻页' },
+      term: { en: 'Page back without duplicates', zh: '按 next_offset 向前翻页' },
       body: {
-        en: 'Start `fetch_messages_by_chat` at `offset=0` (with voice transcription and forwarded-bundle expansion on by default) and continue with `offset=next_offset` while `has_more` is true, instead of raising `limit`.',
+        en: 'Start `fetch_messages_by_chat` at `offset=0` (voice transcription and forwarded-card expansion are on by default) and continue with `offset=next_offset` while `has_more` is true, instead of raising `limit`.',
         zh: '`fetch_messages_by_chat` 从 `offset=0` 开始（默认开启语音转写与合并转发展开），`has_more` 为 true 时传 `offset=next_offset` 往前取，而不是加大 `limit`。',
       },
     },
     {
-      term: { en: 'Inspect attachments and send files cleanly', zh: '下载查看附件与发送本地文件' },
+      term: { en: 'Download attachments, send local files', zh: '下载附件，发送本地文件' },
       body: {
-        en: 'Call `download_chat_media` to pull photos, screenshots, PDFs or spreadsheets to local disk for direct inspection, and pass `file_paths` to `reply_to_messages_by_chat` when returning revised files.',
-        zh: '收到图片、截图、PDF 或表格时用 `download_chat_media` 保存到本地直接读取；回传修改后的文件或图片时给 `reply_to_messages_by_chat` 传 `file_paths`。',
+        en: 'Call `download_chat_media` to save a photo, screenshot, PDF or spreadsheet to disk and open the saved file directly. Pass `file_paths` to `reply_to_messages_by_chat` to send a file back.',
+        zh: '收到照片、截图、PDF 或表格时，用 `download_chat_media` 存到本地再直接打开；要把文件发回去，给 `reply_to_messages_by_chat` 传 `file_paths`。',
       },
     },
     {
@@ -1054,8 +1071,8 @@ export const skill = {
     {
       term: { en: 'Dry-run forwards and confirm commitments', zh: '转发先预检，涉及承诺先确认' },
       body: {
-        en: 'Sent messages cannot be recalled. Always call `forward_message_by_chat` with `confirm_forward=False` first to verify the matched item and recipients, and never commit money, schedules, approvals or private info without confirmation.',
-        zh: '已发出的消息无法撤回。调用 `forward_message_by_chat` 先保持 `confirm_forward=False` 核对源消息与接收方；未获用户明确确认前，不替用户承诺金钱、日程、审批或透露隐私。',
+        en: 'The MCP tools cannot recall a message once it is sent. Call `forward_message_by_chat` with `confirm_forward=False` first and check the matched message and the recipients. The agent must not commit money, schedules or approvals, or share private third-party information, without your explicit confirmation.',
+        zh: 'MCP 工具没法撤回已发出的消息。转发先用 `confirm_forward=False` 调 `forward_message_by_chat`，核对匹配到的消息和接收方。没有用户的明确确认，agent 不得替用户承诺金钱、日程、审批，也不得透露第三方的隐私信息。',
       },
     },
     {

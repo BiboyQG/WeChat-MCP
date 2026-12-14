@@ -122,7 +122,7 @@ export function Pipeline({ lang }: { lang: Lang }) {
               <div className="segmented wx-steps" role="group" aria-label={pipeline.stageGroup[lang]}>
                 {pipeline.stages.map((item, index) => (
                   <button
-                    key={item.api}
+                    key={item.title.en}
                     type="button"
                     aria-pressed={index === stage}
                     aria-label={`0${index + 1} ${item.title[lang]}`}
@@ -136,9 +136,15 @@ export function Pipeline({ lang }: { lang: Lang }) {
                   and the window below does not move between stages. */}
               <div className="wx-readouts">
                 {pipeline.stages.map((item, index) => (
-                  <code key={item.api} className="wx-readout" data-active={index === stage || undefined}>
-                    {item.readout}
-                  </code>
+                  <div
+                    key={item.title.en}
+                    className="wx-readout tokens"
+                    data-active={index === stage || undefined}
+                  >
+                    {item.readout.map(fact => (
+                      <span key={fact}>{fact}</span>
+                    ))}
+                  </div>
                 ))}
               </div>
             </div>
@@ -153,7 +159,7 @@ export function Pipeline({ lang }: { lang: Lang }) {
           <ol className="stages">
             {pipeline.stages.map((item, index) => (
               <li
-                key={item.api}
+                key={item.title.en}
                 data-active={index === stage || undefined}
                 onMouseEnter={() => setStage(index)}
               >
@@ -163,7 +169,11 @@ export function Pipeline({ lang }: { lang: Lang }) {
                     {item.title[lang]}
                   </button>
                 </h3>
-                <code className="stage-api">{item.api}</code>
+                <div className="stage-api tokens">
+                  {item.apis.map(api => (
+                    <code key={api}>{api}</code>
+                  ))}
+                </div>
                 <p>
                   <Rich text={item.body[lang]} />
                 </p>

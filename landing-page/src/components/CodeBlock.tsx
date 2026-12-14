@@ -32,7 +32,7 @@ function highlight(code: string): ReactNode[] {
   return out
 }
 
-function CopyButton({ text, idle, done }: { text: string; idle: string; done: string }) {
+export function CopyButton({ text, idle, done }: { text: string; idle: string; done: string }) {
   const [copied, setCopied] = useState(false)
   const timer = useRef<number | undefined>(undefined)
 
@@ -47,7 +47,11 @@ function CopyButton({ text, idle, done }: { text: string; idle: string; done: st
     <>
       <button type="button" className="code-copy" data-copied={copied || undefined} onClick={copy}>
         {copied ? <CheckIcon /> : <CopyIcon />}
-        <span>{copied ? done : idle}</span>
+        {/* Both labels stay in the DOM; CodeBlock.css stacks them so the button keeps the wider one's width. */}
+        <span className="code-copy-label">
+          <span hidden={copied}>{idle}</span>
+          <span hidden={!copied}>{done}</span>
+        </span>
       </button>
       {/* Outside the button, and empty when idle, so only the confirmation is announced. */}
       <span className="sr-only" aria-live="polite">
