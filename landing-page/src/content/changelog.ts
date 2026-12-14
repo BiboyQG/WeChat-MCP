@@ -24,6 +24,81 @@ export const changelogCopy = {
 
 export const releases: Release[] = [
   {
+    version: '0.4.0',
+    date: '2026-12-14',
+    title: {
+      en: 'Complete multimodal WeChat office assistant (11 MCP tools)',
+      zh: '完整的多模态微信办公助理（11 个 MCP 工具）',
+    },
+    summary: {
+      en: 'Upgrades agents on WeChat from plain-text chat reading and writing into a full 11-tool multimodal office assistant: download chat images and file attachments locally, send local files and images, silently transcribe voice notes, expand forwarded `Chat History` bundles, triage unread badges and search local full-text history with zero unread side effects, inspect contact and group profiles, and forward messages or files behind a dry-run safety gate.',
+      zh: '把微信上的 Agent 从「纯文本读写」升级为拥有 11 个工具的完整多模态办公助理：下载聊天图片与文件到本地、发送本地文件与图片、静音原生语音转文字、展开合并转发的「聊天记录」、在不清除红点的前提下分拣未读会话并检索本地全量聊天记录、只读查看联系人与群聊资料，以及默认带预检确认门控的原样转发。',
+    },
+    install: 'pip install -U wechat-mcp-server',
+    groups: [
+      {
+        heading: {
+          en: 'Media, files, voice and forwarded bundles',
+          zh: '图片与文件收发、语音转写与合并转发展开',
+        },
+        items: [
+          {
+            en: 'New `download_chat_media(chat_name=None, query=None, media_type="any", sender=None, occurrence=1, output_dir=None)`: exports image bubbles (photos, GIFs, screenshots — including textless photos and low-contrast avatar-anchored screenshots) and file attachment cards to collision-safe local paths via security-scoped clipboard copy with automatic `NSSavePanel` fallback, returning `saved_path`, `mime_type`, `size_bytes` and image `width`/`height`.',
+            zh: '新增 `download_chat_media(chat_name=None, query=None, media_type="any", sender=None, occurrence=1, output_dir=None)`：通过安全作用域剪贴板复制与 `NSSavePanel` 自动回退，把图片气泡（照片、GIF、截图，含无字照片与靠头像锚定的低对比截图）和文件卡片保存到不重名的本地路径，返回 `saved_path`、`mime_type`、`size_bytes` 及图片 `width`/`height`。',
+          },
+          {
+            en: '`reply_to_messages_by_chat(..., file_paths=None)` sends `1..9` local files or images sequentially through lossless `NSPasteboard` `NSURL` attachments (preserving original filenames and restoring clipboard contents), with pre-flight unsent-draft protection (`composer_has_draft`) and a `sent_files` return field.',
+            zh: '`reply_to_messages_by_chat(..., file_paths=None)` 支持通过无损 `NSPasteboard` `NSURL` 按顺序发送 `1..9` 个本地文件或图片（保留原文件名并恢复用户剪贴板），带未发草稿保护（`composer_has_draft`）并返回 `sent_files`。',
+          },
+          {
+            en: '`fetch_messages_by_chat(..., transcribe_voice=True)` detects `1"` to `60"` `ME` and `OTHER` voice bars and reads or triggers WeChat’s native `Audio to Text` / `语音转文字` transcript with zero audio playback, returning pure spoken text in `text` alongside `is_voice=True`, `voice_transcribed` and `voice_duration_sec` (compatible with `quote_message`; pass `transcribe_voice=False` to leave unread voice red dots untouched).',
+            zh: '`fetch_messages_by_chat(..., transcribe_voice=True)` 识别 `1"` 到 `60"` 的双方语音条，在不外放任何声音的前提下触发或读取微信原生「语音转文字」结果，在 `text` 中返回纯口语文本并附带 `is_voice=True`、`voice_transcribed`、`voice_duration_sec`（可直接配合 `quote_message` 引用回复；传 `transcribe_voice=False` 可保留语音未读红点）。',
+          },
+          {
+            en: '`fetch_messages_by_chat(..., expand_forwarded=True)` automatically opens forwarded `Chat History` / `聊天记录` cards inside the requested `[offset, offset + limit)` page, extracts chronological `forwarded_messages` (`[{"sender", "time", "text"}]`) and closes the viewer while counting each card as one top-level item for `limit`/`offset`.',
+            zh: '`fetch_messages_by_chat(..., expand_forwarded=True)` 自动打开当前 `[offset, offset + limit)` 分页内的合并转发「聊天记录」卡片，提取按时间排列的 `forwarded_messages`（`[{"sender", "time", "text"}]`）并关闭弹窗，每张转发卡片仍按 1 条顶层消息计入 `limit`/`offset`。',
+          },
+        ],
+      },
+      {
+        heading: {
+          en: 'Zero-unread-impact triage, local search and chat metadata',
+          zh: '零红点副作用的未读分拣、本地检索与会话资料',
+        },
+        items: [
+          {
+            en: '`list_recent_chats(limit=None, unread_only=False)` performs zero-click inbox triage: distinguishes numeric unread badges from muted red dots (`unread_badge`, `unread_count`), detects `[Someone@me]` (`mentioned_me`) and `[Draft]` (`has_draft`), captures timestamps and previews, and scrolls the sidebar downward with automatic top rewind when deeper rows are requested.',
+            zh: '`list_recent_chats(limit=None, unread_only=False)` 支持零点击收件箱分拣：区分数字未读角标与免打扰红点（`unread_badge`、`unread_count`），识别 `[有人@我]`（`mentioned_me`）与 `[草稿]`（`has_draft`）、时间与预览摘要，需要读取更深会话时自动向下滚动侧栏并在结束时回滚到顶部。',
+          },
+          {
+            en: 'New read-only `search_chat_messages(query, chat_name=None, limit=20, offset=0, max_chats=5)`: drives WeChat’s standalone `Search chat history` (`SearchMsgWindow`) window in `newest_first` order with fair-share global multi-chat quotas (`max_chats`), single-chat `offset` pagination, `#07C160` keyword-highlight preservation, and zero unread-badge side effects.',
+            zh: '新增只读 `search_chat_messages(query, chat_name=None, limit=20, offset=0, max_chats=5)`：通过独立的「搜索聊天记录」（`SearchMsgWindow`）窗口按 `newest_first` 倒序检索，支持全局多会话公平配额（`max_chats`）、单会话 `offset` 翻页、`#07C160` 绿色高亮关键字保留，不切主窗口会话、不消除未读红点。',
+          },
+          {
+            en: 'New read-only `get_chat_info(chat_name=None)`: inspects group `member_count`, `group_name`, read-only `group_notice` preview, `group_remark`, `my_alias_in_group` and 4-column `members`, or 1-on-1 contact `wechat_id`, `nickname`, `remark`, `description`, `tags`, `region` and `source`, plus `mute_notifications` and `pin_to_top`.',
+            zh: '新增只读 `get_chat_info(chat_name=None)`：查看群聊 `member_count`、`group_name`、只读 `group_notice` 预览、`group_remark`、`my_alias_in_group` 与四列 `members` 列表，或单聊联系人的 `wechat_id`、`nickname`、`remark`、`description`、`tags`、`region`、`source`，以及免打扰与置顶开关状态。',
+          },
+          {
+            en: 'Group `"OTHER"` bubbles in `fetch_messages_by_chat` (and `quoted` payloads in `reply_to_messages_by_chat`) include sparse `sender_name` attribution whenever group member nicknames are visible.',
+            zh: '群聊开启显示群成员昵称时，`fetch_messages_by_chat` 中的 `"OTHER"` 气泡以及 `reply_to_messages_by_chat` 的 `quoted` 返回体会自动附上稀疏的 `sender_name` 发言人名称。',
+          },
+        ],
+      },
+      {
+        heading: {
+          en: 'Dry-run-gated native forwarding',
+          zh: '默认带预检门控的原生转发',
+        },
+        items: [
+          {
+            en: 'New `forward_message_by_chat(to_chat_name, from_chat_name=None, query=None, message_type="any", sender=None, occurrence=1, leave_message=None, confirm_forward=False)`: forwards text bubbles, photos/screenshots, videos, file cards or link/forwarded `Chat History` cards to `1..9` contacts or groups via `SessionPickerWindow`. Defaults to `confirm_forward=False` (selects and verifies all `1..9` exact recipients in the picker, then clicks `Cancel` without sending so the user can confirm before re-calling with `confirm_forward=True`), with 4-layer exact-match and toggle-uncheck guardrails.',
+            zh: '新增 `forward_message_by_chat(to_chat_name, from_chat_name=None, query=None, message_type="any", sender=None, occurrence=1, leave_message=None, confirm_forward=False)`：通过 `SessionPickerWindow` 把文字气泡、照片/截图、视频、文件卡片或链接/合并转发卡片原样转发给 `1..9` 个联系人或群聊。默认 `confirm_forward=False`（在弹窗里勾选并核验全部 `1..9` 个精确目标后点击「取消」不真正发出，待用户确认后再以 `confirm_forward=True` 发送），内置四层精确匹配与防反选校验。',
+          },
+        ],
+      },
+    ],
+  },
+  {
     version: '0.3.1',
     date: '2026-12-13',
     title: {
@@ -34,7 +109,7 @@ export const releases: Release[] = [
       en: 'Expands the server to seven tools with native quote replies and 1-on-1 or group remark editing, adapts every workflow to arbitrary internal pane splitter positions, speeds up backward scrolling with pixel-unit wheel events and strip OCR, and trims PyObjC down to four frameworks.',
       zh: '新增原生引用回复以及单聊、群聊备注编辑，工具扩展到七个；所有工作流适配主窗口内部分栏的任意拖拽比例；历史翻页改用像素级滚轮与增量条带 OCR；PyObjC 依赖精简为四个框架。',
     },
-    install: 'pip install -U wechat-mcp-server',
+    install: 'pip install wechat-mcp-server==0.3.1',
     groups: [
       {
         heading: { en: 'Tools and quote reply', zh: '工具与引用回复' },
@@ -252,8 +327,8 @@ export const releases: Release[] = [
         heading: { en: 'Note', zh: '说明' },
         items: [
           {
-            en: 'Still built on the Accessibility tree, which WeChat 4.x hides. On WeChat 4.x use 0.3.1.',
-            zh: '仍然基于无障碍控件树，而微信 4.x 把它隐藏了。微信 4.x 请使用 0.3.1。',
+            en: 'Still built on the Accessibility tree, which WeChat 4.x hides. On WeChat 4.x use 0.4.0.',
+            zh: '仍然基于无障碍控件树，而微信 4.x 把它隐藏了。微信 4.x 请使用 0.4.0。',
           },
         ],
       },

@@ -1,6 +1,6 @@
 import type { L10n } from '../prefs'
 
-export const VERSION = '0.3.1'
+export const VERSION = '0.4.0'
 
 export const links = {
   github: 'https://github.com/BiboyQG/WeChat-MCP',
@@ -43,8 +43,8 @@ export const hero = {
     zh: 'WeChat MCP 改为直接读窗口画面。',
   },
   summary: {
-    en: 'Earlier releases walked WeChat’s `AXUIElement` hierarchy and broke when 4.x stopped exposing it. WeChat MCP captures the WeChat window by `CGWindowID`, reads it with Apple `Vision` OCR, locates the panes and message bubbles from the pixels, and sends input through `CGEvent`. All of it runs on your Mac.',
-    zh: '此前的版本靠遍历微信的 `AXUIElement` 控件层级工作，4.x 不再暴露这棵树之后就失效了。WeChat MCP 按 `CGWindowID` 单独截取微信窗口，用 Apple `Vision` 做 OCR，从像素里定位分栏和消息气泡，再通过 `CGEvent` 合成点击与键盘输入。全部在本机完成。',
+    en: 'Earlier releases walked WeChat’s `AXUIElement` hierarchy and broke when 4.x stopped exposing it. WeChat MCP captures WeChat’s windows by `CGWindowID`, reads them with Apple `Vision` OCR, segments panes, bubbles and media cards from pixels, and drives input through `CGEvent` and `NSPasteboard` — upgrading an agent on WeChat from plain-text chat reading and writing into a complete multimodal office assistant for text, voice notes, images, files, unread triage, local history search and safe forwarding. All of it runs on your Mac.',
+    zh: '此前的版本靠遍历微信的 `AXUIElement` 控件层级工作，4.x 不再暴露这棵树之后就失效了。WeChat MCP 按 `CGWindowID` 截取微信窗口，用 Apple `Vision` 做 OCR，从像素里定位分栏、气泡与媒体卡片，再通过 `CGEvent` 和 `NSPasteboard` 驱动点击与文件输入——让微信上的 Agent 从「纯文本读写」真正升级成覆盖文字、语音转写、图片与文件收发、未读分拣、本地记录检索及安全转发的完整多模态办公助理。全部在本机完成。',
   },
 } satisfies Record<string, L10n>
 
@@ -99,8 +99,8 @@ export const pipeline = {
       readout: '4 dividers · 3 bubbles · 3 skipped',
       title: { en: '2D layout and bubble segmentation', zh: '二维布局与气泡分割' },
       body: {
-        en: 'Finds the dividers between `sidebar_list`, `message_area` and `composer_area` wherever you have dragged them, then segments solid bubbles and white or dark cards inside `message_area`. Timestamps drawn on the bare canvas and group sender names are left out. Each bubble is `ME`, `OTHER` or `UNKNOWN`, decided from green fill, avatar side and horizontal margins, in Dark and Light themes alike.',
-        zh: '不管 `sidebar_list`、`message_area` 和 `composer_area` 之间的分隔线被拖到什么比例，先找出各栏边界，再在 `message_area` 里分割实色气泡和白色、深色卡片。直接画在背景上的时间戳、群聊里的发送者名字不算消息。每个气泡按绿色填充、头像在哪一侧、左右边距判定为 `ME`、`OTHER` 或 `UNKNOWN`，深色、浅色主题都适用。',
+        en: 'Finds the dividers between `sidebar_list`, `message_area` and `composer_area` wherever you have dragged them, then segments text bubbles, voice bars, photos and white or dark cards inside `message_area`. Bare canvas timestamps are left out, while group member headers above incoming bubbles attach as `sender_name`. Each bubble is `ME`, `OTHER` or `UNKNOWN`, decided from green fill, avatar side and horizontal margins, in Dark and Light themes alike.',
+        zh: '不管 `sidebar_list`、`message_area` 和 `composer_area` 之间的分隔线被拖到什么比例，先找出各栏边界，再在 `message_area` 里分割文字气泡、语音条、图片以及白色、深色卡片。直接画在背景上的时间戳不算消息，群聊接收气泡上方的成员昵称则归属为 `sender_name`。每个气泡按绿色填充、头像在哪一侧、左右边距判定为 `ME`、`OTHER` 或 `UNKNOWN`，深色、浅色主题都适用。',
       },
     },
     {
@@ -117,8 +117,8 @@ export const pipeline = {
       readout: '16 bands · Pearson r · pixel scroll & restore',
       title: { en: 'Calibrated scroll and lossless input', zh: '滚动自动校准与无损输入' },
       body: {
-        en: 'Before paging back, a 16-band row profile of the message area is compared before and after a probe scroll with Pearson cross-correlation to calibrate scroll direction and pixel gain (Natural Scrolling, Mos and LinearMouse included), and the chat is scrolled back to the bottom once reading finishes. Text is pasted through `NSPasteboard` with the previous clipboard snapshotted and restored; Moments photos are staged as numbered files and picked in the `NSOpenPanel` list view in order.',
-        zh: '向上翻历史之前，先对消息区做 16 段行亮度剖面并用 Pearson 互相关比对滚动前后画面，校准像素滚轮的方向和增益（系统的自然滚动、Mos、LinearMouse 都能适配），读完历史后再自动滚回会话底部。文字通过 `NSPasteboard` 粘贴，粘贴前快照剪贴板、之后原样恢复；朋友圈图片按序号编好文件名后在 `NSOpenPanel` 列表视图里按顺序选取。',
+        en: 'Before paging back, a 16-band row profile of the message area is compared before and after a probe scroll with Pearson cross-correlation to calibrate scroll direction and pixel gain (Natural Scrolling, Mos and LinearMouse included), and the chat is scrolled back to the bottom once reading finishes. Text and `1..9` local files are pasted through `NSPasteboard` with the previous clipboard snapshotted and restored; incoming images and files are saved via security-scoped clipboard copy or `NSSavePanel`, and Moments photos are picked in `NSOpenPanel` in order.',
+        zh: '向上翻历史之前，先对消息区做 16 段行亮度剖面并用 Pearson 互相关比对滚动前后画面，校准像素滚轮的方向和增益（系统的自然滚动、Mos、LinearMouse 都能适配），读完历史后再自动滚回会话底部。文字与 `1..9` 个本地文件通过 `NSPasteboard` 粘贴，粘贴前快照剪贴板、之后原样恢复；收到的图片与文件通过安全作用域剪贴板或 `NSSavePanel` 保存到本地，朋友圈图片则在 `NSOpenPanel` 列表视图里按顺序选取。',
       },
     },
   ],
@@ -213,8 +213,8 @@ export const faq = {
         zh: 'macOS 有辅助功能 API，为什么还要用 OCR？',
       },
       a: {
-        en: 'WeChat 4.x hides its internal widget tree from `AXUIElement` queries, so the session list, message list and input field can no longer be found that way. Releases up to 0.2.0 depended on that tree and stopped working. 0.3.x still uses Accessibility for what the OS itself provides (activating the window, reading `AXWindow` and `AXMenuBar` attributes) and takes everything inside the window from pixels.',
-        zh: '微信 4.x 把内部控件树对 `AXUIElement` 查询隐藏了，会话列表、消息列表和输入框都没法再通过它找到。0.2.0 及更早的版本依赖这棵树，所以失效了。0.3 起仍然用辅助功能做系统层面的事（激活窗口、读取 `AXWindow` 和 `AXMenuBar` 属性），窗口里面的内容全部从像素里得到。',
+        en: 'WeChat 4.x hides its internal widget tree from `AXUIElement` queries, so the session list, message list and input field can no longer be found that way. Releases up to 0.2.0 depended on that tree and stopped working. 0.3+ still uses Accessibility for what the OS itself provides (activating the window, reading `AXWindow` and `AXMenuBar` attributes) and takes everything inside WeChat’s windows from pixels.',
+        zh: '微信 4.x 把内部控件树对 `AXUIElement` 查询隐藏了，会话列表、消息列表和输入框都没法再通过它找到。0.2.0 及更早的版本依赖这棵树，所以失效了。0.3 起仍然用辅助功能做系统层面的事（激活窗口、读取 `AXWindow` 和 `AXMenuBar` 属性），微信窗口里面的内容全部从像素里得到。',
       },
     },
     {
@@ -235,10 +235,13 @@ export const faq = {
       },
     },
     {
-      q: { en: 'What can it not read?', zh: '有哪些内容读不到？' },
+      q: {
+        en: 'What multimodal content can it handle, and what is still out of scope?',
+        zh: '支持哪些多模态内容，还有哪些在范围之外？',
+      },
       a: {
-        en: 'Anything with no text in the bubble: stickers, photos and voice notes may not show up in `messages`. `sender` is `ME`, `OTHER` or `UNKNOWN` (centered system cards and service notifications); in a group chat it does not yet say which member spoke. `list_recent_chats` reports only the sessions currently visible in the sidebar and does not scroll.',
-        zh: '气泡里没有文字的内容：表情、图片、语音可能不会出现在 `messages` 里。`sender` 只有 `ME`、`OTHER`、`UNKNOWN`（居中的系统卡片、服务通知）三种，群聊里暂时分不出具体是哪位成员。`list_recent_chats` 只报告侧栏当前可见的会话，不会滚动。',
+        en: 'Beyond plain text, `fetch_messages_by_chat` silently transcribes `1"` to `60"` voice bars via WeChat’s native `Audio to Text`, expands forwarded `Chat History` bundles into `forwarded_messages`, and attaches `sender_name` on group `"OTHER"` bubbles whenever member nicknames are displayed. `download_chat_media` exports photos, screenshots and file cards to local disk so multimodal models can inspect them directly, `reply_to_messages_by_chat` sends `1..9` local files or images, `list_recent_chats` reads unread badges, `@me` and draft flags (scrolling the sidebar downward when needed without clearing unread state), and `search_chat_messages` queries local full-text history in read-only mode. Animated custom stickers have no text and are skipped by `download_chat_media`; WeChat itself does not support forwarding voice bars (`voice_not_forwardable`), and sent messages cannot be recalled through MCP.',
+        zh: '除了纯文字消息，`fetch_messages_by_chat` 会通过微信原生「语音转文字」静音转写 `1"` 到 `60"` 的语音条、自动展开合并转发的「聊天记录」卡片，并在群聊开启成员昵称时为接收气泡附上 `sender_name`。`download_chat_media` 可把聊天里的照片、截图和文件卡片保存到本地供多模态模型直接查看，`reply_to_messages_by_chat` 支持发送 `1..9` 个本地文件或图片，`list_recent_chats` 在不消除红点的前提下读取未读数、`@我` 与草稿标记（需要时自动向下滚动侧栏并回顶），`search_chat_messages` 则以只读方式检索本地聊天记录。自定义动画表情不含文字且会被 `download_chat_media` 跳过；微信客户端本身不支持转发语音条（`voice_not_forwardable`），已发出的消息也无法通过 MCP 撤回。',
       },
     },
     {
