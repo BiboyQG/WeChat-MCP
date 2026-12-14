@@ -58,7 +58,7 @@ from .wechat_accessibility import (
 try:
     _PACKAGE_VERSION = version("wechat-mcp-server")
 except PackageNotFoundError:
-    _PACKAGE_VERSION = "0.3.1"
+    _PACKAGE_VERSION = "0.4.0"
 
 _SERVER_INSTRUCTIONS = (
     "Automate WeChat for Mac via native Vision OCR and synthetic input. "

@@ -17,7 +17,7 @@ An MCP server that automates WeChat 4.x+ on macOS using native Apple Vision OCR,
 ## Features
 
 - 📥 Zero-click inbox triage (`list_recent_chats`) with unread red badges/counts (`"number"` vs `"dot"`), `[Someone@me]` / `[Draft]` flags, timestamps, message previews, and optional downward sidebar scrolling (`limit`, `unread_only`)
-- 📨 Fetch recent messages from any chat (contact or group, with sparse `sender_name` attribution on group `"OTHER"` messages) using non-overlapping `limit`/`offset` pagination and automatic expansion of forwarded multi-message (`Chat History` / `聊天记录`) bundles
+- 📨 Fetch recent messages from any chat (contact or group, with sparse `sender_name` attribution on group `"OTHER"` messages) using non-overlapping `limit`/`offset` pagination, automatic expansion of forwarded multi-message (`Chat History` / `聊天记录`) bundles, and silent native voice-message transcription (`Audio to Text` / `语音转文字`)
 - 🖼️ Download image bubbles and file attachment cards from chats to local files (`download_chat_media`) so multimodal agents can inspect photos, screenshots, PDFs, and documents directly
 - ✍️ Send single, multi-bubble, local file/image (`file_paths`), or quoted replies targeting earlier messages in chat history, or forward existing text bubbles, images, videos, file cards, and `Chat History` / link cards to `1..9` chats (`forward_message_by_chat`, dry-run-gated by default)
 - 🏷️ Inspect read-only contact & group metadata (`get_chat_info`: group member count, `Group Notice`, visible members, local remark & group alias, or contact WeChat ID, nickname, remark, description, tags, region, source) and edit 1-on-1 contact remarks/descriptions or group local remarks & aliases
