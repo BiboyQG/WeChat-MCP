@@ -24,6 +24,12 @@ from .edit_chat_info_utils import (
     edit_group_chat_info as _edit_group_chat_info,
 )
 from .fetch_messages_by_chat_utils import fetch_messages_page
+from .forward_message_by_chat_utils import (
+    ForwardMessageError,
+    dismiss_stale_session_pickers,
+    forward_message_from_open_chat,
+    validate_forward_arguments,
+)
 from .get_chat_info_utils import get_chat_info_for_open_chat
 from .logging_config import logger
 from .publish_moment_utils import publish_moment as _publish_moment
@@ -82,7 +88,13 @@ _SERVER_INSTRUCTIONS = (
     "(6) Use download_chat_media(chat_name, query=..., media_type=..., occurrence=...) to save "
     "an image bubble or file card from a chat to a local directory so multimodal agents or local "
     "tools can inspect images, PDFs, or documents directly. "
-    "(7) Use get_chat_info(chat_name) for read-only contact/group metadata (member count, group notice, "
+    "(7) Use forward_message_by_chat(to_chat_name, from_chat_name=..., query=..., message_type=..., "
+    "leave_message=..., confirm_forward=False) to forward a text bubble, image, video, file card, or "
+    "share/forwarded-history card to 1..9 target chats natively without re-downloading; always run "
+    "with `confirm_forward=False` first to dry-run-verify the matched message and target recipients "
+    "(unless the user already explicitly confirmed the exact message and recipients), then re-call "
+    "with `confirm_forward=True`. "
+    "(8) Use get_chat_info(chat_name) for read-only contact/group metadata (member count, group notice, "
     "group remark, my alias, visible members, or contact WeChat ID/nickname/remark/description/tags), "
     "edit_contact_info (remark / description) for 1-on-1 contacts, and edit_group_chat_info "
     "(local group_remark / my_alias_in_group) for groups; after changing a remark, use the returned "
@@ -941,6 +953,145 @@ def reply_to_messages_by_chat(
                 sent_messages=sent_messages,
                 sent_files=sent_files,
                 include_sent_files=has_file_request,
+            )
+
+
+@mcp.tool(annotations=_ACTION_ANNOTATIONS)
+def forward_message_by_chat(
+    to_chat_name: str | list[str],
+    from_chat_name: str | None = None,
+    query: str | None = None,
+    message_type: Literal["any", "text", "image", "file", "card", "video"] = "any",
+    sender: Literal["ME", "OTHER", "UNKNOWN"] | None = None,
+    occurrence: int = 1,
+    leave_message: str | None = None,
+    confirm_forward: bool = False,
+) -> dict[str, Any]:
+    """
+    Forward an existing text bubble, image/screenshot, video, file card, or link/forwarded
+    `Chat History` card from a WeChat chat to 1..9 target contacts or group chats via
+    WeChat's native `Forward...` dialog, gated by a dry-run confirmation check by default.
+
+    Note: WeChat does not support natively forwarding voice messages (`error_code="voice_not_forwardable"`);
+    call `fetch_messages_by_chat(transcribe_voice=True)` and send the transcript via
+    `reply_to_messages_by_chat` instead.
+
+    Args:
+    - `to_chat_name`: Required target exact display name (`str`) or list of `1..9` exact
+      display names (`list[str]`; duplicate aliases such as `"File Transfer"` / `"文件传输助手"`
+      are deduplicated automatically).
+    - `from_chat_name`: Optional source contact or group display name. Omit or pass `None`
+      to forward from whichever chat is currently open in WeChat.
+    - `query`: Optional text/filename/card-title keyword to match the source message
+      (short tokens `<=4` ASCII / `<=2` CJK match full bubble text only). Omit or pass `None`
+      to match the `occurrence`-th most recent message matching `message_type` and `sender`
+      (e.g. `message_type="image", occurrence=1` for the newest photo).
+    - `message_type`: `"any"` (default), `"text"`, `"image"`, `"file"`, `"card"` (links,
+      Mini Programs, Official Accounts, Contact Cards, or forwarded `Chat History` bundles),
+      or `"video"`.
+    - `sender`: Optional sender role filter on the source message (`"ME"`, `"OTHER"`, or `"UNKNOWN"`).
+    - `occurrence`: `1`-based match index scanning newest-to-oldest (`1` = most recent match).
+    - `leave_message`: Optional note sent alongside the forwarded item (`"Attach a message"` /
+      `"给朋友留言"`).
+    - `confirm_forward`: Safety gate (`False` by default). When `False`, locates the source
+      message, opens WeChat's forward picker, selects and verifies all `1..9` recipients in
+      the right pane, then clicks `Cancel` without sending and returns `dry_run=True` +
+      `matched_message` + `to_chat_names` for user confirmation. Pass `True` to execute the send.
+
+    Returns a dict with `ok`, `status` (`"dry_run"` | `"forwarded"`), `forwarded`, `dry_run`,
+    `requires_confirmation`, `from_chat_name`, `to_chat_names`, `recipient_count`,
+    `matched_message` (`sender`, `message_type`, `text`, plus sparse `sender_name` and `filename`),
+    and `leave_message` (or `ok=False, error_code=...` with `candidates` on exact-match miss).
+    """
+    try:
+        req = validate_forward_arguments(
+            to_chat_name=to_chat_name,
+            from_chat_name=from_chat_name,
+            query=query,
+            message_type=message_type,
+            sender=sender,
+            occurrence=occurrence,
+            leave_message=leave_message,
+            confirm_forward=confirm_forward,
+        )
+    except ForwardMessageError as v_exc:
+        return _error_payload(v_exc.error_code, v_exc.message, **(v_exc.extra or {}))
+
+    with _run_serialized():
+        logger.info(
+            "Tool forward_message_by_chat called (from=%r, to=%r, query=%r, type=%r, sender=%r, occ=%r, has_leave=%s, confirm=%s)",
+            req.from_chat_name,
+            req.to_chat_names,
+            req.query,
+            req.message_type,
+            req.sender,
+            req.occurrence,
+            req.leave_message is not None,
+            req.confirm_forward,
+        )
+        effective_from: Any = req.from_chat_name
+        try:
+            dismiss_stale_session_pickers()
+            if req.from_chat_name is None:
+                resolved_from = get_current_chat_name()
+                if resolved_from is None:
+                    return _error_payload(
+                        "no_active_chat",
+                        (
+                            "No chat is currently open in WeChat. Pass `from_chat_name` or "
+                            "call `list_recent_chats` to inspect available sessions."
+                        ),
+                        from_chat_name=None,
+                    )
+            else:
+                resolved_from, err_payload = _resolve_or_open_chat(req.from_chat_name)
+                if err_payload is not None or resolved_from is None:
+                    err_dict = dict(err_payload or {})
+                    return _error_payload(
+                        str(err_dict.get("error_code", "chat_not_found")),
+                        str(
+                            err_dict.get(
+                                "error",
+                                f"Could not open source chat {req.from_chat_name!r}",
+                            )
+                        ),
+                        which="from_chat_name",
+                        from_chat_name=req.from_chat_name,
+                        candidates=err_dict.get(
+                            "candidates", {"contacts": [], "group_chats": []}
+                        ),
+                    )
+            effective_from = resolved_from
+            return forward_message_from_open_chat(
+                resolved_from_chat=resolved_from,
+                req=req,
+                pre_cleaned=True,
+            )
+        except ForwardMessageError as f_exc:
+            logger.warning(
+                "forward_message_by_chat failed for from=%r -> to=%r (%s): %s",
+                effective_from,
+                req.to_chat_names,
+                f_exc.error_code,
+                f_exc.message,
+            )
+            return _error_payload(
+                f_exc.error_code,
+                f_exc.message,
+                from_chat_name=effective_from,
+                **(f_exc.extra or {}),
+            )
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error in forward_message_by_chat for from=%r -> to=%r: %s",
+                effective_from,
+                req.to_chat_names,
+                exc,
+            )
+            return _error_payload(
+                "unexpected_error",
+                str(exc),
+                from_chat_name=effective_from,
             )
 
 

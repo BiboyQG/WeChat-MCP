@@ -10,7 +10,7 @@ Because WeChat 4.x for Mac hides its internal macOS Accessibility (`AXUIElement`
 
 ## Tools exposed to MCP clients
 
-The server is implemented in `src/wechat_mcp/mcp_server.py` (using `MCPServer` from `mcp 2.x` with `ToolAnnotations`, server-level workflow `instructions`, and a worker-thread GUI mutex) and exposes nine `@mcp.tool()` functions:
+The server is implemented in `src/wechat_mcp/mcp_server.py` (using `MCPServer` from `mcp 2.x` with `ToolAnnotations`, server-level workflow `instructions`, and a worker-thread GUI mutex) and exposes eleven `@mcp.tool()` functions:
 
 ### `list_recent_chats`
 
@@ -107,6 +107,15 @@ Ensures `chat_name` is open (reusing the active chat case-insensitively) and sen
 }
 ```
 
+### `forward_message_by_chat`
+
+**Signature**: `forward_message_by_chat(to_chat_name: str | list[str], from_chat_name: str | null = null, query: str | null = null, message_type: "any" | "text" | "image" | "file" | "card" | "video" = "any", sender: "ME" | "OTHER" | "UNKNOWN" | null = null, occurrence: int = 1, leave_message: str | null = null, confirm_forward: bool = false) -> dict`
+
+Forwards an existing text bubble, photo/screenshot, video, file attachment card, or share/forwarded `Chat History` card from `from_chat_name` (defaulting to the currently open chat when `null`) to `1..9` target contacts or group chats (`to_chat_name`, deduplicating equivalent aliases such as `"File Transfer"` / `"文件传输助手"` automatically) via WeChat's native right-click `Forward...` → `SessionPickerWindow` modal:
+
+- **Dry-run safety gate by default (`confirm_forward=false`)**: locates the source message (scrolling upward if needed), opens `SessionPickerWindow`, searches and selects all `1..9` exact target recipients (enforcing exact primary-title matching while excluding secondary subtitles like `"Include: ..."`, action rows, and ambiguous duplicate names, and checking left checkbox green pixels + right-pane counts so an already-selected item is never toggle-unchecked), then clicks `Cancel` / `取消` without sending and returns `{"ok": true, "status": "dry_run", "forwarded": false, "dry_run": true, "requires_confirmation": true, "from_chat_name": "...", "to_chat_names": [...], "recipient_count": k, "matched_message": {...}, "leave_message": ..., "next_action": "..."}`.
+- **Confirmed send (`confirm_forward=true`)**: optionally pastes `leave_message` into `"Attach a message"` / `"给朋友留言"` (without pressing `Return`), verifies the bottom green confirm button count (`Send` / `发送` / `傳送` for 1 recipient or `Send To (N)` / `分别发送(N)` with `N == recipient_count`), clicks Send, confirms modal closure while checking for WeChat rejection alerts (such as contact-card-to-group restrictions), and restores the source chat viewport and clipboard in `finally`. Voice messages return `error_code="voice_not_forwardable"` with instructions to transcribe via `fetch_messages_by_chat(transcribe_voice=true)` and send via `reply_to_messages_by_chat`.
+
 ### `edit_contact_info`
 
 **Signature**: `edit_contact_info(chat_name: str, remark: str | null = null, description: str | null = null) -> dict`
@@ -155,6 +164,7 @@ The main MCP server implementation that:
   - `get_chat_info(...)`
   - `download_chat_media(...)`
   - `reply_to_messages_by_chat(...)`
+  - `forward_message_by_chat(...)`
   - `edit_contact_info(...)`
   - `edit_group_chat_info(...)`
   - `add_contact_by_wechat_id(...)`
@@ -236,6 +246,13 @@ Contains the helpers used by `reply_to_messages_by_chat`:
 - `compute_composer_input_point(composer_area)` / `find_input_field()` / `send_messages(messages)` - Focus the composer text zone, paste single or multi-bubble messages via `NSPasteboard`, and synthesize `Return`.
 - `send_quoted_messages(...)` / `detect_composer_quote_chip(...)` / `score_quote_candidate(...)` / `compute_safe_bubble_right_click_point(...)` / `find_quote_menu_item(...)` - Dismiss stale composer quote pills, scroll to locate target bubbles, synthesize safe non-URL right-clicks, click `Quote` / `引用`, verify post-`Return` send completion (with single upper-line focus recovery), and clean up unsent quote state on abort.
 - `validate_reply_file_paths(file_paths)` / `ensure_composer_ready_for_files(...)` / `send_files(file_paths)` - Validate `1..9` regular non-empty local files, enforce pre-flight unsent-draft safety (`composer_has_draft`), paste `NSURL` items while preserving the user's clipboard until visual arrival, and confirm inline or modal file sends across Dark/Light Mode and custom `Send` shortcuts.
+
+#### `src/wechat_mcp/forward_message_by_chat_utils.py`
+
+Implements dry-run-gated single and multi-recipient (`1..9`) message, media, file, and card forwarding via WeChat's `SessionPickerWindow`:
+
+- `validate_forward_arguments(...)` / `locate_visible_forward_candidates(...)` / `classify_forward_context_menu(...)` - Normalize and deduplicate `1..9` recipients, classify visible text bubbles, photos/screenshots, videos, file cards, forwarded/link cards, voice bars (`voice_not_forwardable`), and Red Packets in a single OCR pass, compute safe right-click coordinates, and locate `Forward...` / `转发...` / `轉發...`.
+- `detect_session_picker_layout(...)` / `extract_picker_left_rows(...)` / `inspect_picker_right_pane(...)` / `forward_message_from_open_chat(...)` - Discover `SessionPickerWindow` across `layer == 0` and `layer == 101` without `MAIN_WINDOW_TITLES` collision, clear `XSearchField` via `Cmd+A` + `Delete` (never `Escape`), enforce 4-layer exact recipient selection with toggle-uncheck and ambiguity guards, click `Cancel` on `confirm_forward=False` or paste `leave_message` + verify green `Send To (N)` count on `confirm_forward=True`, and restore UI/scroll/pasteboard state in `finally`.
 
 #### `src/wechat_mcp/get_chat_info_utils.py` & `src/wechat_mcp/edit_chat_info_utils.py`
 

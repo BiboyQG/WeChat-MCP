@@ -5,7 +5,8 @@ description: >-
   recent chats, summarize or search chat history with non-overlapping offset
   pagination, download chat images or file attachments locally for direct
   inspection, draft or send natural multi-bubble, quoted, or file/image IM
-  replies, triage unread or priority chats, inspect or edit contact and group
+  replies, forward messages/media/cards to contacts or groups with dry-run
+  confirmation, triage unread or priority chats, inspect or edit contact and group
   chat metadata, add contacts by WeChat ID, and publish or stage Moments posts
   with photos or video. Use whenever the user mentions WeChat, Weixin, 微信,
   文件传输助手, Moments, or 朋友圈.
@@ -48,6 +49,7 @@ When asked to check multiple chats or catch up on unread updates:
 - **Write like instant messaging**: Do not wrap replies in quotation marks, speaker labels (`"Reply:"`), or Markdown headings/tables unless intentionally sending technical notes. When a casual reply naturally splits into 2–3 short thoughts, pass `reply_message=["第一句", "第二句"]` (`list[str]`) to `reply_to_messages_by_chat` so they send as sequential bubbles in one call.
 - **Quote replies**: To quote a specific earlier message, pass `quote_message="<exact text or distinctive substring>"` (plus optional `quote_sender="OTHER" | "ME"` — always use the role `"OTHER"` rather than a group member's `sender_name` — and `quote_occurrence=1` for repeated short messages like `"ok"` or `"好的"`) to `reply_to_messages_by_chat`. When `reply_message` is a `list[str]`, the first bubble carries the quote and remaining bubbles send right after it.
 - **Send local files & images**: Pass `file_paths="/path/to/file.pdf"` or `file_paths=[...]` (`1..9` local files: images, PDFs, documents, code, archives, or media) to `reply_to_messages_by_chat` — alone (`reply_message=None`), after text bubbles (`reply_message` sends first, then files), or with `quote_message` (include a brief non-empty `reply_message` caption when quoting). If `error_code="composer_has_draft"` is returned, ask the user before clearing or sending their unfinished draft.
+- **Forward messages, media, files & cards (`confirm_forward=False` dry-run first)**: Call `forward_message_by_chat(to_chat_name=..., from_chat_name=..., query=..., message_type="any" | "text" | "image" | "file" | "card" | "video", sender=..., occurrence=1, leave_message=..., confirm_forward=False)` to forward an existing text bubble, photo/screenshot, video, file attachment card, or share/forwarded `Chat History` card to `1..9` target chats natively without downloading and re-uploading. Unless the user already explicitly confirmed the exact message and target recipients, call with `confirm_forward=False` (default) first so the tool verifies the source item and all `1..9` recipients in WeChat's picker and cancels without sending; once confirmed, re-call with `confirm_forward=True`. Note that WeChat does not allow forwarding voice messages (`error_code="voice_not_forwardable"` — transcribe via `fetch_messages_by_chat(transcribe_voice=True)` and send via `reply_to_messages_by_chat` instead).
 - **Hard safety boundaries** (sent WeChat messages cannot be recalled via MCP):
   - Never commit money, schedules/deadlines, binding approvals, or private third-party information on the user's behalf without explicit confirmation.
   - When the user asks to "auto-reply" to a high-stakes or ambiguous message, draft the reply and confirm with the user first (or send only a explicitly requested acknowledgment).

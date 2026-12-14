@@ -19,7 +19,7 @@
 - 📥 零点击收件箱分拣（`list_recent_chats`）：不消红点即可读取未读数字角标/免打扰红点（`unread_badge` / `unread_count`）、`[有人@我]`（`mentioned_me`）、`[草稿]`（`has_draft`）、时间戳与消息预览，并支持 `limit` / `unread_only` 侧栏按需滚动与自动回顶
 - 📨 获取任何聊天（联系人或群组，群聊 `"OTHER"` 消息自动附带稀疏 `sender_name` 发言人昵称）的历史消息，支持基于 `limit` / `offset` 的无重复向上翻页与合并转发聊天记录（`Chat History` / `聊天记录`）自动展开读取
 - 🖼️ 将聊天中的图片气泡与文件卡片保存到本地（`download_chat_media`），返回绝对路径与媒体元数据，供多模态 Agent 直接查看照片、截图、PDF 与文档
-- ✍️ 发送单条、多条连续气泡、本地文件/图片（`file_paths`），或引用指定历史消息回复
+- ✍️ 发送单条、多条连续气泡、本地文件/图片（`file_paths`）或引用指定历史消息回复，并支持将已有文本、图片、视频、文件卡、链接/合并聊天记录卡片原生转发至 `1..9` 个会话（`forward_message_by_chat`，默认带 `confirm_forward=False` 干跑确认门控）
 - 🏷️ 只读查看联系人与群聊详情（`get_chat_info`：群人数、`群公告`、群成员列表、群备注与本人群昵称，以及单聊微信号、原昵称、备注、描述、标签、地区、来源与免打扰/置顶状态），或修改单聊备注/描述、群聊本地备注与本人在群内的昵称
 - 📷 发布纯文字、最多 9 张保序图片或单视频朋友圈，并支持仅填充草稿模式（`publish=False`）
 - 👥 通过微信号添加联系人并配置隐私选项
@@ -128,6 +128,7 @@ wechat-mcp --transport sse --host 127.0.0.1 --port 8000
 - **`get_chat_info`** - 只读读取联系人、群聊或内置会话详情（群人数、公共群名、只读群公告摘要、群本地备注、我的群昵称、可见成员列表，或联系人微信号、原昵称、备注、描述、标签、地区、来源及免打扰/置顶开关，自动关闭抽屉）
 - **`download_chat_media`** - 将聊天中的图片气泡或文件卡片下载保存到本地目录（支持 `query`、`media_type`、`sender`、`occurrence`、`output_dir`），返回 `saved_path`、`mime_type`、`size_bytes` 及图片宽高
 - **`reply_to_messages_by_chat`** - 打开指定会话并发送单条、`list[str]` 多条连续气泡、`1..9` 个本地文件/图片（`file_paths`），或引用指定历史消息（`quote_message`、`quote_sender`、`quote_occurrence`）的回复
+- **`forward_message_by_chat`** - 将 `from_chat_name`（或当前打开会话）中的文本气泡、图片/截图、视频、文件卡或链接/合并聊天记录卡片原生转发给 `1..9` 个目标会话（`to_chat_name`），支持附带留言 `leave_message`，默认启用 `confirm_forward=False` 干跑安全门控（实机核验源消息与全部接收人后自动点取消，确认后设 `confirm_forward=True` 实发）
 - **`edit_contact_info`** - 修改或清空单聊联系人的备注（`remark`）与描述（`description`）
 - **`edit_group_chat_info`** - 修改或清空群聊的本地备注（`group_remark`，仅自己可见，不改动公共群名）与自己在群里的昵称（`my_alias_in_group`）
 - **`add_contact_by_wechat_id`** - 通过微信号/手机号搜索并发送好友申请（支持验证语、备注及朋友圈权限配置）

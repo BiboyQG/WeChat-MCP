@@ -117,6 +117,40 @@ def test_mcp_v2_tools_annotations_schemas_and_ergonomics(
     )
     dl_calls: list[dict[str, object]] = []
     search_calls: list[dict[str, object]] = []
+    forward_calls: list[dict[str, object]] = []
+    monkeypatch.setattr(server_mod, "dismiss_stale_session_pickers", lambda: 0)
+    monkeypatch.setattr(
+        server_mod,
+        "forward_message_from_open_chat",
+        lambda *, resolved_from_chat, req, pre_cleaned=False: (
+            forward_calls.append(
+                {
+                    "from_chat_name": resolved_from_chat,
+                    "to_chat_names": list(req.to_chat_names),
+                    "query": req.query,
+                    "message_type": req.message_type,
+                    "confirm_forward": req.confirm_forward,
+                    "leave_message": req.leave_message,
+                }
+            )
+            or {
+                "ok": True,
+                "status": "forwarded" if req.confirm_forward else "dry_run",
+                "forwarded": req.confirm_forward,
+                "dry_run": not req.confirm_forward,
+                "requires_confirmation": not req.confirm_forward,
+                "from_chat_name": resolved_from_chat,
+                "to_chat_names": list(req.to_chat_names),
+                "recipient_count": len(req.to_chat_names),
+                "matched_message": {
+                    "sender": req.sender or "ME",
+                    "message_type": "text" if req.message_type == "any" else req.message_type,
+                    "text": req.query or "hello",
+                },
+                "leave_message": req.leave_message,
+            }
+        ),
+    )
     monkeypatch.setattr(
         server_mod,
         "search_chat_messages_workflow",
@@ -201,11 +235,25 @@ def test_mcp_v2_tools_annotations_schemas_and_ergonomics(
                 "get_chat_info",
                 "download_chat_media",
                 "reply_to_messages_by_chat",
+                "forward_message_by_chat",
                 "edit_contact_info",
                 "edit_group_chat_info",
                 "add_contact_by_wechat_id",
                 "publish_moment",
             }
+            fwd_props = by_name["forward_message_by_chat"].input_schema["properties"]
+            assert "to_chat_name" in fwd_props
+            assert fwd_props["confirm_forward"]["default"] is False
+            assert fwd_props["message_type"]["enum"] == [
+                "any",
+                "text",
+                "image",
+                "file",
+                "card",
+                "video",
+            ]
+            assert by_name["forward_message_by_chat"].annotations.read_only_hint is False
+            assert by_name["forward_message_by_chat"].annotations.open_world_hint is True
             search_props = by_name["search_chat_messages"].input_schema["properties"]
             assert "query" in search_props
             assert search_props["limit"]["default"] == 20
@@ -423,6 +471,70 @@ def test_mcp_v2_tools_annotations_schemas_and_ergonomics(
             )
             assert r_dl_miss["ok"] is False
             assert r_dl_miss["error_code"] == "chat_not_found"
+
+            # 2d. forward_message_by_chat dry-run default, confirmed forward, deduplication, and errors
+            r_fwd_dry = _extract_payload(
+                await client.call_tool(
+                    "forward_message_by_chat",
+                    {
+                        "to_chat_name": ["File Transfer", "文件传输助手"],
+                        "query": "project spec",
+                    },
+                )
+            )
+            assert r_fwd_dry["ok"] is True
+            assert r_fwd_dry["forwarded"] is False
+            assert r_fwd_dry["dry_run"] is True
+            assert r_fwd_dry["from_chat_name"] == "File Transfer"
+            assert r_fwd_dry["to_chat_names"] == ["File Transfer"]
+            assert forward_calls[-1]["confirm_forward"] is False
+
+            r_fwd_real = _extract_payload(
+                await client.call_tool(
+                    "forward_message_by_chat",
+                    {
+                        "to_chat_name": "File Transfer",
+                        "from_chat_name": "file transfer",
+                        "query": "project spec",
+                        "message_type": "file",
+                        "leave_message": "FYI",
+                        "confirm_forward": True,
+                    },
+                )
+            )
+            assert r_fwd_real["ok"] is True
+            assert r_fwd_real["forwarded"] is True
+            assert r_fwd_real["dry_run"] is False
+            assert r_fwd_real["leave_message"] == "FYI"
+
+            r_fwd_miss = _extract_payload(
+                await client.call_tool(
+                    "forward_message_by_chat",
+                    {
+                        "to_chat_name": "File Transfer",
+                        "from_chat_name": "Unknown Source",
+                        "query": "project spec",
+                    },
+                )
+            )
+            assert r_fwd_miss["ok"] is False
+            assert r_fwd_miss["error_code"] == "chat_not_found"
+            assert r_fwd_miss["which"] == "from_chat_name"
+
+            for bad_fwd in (
+                {"to_chat_name": "   "},
+                {"to_chat_name": []},
+                {"to_chat_name": [f"User{i}" for i in range(10)]},
+                {"to_chat_name": "File Transfer", "from_chat_name": "  "},
+                {"to_chat_name": "File Transfer", "query": "  "},
+                {"to_chat_name": "File Transfer", "occurrence": 0},
+                {"to_chat_name": "File Transfer", "leave_message": "   "},
+            ):
+                r_bad_f = _extract_payload(
+                    await client.call_tool("forward_message_by_chat", bad_fwd)
+                )
+                assert r_bad_f["ok"] is False
+                assert r_bad_f["error_code"] == "invalid_argument"
 
             # 3. Disambiguation candidates on missing chat
             r_miss = _extract_payload(

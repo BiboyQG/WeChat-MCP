@@ -72,7 +72,9 @@ KEY_RETURN = 36
 KEY_DELETE = 51
 KEY_ESCAPE = 53
 
-FILE_TRANSFER_NAMES = frozenset({"file transfer", "文件传输助手"})
+FILE_TRANSFER_NAMES = frozenset(
+    {"file transfer", "文件传输助手", "檔案傳輸助手", "文件傳輸助手"}
+)
 
 _CANONICAL_SEARCH_SECTIONS: dict[str, str] = {
     "most used": "Most used",

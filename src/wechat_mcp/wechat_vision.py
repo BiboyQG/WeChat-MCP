@@ -50,12 +50,22 @@ CHAT_HISTORY_WINDOW_TITLE_RE = re.compile(
     r"^(?:Chat\s+History(?:\s+for\s+.+)?|(?:.+的)?聊天[记記][录錄])$",
     re.IGNORECASE,
 )
+SESSION_PICKER_WINDOW_TITLE_RE = re.compile(
+    r"^(?:Weixin|WeChat|微信)\s*(?:Send\s+To|发送给|傳送給|分別傳送給|分别发送给)$",
+    re.IGNORECASE,
+)
 
 
 def is_chat_history_window_title(title: str) -> bool:
     """Return True when `title` matches a WeChat forwarded `Chat History` / `聊天记录` viewer window."""
     cleaned = title.strip()
     return bool(cleaned) and bool(CHAT_HISTORY_WINDOW_TITLE_RE.match(cleaned))
+
+
+def is_session_picker_window_title(title: str) -> bool:
+    """Return True when `title` matches a suffixed `SessionPickerWindow` title (e.g. `'WeixinSend To'`)."""
+    cleaned = title.strip()
+    return bool(cleaned) and bool(SESSION_PICKER_WINDOW_TITLE_RE.match(cleaned))
 
 
 def is_search_msg_window_title(title: str, *, case_insensitive: bool = False) -> bool:
@@ -72,12 +82,13 @@ def is_search_msg_window_title(title: str, *, case_insensitive: bool = False) ->
 
 
 def is_excluded_main_window_title(title: str) -> bool:
-    """Return True when `title` belongs to a known auxiliary, search, or forwarded-history WeChat window."""
+    """Return True when `title` belongs to a known auxiliary, search, picker, or forwarded-history WeChat window."""
     cleaned = title.strip()
     return (
         cleaned in EXCLUDED_MAIN_WINDOW_TITLES
         or is_chat_history_window_title(cleaned)
         or is_search_msg_window_title(cleaned)
+        or is_session_picker_window_title(cleaned)
     )
 
 
@@ -205,6 +216,35 @@ def _iter_visible_wechat_cgwindows(pid: int) -> Iterator[dict[str, Any]]:
                 height=float(bounds.get("Height", 0.0)),
             ),
         }
+
+
+def list_all_wechat_cgwindows(
+    pid: int,
+    *,
+    min_width: float = 40.0,
+    min_height: float = 24.0,
+    exclude_window_ids: set[int] | frozenset[int] = frozenset(),
+) -> list[dict[str, Any]]:
+    """
+    Return visible WeChat CGWindows across all non-negative layers (`layer >= 0`),
+    preserving Quartz top-to-bottom z-order without filtering by window title.
+    """
+    return [
+        win
+        for win in _iter_visible_wechat_cgwindows(pid)
+        if win["layer"] >= 0
+        and win["window_id"] not in exclude_window_ids
+        and win["bounds"].width >= min_width
+        and win["bounds"].height >= min_height
+    ]
+
+
+def find_wechat_window_by_id(pid: int, window_id: int) -> dict[str, Any] | None:
+    """Locate a visible WeChat CGWindow by its exact `window_id` across all layers."""
+    for win in _iter_visible_wechat_cgwindows(pid):
+        if win["window_id"] == window_id and win["layer"] >= 0:
+            return win
+    return None
 
 
 def list_wechat_windows(pid: int) -> list[dict[str, Any]]:
