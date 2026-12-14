@@ -91,26 +91,21 @@
 .nav-controls {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   margin-left: auto;
 }
 
-.segmented {
-  display: inline-flex;
-  padding: 2px;
-  border: 1px solid var(--line-strong);
-  border-radius: var(--radius);
-}
-
-.segmented button {
+.nav-toggle {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 30px;
-  height: 24px;
-  padding: 0 8px;
-  border-radius: 4px;
-  color: var(--fg-3);
+  /* The width of 中文, so the button keeps its size when the label turns into EN. */
+  min-width: 46px;
+  height: 30px;
+  padding: 0 9px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  color: var(--fg-2);
   font-size: 12.5px;
   font-weight: 500;
   line-height: 1;
@@ -120,19 +115,17 @@
     color 0.12s;
 }
 
-.segmented button:hover {
-  color: var(--fg);
+.nav-toggle-icon {
+  min-width: 30px;
+  padding: 0;
 }
 
-.segmented button[aria-pressed='true'] {
-  background: var(--inset);
-  color: var(--fg);
-  box-shadow: inset 0 0 0 1px var(--line);
-}
-
-/* Words on wide screens, glyphs once the row gets tight. */
-.segmented-theme svg {
-  display: none;
+/* A tap leaves :hover set on a touch screen, which would keep the button filled. */
+@media (hover: hover) {
+  .nav-toggle:hover {
+    background: var(--inset);
+    color: var(--fg);
+  }
 }
 
 .nav-links {
@@ -203,11 +196,6 @@
 }
 
 @media (max-width: 520px) {
-  .segmented-theme svg {
-    display: block;
-  }
-
-  .segmented-theme span,
   .nav-links span {
     position: absolute;
     width: 1px;
@@ -221,7 +209,7 @@
   }
 }
 
-/* 360px phones: keep the views and the two toggles on one row. */
+/* 360px phones: keep the three views and the two toggles on one row. */
 @media (max-width: 400px) {
   .nav-inner {
     column-gap: 8px;
@@ -237,10 +225,6 @@
 
   .nav-views a[aria-current]::after {
     inset-inline: 6px;
-  }
-
-  .nav-controls {
-    gap: 6px;
   }
 
   .nav-links {

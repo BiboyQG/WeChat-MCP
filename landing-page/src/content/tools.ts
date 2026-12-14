@@ -11,7 +11,6 @@ type ToolParam = {
 type Tool = {
   name: string
   kind: 'read' | 'action'
-  annotation?: string[]
   signature: string
   summary: L10n
   params: ToolParam[]
@@ -347,12 +346,6 @@ export const tools: Tool[] = [
   {
     name: 'download_chat_media',
     kind: 'action',
-    annotation: [
-      'read_only_hint=False',
-      'destructive_hint=False',
-      'idempotent_hint=False',
-      'open_world_hint=False',
-    ],
     signature: `download_chat_media(
     chat_name: str | None = None,
     query: str | None = None,
@@ -670,12 +663,6 @@ export const tools: Tool[] = [
   {
     name: 'edit_contact_info',
     kind: 'action',
-    annotation: [
-      'read_only_hint=False',
-      'destructive_hint=False',
-      'idempotent_hint=True',
-      'open_world_hint=False',
-    ],
     signature: `edit_contact_info(
     chat_name: str,
     remark: str | None = None,
@@ -745,12 +732,6 @@ export const tools: Tool[] = [
   {
     name: 'edit_group_chat_info',
     kind: 'action',
-    annotation: [
-      'read_only_hint=False',
-      'destructive_hint=False',
-      'idempotent_hint=True',
-      'open_world_hint=True',
-    ],
     signature: `edit_group_chat_info(
     chat_name: str,
     group_remark: str | None = None,
@@ -979,12 +960,6 @@ export const tools: Tool[] = [
   },
 ]
 
-// ToolAnnotations as declared in mcp_server.py.
-export const annotations = {
-  read: ['read_only_hint=True', 'destructive_hint=False', 'idempotent_hint=True', 'open_world_hint=False'],
-  action: ['read_only_hint=False', 'destructive_hint=False', 'idempotent_hint=False', 'open_world_hint=True'],
-}
-
 export const toolsCopy = {
   title: { en: 'Eleven tools', zh: '十一个工具' },
   lede: {
@@ -1000,7 +975,11 @@ export const toolsCopy = {
   parameters: { en: 'Parameters', zh: '参数' },
   noParameters: { en: 'No parameters.', zh: '没有参数。' },
   required: { en: 'required', zh: '必填' },
-  server: [
+}
+
+export const server = {
+  title: { en: 'Server', zh: '服务器' },
+  facts: [
     {
       term: { en: 'Transports', zh: '传输方式' },
       body: {
@@ -1015,72 +994,39 @@ export const toolsCopy = {
         zh: '进程内用一把锁串行执行所有工具调用，并发请求不会交错点击，也不会抢剪贴板。',
       },
     },
-    {
-      term: { en: 'Server instructions', zh: '服务器级 instructions' },
-      body: {
-        en: 'Workflow `instructions` are sent at initialization: triage unread chats and search history without clearing badges, fetch before replying and page with `next_offset`, download media to open attachments directly, dry-run `forward_message_by_chat` before sending, and use the returned `chat_name` after changing a remark.',
-        zh: '初始化时下发一段工作流 `instructions`：分拣未读、搜索聊天记录都不消红点，回复前先读消息并用 `next_offset` 翻页，图片和文件先下载再打开，转发先用 `confirm_forward=False` 预检，修改备注后改用返回的 `chat_name`。',
-      },
-    },
   ],
 }
 
 export const skill = {
   title: { en: 'The plugin and the `wechat` skill', zh: 'Plugin 与 `wechat` skill' },
   body: {
-    en: '`plugins/wechat-mcp` packages the MCP server config with one skill, `skills/wechat/SKILL.md`, a short workflow guide. An agent keeps only the skill’s name and description in context and loads the body when a request mentions WeChat, Weixin, 微信, 文件传输助手, Moments or 朋友圈.',
-    zh: '`plugins/wechat-mcp` 把 MCP 服务器配置和一个 skill 打包在一起：`skills/wechat/SKILL.md`，一份简短的工作流说明。Agent 平时只在上下文里保留它的名称和描述，用户提到 WeChat、Weixin、微信、文件传输助手、Moments 或朋友圈时才加载正文。',
+    en: '`plugins/wechat-mcp` packages the MCP server config with one skill, `skills/wechat/SKILL.md`, a short workflow guide. An agent keeps only the skill’s name and description in context and loads the body when a request mentions WeChat, Weixin, 微信, 文件传输助手, Moments or 朋友圈. Its main rules:',
+    zh: '`plugins/wechat-mcp` 把 MCP 服务器配置和一个 skill 打包在一起：`skills/wechat/SKILL.md`，一份简短的工作流说明。Agent 平时只在上下文里保留它的名称和描述，用户提到 WeChat、Weixin、微信、文件传输助手、Moments 或朋友圈时才加载正文。其中的主要规则：',
   },
-  tree: `plugins/wechat-mcp/
-├── .claude-plugin/plugin.json
-├── plugin.json
-├── mcp_config.json
-├── README.md
-├── assets/{icon.png,logo.svg}
-└── skills/wechat/SKILL.md`,
-  treeLabel: { en: 'Bundle layout', zh: '目录结构' },
   rules: [
     {
-      term: { en: 'Triage and search without clearing unread', zh: '分拣和搜索都不消未读红点' },
-      body: {
-        en: 'Call `list_recent_chats(unread_only=True)` for unread badges, `@me` markers and previews, and `search_chat_messages(...)` to find a keyword across local history, both before opening any chat, because WeChat marks a chat read once it is opened.',
-        zh: '用 `list_recent_chats(unread_only=True)` 看未读角标、`@我` 标记和消息预览，用 `search_chat_messages(...)` 跨会话搜关键词，都在点进会话之前做，因为点进会话后微信会把它标为已读。',
-      },
+      en: 'Triage with `list_recent_chats(unread_only=True)` and search with `search_chat_messages` before opening a chat, because WeChat marks a chat read once it is opened.',
+      zh: '点进会话之前，先用 `list_recent_chats(unread_only=True)` 分拣未读、用 `search_chat_messages` 搜关键词，因为点进会话后微信会把它标为已读。',
     },
     {
-      term: { en: 'Page back without duplicates', zh: '按 next_offset 向前翻页' },
-      body: {
-        en: 'Start `fetch_messages_by_chat` at `offset=0` (voice transcription and forwarded-card expansion are on by default) and continue with `offset=next_offset` while `has_more` is true, instead of raising `limit`.',
-        zh: '`fetch_messages_by_chat` 从 `offset=0` 开始（默认开启语音转写与合并转发展开），`has_more` 为 true 时传 `offset=next_offset` 往前取，而不是加大 `limit`。',
-      },
+      en: 'Page back through `fetch_messages_by_chat` with `offset=next_offset` while `has_more` is true, instead of raising `limit`.',
+      zh: '`fetch_messages_by_chat` 的 `has_more` 为 true 时，传 `offset=next_offset` 往前取，而不是加大 `limit`。',
     },
     {
-      term: { en: 'Download attachments, send local files', zh: '下载附件，发送本地文件' },
-      body: {
-        en: 'Call `download_chat_media` to save a photo, screenshot, PDF or spreadsheet to disk and open the saved file directly. Pass `file_paths` to `reply_to_messages_by_chat` to send a file back.',
-        zh: '收到照片、截图、PDF 或表格时，用 `download_chat_media` 存到本地再直接打开；要把文件发回去，给 `reply_to_messages_by_chat` 传 `file_paths`。',
-      },
+      en: 'Write like IM: match the language and register of recent bubbles, with no surrounding quotes, speaker labels or Markdown.',
+      zh: '按聊天的口吻写：语言和语气跟着最近几条气泡走，不加引号、不加说话人前缀、不用 Markdown。',
     },
     {
-      term: { en: 'Write like IM', zh: '按聊天的口吻写' },
-      body: {
-        en: 'Match the language and register of recent bubbles. No surrounding quotes, speaker labels or Markdown. Two or three short thoughts go out as a `list[str]`, and `quote_message` quotes an earlier bubble when context has moved on.',
-        zh: '语言和语气跟着最近几条气泡走。不加引号、不加说话人前缀、不用 Markdown。两三句短话用 `list[str]` 分成几个气泡发；上下文隔了几条时用 `quote_message` 引用原消息。',
-      },
+      en: 'Dry-run a forward with `confirm_forward=False` and check the matched message and the recipients, because the MCP tools cannot recall a message once it is sent.',
+      zh: '转发先用 `confirm_forward=False` 预检，核对匹配到的消息和接收方，因为 MCP 工具没法撤回已发出的消息。',
     },
     {
-      term: { en: 'Dry-run forwards and confirm commitments', zh: '转发先预检，涉及承诺先确认' },
-      body: {
-        en: 'The MCP tools cannot recall a message once it is sent. Call `forward_message_by_chat` with `confirm_forward=False` first and check the matched message and the recipients. The agent must not commit money, schedules or approvals, or share private third-party information, without your explicit confirmation.',
-        zh: 'MCP 工具没法撤回已发出的消息。转发先用 `confirm_forward=False` 调 `forward_message_by_chat`，核对匹配到的消息和接收方。没有用户的明确确认，agent 不得替用户承诺金钱、日程、审批，也不得透露第三方的隐私信息。',
-      },
+      en: 'Do not commit money, schedules or approvals, or share private third-party information, without your explicit confirmation.',
+      zh: '没有用户的明确确认，不替用户承诺金钱、日程、审批，也不透露第三方的隐私信息。',
     },
     {
-      term: { en: 'Moments as drafts', zh: '朋友圈先填好，不发表' },
-      body: {
-        en: '`publish=False` unless you say to post now, so the filled composer stays open for a final look.',
-        zh: '除非用户明确说立即发布，否则用 `publish=False`，填好的编辑框留在屏幕上等最后确认。',
-      },
+      en: 'Keep `publish=False` on Moments unless you say to post now, so the filled composer stays open for a final look.',
+      zh: '发朋友圈时，除非用户明确说立即发布，否则用 `publish=False`，填好的编辑框留在屏幕上等最后确认。',
     },
   ],
 }

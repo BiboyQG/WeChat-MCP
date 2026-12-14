@@ -1,6 +1,6 @@
 import type { L10n } from '../prefs'
 
-type Release = {
+export type Release = {
   version: string
   // PyPI upload date (UTC).
   date: string

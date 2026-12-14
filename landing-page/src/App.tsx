@@ -13,23 +13,42 @@ import { ToolSpec } from './components/ToolSpec'
 import { Walkthrough } from './components/Walkthrough'
 import './App.css'
 
-type View = 'overview' | 'changelog'
+type View = 'overview' | 'tools' | 'changelog'
 
-const viewFromHash = (): View => (window.location.hash === '#changelog' ? 'changelog' : 'overview')
+// '#release-0.3.1' is the changelog with that release open.
+function routeFromHash(): { view: View; release?: string } {
+  const { hash } = window.location
+  if (hash === '#tools') return { view: 'tools' }
+  if (hash === '#changelog') return { view: 'changelog' }
+  if (hash.startsWith('#release-')) return { view: 'changelog', release: hash.slice('#release-'.length) }
+  return { view: 'overview' }
+}
+
+const releaseElement = (version?: string) => (version ? document.getElementById(`release-${version}`) : null)
 
 function App() {
   const [lang, setLang] = useState<Lang>(initialLang)
   const [theme, setTheme] = useState<Theme>(initialTheme)
-  const [view, setView] = useState<View>(viewFromHash)
+  const [{ view, release }, setRoute] = useState(routeFromHash)
   const main = useRef<HTMLElement>(null)
+  const otherLang: Lang = lang === 'en' ? 'zh' : 'en'
+  const otherTheme: Theme = theme === 'light' ? 'dark' : 'light'
+  const themeLabel = (otherTheme === 'dark' ? nav.toDark : nav.toLight)[lang]
 
   useEffect(() => {
+    // On load the browser looks for the fragment's element before React has rendered it.
+    releaseElement(routeFromHash().release)?.scrollIntoView()
+
     const onHashChange = () => {
+      const next = routeFromHash()
       // Render the new view first: the link that was clicked may have been unmounted with the
       // old one, which would leave keyboard focus on <body>.
-      flushSync(() => setView(viewFromHash()))
-      window.scrollTo(0, 0)
+      flushSync(() => setRoute(next))
       main.current?.focus({ preventScroll: true })
+      // A release link lands on that release; every other view opens at the top.
+      const target = releaseElement(next.release)
+      if (target) target.scrollIntoView()
+      else window.scrollTo(0, 0)
     }
     window.addEventListener('hashchange', onHashChange)
     return () => window.removeEventListener('hashchange', onHashChange)
@@ -38,21 +57,21 @@ function App() {
   // Before paint: the :lang(zh) type rules depend on it.
   useLayoutEffect(() => {
     document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'
-    document.title = view === 'changelog' ? `WeChat MCP ${nav.changelog[lang]}` : pageTitle[lang]
+    document.title = view === 'overview' ? pageTitle[lang] : `WeChat MCP ${nav[view][lang]}`
   }, [lang, view])
 
-  const chooseLang = (next: Lang) => {
-    setLang(next)
-    savePref('lang', next)
+  const switchLang = () => {
+    setLang(otherLang)
+    savePref('lang', otherLang)
   }
 
   // A link to the view already in the URL fires no hashchange, so it would not scroll.
   const toTop = () => window.scrollTo(0, 0)
 
-  const chooseTheme = (next: Theme) => {
-    setTheme(next)
-    document.documentElement.dataset.theme = next
-    savePref('theme', next)
+  const switchTheme = () => {
+    setTheme(otherTheme)
+    document.documentElement.dataset.theme = otherTheme
+    savePref('theme', otherTheme)
   }
 
   return (
@@ -68,33 +87,33 @@ function App() {
           </a>
 
           <nav className="nav-views" aria-label={nav.views[lang]}>
-            <a href="#overview" aria-current={view === 'overview' ? 'page' : undefined} onClick={toTop}>
-              {nav.overview[lang]}
-            </a>
-            <a href="#changelog" aria-current={view === 'changelog' ? 'page' : undefined} onClick={toTop}>
-              {nav.changelog[lang]}
-            </a>
+            {(['overview', 'tools', 'changelog'] as const).map(item => (
+              <a key={item} href={`#${item}`} aria-current={view === item ? 'page' : undefined} onClick={toTop}>
+                {nav[item][lang]}
+              </a>
+            ))}
           </nav>
 
+          {/* Each button shows what a click switches to. */}
           <div className="nav-controls">
-            <div className="segmented" role="group" aria-label={nav.language[lang]}>
-              <button type="button" lang="en" aria-pressed={lang === 'en'} onClick={() => chooseLang('en')}>
-                EN
-              </button>
-              <button type="button" lang="zh-CN" aria-pressed={lang === 'zh'} onClick={() => chooseLang('zh')}>
-                中文
-              </button>
-            </div>
-            <div className="segmented segmented-theme" role="group" aria-label={nav.theme[lang]}>
-              <button type="button" aria-pressed={theme === 'light'} onClick={() => chooseTheme('light')}>
-                <SunIcon />
-                <span>{nav.light[lang]}</span>
-              </button>
-              <button type="button" aria-pressed={theme === 'dark'} onClick={() => chooseTheme('dark')}>
-                <MoonIcon />
-                <span>{nav.dark[lang]}</span>
-              </button>
-            </div>
+            <button
+              type="button"
+              className="nav-toggle"
+              lang={otherLang === 'zh' ? 'zh-CN' : 'en'}
+              aria-label={nav.toOtherLanguage[lang]}
+              onClick={switchLang}
+            >
+              {otherLang === 'zh' ? '中文' : 'EN'}
+            </button>
+            <button
+              type="button"
+              className="nav-toggle nav-toggle-icon"
+              aria-label={themeLabel}
+              title={themeLabel}
+              onClick={switchTheme}
+            >
+              {otherTheme === 'dark' ? <MoonIcon /> : <SunIcon />}
+            </button>
           </div>
 
           <div className="nav-links">
@@ -153,12 +172,13 @@ function App() {
             </section>
 
             <Walkthrough lang={lang} />
-            <ToolSpec lang={lang} />
             <Requirements lang={lang} />
             <Faq lang={lang} />
           </>
         )}
-        {view === 'changelog' && <Changelog lang={lang} />}
+        {view === 'tools' && <ToolSpec lang={lang} />}
+        {/* Keyed by the linked release, so following another release link starts from that one open. */}
+        {view === 'changelog' && <Changelog key={release} lang={lang} linked={release} />}
       </main>
 
       <footer className="footer">

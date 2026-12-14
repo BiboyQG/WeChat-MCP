@@ -1,8 +1,9 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { PointerEvent } from 'react'
 import type { Lang } from '../prefs'
 import { walkthrough } from '../content/site'
 import { CodeBlock } from './CodeBlock'
+import { ArrowRight } from './Icons'
 import { Rich } from './Rich'
 import './Walkthrough.css'
 
@@ -36,11 +37,16 @@ function FileCard({ name, size }: { name: string; size: string }) {
   )
 }
 
-type WindowProps = { lang: Lang; step: number; pick: (step: number) => void }
+type WindowProps = {
+  lang: Lang
+  step: number
+  pick: (step: number) => void
+  touch: (event: PointerEvent) => void
+}
 
 // Schematic of a WeChat 4.x main window in the state the selected step leaves it in.
 // Hidden from assistive technology: the step buttons outside it carry the same navigation.
-function WeChatWindow({ lang, step, pick }: WindowProps) {
+function WeChatWindow({ lang, step, pick, touch }: WindowProps) {
   const s = walkthrough.scene[lang]
   const transcribed = step >= 2
   const replied = step >= 4
@@ -60,7 +66,13 @@ function WeChatWindow({ lang, step, pick }: WindowProps) {
     )
 
   return (
-    <div className="wx-window" aria-hidden="true">
+    <div
+      className="wx-window"
+      aria-hidden="true"
+      onPointerOver={event => {
+        if ((event.target as Element).closest('[data-goto], .wx-pin')) touch(event)
+      }}
+    >
       <div className="wx-nav">
         <div className="wx-lights">
           <i />
@@ -245,21 +257,72 @@ function WeChatWindow({ lang, step, pick }: WindowProps) {
   )
 }
 
+// How long each step stays up while the walkthrough plays by itself.
+const STEP_MS = 4500
+
 export function Walkthrough({ lang }: { lang: Lang }) {
   const [step, setStep] = useState(1)
+  // The steps play in turn until the visitor touches one of them.
+  const [playing, setPlaying] = useState(true)
+  const figure = useRef<HTMLElement>(null)
+  const cycle = useRef<number | undefined>(undefined)
   const dwell = useRef<number | undefined>(undefined)
   const { steps } = walkthrough
 
+  useEffect(() => {
+    if (!playing || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
+    let onScreen = false
+    // The timer runs only while the figure is on screen in a visible tab. Coming back starts
+    // a full interval, so the step never changes the moment the figure reappears.
+    const sync = () => {
+      window.clearInterval(cycle.current)
+      if (onScreen && !document.hidden) {
+        cycle.current = window.setInterval(
+          () => setStep(current => (current % walkthrough.steps.length) + 1),
+          STEP_MS,
+        )
+      }
+    }
+    const observer = new IntersectionObserver(
+      entries => {
+        onScreen = entries[entries.length - 1].isIntersecting
+        sync()
+      },
+      { threshold: 0.4 },
+    )
+    observer.observe(figure.current!)
+    document.addEventListener('visibilitychange', sync)
+    return () => {
+      window.clearInterval(cycle.current)
+      observer.disconnect()
+      document.removeEventListener('visibilitychange', sync)
+    }
+  }, [playing])
+
+  // Ends the autoplay for good. The timer is cleared here and not left to the effect cleanup,
+  // which runs after the next render: a tick due before then would still move the step.
+  const stop = () => {
+    window.clearInterval(cycle.current)
+    setPlaying(false)
+  }
+
   const pick = (next: number) => {
     window.clearTimeout(dwell.current)
+    stop()
     setStep(next)
   }
 
+  // A mouse over a step counts as touching it. A finger does not: one that starts a scroll
+  // there fires pointer events too, so touch screens are left to the click.
+  const touch = (event: PointerEvent) => {
+    if (event.pointerType === 'mouse') stop()
+  }
+
   // Hover selects only once the mouse rests on a row, so crossing the list on the way to the
-  // code below it does not flip through the steps. Touch is left to the click: a finger that
-  // starts a scroll on a row fires pointerenter too.
+  // code below it does not flip through the steps.
   const hover = (event: PointerEvent, next: number) => {
     if (event.pointerType !== 'mouse') return
+    stop()
     window.clearTimeout(dwell.current)
     dwell.current = window.setTimeout(() => setStep(next), 120)
   }
@@ -267,15 +330,19 @@ export function Walkthrough({ lang }: { lang: Lang }) {
   return (
     <section className="section" aria-labelledby="walkthrough-heading">
       <div className="container">
-        <header className="section-head">
+        <header className="section-head walk-head">
           <h2 id="walkthrough-heading">{walkthrough.title[lang]}</h2>
           <p>{walkthrough.lede[lang]}</p>
+          <a href="#tools">
+            {walkthrough.allTools[lang]}
+            <ArrowRight />
+          </a>
         </header>
 
         <div className="walk">
-          <figure className="wx surface">
+          <figure ref={figure} className="wx surface">
             <div className="wx-bar">
-              <div className="segmented wx-steps" role="group" aria-label={walkthrough.stepGroup[lang]}>
+              <div className="wx-steps" role="group" aria-label={walkthrough.stepGroup[lang]} onFocus={stop}>
                 {steps.map((item, index) => (
                   <button
                     key={item.tool}
@@ -283,6 +350,7 @@ export function Walkthrough({ lang }: { lang: Lang }) {
                     aria-pressed={step === index + 1}
                     aria-label={`0${index + 1} ${item.title[lang]}`}
                     onClick={() => pick(index + 1)}
+                    onPointerEnter={touch}
                   >
                     0{index + 1}
                   </button>
@@ -291,7 +359,7 @@ export function Walkthrough({ lang }: { lang: Lang }) {
               <span className="wx-now">{steps[step - 1].title[lang]}</span>
             </div>
             <div className="wx-canvas">
-              <WeChatWindow lang={lang} step={step} pick={pick} />
+              <WeChatWindow lang={lang} step={step} pick={pick} touch={touch} />
             </div>
             {/* All five sit in one grid cell, so the caption keeps the tallest one's height
                 and nothing below it moves between steps. The readouts do the same. */}
@@ -305,7 +373,7 @@ export function Walkthrough({ lang }: { lang: Lang }) {
           </figure>
 
           <div className="walk-side">
-            <ol className="steps">
+            <ol className="steps" onFocus={stop}>
               {steps.map((item, index) => (
                 <li key={item.tool} data-active={step === index + 1 || undefined}>
                   <h3>

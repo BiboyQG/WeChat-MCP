@@ -1,3 +1,38 @@
+.walk-head a {
+  display: inline-flex;
+  align-items: center;
+  align-self: start;
+  justify-self: start;
+  gap: 6px;
+  font-size: 14.5px;
+  font-weight: 560;
+  text-decoration: none;
+}
+
+.walk-head a:hover {
+  text-decoration: underline;
+}
+
+.walk-head a svg {
+  transition: transform 0.12s;
+}
+
+.walk-head a:hover svg {
+  transform: translateX(2px);
+}
+
+/* Two columns: the link to the Tools view sits right under the title, beside the lede.
+   In one column it follows the lede. */
+@media (min-width: 761px) {
+  .walk-head {
+    grid-template-rows: auto 1fr;
+  }
+
+  .walk-head p {
+    grid-row: span 2;
+  }
+}
+
 .walk {
   display: grid;
   /* The wider column holds the code: its longest line is a 76-character saved_path. */
@@ -130,11 +165,36 @@
 }
 
 .wx-steps {
+  display: inline-flex;
   flex: none;
+  padding: 2px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
 }
 
 .wx-steps button {
+  min-width: 30px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 4px;
+  color: var(--fg-3);
   font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1;
+  transition:
+    background-color 0.12s,
+    color 0.12s;
+}
+
+.wx-steps button:hover {
+  color: var(--fg);
+}
+
+.wx-steps button[aria-pressed='true'] {
+  background: var(--inset);
+  color: var(--fg);
+  box-shadow: inset 0 0 0 1px var(--line);
 }
 
 .wx-now {

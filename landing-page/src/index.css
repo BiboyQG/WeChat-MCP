@@ -203,6 +203,27 @@ main:focus-visible {
   color: var(--fg-2);
 }
 
+/* Frame of a view that is one page of its own: Tools and Changelog. */
+.page {
+  padding-block: clamp(36px, 5vw, 64px) clamp(56px, 7vw, 88px);
+}
+
+.page-head {
+  padding-bottom: clamp(28px, 4vw, 44px);
+}
+
+.page-head h1 {
+  font-size: clamp(1.85rem, 1.15rem + 2.2vw, 2.5rem);
+  line-height: 1.12;
+  letter-spacing: -0.03em;
+}
+
+.page-head p {
+  max-width: 62ch;
+  margin-top: 12px;
+  color: var(--fg-2);
+}
+
 .surface {
   border: 1px solid var(--line);
   border-radius: var(--radius);
@@ -215,24 +236,6 @@ main:focus-visible {
   font-family: var(--font-mono);
   font-size: 12px;
   line-height: 1.4;
-}
-
-/* Monospace facts in a row, with a hairline between neighbours. Each item's own left
-   border sits in its negative margin, outside the clipped box, so an item that wraps
-   onto a new row starts without a divider. */
-.tokens {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 21px;
-  overflow-x: clip;
-  font-family: var(--font-mono);
-}
-
-.tokens > * {
-  margin-left: -11px;
-  padding-left: 10px;
-  border-left: 1px solid var(--line-strong);
-  line-height: 1.35;
 }
 
 /* CJK headings: no negative tracking. The selector has to outrank the

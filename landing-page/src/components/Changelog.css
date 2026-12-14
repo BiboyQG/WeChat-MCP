@@ -1,48 +1,43 @@
-.changelog {
-  padding-block: clamp(36px, 5vw, 64px) clamp(56px, 7vw, 88px);
-}
-
-.changelog-head {
-  padding-bottom: clamp(28px, 4vw, 44px);
-}
-
-.changelog-head h1 {
-  font-size: clamp(1.85rem, 1.15rem + 2.2vw, 2.5rem);
-  line-height: 1.12;
-  letter-spacing: -0.03em;
-}
-
-.changelog-head p {
-  max-width: 62ch;
-  margin-top: 12px;
-  color: var(--fg-2);
-}
-
-/* Version and date on the left, notes on the right. */
 .release {
-  display: grid;
-  grid-template-columns: minmax(0, 3fr) minmax(0, 9fr);
-  gap: 20px clamp(24px, 4vw, 56px);
-  padding-block: clamp(28px, 4vw, 44px);
   border-top: 1px solid var(--line);
 }
 
-.release-meta {
-  position: sticky;
-  top: calc(var(--nav-h) + 28px);
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  align-self: start;
-  gap: 8px;
+.release:last-child {
+  border-bottom: 1px solid var(--line);
 }
 
-.release-meta h2 {
+.release h2 {
+  font-size: 1rem;
+  letter-spacing: -0.02em;
+}
+
+/* The row that opens and closes a release: version and date on the left, title on the
+   right, in the same two columns as the notes below it. */
+.release-toggle {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 9fr);
+  gap: 6px clamp(24px, 4vw, 56px);
+  align-items: baseline;
+  width: 100%;
+  padding: 20px 0;
+  font-weight: inherit;
+  letter-spacing: inherit;
+  text-align: left;
+}
+
+.release-id {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+}
+
+.release-version {
   font-family: var(--font-mono);
-  font-size: 1.5rem;
+  font-size: 1.25rem;
   font-weight: 560;
   line-height: 1.2;
-  letter-spacing: -0.02em;
 }
 
 .release-latest {
@@ -54,16 +49,77 @@
   border-radius: 999px;
   color: var(--fg-2);
   font-size: 12px;
+  font-weight: 400;
   line-height: 1.5;
+  letter-spacing: 0;
 }
 
-.release-meta time {
+.release-toggle time {
   color: var(--fg-3);
   font-family: var(--font-mono);
   font-size: 12.5px;
+  font-weight: 400;
+  letter-spacing: 0;
 }
 
-.release-meta a {
+.release-title {
+  /* Keeps the text clear of the chevron. */
+  padding-right: 32px;
+  font-size: 1.15rem;
+  line-height: 1.3;
+}
+
+/* Level with the version, at the row's right edge. */
+.release-toggle svg {
+  position: absolute;
+  top: 25px;
+  right: 0;
+  color: var(--fg-3);
+  transition:
+    transform 0.2s ease,
+    color 0.12s;
+}
+
+.release-toggle:hover svg {
+  color: var(--fg);
+}
+
+.release[data-open] .release-toggle svg {
+  transform: rotate(180deg);
+}
+
+/* 0fr → 1fr animates to the notes' own height without measuring it. */
+.release-panel {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 0.22s ease;
+}
+
+.release[data-open] .release-panel {
+  grid-template-rows: 1fr;
+}
+
+/* Clipped on the block axis only: a focus ring on a link at the left edge stays whole. */
+.release-panel > div {
+  min-height: 0;
+  overflow-y: clip;
+}
+
+.release-notes {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 9fr);
+  gap: 16px clamp(24px, 4vw, 56px);
+  padding-block: 4px clamp(28px, 4vw, 44px);
+}
+
+.release-links {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.release-links a {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -73,7 +129,7 @@
   transition: color 0.12s;
 }
 
-.release-meta a:hover {
+.release-links a:hover {
   color: var(--fg);
   text-decoration: underline;
 }
@@ -85,12 +141,6 @@
   max-width: 800px;
 }
 
-.release-title {
-  font-size: 1.3rem;
-  line-height: 1.3;
-  letter-spacing: -0.02em;
-}
-
 .release-summary {
   color: var(--fg-2);
   line-height: 1.65;
@@ -100,8 +150,8 @@
   margin-top: 8px;
 }
 
-.release-group h4 {
-  margin: 0 0 4px;
+.release-group h3 {
+  margin-bottom: 4px;
   padding-bottom: 8px;
   border-bottom: 1px solid var(--line);
   font-size: 14.5px;
@@ -128,14 +178,22 @@
 }
 
 @media (max-width: 760px) {
-  .release {
+  .release-toggle,
+  .release-notes {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .release-meta {
-    position: static;
+  /* One column: the chevron sits beside the version, and the title gets the full width. */
+  .release-id {
+    padding-right: 32px;
+  }
+
+  .release-title {
+    padding-right: 0;
+  }
+
+  .release-links {
     flex-flow: row wrap;
-    align-items: center;
     gap: 6px 14px;
   }
 }

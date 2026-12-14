@@ -90,20 +90,7 @@
   line-height: 1.6;
 }
 
-.tool-hints {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px 10px;
-  margin-top: -4px;
-}
-
-.tool-hints .tokens {
-  color: var(--fg-3);
-  font-size: 11.5px;
-}
-
-.tool-detail h3 {
+.tool-detail h2 {
   margin-top: 6px;
   font-weight: 400;
   letter-spacing: 0;
@@ -160,76 +147,71 @@
   margin-top: 6px;
 }
 
-/* ── Server facts ───────────────────────────────────────────── */
+/* ── Server and skill ───────────────────────────────────────── */
 
-.server-facts {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 20px clamp(24px, 3vw, 40px);
-  margin-top: 28px;
-}
-
-.server-facts dt,
-.skill-rules dt {
-  font-size: 14.5px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-}
-
-.server-facts dd,
-.skill-rules dd {
-  margin-top: 4px;
-  color: var(--fg-2);
-  font-size: 14px;
-  line-height: 1.6;
-}
-
-/* ── Plugin and skill ───────────────────────────────────────── */
-
-.skill {
+.tools-notes {
   display: grid;
   grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
-  gap: 28px clamp(28px, 4vw, 56px);
+  gap: 32px clamp(28px, 4vw, 56px);
   margin-top: clamp(40px, 5vw, 60px);
   padding-top: clamp(32px, 4vw, 44px);
   border-top: 1px solid var(--line);
 }
 
-.skill-intro {
-  display: grid;
-  gap: 14px;
-  align-content: start;
-}
-
-.skill-intro h3 {
+.tools-notes h2 {
+  margin-bottom: 12px;
   font-size: 1.2rem;
   line-height: 1.3;
   letter-spacing: -0.02em;
 }
 
-.skill-intro h3 code {
+.tools-notes h2 code {
   padding: 0;
   background: none;
   font-size: 0.9em;
   font-weight: 600;
 }
 
-.skill-intro p {
+.tools-notes :is(p, dd, li) {
   color: var(--fg-2);
-  font-size: 15px;
+  font-size: 14.5px;
   line-height: 1.65;
 }
 
-.skill-rules {
+.server-facts {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0 clamp(24px, 3vw, 40px);
-  align-content: start;
+  gap: 14px;
 }
 
-.skill-rules > div {
-  padding: 14px 0 16px;
+.server-facts dt {
+  font-size: 14.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.server-facts dd {
+  margin-top: 2px;
+}
+
+.skill-rules {
+  margin-top: 14px;
   border-top: 1px solid var(--line);
+}
+
+.skill-rules li {
+  position: relative;
+  padding: 9px 0 9px 18px;
+  border-bottom: 1px solid var(--line);
+}
+
+.skill-rules li::before {
+  content: '';
+  position: absolute;
+  top: calc(9px + 0.825em);
+  left: 2px;
+  width: 6px;
+  height: 1px;
+  background: var(--fg-3);
 }
 
 @media (max-width: 900px) {
@@ -264,23 +246,13 @@
     height: 2px;
   }
 
-  .skill {
+  .tools-notes {
     grid-template-columns: minmax(0, 1fr);
   }
 }
 
 @media (max-width: 760px) {
-  .server-facts {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
   .params li {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
-@media (max-width: 560px) {
-  .skill-rules {
     grid-template-columns: minmax(0, 1fr);
   }
 }

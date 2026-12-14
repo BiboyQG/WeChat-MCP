@@ -1,13 +1,11 @@
 import type { Lang } from '../prefs'
-import { setupLabels } from '../content/setup'
-import { requirements } from '../content/site'
-import { CodeBlock } from './CodeBlock'
-import { CheckIcon } from './Icons'
+import { links, requirements } from '../content/site'
+import { ArrowUpRight, CheckIcon } from './Icons'
 import { Rich } from './Rich'
 import './Requirements.css'
 
 export function Requirements({ lang }: { lang: Lang }) {
-  const { permissions, environments } = requirements
+  const { permissions, setups } = requirements
 
   return (
     <section className="section" aria-labelledby="requirements-heading">
@@ -21,61 +19,30 @@ export function Requirements({ lang }: { lang: Lang }) {
           <article className="req-card surface">
             <h3>{permissions.title[lang]}</h3>
             <p className="req-text">{permissions.intro[lang]}</p>
-            <ul className="req-perms">
+            <ul className="req-list">
               {permissions.items.map(item => (
-                <li key={item.check}>
+                <li key={item.name.en}>
                   <CheckIcon size={16} />
                   <div>
-                    <p className="req-perm-name">
-                      <strong>{item.name[lang]}</strong>
-                      <code>{item.check}</code>
-                    </p>
-                    <p className="req-text">
-                      <Rich text={item.body[lang]} />
-                    </p>
+                    <strong>{item.name[lang]}</strong>
+                    <p>{item.body[lang]}</p>
                   </div>
                 </li>
               ))}
             </ul>
-            <p className="req-text">{permissions.outro[lang]}</p>
-            <CodeBlock
-              label={permissions.checkLabel[lang]}
-              kind="sh"
-              code={permissions.checkCommand}
-              copy={{ idle: setupLabels.copy[lang], done: setupLabels.copied[lang] }}
-            />
+            <p className="req-text">
+              {permissions.outro[lang]}{' '}
+              <a href={`${links.guide}#permissions`} target="_blank" rel="noreferrer">
+                {permissions.check[lang]}
+                <ArrowUpRight />
+              </a>
+            </p>
           </article>
 
           <article className="req-card surface">
-            <h3>{environments.title[lang]}</h3>
-            <table className="req-matrix">
-              <caption className="label">{environments.matrixCaption[lang]}</caption>
-              <thead>
-                <tr>
-                  <td />
-                  {environments.columns.map(column => (
-                    <th key={column.en} scope="col">
-                      {column[lang]}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {environments.rows.map(row => (
-                  <tr key={row.en}>
-                    <th scope="row">{row[lang]}</th>
-                    {environments.columns.map(column => (
-                      <td key={column.en}>
-                        <CheckIcon size={16} />
-                        <span className="sr-only">{environments.supported[lang]}</span>
-                      </td>
-                    ))}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+            <h3>{setups.title[lang]}</h3>
             <ul className="req-list">
-              {environments.items.map(item => (
+              {setups.items.map(item => (
                 <li key={item.en}>
                   <CheckIcon size={16} />
                   <span>
@@ -84,7 +51,6 @@ export function Requirements({ lang }: { lang: Lang }) {
                 </li>
               ))}
             </ul>
-            <p className="req-unsupported">{environments.unsupported[lang]}</p>
           </article>
         </div>
       </div>

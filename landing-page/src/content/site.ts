@@ -11,12 +11,14 @@ export const links = {
 
 export const nav = {
   overview: { en: 'Overview', zh: '概览' },
+  tools: { en: 'Tools', zh: '工具' },
   changelog: { en: 'Changelog', zh: '更新日志' },
   views: { en: 'Views', zh: '页面' },
-  language: { en: 'Language', zh: '语言' },
-  theme: { en: 'Theme', zh: '主题' },
-  light: { en: 'Light', zh: '浅色' },
-  dark: { en: 'Dark', zh: '深色' },
+  // Names the language toggle. Like the label on the button, it is written in the language
+  // the button switches to, for the reader who cannot read the current one.
+  toOtherLanguage: { en: '切换到中文', zh: 'Switch to English' },
+  toLight: { en: 'Switch to light theme', zh: '切换到浅色主题' },
+  toDark: { en: 'Switch to dark theme', zh: '切换到深色主题' },
   guide: { en: 'Detailed guide', zh: '详细文档' },
   issues: { en: 'Issues', zh: '问题反馈' },
   project: { en: 'Project links', zh: '项目链接' },
@@ -126,9 +128,10 @@ const perScene = (make: (s: typeof sceneEn) => string): L10n => ({ en: make(scen
 export const walkthrough = {
   title: { en: 'One task, five calls', zh: '一个任务，五次调用' },
   lede: {
-    en: 'A teammate leaves a voice note, a PDF and a question in a group chat. These are the five calls an agent makes to handle it, with what each one touches in the WeChat window and what it returns. Pick a step, or click a number in the window.',
-    zh: '同事在群里留了一条语音、一个 PDF 和一句提问。下面是 Agent 处理这件事的五次调用：每一次动了微信窗口里的哪一块，返回了什么。选一个步骤，或者直接点窗口里的编号。',
+    en: 'A teammate leaves a voice note, a PDF and a question in a group chat. These are the five calls an agent makes to handle it, with what each one touches in the WeChat window and what it returns. Pick a step, or click a number in the window, and the view stays on it.',
+    zh: '同事在群里留了一条语音、一个 PDF 和一句提问。下面是 Agent 处理这件事的五次调用：每一次动了微信窗口里的哪一块，返回了什么。选一个步骤，或者直接点窗口里的编号，画面就停在那一步。',
   },
+  allTools: { en: 'See all 11 tools', zh: '查看全部 11 个工具' },
   stepGroup: { en: 'Step', zh: '步骤' },
   call: { en: 'Call', zh: '调用' },
   returns: { en: 'Returns (abridged)', zh: '返回（节选）' },
@@ -286,45 +289,32 @@ export const requirements = {
     items: [
       {
         name: { en: 'Accessibility', zh: '辅助功能' },
-        check: 'AXIsProcessTrusted()',
         body: {
-          en: 'Posts the synthetic clicks, scrolls and key presses (`CGEvent`) and brings the WeChat window to the front.',
-          zh: '用于发送合成的点击、滚轮和按键事件（`CGEvent`），以及把微信窗口切到前台。',
+          en: 'Posts the synthetic clicks, scrolls and key presses, and brings the WeChat window to the front.',
+          zh: '用于发送合成的点击、滚轮和按键事件，以及把微信窗口切到前台。',
         },
       },
       {
         name: { en: 'Screen & System Audio Recording', zh: '录屏与系统录音' },
-        check: 'CGPreflightScreenCaptureAccess()',
         body: {
-          en: 'Lets `CGWindowListCreateImage` return the pixels of WeChat’s own windows, one window at a time. Nothing else on screen is captured, and no audio is recorded.',
-          zh: '让 `CGWindowListCreateImage` 能逐个拿到微信自己的窗口画面。屏幕上的其他内容不截，也不录音。',
+          en: 'Captures WeChat’s own windows, one window at a time. Nothing else on screen is captured, and no audio is recorded.',
+          zh: '逐个截取微信自己的窗口画面。屏幕上的其他内容不截，也不录音。',
         },
       },
     ],
     outro: {
-      en: 'Restart the terminal or host app after changing either one. This prints the current state of both:',
-      zh: '改完任意一项后，重启终端或宿主应用。下面这条命令会打印两项权限的当前状态：',
+      en: 'Restart the terminal or host app after changing either one.',
+      zh: '改完任意一项后，重启终端或宿主应用。',
     },
-    checkLabel: { en: 'Check permissions', zh: '检查权限' },
-    checkCommand:
-      'uvx --from wechat-mcp-server python -c "import Quartz, ApplicationServices as AS; print(\'Accessibility:\', bool(AS.AXIsProcessTrusted()), \'ScreenRecording:\', bool(Quartz.CGPreflightScreenCaptureAccess()))"',
+    // Links to the Permissions section of the detailed guide, which has the command.
+    check: { en: 'Check both from the shell', zh: '用一条命令检查这两项权限' },
   },
-  environments: {
+  setups: {
     title: { en: 'Supported setups', zh: '支持的环境' },
-    matrixCaption: { en: 'WeChat UI language × appearance', zh: '微信界面语言 × 外观' },
-    columns: [
-      { en: 'Light', zh: '浅色' },
-      { en: 'Dark', zh: '深色' },
-    ],
-    rows: [
-      { en: 'English', zh: 'English' },
-      { en: '简体中文', zh: '简体中文' },
-    ],
-    supported: { en: 'Supported', zh: '支持' },
     items: [
       {
-        en: 'Any window size down to `500×444` (avatar-only sidebar), and any splitter position between `sidebar_list`, `message_area` and `composer_area`',
-        zh: '任意窗口尺寸（最小到侧栏只剩头像的 `500×444`），以及 `sidebar_list`、`message_area`、`composer_area` 之间任意分栏比例',
+        en: 'Any window size down to `500×444`, where the sidebar shows only avatars, and any position of the dividers between the chat list, the messages and the input box',
+        zh: '任意窗口尺寸（最小到侧栏只剩头像的 `500×444`），以及会话列表、消息区、输入框之间任意分栏比例',
       },
       {
         en: 'Secondary displays, including negative screen coordinates',
@@ -335,19 +325,7 @@ export const requirements = {
         zh: 'AeroSpace、yabai 等平铺窗口管理器',
       },
       { en: 'Natural Scrolling, Mos and LinearMouse', zh: '系统自然滚动、Mos、LinearMouse' },
-      {
-        en: 'Mixed Chinese and English names and messages',
-        zh: '中英文混排的联系人名、群名和消息',
-      },
-      {
-        en: 'Runs on-device: the server makes no outbound network requests',
-        zh: '全程在本机执行，服务器不发起任何对外网络请求',
-      },
     ],
-    unsupported: {
-      en: 'Not supported: Windows, Linux, WeChat 3.x.',
-      zh: '不支持：Windows、Linux、微信 3.x。',
-    },
   },
 }
 
