@@ -77,53 +77,196 @@ export const specs: { term: L10n; value: L10n; detail?: L10n }[] = [
   },
 ]
 
-export const pipeline = {
-  title: { en: 'How it works', zh: '工作原理' },
+// Chat names, people and files in the walkthrough, one set per WeChat interface language.
+// The window schematic and the call/response snippets are both built from these.
+const sceneEn = {
+  group: 'Design Team',
+  finance: 'Finance',
+  financePreview: 'Chen Yu: Invoices are due Thursday',
+  muted: 'Ops Alerts',
+  weekly: 'Product Weekly',
+  peer: 'Chen Mo',
+  member: 'Lin Wei',
+  transcript: 'v3 is up. Page 6 still shows the Q2 numbers.',
+  file: 'deck-v3.pdf',
+  fileSize: '2.4 MB',
+  ask: 'Can you fix it before Friday?',
+  reply: 'Fixed, v4 attached.',
+  fixed: 'deck-v4.pdf',
+  fixedSize: '2.5 MB',
+  note: 'Attach a message',
+  send: 'Send',
+  cancel: 'Cancel',
+}
+
+const sceneZh: typeof sceneEn = {
+  group: '设计评审群',
+  finance: '财务对接',
+  financePreview: '陈宇: 发票周四前交齐',
+  muted: '运维告警',
+  weekly: '产品周会',
+  peer: '陈默',
+  member: '林薇',
+  transcript: 'v3 发群里了，第 6 页还是 Q2 的数字',
+  file: '评审稿-v3.pdf',
+  fileSize: '2.4 MB',
+  ask: '周五前能改好吗？',
+  reply: '改好了，v4 在下面',
+  fixed: '评审稿-v4.pdf',
+  fixedSize: '2.5 MB',
+  note: '给朋友留言',
+  send: '发送',
+  cancel: '取消',
+}
+
+const perScene = (make: (s: typeof sceneEn) => string): L10n => ({ en: make(sceneEn), zh: make(sceneZh) })
+
+// Tool names, arguments and result keys follow src/wechat_mcp/mcp_server.py at v0.4.0.
+// Each result is cut down to the keys its step is about.
+export const walkthrough = {
+  title: { en: 'One task, five calls', zh: '一个任务，五次调用' },
   lede: {
-    en: 'Four stages, all on your Mac. The server works from the same pixels you see in the window; it does not open WeChat’s database or inspect its network traffic.',
-    zh: '四个阶段，全部在本机执行。服务器用的就是你在窗口里看到的画面，不读微信的数据库，也不碰它的网络流量。',
+    en: 'A teammate leaves a voice note, a PDF and a question in a group chat. These are the five calls an agent makes to handle it, with what each one touches in the WeChat window and what it returns. Pick a step, or click a number in the window.',
+    zh: '同事在群里留了一条语音、一个 PDF 和一句提问。下面是 Agent 处理这件事的五次调用：每一次动了微信窗口里的哪一块，返回了什么。选一个步骤，或者直接点窗口里的编号。',
   },
-  caption: {
-    en: 'Schematic of a WeChat 4.x main window with five of the regions the layout detector returns: `nav_rail` (about 60pt wide), `sidebar_list`, `chat_header`, `message_area` and `composer_area`. Select a stage to see what it works on.',
-    zh: '微信 4.x 主窗口示意图，标出布局检测返回的其中五个区域：`nav_rail`（宽约 60pt）、`sidebar_list`、`chat_header`、`message_area`、`composer_area`。切换阶段可查看该阶段处理的对象。',
+  stepGroup: { en: 'Step', zh: '步骤' },
+  call: { en: 'Call', zh: '调用' },
+  returns: { en: 'Returns (abridged)', zh: '返回（节选）' },
+  scene: { en: sceneEn, zh: sceneZh },
+  steps: [
+    {
+      tool: 'list_recent_chats',
+      title: { en: 'Triage unread chats', zh: '查看未读会话' },
+      body: {
+        en: `The chat header and the sidebar are read from a screenshot; nothing is clicked. When the call returns, ${sceneEn.finance} still shows its red \`3\` and the muted ${sceneEn.muted} still shows its dot.`,
+        zh: `聊天标题和侧栏都从截图里读，不点任何会话。调用返回后，${sceneZh.finance}的红色 \`3\` 和免打扰的${sceneZh.muted}上的红点都还在。`,
+      },
+      call: perScene(() => 'list_recent_chats(unread_only=True)'),
+      returns: perScene(
+        s => `{
+  "ok": true,
+  "current_chat": "${s.group}",
+  "recent_chats": [
+    {
+      "chat_name": "${s.finance}",
+      "preview": "${s.financePreview}",
+      "unread": true, "unread_badge": "number", "unread_count": 3
+    },
+    { "chat_name": "${s.muted}", "unread": true, "unread_badge": "dot" }
+  ]
+}`,
+      ),
+    },
+    {
+      tool: 'fetch_messages_by_chat',
+      title: { en: 'Read the chat', zh: '读取会话消息' },
+      body: {
+        en: 'WeChat’s own `Audio to Text` transcribes the `12"` voice note, and no audio is played. In a group, each incoming bubble carries the name shown above it as `sender_name`.',
+        zh: '`12"` 的语音条由微信自带的「语音转文字」转写，不播放声音。群聊里对方的每个气泡都带着它上方显示的昵称，即 `sender_name`。',
+      },
+      call: perScene(s => `fetch_messages_by_chat("${s.group}", limit=3)`),
+      returns: perScene(
+        s => `{
+  "ok": true,
+  "messages": [
+    {
+      "sender": "OTHER", "sender_name": "${s.member}",
+      "text": "${s.transcript}",
+      "is_voice": true, "voice_transcribed": true, "voice_duration_sec": 12
+    },
+    {
+      "sender": "OTHER", "sender_name": "${s.member}",
+      "text": "${s.file}\\n${s.fileSize}"
+    },
+    {
+      "sender": "OTHER", "sender_name": "${s.member}",
+      "text": "${s.ask}"
+    }
+  ]
+}`,
+      ),
+    },
+    {
+      tool: 'download_chat_media',
+      title: { en: 'Save the PDF', zh: '把 PDF 存到本地' },
+      body: {
+        en: 'The original file is copied out of WeChat into `~/Library/Caches/wechat_mcp/downloads`, and a file already there under the same name is not overwritten. A multimodal model or a local tool can then open the PDF from `saved_path`.',
+        zh: '把原文件从微信里取出，存进 `~/Library/Caches/wechat_mcp/downloads`；目录里已有同名文件时不覆盖。之后多模态模型或本地工具可以直接从 `saved_path` 打开这个 PDF。',
+      },
+      call: perScene(s => `download_chat_media("${s.group}", query=".pdf", media_type="file")`),
+      returns: perScene(
+        s => `{
+  "ok": true,
+  "saved_path": "/Users/me/Library/Caches/wechat_mcp/downloads/${s.file}",
+  "filename": "${s.file}",
+  "media_type": "file",
+  "mime_type": "application/pdf",
+  "size_bytes": 2516582,
+  "sender": "OTHER",
+  "sender_name": "${s.member}"
+}`,
+      ),
+    },
+    {
+      tool: 'reply_to_messages_by_chat',
+      title: { en: 'Reply with a quote and a file', zh: '引用回复，附上文件' },
+      body: {
+        en: '`quote_message` finds the bubble to quote by its text. The quoted reply is sent first; the file is then pasted in under its own filename, and the clipboard gets its previous contents back.',
+        zh: '`quote_message` 按文字找到要引用的那个气泡。先发出带引用的回复，再把文件粘贴进输入框发送，文件名保持不变；之后剪贴板恢复成原来的内容。',
+      },
+      call: perScene(
+        s => `reply_to_messages_by_chat(
+    "${s.group}",
+    "${s.reply}",
+    quote_message="${s.ask}",
+    file_paths=["/Users/me/Work/${s.fixed}"],
+)`,
+      ),
+      returns: perScene(
+        s => `{
+  "ok": true,
+  "sent": true,
+  "sent_count": 2,
+  "sent_messages": ["${s.reply}"],
+  "quoted": {
+    "sender": "OTHER",
+    "sender_name": "${s.member}",
+    "text": "${s.ask}"
   },
-  stageGroup: { en: 'Pipeline stage', zh: '处理阶段' },
-  stages: [
-    {
-      apis: ['CGWindowListCreateImage'],
-      readout: ['window_id 4127', '880×640 pt @2x', 'origin (−1512, 208)'],
-      title: { en: 'Window-ID capture', zh: '按 WindowID 单窗口截图' },
-      body: {
-        en: 'Captures only the WeChat window, by `CGWindowID`, at native Retina resolution. A secondary display with negative coordinates, an AeroSpace or yabai tiling layout, and any size down to `500×444` (where WeChat collapses the sidebar to avatars) all yield the same kind of frame.',
-        zh: '只截微信这一个窗口，按 `CGWindowID` 取原生 Retina 分辨率的画面。副屏上的负坐标、AeroSpace 或 yabai 的平铺布局、一直缩到 `500×444`（此时侧栏只剩头像）的任意窗口尺寸，截出来的都是同一种画面。',
-      },
+  "sent_files": ["/Users/me/Work/${s.fixed}"]
+}`,
+      ),
     },
     {
-      apis: ['detect_main_window_layout', 'detect_message_bubbles'],
-      readout: ['4 dividers', '3 bubbles', '3 skipped'],
-      title: { en: '2D layout and bubble segmentation', zh: '二维布局与气泡分割' },
+      tool: 'forward_message_by_chat',
+      title: { en: 'Dry-run a forward', zh: '转发前先预检' },
       body: {
-        en: 'Finds the dividers between `sidebar_list`, `message_area` and `composer_area` wherever you have dragged them, then segments text bubbles, voice bars, photos and white or dark cards inside `message_area`. Timestamps drawn on the bare canvas are left out, and the member name above an incoming group bubble becomes that bubble’s `sender_name`. Each bubble is `ME`, `OTHER` or `UNKNOWN`, decided from green fill, avatar side and horizontal margins, in Dark and Light themes alike.',
-        zh: '不管 `sidebar_list`、`message_area` 和 `composer_area` 之间的分隔线被拖到什么比例，先找出各栏边界，再在 `message_area` 里分割文字气泡、语音条、图片以及白色、深色卡片。直接画在背景上的时间戳不算消息；群聊里对方气泡上方的成员昵称记为该气泡的 `sender_name`。每个气泡按绿色填充、头像在哪一侧、左右边距判定为 `ME`、`OTHER` 或 `UNKNOWN`，深色、浅色主题都适用。',
+        en: '`confirm_forward` defaults to `False`: the server opens WeChat’s forward picker, selects both recipients, checks them against the request and clicks `Cancel`. Nothing is sent until the same call is made again with `confirm_forward=True`.',
+        zh: '`confirm_forward` 默认是 `False`：服务器打开微信的转发窗口，勾选两个接收方并逐一核对，然后点「取消」。用 `confirm_forward=True` 再调用一次，才真正发出。',
       },
-    },
-    {
-      apis: ['VNRecognizeTextRequest'],
-      readout: ['accurate', 'zh-Hans zh-Hant en-US + en-US'],
-      title: { en: 'Dual-pass Apple Vision OCR', zh: '两遍 Apple Vision OCR' },
-      body: {
-        en: 'An Accurate `VNRecognizeTextRequest` recognizes `zh-Hans`, `zh-Hant` and `en-US` together; when Latin tokens or URLs appear, an `en-US` pass refines them so case-sensitive document links stay intact and soft-wrapped URLs inside a bubble unwrap back into one line.',
-        zh: '一个 Accurate 级别的 `VNRecognizeTextRequest` 同时识别 `zh-Hans`、`zh-Hant`、`en-US`；画面里出现拉丁字符或链接时再跑一遍 `en-US` 校正，保留区分大小写的文档链接 ID，并把气泡内自动折行的长链接拼回同一行。',
-      },
-    },
-    {
-      apis: ['CGEvent', 'NSPasteboard'],
-      readout: ['16 bands', 'Pearson r', 'pixel scroll & restore'],
-      title: { en: 'Calibrated scroll and lossless input', zh: '滚动自动校准与无损输入' },
-      body: {
-        en: 'Before paging back, a 16-band row profile of the message area is compared before and after a probe scroll with Pearson cross-correlation to calibrate scroll direction and pixel gain (Natural Scrolling, Mos and LinearMouse included), and the chat is scrolled back to the bottom once reading finishes. Text and `1..9` local files are pasted through `NSPasteboard` with the previous clipboard snapshotted and restored; incoming images and files are saved via security-scoped clipboard copy or `NSSavePanel`, and Moments photos are picked in `NSOpenPanel` in order.',
-        zh: '向上翻历史之前，先对消息区做 16 段行亮度剖面并用 Pearson 互相关比对滚动前后画面，校准像素滚轮的方向和增益（系统的自然滚动、Mos、LinearMouse 都能适配），读完历史后再自动滚回会话底部。文字与 `1..9` 个本地文件通过 `NSPasteboard` 粘贴，粘贴前快照剪贴板、之后原样恢复；收到的图片与文件通过安全作用域剪贴板或 `NSSavePanel` 保存到本地，朋友圈图片则在 `NSOpenPanel` 列表视图里按顺序选取。',
-      },
+      call: perScene(
+        s => `forward_message_by_chat(
+    to_chat_name=["${s.weekly}", "${s.peer}"],
+    from_chat_name="${s.group}",
+    query="${s.fixed}",
+)`,
+      ),
+      returns: perScene(
+        s => `{
+  "ok": true,
+  "status": "dry_run",
+  "forwarded": false,
+  "dry_run": true,
+  "requires_confirmation": true,
+  "to_chat_names": ["${s.weekly}", "${s.peer}"],
+  "recipient_count": 2,
+  "matched_message": {
+    "sender": "ME",
+    "message_type": "file",
+    "filename": "${s.fixed}"
+  }
+}`,
+      ),
     },
   ],
 }
@@ -219,6 +362,16 @@ export const faq = {
       a: {
         en: 'WeChat 4.x hides its internal widget tree from `AXUIElement` queries, so the session list, message list and input field can no longer be found that way. Releases up to 0.2.0 depended on that tree and stopped working. 0.3+ still uses Accessibility for what the OS itself provides (activating the window, reading `AXWindow` and `AXMenuBar` attributes) and takes everything inside WeChat’s windows from pixels.',
         zh: '微信 4.x 把内部控件树对 `AXUIElement` 查询隐藏了，会话列表、消息列表和输入框都没法再通过它找到。0.2.0 及更早的版本依赖这棵树，所以失效了。0.3 起仍然用辅助功能做系统层面的事（激活窗口、读取 `AXWindow` 和 `AXMenuBar` 属性），微信窗口里面的内容全部从像素里得到。',
+      },
+    },
+    {
+      q: {
+        en: 'How does a screenshot become messages?',
+        zh: '一张截图是怎么变成消息的？',
+      },
+      a: {
+        en: 'In four stages, all on your Mac. `CGWindowListCreateImage` captures only the WeChat window, by `CGWindowID`, at native Retina resolution. A layout pass finds the pane dividers and segments bubbles, voice bars, photos and cards in the message area; green fill, avatar side and horizontal margins decide whether a bubble is `ME`, `OTHER` or `UNKNOWN`. OCR runs in two passes: an Accurate `VNRecognizeTextRequest` reads `zh-Hans`, `zh-Hant` and `en-US` together, then an `en-US` pass refines Latin tokens and URLs, so case-sensitive document links stay intact and a URL that soft-wraps inside a bubble comes back as one line. Before paging back through history, a 16-band row profile of the message area is compared before and after a probe scroll with Pearson cross-correlation to calibrate scroll direction and pixel gain, and the chat is scrolled back to the bottom once reading finishes. The server works from the same pixels you see; it does not open WeChat’s database or inspect its network traffic.',
+        zh: '分四步，全部在本机完成。`CGWindowListCreateImage` 按 `CGWindowID` 只截微信这一个窗口，取原生 Retina 分辨率。布局检测先找出各栏的分隔线，再在消息区里分割气泡、语音条、图片和卡片；每个气泡按绿色填充、头像在哪一侧、左右边距判定为 `ME`、`OTHER` 或 `UNKNOWN`。OCR 跑两遍：一个 Accurate 级别的 `VNRecognizeTextRequest` 同时识别 `zh-Hans`、`zh-Hant`、`en-US`，再用一遍 `en-US` 校正拉丁字符和链接，区分大小写的文档链接不会走样，气泡里自动折行的长链接也会拼回一行。向上翻历史之前，服务器对消息区做 16 段行亮度剖面，用 Pearson 互相关比对一次试探滚动前后的画面，校准滚轮的方向和增益；读完后自动滚回会话底部。服务器用的就是你在窗口里看到的画面，不读微信的数据库，也不碰它的网络流量。',
       },
     },
     {

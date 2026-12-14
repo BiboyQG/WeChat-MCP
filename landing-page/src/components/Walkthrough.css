@@ -1,0 +1,982 @@
+.walk {
+  display: grid;
+  /* The wider column holds the code: its longest line is a 76-character saved_path. */
+  grid-template-columns: minmax(0, 5fr) minmax(0, 6fr);
+  gap: clamp(28px, 4vw, 56px);
+  align-items: start;
+}
+
+.walk-side {
+  min-width: 0;
+}
+
+/* ── Step list ──────────────────────────────────────────────── */
+
+.steps li {
+  position: relative;
+  border-top: 1px solid var(--line);
+}
+
+.steps li:last-child {
+  border-bottom: 1px solid var(--line);
+}
+
+/* Marks the step currently drawn in the window. */
+.steps li::before {
+  content: '';
+  position: absolute;
+  top: -1px;
+  left: 0;
+  width: 28px;
+  height: 2px;
+  background: var(--green-strong);
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+
+.steps li[data-active]::before {
+  opacity: 1;
+}
+
+.steps h3 {
+  font-size: 15px;
+  font-weight: 560;
+  line-height: 1.4;
+  letter-spacing: -0.01em;
+}
+
+.steps button {
+  display: grid;
+  grid-template-columns: 30px minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: baseline;
+  width: 100%;
+  padding: 10px 0;
+  color: var(--fg-2);
+  font-weight: inherit;
+  letter-spacing: inherit;
+  text-align: left;
+  transition: color 0.15s;
+}
+
+.steps button:hover,
+.steps li[data-active] button {
+  color: var(--fg);
+}
+
+.step-index {
+  color: var(--fg-3);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 500;
+  letter-spacing: 0;
+  transition: color 0.15s;
+}
+
+.steps li[data-active] .step-index {
+  color: var(--green-text);
+}
+
+.steps code {
+  color: var(--fg-3);
+  font-size: 12px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+
+/* ── Call and result ────────────────────────────────────────── */
+
+.readouts {
+  display: grid;
+  min-width: 0;
+  margin-top: 18px;
+}
+
+.readout {
+  grid-area: 1 / 1;
+  display: grid;
+  gap: 10px;
+  align-content: start;
+  min-width: 0;
+  visibility: hidden;
+}
+
+.readout[data-active] {
+  visibility: visible;
+}
+
+.readout .code-body {
+  padding: 11px 14px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+/* ── Figure frame ───────────────────────────────────────────── */
+
+.wx {
+  /* WeChat's unread red, the same in both themes. */
+  --wx-unread: #fa5151;
+
+  min-width: 0;
+}
+
+.wx-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px 14px;
+  min-height: 46px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.wx-steps {
+  flex: none;
+}
+
+.wx-steps button {
+  font-family: var(--font-mono);
+}
+
+.wx-now {
+  min-width: 0;
+  overflow: hidden;
+  font-size: 13.5px;
+  font-weight: 560;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wx-canvas {
+  padding: 26px clamp(14px, 4vw, 30px) 28px;
+  background: var(--inset);
+}
+
+.wx figcaption {
+  display: grid;
+  padding: 12px 14px 14px;
+  border-top: 1px solid var(--line);
+}
+
+.wx figcaption p {
+  grid-area: 1 / 1;
+  visibility: hidden;
+  color: var(--fg-2);
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+.wx figcaption p[data-active] {
+  visibility: visible;
+}
+
+/* ── WeChat window ──────────────────────────────────────────── */
+
+.wx-window {
+  position: relative;
+  display: grid;
+  grid-template-columns: 40px minmax(0, 0.37fr) minmax(0, 0.63fr);
+  /* Without the zero minimum the row grows with the conversation and pushes the composer out of the frame. */
+  grid-template-rows: minmax(0, 1fr);
+  height: 430px;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--fg);
+  font-size: 11px;
+  line-height: 1.35;
+  user-select: none;
+}
+
+.wx-window i {
+  display: block;
+  flex: none;
+}
+
+.wx-window b {
+  font-weight: 600;
+}
+
+.wx-av {
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  background: var(--line);
+}
+
+.wx-ghost {
+  width: 62%;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--line);
+}
+
+/* Navigation rail */
+
+.wx-nav {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 13px;
+  padding-top: 9px;
+  border-right: 1px solid var(--line);
+  border-radius: 9px 0 0 9px;
+  background: var(--inset);
+}
+
+.wx-lights {
+  display: flex;
+  gap: 3px;
+  margin-bottom: 1px;
+}
+
+.wx-lights i {
+  width: 6px;
+  height: 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: 50%;
+}
+
+.wx-nav .wx-av {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  background: var(--line-strong);
+}
+
+.wx-navicon {
+  width: 16px;
+  height: 16px;
+  border: 1px solid var(--line-strong);
+  border-radius: 4px;
+}
+
+.wx-navicon.is-on {
+  border-color: var(--green-strong);
+  background: var(--green-strong);
+}
+
+.wx-navicon:last-child {
+  margin-top: auto;
+  margin-bottom: 12px;
+}
+
+/* Chat list */
+
+.wx-side {
+  min-width: 0;
+  overflow: hidden;
+  border-right: 1px solid var(--line);
+}
+
+.wx-search {
+  padding: 9px 8px 8px;
+}
+
+.wx-search i {
+  height: 18px;
+  border-radius: 5px;
+  background: var(--inset);
+}
+
+.wx-chatrow {
+  position: relative;
+  display: grid;
+  grid-template-columns: 26px minmax(0, 1fr);
+  /* Fixed tracks: a row with a text preview and a row with a placeholder bar are the same height. */
+  grid-template-rows: 14px 13px;
+  gap: 2px 8px;
+  align-items: center;
+  padding: 7px 8px;
+}
+
+.wx-chatrow.is-active {
+  background: var(--inset);
+}
+
+.wx-chatrow .wx-av {
+  grid-row: span 2;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+}
+
+.wx-chatrow b,
+.wx-preview {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wx-chatrow b {
+  font-size: 10.5px;
+}
+
+.wx-preview {
+  /* Leaves room for the step number at the end of the row. */
+  padding-right: 18px;
+  color: var(--fg-3);
+  font-size: 9.5px;
+}
+
+.wx-ghost.is-name {
+  width: 46%;
+  height: 5px;
+  background: var(--line-strong);
+}
+
+.wx-badge {
+  position: absolute;
+  top: 2px;
+  left: 26px;
+  min-width: 13px;
+  height: 13px;
+  padding: 0 3px;
+  border-radius: 7px;
+  background: var(--wx-unread);
+  color: #fff;
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 13px;
+  text-align: center;
+}
+
+.wx-badge.is-dot {
+  top: 4px;
+  left: 30px;
+  min-width: 0;
+  width: 7px;
+  height: 7px;
+  padding: 0;
+}
+
+/* Conversation */
+
+.wx-chat {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.wx-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 36px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--line);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.wx-header small {
+  margin-left: 3px;
+  color: var(--fg-3);
+  font-size: inherit;
+  font-weight: 400;
+}
+
+/* Three dots. */
+.wx-more {
+  width: 15px;
+  height: 3px;
+  background: radial-gradient(circle, var(--fg-3) 1.4px, transparent 1.6px) 0 0 / 6px 3px repeat-x;
+}
+
+/* The newest message stays at the bottom edge, as in a chat with history: the thread keeps
+   its own height and whatever does not fit leaves through the top, fading out. */
+.wx-msgs {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  justify-content: flex-end;
+  min-height: 0;
+  overflow: hidden;
+  mask-image: linear-gradient(transparent, #000 18px);
+}
+
+.wx-thread {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px 10px;
+}
+
+/* Earlier history, drawn as blanks. */
+.wx-row.is-old .wx-bubble {
+  height: 22px;
+  padding: 0;
+}
+
+.wx-row.is-old:nth-child(1) .wx-bubble {
+  width: 46%;
+}
+
+.wx-row.is-old:nth-child(2) .wx-bubble {
+  width: 34%;
+}
+
+.wx-row.is-old:nth-child(3) .wx-bubble {
+  width: 58%;
+}
+
+.wx-row.is-old:nth-child(4) .wx-bubble {
+  width: 26%;
+}
+
+.wx-row.is-old .wx-bubble.is-me {
+  border-color: transparent;
+  background: color-mix(in srgb, var(--bubble-me) 50%, var(--surface));
+}
+
+.wx-time {
+  align-self: center;
+  color: var(--fg-3);
+  font-size: 9.5px;
+  line-height: 1;
+}
+
+.wx-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+}
+
+.wx-row.is-me {
+  flex-direction: row-reverse;
+}
+
+/* The two bubbles the reply sends arrive one after the other. */
+.wx-row.is-sent {
+  animation: wx-rise 0.25s ease-out both;
+}
+
+.wx-row.is-sent + .wx-row.is-sent {
+  animation-delay: 0.12s;
+}
+
+.wx-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  /* Avatar and gap on one side, room for the step number on the other. */
+  max-width: calc(100% - 29px - 28px);
+}
+
+.wx-row.is-me .wx-stack {
+  align-items: flex-end;
+}
+
+.wx-sender {
+  color: var(--fg-3);
+  font-size: 9.5px;
+  line-height: 13px;
+}
+
+.wx-bubble {
+  position: relative;
+  padding: 5px 9px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--inset);
+  overflow-wrap: anywhere;
+}
+
+.wx-bubble.is-me {
+  border-color: var(--bubble-me);
+  background: var(--bubble-me);
+  color: var(--bubble-me-fg);
+}
+
+.wx-voice {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 76px;
+  color: var(--fg-2);
+  font-family: var(--font-mono);
+  font-size: 10px;
+}
+
+/* A voice note nobody has played or transcribed yet. */
+.wx-unplayed {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--wx-unread);
+}
+
+/* Appears a beat after the step is selected: the transcript is what the call adds. */
+.wx-transcript {
+  animation: wx-rise 0.3s 0.2s ease-out both;
+}
+
+.wx-file {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 128px;
+  padding: 7px 9px;
+  background: var(--surface);
+}
+
+.wx-file b,
+.wx-file small {
+  display: block;
+}
+
+.wx-file b {
+  font-weight: 500;
+}
+
+.wx-file small {
+  margin-top: 2px;
+  color: var(--fg-3);
+  font-size: 9.5px;
+}
+
+.wx-doc {
+  flex: none;
+  fill: var(--inset);
+  stroke: var(--line-strong);
+}
+
+.wx-doc path + path {
+  fill: none;
+}
+
+.wx-quote {
+  padding: 3px 7px;
+  border-radius: 5px;
+  background: var(--inset);
+  color: var(--fg-3);
+  font-size: 9.5px;
+}
+
+.wx-composer {
+  position: relative;
+  height: 58px;
+  padding: 9px 10px;
+  border-top: 1px solid var(--line);
+}
+
+.wx-tools {
+  display: flex;
+  gap: 8px;
+}
+
+.wx-tools i {
+  width: 10px;
+  height: 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 50%;
+}
+
+.wx-caret {
+  position: absolute;
+  top: 27px;
+  left: 10px;
+  width: 1.5px;
+  height: 13px;
+  background: var(--green-strong);
+}
+
+.wx-sendkey {
+  position: absolute;
+  right: 10px;
+  bottom: 9px;
+  width: 38px;
+  height: 15px;
+  border: 1px solid var(--line-strong);
+  border-radius: 4px;
+}
+
+/* ── Detected regions and step numbers ──────────────────────── */
+
+.wx-region {
+  position: relative;
+}
+
+[data-goto] {
+  cursor: pointer;
+}
+
+/* Corner brackets around what the selected step read or acted on. */
+.wx-region::after {
+  --arm: linear-gradient(var(--green-strong) 0 0);
+
+  content: '';
+  position: absolute;
+  inset: -4px;
+  background:
+    var(--arm) top left / 6px 1.5px,
+    var(--arm) top left / 1.5px 6px,
+    var(--arm) top right / 6px 1.5px,
+    var(--arm) top right / 1.5px 6px,
+    var(--arm) bottom left / 6px 1.5px,
+    var(--arm) bottom left / 1.5px 6px,
+    var(--arm) bottom right / 6px 1.5px,
+    var(--arm) bottom right / 1.5px 6px;
+  background-repeat: no-repeat;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.15s;
+}
+
+.wx-region[data-on]::after {
+  opacity: 1;
+}
+
+/* A chat row fills the sidebar's width, so its brackets go inside it. */
+.wx-chatrow.wx-region::after {
+  inset: 2px;
+}
+
+.wx-header .wx-region::after {
+  inset: -3px -5px;
+}
+
+.wx-pin {
+  position: absolute;
+  top: 50%;
+  left: calc(100% + 9px);
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  width: 15px;
+  height: 15px;
+  border: 1px solid var(--line-strong);
+  border-radius: 50%;
+  background: var(--surface);
+  color: var(--fg-2);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 1;
+  transform: translateY(-50%);
+  transition:
+    background-color 0.15s,
+    border-color 0.15s,
+    color 0.15s;
+}
+
+/* Widens the touch target without making the mark larger. */
+.wx-pin::before {
+  content: '';
+  position: absolute;
+  inset: -8px;
+}
+
+[data-goto]:hover > .wx-pin {
+  border-color: var(--fg-2);
+  color: var(--fg);
+}
+
+.wx-pin[data-on],
+[data-goto]:hover > .wx-pin[data-on] {
+  border-color: var(--green-text);
+  background: var(--green-text);
+  color: #fff;
+}
+
+[data-theme='dark'] .wx-pin[data-on] {
+  color: #06130b;
+}
+
+.wx-row.is-me .wx-pin {
+  right: calc(100% + 9px);
+  left: auto;
+}
+
+.wx-chatrow .wx-pin {
+  top: auto;
+  right: 7px;
+  bottom: 6px;
+  left: auto;
+  transform: none;
+}
+
+.wx-composer .wx-pin {
+  top: 26px;
+  left: 20px;
+  transform: none;
+}
+
+/* ── Forward picker ─────────────────────────────────────────── */
+
+/* Starts right of the sidebar avatars and their badges, and stops above the outgoing file,
+   the message being forwarded, so it covers whole lines of text instead of slicing through them. */
+.wx-picker {
+  position: absolute;
+  top: 30px;
+  right: 6px;
+  bottom: 124px;
+  left: 80px;
+  z-index: 2;
+  display: grid;
+  grid-template-columns: minmax(0, 0.42fr) minmax(0, 0.58fr);
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--surface);
+  box-shadow: 0 12px 28px rgb(0 0 0 / 0.14);
+  font-size: 10px;
+  animation: wx-rise 0.2s ease-out both;
+}
+
+.wx-picker-list,
+.wx-picker-side {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 10px;
+}
+
+.wx-picker-list {
+  gap: 10px;
+  border-right: 1px solid var(--line);
+}
+
+.wx-picker-side {
+  gap: 9px;
+}
+
+.wx-chosen {
+  display: grid;
+  gap: 7px;
+}
+
+.wx-pick .wx-ghost {
+  width: 54%;
+}
+
+.wx-ghost.is-field {
+  width: 100%;
+  height: 16px;
+  border-radius: 5px;
+  background: var(--inset);
+}
+
+.wx-pick {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.wx-pick span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wx-pick .wx-av {
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+}
+
+.wx-check {
+  position: relative;
+  width: 11px;
+  height: 11px;
+  border: 1px solid var(--line-strong);
+  border-radius: 50%;
+}
+
+.wx-check[data-on] {
+  border-color: var(--green-strong);
+  background: var(--green-strong);
+}
+
+/* Tick. */
+.wx-check[data-on]::after {
+  content: '';
+  position: absolute;
+  top: 1.5px;
+  left: 3px;
+  width: 3px;
+  height: 5px;
+  border: solid var(--surface);
+  border-width: 0 1.2px 1.2px 0;
+  transform: rotate(40deg);
+}
+
+.wx-forwarded {
+  margin-top: auto;
+  padding: 5px 7px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+}
+
+.wx-forwarded .wx-doc {
+  width: 11px;
+  height: 15px;
+}
+
+.wx-note {
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--line);
+  color: var(--fg-3);
+  font-size: 9.5px;
+}
+
+.wx-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.wx-key {
+  padding: 2px 9px;
+  border: 1px solid var(--line-strong);
+  border-radius: 4px;
+  color: var(--fg-3);
+  font-size: 9.5px;
+}
+
+.wx-key.wx-region {
+  color: var(--fg);
+}
+
+.wx-picker > .wx-pin {
+  top: -8px;
+  right: -8px;
+  left: auto;
+  transform: none;
+}
+
+@keyframes wx-rise {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+
+/* ── Narrow screens ─────────────────────────────────────────── */
+
+/* One column: the numbered buttons above the window take over from the step list. */
+@media (max-width: 900px) {
+  .walk {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 18px;
+  }
+
+  .steps {
+    display: none;
+  }
+
+  .readouts {
+    margin-top: 0;
+  }
+}
+
+@media (max-width: 520px) {
+  .wx-bar {
+    flex-wrap: wrap;
+  }
+
+  .wx-now {
+    flex-basis: 100%;
+  }
+
+  /* A narrow rail and tight list rows, so the open chat's name and a file name each fit on one line at 375px. */
+  .wx-window {
+    grid-template-columns: 26px minmax(0, 0.37fr) minmax(0, 0.63fr);
+    height: 452px;
+    font-size: 10.5px;
+  }
+
+  .wx-lights {
+    gap: 2px;
+  }
+
+  .wx-lights i {
+    width: 5px;
+    height: 5px;
+  }
+
+  .wx-nav .wx-av {
+    width: 20px;
+    height: 20px;
+  }
+
+  .wx-navicon {
+    width: 14px;
+    height: 14px;
+  }
+
+  .wx-chatrow {
+    grid-template-columns: 18px minmax(0, 1fr);
+    gap: 2px 4px;
+    padding: 7px 4px;
+  }
+
+  .wx-chatrow b {
+    font-size: 10px;
+  }
+
+  .wx-chatrow .wx-av {
+    width: 18px;
+    height: 18px;
+  }
+
+  .wx-badge {
+    left: 12px;
+  }
+
+  .wx-badge.is-dot {
+    left: 17px;
+  }
+
+  .wx-header {
+    padding: 0 8px;
+  }
+
+  .wx-thread {
+    padding: 12px 7px;
+  }
+
+  .wx-row {
+    gap: 5px;
+  }
+
+  .wx-row > .wx-av {
+    width: 18px;
+    height: 18px;
+  }
+
+  .wx-stack {
+    max-width: calc(100% - 23px - 21px);
+  }
+
+  .wx-pin {
+    left: calc(100% + 7px);
+  }
+
+  .wx-row.is-me .wx-pin {
+    right: calc(100% + 7px);
+  }
+
+  .wx-file {
+    min-width: 0;
+    gap: 6px;
+    padding: 7px 8px;
+  }
+
+  .wx-picker {
+    left: 52px;
+  }
+
+  .wx-picker-list,
+  .wx-picker-side {
+    padding: 9px 7px;
+  }
+}

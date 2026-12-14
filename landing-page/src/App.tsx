@@ -6,11 +6,11 @@ import { VERSION, hero, links, nav, pageTitle, specs } from './content/site'
 import { Changelog } from './components/Changelog'
 import { Faq } from './components/Faq'
 import { ArrowRight, ArrowUpRight, BrandMark, GitHubIcon, MoonIcon, SunIcon } from './components/Icons'
-import { Pipeline } from './components/Pipeline'
 import { Requirements } from './components/Requirements'
 import { Rich } from './components/Rich'
 import { SetupWorkbench } from './components/SetupWorkbench'
 import { ToolSpec } from './components/ToolSpec'
+import { Walkthrough } from './components/Walkthrough'
 import './App.css'
 
 type View = 'overview' | 'changelog'
@@ -152,7 +152,7 @@ function App() {
               </div>
             </section>
 
-            <Pipeline lang={lang} />
+            <Walkthrough lang={lang} />
             <ToolSpec lang={lang} />
             <Requirements lang={lang} />
             <Faq lang={lang} />
