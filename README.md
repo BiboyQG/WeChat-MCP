@@ -9,24 +9,14 @@ It reads the window with Apple Vision OCR and acts through synthetic input.
 
 </div>
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
-    <img alt="How WeChat MCP works: it captures the WeChat window, segments panes and message bubbles, reads them with Apple Vision OCR, and returns JSON to the agent. Tool calls act on the window through CGEvent input and NSPasteboard." src="docs/assets/architecture-light.svg" width="100%">
-  </picture>
-</p>
-
-WeChat 4.x for Mac hides its accessibility tree, so an agent has no widget hierarchy to query. WeChat MCP works from the window instead. It captures the WeChat window by `CGWindowID`, segments the panes and message bubbles in 2D, reads them with Apple Vision OCR, and acts through `CGEvent` input and `NSPasteboard`. The server runs locally on your Mac.
-
-With it, an agent can work with text, voice notes, images, and files in WeChat. It can triage unread chats without opening them, read and search history, download attachments, reply, and forward. Forwarding is a dry run by default.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
+  <img alt="Animated walkthrough of one task in five WeChat MCP tool calls. list_recent_chats triages unread chats without clicking. fetch_messages_by_chat reads a group chat and transcribes a voice note. download_chat_media saves a PDF to disk. reply_to_messages_by_chat sends a quoted reply with a file. forward_message_by_chat dry-runs a forward, clicks Cancel, and sends nothing. Each call captures the WeChat window, segments it, reads it with Apple Vision OCR, and acts through CGEvent input and NSPasteboard." src="docs/assets/architecture-light.svg" width="100%">
+</picture>
 
 ## Quick setup
 
-You need:
-
-- macOS with WeChat for Mac `4.x+`, running and signed in. The UI can be English or 简体中文, in Light or Dark Mode.
-- [`uv`](https://docs.astral.sh/uv/), which supplies Python 3.12+.
-- **Accessibility** and **Screen & System Audio Recording** permission for your terminal or MCP host app, under System Settings > Privacy & Security. The guide covers [checking both](docs/detailed-guide.md#permissions) and [troubleshooting](docs/detailed-guide.md#troubleshooting).
+Requires WeChat for Mac `4.x+`, running and signed in (English or 简体中文 UI, Light or Dark Mode), [`uv`](https://docs.astral.sh/uv/), and the **Accessibility** and **Screen & System Audio Recording** [permissions](docs/detailed-guide.md#permissions) for your terminal or MCP host app.
 
 <details>
 <summary><b>Let your agent set it up</b>: paste this prompt into Claude Code, Codex, or Antigravity</summary>
@@ -41,30 +31,17 @@ Set up WeChat-MCP (https://github.com/BiboyQG/WeChat-MCP) for my current coding 
 
 </details>
 
-Or run the commands for your agent, then restart its session so the tools load.
-
-### Claude Code
+Or run the commands for your agent, then restart its session so the tools load:
 
 ```bash
-# Plugin: registers the wechat-mcp server and the wechat skill
+# Claude Code: one plugin with the MCP server and the wechat skill
 claude plugin install wechat-mcp --marketplace BiboyQG/WeChat-MCP
 
-# Or the MCP server alone, at user scope
-claude mcp add -s user wechat-mcp -- uvx --from git+https://github.com/BiboyQG/WeChat-MCP wechat-mcp
-```
-
-### Codex
-
-```bash
-# MCP server, then the wechat skill
+# Codex: the MCP server, then the wechat skill
 codex mcp add wechat-mcp -- uvx --from git+https://github.com/BiboyQG/WeChat-MCP wechat-mcp
 mkdir -p ~/.agents/skills/wechat && curl -fsSL https://raw.githubusercontent.com/BiboyQG/WeChat-MCP/master/plugins/wechat-mcp/skills/wechat/SKILL.md -o ~/.agents/skills/wechat/SKILL.md
-```
 
-### Antigravity
-
-```bash
-# MCP server, then the wechat skill
+# Antigravity: the MCP server, then the wechat skill
 agy mcp add wechat-mcp -- uvx --from git+https://github.com/BiboyQG/WeChat-MCP wechat-mcp
 mkdir -p ~/.gemini/config/skills/wechat && curl -fsSL https://raw.githubusercontent.com/BiboyQG/WeChat-MCP/master/plugins/wechat-mcp/skills/wechat/SKILL.md -o ~/.gemini/config/skills/wechat/SKILL.md
 ```
@@ -77,11 +54,7 @@ mkdir -p ~/.gemini/config/skills/wechat && curl -fsSL https://raw.githubusercont
   "mcpServers": {
     "wechat-mcp": {
       "command": "uvx",
-      "args": [
-        "--from",
-        "git+https://github.com/BiboyQG/WeChat-MCP",
-        "wechat-mcp"
-      ]
+      "args": ["--from", "git+https://github.com/BiboyQG/WeChat-MCP", "wechat-mcp"]
     }
   }
 }
@@ -93,31 +66,20 @@ To run the PyPI release instead of the Git head, replace `git+https://github.com
 
 ## Tools
 
-Eleven tools: four read, one saves chat attachments to disk, and six send or edit. A tool that opens a chat marks it read, just as clicking it would. `list_recent_chats` and `search_chat_messages` never open one. Each name links to its signature, parameters, return payload, and error codes in the [Detailed Guide](docs/detailed-guide.md#tools).
+Each name links to its signature and return payload. Shared error codes are under [Conventions](docs/detailed-guide.md#conventions). Opening a chat marks it read, as a click would. `list_recent_chats` and `search_chat_messages` never open one.
 
 | Tool | What it does |
 | --- | --- |
-| [`list_recent_chats`](docs/detailed-guide.md#list_recent_chats) | Lists the open chat and sidebar sessions with unread counts, mention and draft flags, times, and previews. It never clicks, so unread badges stay. |
-| [`fetch_messages_by_chat`](docs/detailed-guide.md#fetch_messages_by_chat) | Opens a chat and reads it oldest to newest with `limit` / `offset` paging. Names group senders, expands forwarded `Chat History` bundles, and transcribes voice notes without playing them. |
-| [`search_chat_messages`](docs/detailed-guide.md#search_chat_messages) | Searches local chat history across all chats or inside one, without switching the open chat or clearing unread badges. |
-| [`get_chat_info`](docs/detailed-guide.md#get_chat_info) | Reads group details (member count, notice, members, remark, your alias) or contact details (WeChat ID, nickname, remark, tags, region). |
-| [`download_chat_media`](docs/detailed-guide.md#download_chat_media) | Saves an image or file attachment from a chat to disk and returns its path, MIME type, and size. |
-| [`reply_to_messages_by_chat`](docs/detailed-guide.md#reply_to_messages_by_chat) | Sends one or several text bubbles, up to 9 local files or images, or a reply that quotes an earlier message. |
-| [`forward_message_by_chat`](docs/detailed-guide.md#forward_message_by_chat) | Forwards a text, image, video, file, or card to 1 to 9 chats. By default it selects the recipients, cancels, and reports what it would send. It sends only with `confirm_forward=true`. |
+| [`list_recent_chats`](docs/detailed-guide.md#list_recent_chats) | Lists sidebar chats with unread counts and previews. Never clicks. |
+| [`fetch_messages_by_chat`](docs/detailed-guide.md#fetch_messages_by_chat) | Reads a chat in pages, with group sender names and voice transcripts. |
+| [`search_chat_messages`](docs/detailed-guide.md#search_chat_messages) | Searches local history in one chat or all of them, without opening any. |
+| [`get_chat_info`](docs/detailed-guide.md#get_chat_info) | Reads a group's notice and members, or a contact's profile card. |
+| [`download_chat_media`](docs/detailed-guide.md#download_chat_media) | Saves a chat image or file to disk. Returns its path, type, and size. |
+| [`reply_to_messages_by_chat`](docs/detailed-guide.md#reply_to_messages_by_chat) | Sends text, up to 9 local files or images, or a quoted reply. |
+| [`forward_message_by_chat`](docs/detailed-guide.md#forward_message_by_chat) | Forwards to 1 to 9 chats. Dry run unless `confirm_forward=true`. |
 | [`edit_contact_info`](docs/detailed-guide.md#edit_contact_info) | Sets or clears a contact's remark and description. |
 | [`edit_group_chat_info`](docs/detailed-guide.md#edit_group_chat_info) | Sets or clears your private remark for a group and your alias in it. |
-| [`publish_moment`](docs/detailed-guide.md#publish_moment) | Posts a Moment with text, up to 9 ordered images, or one video. `publish=false` leaves a draft open for review. |
-| [`add_contact_by_wechat_id`](docs/detailed-guide.md#add_contact_by_wechat_id) | Finds a user by WeChat ID or phone number and sends a friend request with a greeting, remark, and privacy options. |
+| [`publish_moment`](docs/detailed-guide.md#publish_moment) | Posts text, up to 9 images, or 1 video. `publish=false` stops at a draft. |
+| [`add_contact_by_wechat_id`](docs/detailed-guide.md#add_contact_by_wechat_id) | Sends a friend request by WeChat ID or phone number. |
 
-## Plugin and skill
-
-[`plugins/wechat-mcp`](plugins/wechat-mcp/) bundles the server definition with a [`wechat` skill](plugins/wechat-mcp/skills/wechat/SKILL.md) for Claude Code, Codex, and Antigravity. The skill gives the agent a working order: triage before opening chats, page with `offset` instead of refetching, dry-run before forwarding, and ask before sending anything that commits you.
-
-## Documentation
-
-- [Detailed Guide](docs/detailed-guide.md): tool reference, HTTP and SSE transports, environment variables, architecture, development, and troubleshooting
-- [Plugin README](plugins/wechat-mcp/README.md): what the bundle contains and how each agent installs it
-
-## License
-
-MIT. See [LICENSE](LICENSE).
+The [plugin](plugins/wechat-mcp/) ships a [`wechat` skill](plugins/wechat-mcp/skills/wechat/SKILL.md) that tells the agent to triage before opening chats, dry-run before forwarding, and ask before sending anything that commits you. Transports, configuration, architecture, and troubleshooting are in the [Detailed Guide](docs/detailed-guide.md). License: [MIT](LICENSE).

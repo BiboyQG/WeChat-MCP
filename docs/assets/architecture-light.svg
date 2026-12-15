@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 496" width="880" height="496" role="img" aria-labelledby="t d">
-  <title id="t">How WeChat MCP works</title>
-  <desc id="d">WeChat 4.x hides its accessibility tree, so the server captures the WeChat window by CGWindowID, segments panes, bubbles, voice bars and file cards, reads them with Apple Vision OCR, and returns JSON to the MCP client. Tool calls act on the window through CGEvent input and NSPasteboard.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 576" width="880" height="576" role="img" aria-labelledby="t d">
+  <title id="t">One task, five WeChat MCP tool calls</title>
+  <desc id="d">Animated walkthrough in five steps. 01 list_recent_chats triages unread chats from screenshots and clicks nothing. 02 fetch_messages_by_chat reads a group chat and transcribes a voice note with WeChat's own Audio to Text. 03 download_chat_media saves a PDF attachment to disk. 04 reply_to_messages_by_chat sends a quoted reply and a local file. 05 forward_message_by_chat dry-runs a forward: it selects the recipients, clicks Cancel, and sends nothing. WeChat 4.x hides its accessibility tree, so the server captures the window by CGWindowID, segments it, reads it with Apple Vision OCR, and acts through CGEvent input and NSPasteboard.</desc>
   <style>
     text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif; }
     .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace; }
@@ -18,6 +18,7 @@
     .f-green { fill: #059649; }
     .f-greentext { fill: #047437; }
     .f-me { fill: #a5e8c3; }
+    .f-me2 { fill: #d2f4e1; }
     .f-mefg { fill: #0b2b19; }
     .f-red { fill: #fa5151; }
     .f-onred { fill: #ffffff; }
@@ -26,143 +27,412 @@
     .s-line2 { stroke: #cdcdc6; }
     .s-fg2 { stroke: #4d4f56; }
     .s-green { stroke: #059649; }
+    .s-surface { stroke: #ffffff; }
+    .c-surface { stop-color: #ffffff; }
+    .shadow { flood-color: #000000; flood-opacity: 0.14; }
     .round { stroke-linecap: round; stroke-linejoin: round; }
+
+    /* Static figure, drawn when nothing animates: the window after step 04, all five calls,
+       numbered on both sides. .h is drawn only while its step plays, .st only when static. */
+    .h { opacity: 0; }
+    .num { fill: #047437; }
+    .ttl { fill: #17181a; }
+    .bar { stroke-dasharray: 160; stroke-dashoffset: 136; }
+
+    /* Stepping: one loop is 24s, five steps of 4.8s. Every keyframe set is written for
+       step 01, and d2 to d5 start it at a later step. */
+    .st { animation: st 24s linear infinite; }
+    .on { animation: on 24s linear infinite; }
+    .on2 { animation: on2 24s linear infinite; }
+    .ret { animation: ret 24s linear infinite; }
+    .bar { animation: bar 24s linear infinite; }
+    .num { animation: num 24s linear infinite; }
+    .ttl { animation: ttl 24s linear infinite; }
+    .loop { animation: loop 24s linear infinite; }
+    .above { animation: above 24s ease-out infinite; }
+    .thread { animation: thread 24s ease-out infinite; }
+    .transcript { animation: transcript 24s ease-out infinite; }
+    .sent { animation: sent 24s ease-out infinite; }
+    .sent2 { animation: sent2 24s ease-out infinite; }
+    .picker { animation: picker 24s ease-out infinite; }
+    .d2 { animation-delay: -19.2s; }
+    .d3 { animation-delay: -14.4s; }
+    .d4 { animation-delay: -9.6s; }
+    .d5 { animation-delay: -4.8s; }
+
+    @keyframes st { 0%, 100% { opacity: 0; } }
+    /* Shown for one step, or two. The fade out ends before the next layer fades in, so two never overlap. */
+    @keyframes on { 0% { opacity: 0; } 1.2%, 19.6% { opacity: 1; } 20%, 100% { opacity: 0; } }
+    @keyframes on2 { 0% { opacity: 0; } 1.2%, 39.6% { opacity: 1; } 40%, 100% { opacity: 0; } }
+    /* The result follows its call by half a second. */
+    @keyframes ret { 0%, 2% { opacity: 0; } 3.2%, 19.6% { opacity: 1; } 20%, 100% { opacity: 0; } }
+    /* Step rail. */
+    @keyframes bar { 0% { stroke-dashoffset: 160; } 20% { stroke-dashoffset: 0; } 20.01%, 100% { stroke-dashoffset: 160; } }
+    @keyframes num { 0% { fill: #63656c; } 1.2%, 19.6% { fill: #047437; } 20%, 100% { fill: #63656c; } }
+    @keyframes ttl { 0% { fill: #63656c; } 1.2%, 19.6% { fill: #17181a; } 20%, 100% { fill: #63656c; } }
+    /* The conversation is anchored to its newest message. It sits lower until step 02 adds the
+       transcript and step 04 sends two messages, and blinks once when the loop restarts. */
+    @keyframes loop { 0% { opacity: 0; } 1.2%, 99.6% { opacity: 1; } 100% { opacity: 0; } }
+    @keyframes above { 0%, 20.2% { transform: translateY(25px); } 21.2%, 100% { transform: translateY(0); } }
+    @keyframes thread { 0%, 60.2% { transform: translateY(101px); } 61.4%, 100% { transform: translateY(0); } }
+    @keyframes transcript { 0%, 1% { opacity: 0; transform: translateY(4px); } 2.2%, 80% { opacity: 1; transform: translateY(0); } 80.01%, 100% { opacity: 0; transform: translateY(0); } }
+    @keyframes sent { 0%, 1% { opacity: 0; transform: translateY(4px); } 2.2%, 40% { opacity: 1; transform: translateY(0); } 40.01%, 100% { opacity: 0; transform: translateY(0); } }
+    @keyframes sent2 { 0%, 1.6% { opacity: 0; transform: translateY(4px); } 2.8%, 40% { opacity: 1; transform: translateY(0); } 40.01%, 100% { opacity: 0; transform: translateY(0); } }
+    @keyframes picker { 0%, 0.4% { opacity: 0; transform: translateY(4px); } 1.4%, 19.6% { opacity: 1; transform: translateY(0); } 20%, 100% { opacity: 0; transform: translateY(0); } }
+
+    @media (prefers-reduced-motion: reduce) {
+      * { animation: none !important; }
+    }
   </style>
+  <defs>
+    <clipPath id="msgs"><rect x="207" y="121" width="241" height="310"/></clipPath>
+    <linearGradient id="fade" x1="0" y1="0" x2="0" y2="1"><stop class="c-surface" offset="0"/><stop class="c-surface" offset="1" stop-opacity="0"/></linearGradient>
+    <filter id="lift" x="-12%" y="-12%" width="124%" height="136%"><feDropShadow class="shadow" dx="0" dy="8" stdDeviation="9"/></filter>
+  </defs>
 
-  <rect class="f-bg s-line" x="0.5" y="0.5" width="879" height="495" rx="12"/>
+  <rect class="f-bg s-line" x="0.5" y="0.5" width="879" height="575" rx="12"/>
 
-  <!-- Captions -->
-  <text class="b f-fg" x="28" y="44" font-size="13">WeChat 4.x window</text>
-  <text class="mono end f-fg3" x="404" y="44" font-size="11">AXUIElement tree: hidden</text>
-  <text class="b f-fg" x="444" y="44" font-size="13">MCP tool calls</text>
-  <text class="mono end f-fg3" x="852" y="44" font-size="11">responses abridged</text>
+  <!-- Step rail. The active step's bar fills over its 4.8s; static, every step keeps a tick. -->
+  <path class="f-none s-line" d="M28 24.5h160"/>
+  <path class="f-none s-green bar" stroke-width="3" d="M28 24.5h160"/>
+  <text class="mono num" x="28" y="45" font-size="11">01</text>
+  <text class="b ttl" x="49" y="45" font-size="12">Triage unread</text>
+  <path class="f-none s-line" d="M194 24.5h160"/>
+  <path class="f-none s-green bar d2" stroke-width="3" d="M194 24.5h160"/>
+  <text class="mono num d2" x="194" y="45" font-size="11">02</text>
+  <text class="b ttl d2" x="215" y="45" font-size="12">Read and transcribe</text>
+  <path class="f-none s-line" d="M360 24.5h160"/>
+  <path class="f-none s-green bar d3" stroke-width="3" d="M360 24.5h160"/>
+  <text class="mono num d3" x="360" y="45" font-size="11">03</text>
+  <text class="b ttl d3" x="381" y="45" font-size="12">Save the PDF</text>
+  <path class="f-none s-line" d="M526 24.5h160"/>
+  <path class="f-none s-green bar d4" stroke-width="3" d="M526 24.5h160"/>
+  <text class="mono num d4" x="526" y="45" font-size="11">04</text>
+  <text class="b ttl d4" x="547" y="45" font-size="12">Quote-reply with file</text>
+  <path class="f-none s-line" d="M692 24.5h160"/>
+  <path class="f-none s-green bar d5" stroke-width="3" d="M692 24.5h160"/>
+  <text class="mono num d5" x="692" y="45" font-size="11">05</text>
+  <text class="b ttl d5" x="713" y="45" font-size="12">Dry-run a forward</text>
 
-  <!-- WeChat window as the server sees it: nav rail, chat list, conversation -->
-  <rect class="f-surface" x="28.5" y="60.5" width="375" height="291" rx="10"/>
-  <path class="f-inset" d="M68 60.5H38.5a10 10 0 0 0-10 10v271a10 10 0 0 0 10 10H68z"/>
-  <rect class="f-inset" x="68" y="141" width="120" height="43"/>
-  <path class="f-none s-line" d="M68.5 60.5v291M188.5 60.5v291M188.5 94.5h215M188.5 298.5h215"/>
-  <rect class="f-none s-line2" x="28.5" y="60.5" width="375" height="291" rx="10"/>
+  <!-- Captions. While a step plays, its one-line note takes the place of the right-hand caption. -->
+  <text class="b f-fg" x="28" y="74" font-size="13">WeChat 4.x window</text>
+  <text class="mono end f-fg3" x="448" y="74" font-size="11">AXUIElement tree: hidden</text>
+  <g class="st">
+    <text class="b f-fg" x="468" y="74" font-size="13">MCP tool calls</text>
+    <text class="mono end f-fg3" x="852" y="74" font-size="11">responses abridged</text>
+  </g>
+  <text class="f-fg on h" x="468" y="74" font-size="12">Read from screenshots, no click. Both unread badges stay.</text>
+  <text class="f-fg on d2 h" x="468" y="74" font-size="12">Transcribed by WeChat's Audio to Text. No audio plays.</text>
+  <text class="f-fg on d3 h" x="468" y="74" font-size="12">Copies the original file out of WeChat to local disk.</text>
+  <text class="f-fg on d4 h" x="468" y="74" font-size="12">Quoted reply first, then the file. Clipboard is restored.</text>
+  <text class="f-fg on d5 h" x="468" y="74" font-size="12">Recipients verified, Cancel clicked. Nothing is sent.</text>
+
+  <!-- WeChat window: nav rail, chat list, conversation -->
+  <rect class="f-surface" x="28.5" y="86.5" width="420" height="388" rx="10"/>
+  <path class="f-inset" d="M68 86.5H38.5a10 10 0 0 0-10 10v368a10 10 0 0 0 10 10H68z"/>
+  <rect class="f-inset" x="69" y="121" width="137" height="43"/>
+  <path class="f-none s-line" d="M68.5 86.5v388M206.5 86.5v388M206.5 120.5h242M206.5 431.5h242"/>
   <!-- nav rail -->
   <g class="f-none s-line2">
-    <circle cx="38.5" cy="72.5" r="3"/><circle cx="48.5" cy="72.5" r="3"/><circle cx="58.5" cy="72.5" r="3"/>
-    <rect x="40.5" y="162.5" width="15" height="15" rx="4"/><rect x="40.5" y="192.5" width="15" height="15" rx="4"/>
-    <rect x="40.5" y="320.5" width="15" height="15" rx="4"/>
+    <circle cx="38.5" cy="98.5" r="3"/><circle cx="48.5" cy="98.5" r="3"/><circle cx="58.5" cy="98.5" r="3"/>
+    <rect x="40.5" y="188.5" width="15" height="15" rx="4"/><rect x="40.5" y="218.5" width="15" height="15" rx="4"/>
+    <rect x="40.5" y="446.5" width="15" height="15" rx="4"/>
   </g>
-  <rect class="f-line2" x="36" y="92" width="24" height="24" rx="6"/>
-  <rect class="f-green" x="40" y="132" width="16" height="16" rx="4"/>
-  <!-- chat list -->
-  <rect class="f-inset" x="78" y="70" width="100" height="18" rx="5"/>
-  <rect class="f-line" x="78" y="106" width="27" height="27" rx="6"/>
-  <text class="b f-fg" x="115" y="117" font-size="10">Ops</text>
-  <rect class="f-line" x="115" y="124" width="38" height="4" rx="2"/>
-  <rect class="f-line2" x="78" y="149" width="27" height="27" rx="6"/>
-  <text class="b f-fg" x="115" y="160" font-size="10">Design Team</text>
-  <rect class="f-line2" x="115" y="167" width="52" height="4" rx="2"/>
-  <rect class="f-line" x="78" y="192" width="27" height="27" rx="6"/>
-  <rect class="f-line2" x="115" y="197" width="44" height="5" rx="2.5"/>
-  <rect class="f-line" x="115" y="210" width="60" height="4" rx="2"/>
-  <rect class="f-line" x="78" y="235" width="27" height="27" rx="6"/>
-  <rect class="f-line2" x="115" y="240" width="30" height="5" rx="2.5"/>
-  <rect class="f-line" x="115" y="253" width="48" height="4" rx="2"/>
-  <rect class="f-line" x="78" y="278" width="27" height="27" rx="6"/>
-  <rect class="f-line2" x="115" y="283" width="50" height="5" rx="2.5"/>
-  <rect class="f-line" x="115" y="296" width="56" height="4" rx="2"/>
-  <rect class="f-line" x="78" y="321" width="27" height="27" rx="6"/>
-  <rect class="f-line2" x="115" y="326" width="36" height="5" rx="2.5"/>
-  <rect class="f-line" x="115" y="339" width="42" height="4" rx="2"/>
-  <circle class="f-red" cx="103" cy="107" r="6.5"/>
-  <text class="b mid f-onred" x="103" y="110.2" font-size="9">3</text>
-  <circle class="f-red" cx="104" cy="236" r="3.5"/>
-  <!-- conversation: header, message area, composer -->
-  <text class="b f-fg" x="202" y="81.5" font-size="11.5">Design Team</text>
-  <g class="f-fg3"><circle cx="380" cy="77.5" r="1.5"/><circle cx="386" cy="77.5" r="1.5"/><circle cx="392" cy="77.5" r="1.5"/></g>
-  <rect class="f-line" x="200" y="104" width="24" height="24" rx="6"/>
-  <text class="f-fg3" x="232" y="108" font-size="9.5">Lin</text>
-  <rect class="f-inset s-line" x="232.5" y="116.5" width="96" height="25" rx="7"/>
-  <text class="f-fg" x="243" y="133" font-size="10.5">v3 deck is up</text>
-  <rect class="f-line" x="200" y="157" width="24" height="24" rx="6"/>
-  <rect class="f-inset s-line" x="232.5" y="157.5" width="78" height="25" rx="7"/>
-  <path class="f-none s-fg2 round" stroke-width="1.2" d="M246.68 167.75a3.5 3.5 0 0 1 0 4.5M249.36 165.5a7.0 7.0 0 0 1 0 9.0M252.04 163.25a10.5 10.5 0 0 1 0 13.5"/>
-  <circle class="f-fg2" cx="244.0" cy="170.0" r="1.3"/>
-  <text class="mono f-fg2" x="263" y="173.6" font-size="10">12"</text>
-  <rect class="f-line" x="200" y="198" width="24" height="24" rx="6"/>
-  <rect class="f-surface s-line" x="232.5" y="198.5" width="136" height="43" rx="7"/>
-  <text class="f-fg" x="243" y="216" font-size="10.5">deck-v3.pdf</text>
-  <text class="f-fg3" x="243" y="231" font-size="9.5">2.4 MB</text>
-  <path class="f-inset s-line2" d="M338.5 206.5h13l7 7v20h-20z"/>
-  <path class="f-none s-line2" d="M351.5 206.5v7h7"/>
-  <rect class="f-line2" x="368" y="257" width="24" height="24" rx="6"/>
-  <rect class="f-me" x="314" y="257" width="48" height="26" rx="7"/>
-  <text class="mid f-mefg" x="338" y="273.6" font-size="10.5">On it</text>
-  <g class="f-none s-line2"><circle cx="206.5" cy="312.5" r="4.5"/><circle cx="224.5" cy="312.5" r="4.5"/><circle cx="242.5" cy="312.5" r="4.5"/>
-    <rect x="354.5" y="326.5" width="38" height="15" rx="4"/></g>
-  <path class="f-none s-green" stroke-width="1.5" d="M202.5 327v13"/>
-  <!-- regions the server detects -->
-  <path class="f-none s-green" d="M70.5 104.5V99.5H75.5M180.5 99.5H185.5V104.5M185.5 134.5V139.5H180.5M75.5 139.5H70.5V134.5"/>
-  <path class="f-none s-green" d="M228.5 117.5V112.5H233.5M327.5 112.5H332.5V117.5M332.5 140.5V145.5H327.5M233.5 145.5H228.5V140.5"/>
-  <path class="f-none s-green" d="M228.5 158.5V153.5H233.5M309.5 153.5H314.5V158.5M314.5 181.5V186.5H309.5M233.5 186.5H228.5V181.5"/>
-  <path class="f-none s-green" d="M228.5 199.5V194.5H233.5M367.5 194.5H372.5V199.5M372.5 240.5V245.5H367.5M233.5 245.5H228.5V240.5"/>
-  <path class="f-none s-green" d="M310.5 258.5V253.5H315.5M360.5 253.5H365.5V258.5M365.5 281.5V286.5H360.5M315.5 286.5H310.5V281.5"/>
-  <!-- callouts, matched on the right -->
-  <circle class="f-fg" cx="171" cy="128" r="7.5"/><text class="mono b mid f-bg" x="171" y="131.4" font-size="9.5">1</text>
-  <circle class="f-fg" cx="347" cy="129" r="7.5"/><text class="mono b mid f-bg" x="347" y="132.4" font-size="9.5">2</text>
-  <circle class="f-fg" cx="329" cy="170" r="7.5"/><text class="mono b mid f-bg" x="329" y="173.4" font-size="9.5">3</text>
-  <circle class="f-fg" cx="387" cy="220" r="7.5"/><text class="mono b mid f-bg" x="387" y="223.4" font-size="9.5">4</text>
-  <circle class="f-fg" cx="296" cy="270" r="7.5"/><text class="mono b mid f-bg" x="296" y="273.4" font-size="9.5">5</text>
-
-  <!-- pane ruler -->
-  <path class="f-none s-line2" d="M28.5 362v8M68.5 362v8M188.5 362v8M403.5 362v8M28.5 366.5h375"/>
-  <rect class="f-bg" x="35.5" y="360" width="26" height="13"/>
-  <text class="mono mid f-fg3" x="48.5" y="370" font-size="10">nav</text>
-  <rect class="f-bg" x="95.5" y="360" width="66" height="13"/>
-  <text class="mono mid f-fg3" x="128.5" y="370" font-size="10">chat list</text>
-  <rect class="f-bg" x="253.0" y="360" width="86" height="13"/>
-  <text class="mono mid f-fg3" x="296" y="370" font-size="10">conversation</text>
-
-  <!-- pixels out, input events back -->
-  <text class="mono mid f-fg3" x="424" y="121" font-size="9.5">01-03</text>
-  <path class="f-none s-green round" stroke-width="1.5" d="M411 129h26M432 124l5 5-5 5"/>
-  <text class="mono mid f-fg3" x="424" y="316" font-size="9.5">04</text>
-  <path class="f-none s-green round" stroke-width="1.5" d="M437 324h-26M416 319l-5 5 5 5"/>
+  <rect class="f-line2" x="36" y="118" width="24" height="24" rx="6"/>
+  <rect class="f-green" x="40" y="158" width="16" height="16" rx="4"/>
+  <!-- chat list: the open chat, two unread chats, the two forward recipients -->
+  <rect class="f-inset" x="78" y="96" width="119" height="18" rx="5"/>
+  <rect class="f-line2" x="78" y="129" width="27" height="27" rx="6"/>
+  <text class="b f-fg" x="113" y="140" font-size="10">Design Team</text>
+  <rect class="f-line2" x="113" y="148" width="52" height="4" rx="2"/>
+  <rect class="f-line" x="78" y="172" width="27" height="27" rx="6"/>
+  <text class="b f-fg" x="113" y="183" font-size="10">Finance</text>
+  <text class="f-fg3" x="113" y="197" font-size="9.5">Chen Yu: Invoic…</text>
+  <rect class="f-line" x="78" y="215" width="27" height="27" rx="6"/>
+  <text class="b f-fg" x="113" y="226" font-size="10">Ops Alerts</text>
+  <rect class="f-line" x="113" y="234" width="60" height="4" rx="2"/>
+  <rect class="f-line" x="78" y="258" width="27" height="27" rx="6"/>
+  <text class="b f-fg" x="113" y="269" font-size="10">Product Weekly</text>
+  <rect class="f-line" x="113" y="277" width="48" height="4" rx="2"/>
+  <rect class="f-line" x="78" y="301" width="27" height="27" rx="6"/>
+  <text class="b f-fg" x="113" y="312" font-size="10">Chen Mo</text>
+  <rect class="f-line" x="113" y="320" width="56" height="4" rx="2"/>
+  <rect class="f-line" x="78" y="344" width="27" height="27" rx="6"/>
+  <rect class="f-line2" x="113" y="348" width="44" height="5" rx="2.5"/>
+  <rect class="f-line" x="113" y="363" width="42" height="4" rx="2"/>
+  <rect class="f-line" x="78" y="387" width="27" height="27" rx="6"/>
+  <rect class="f-line2" x="113" y="391" width="30" height="5" rx="2.5"/>
+  <rect class="f-line" x="113" y="406" width="64" height="4" rx="2"/>
+  <rect class="f-line" x="78" y="430" width="27" height="27" rx="6"/>
+  <rect class="f-line2" x="113" y="434" width="50" height="5" rx="2.5"/>
+  <rect class="f-line" x="113" y="449" width="46" height="4" rx="2"/>
+  <circle class="f-red" cx="103" cy="173" r="6.5"/>
+  <text class="b mid f-onred" x="103" y="176.2" font-size="9">3</text>
+  <circle class="f-red" cx="104" cy="216" r="3.5"/>
+  <!-- conversation: header, composer -->
+  <text x="219" y="108" font-size="11.5"><tspan class="b f-fg">Design Team</tspan><tspan class="f-fg3" dx="6">(8)</tspan></text>
+  <g class="f-fg3"><circle cx="426" cy="103.5" r="1.5"/><circle cx="432" cy="103.5" r="1.5"/><circle cx="438" cy="103.5" r="1.5"/></g>
+  <g class="f-none s-line2"><circle cx="216.5" cy="444.5" r="4.5"/><circle cx="234.5" cy="444.5" r="4.5"/><circle cx="252.5" cy="444.5" r="4.5"/>
+    <rect x="400.5" y="452.5" width="38" height="15" rx="4"/></g>
+  <path class="f-none s-green" stroke-width="1.5" d="M216.5 454v12"/>
+  <!-- messages, at their positions after step 04. Earlier steps shift them down (.thread, .above). -->
+  <g clip-path="url(#msgs)">
+    <g class="loop">
+      <g class="thread">
+        <g class="above">
+          <!-- earlier history, drawn as blanks -->
+          <rect class="f-line" x="216" y="-5" width="22" height="22" rx="5"/><rect class="f-inset s-line" x="245.5" y="-4.5" width="90" height="21" rx="7"/>
+          <rect class="f-line2" x="417" y="29" width="22" height="22" rx="5"/><rect class="f-me2" x="344" y="29" width="66" height="22" rx="7"/>
+          <rect class="f-line" x="216" y="63" width="22" height="22" rx="5"/><rect class="f-inset s-line" x="245.5" y="63.5" width="112" height="21" rx="7"/>
+          <rect class="f-line2" x="417" y="97" width="22" height="22" rx="5"/><rect class="f-me2" x="358" y="97" width="52" height="22" rx="7"/>
+          <text class="mid f-fg3" x="327.5" y="139" font-size="9.5">10:42</text>
+          <!-- voice note -->
+          <rect class="f-line" x="216" y="152.5" width="22" height="22" rx="5"/>
+          <text class="f-fg3" x="245.5" y="161" font-size="9.5">Lin Wei</text>
+          <rect class="f-inset s-line" x="245.5" y="165.5" width="78" height="22" rx="7"/>
+          <path class="f-none s-fg2 round" stroke-width="1.2" d="M257.2 174.7a2.8 2.8 0 0 1 0 3.6M259.4 172.9a5.6 5.6 0 0 1 0 7.2M261.6 171.1a8.4 8.4 0 0 1 0 10.8"/>
+          <circle class="f-fg2" cx="255" cy="176.5" r="1.1"/>
+          <text class="mono f-fg2" x="272" y="180" font-size="10">12"</text>
+          <!-- unplayed dot, until step 02 transcribes the note -->
+          <circle class="f-red on h" cx="323.5" cy="165.5" r="3"/>
+        </g>
+        <!-- transcript, added by step 02 -->
+        <g class="transcript d2">
+          <rect class="f-inset s-line" x="245.5" y="190.5" width="180" height="22" rx="7"/>
+          <text class="f-fg" x="255" y="205.2" font-size="10.5">v3 is up. Page 6 still shows Q2.</text>
+        </g>
+        <!-- file card -->
+        <rect class="f-line" x="216" y="224.5" width="22" height="22" rx="5"/>
+        <text class="f-fg3" x="245.5" y="233" font-size="9.5">Lin Wei</text>
+        <rect class="f-surface s-line" x="245.5" y="237.5" width="150" height="36" rx="7"/>
+        <text class="f-fg" x="255" y="252.5" font-size="10.5">deck-v3.pdf</text>
+        <text class="f-fg3" x="255" y="265.5" font-size="9.5">2.4 MB</text>
+        <path class="f-inset s-line2" d="M371.5 245.5h9l6 6v14h-15z"/><path class="f-none s-line2" d="M380.5 245.5v6h6"/>
+        <!-- question -->
+        <rect class="f-line" x="216" y="285.5" width="22" height="22" rx="5"/>
+        <text class="f-fg3" x="245.5" y="294" font-size="9.5">Lin Wei</text>
+        <rect class="f-inset s-line" x="245.5" y="298.5" width="162" height="22" rx="7"/>
+        <text class="f-fg" x="255" y="313.2" font-size="10.5">Can you fix it before Friday?</text>
+        <!-- sent by step 04: the reply with its quote, then the file -->
+        <g class="sent d4">
+          <rect class="f-line2" x="417" y="332.5" width="22" height="22" rx="5"/>
+          <rect class="f-me" x="294" y="332.5" width="116" height="22" rx="7"/>
+          <text class="mid f-mefg" x="352" y="347.2" font-size="10.5">Fixed, v4 attached.</text>
+          <rect class="f-inset" x="226" y="357.5" width="184" height="16" rx="5"/>
+          <text class="mid f-fg3" x="318" y="368.8" font-size="9.5">Lin Wei: Can you fix it before Friday?</text>
+        </g>
+        <g class="sent2 d4">
+          <rect class="f-line2" x="417" y="385.5" width="22" height="22" rx="5"/>
+          <rect class="f-surface s-line" x="260.5" y="385.5" width="150" height="36" rx="7"/>
+          <text class="f-fg" x="270" y="400.5" font-size="10.5">deck-v4.pdf</text>
+          <text class="f-fg3" x="270" y="413.5" font-size="9.5">2.5 MB</text>
+          <path class="f-inset s-line2" d="M386.5 393.5h9l6 6v14h-15z"/><path class="f-none s-line2" d="M395.5 393.5v6h6"/>
+        </g>
+        <!-- regions each step reads or acts on. Static, one per numbered call. -->
+        <path class="f-none s-green on d2" d="M241.5 153.5V148.5H246.5M424.5 148.5H429.5V153.5M429.5 211.5V216.5H424.5M246.5 216.5H241.5V211.5"/>
+        <path class="f-none s-green on2 d2" d="M241.5 225.5V220.5H246.5M394.5 220.5H399.5V225.5M399.5 272.5V277.5H394.5M246.5 277.5H241.5V272.5"/>
+        <path class="f-none s-green on d2 h" d="M241.5 286.5V281.5H246.5M406.5 281.5H411.5V286.5M411.5 319.5V324.5H406.5M246.5 324.5H241.5V319.5"/>
+        <path class="f-none s-green round on d3 h" stroke-width="1.5" d="M412.5 248.5v9M408.5 254l4 4 4-4M407.5 262.5h10"/>
+        <path class="f-none s-green on d4 h" d="M241.5 286.5V281.5H246.5M406.5 281.5H411.5V286.5M411.5 319.5V324.5H406.5M246.5 324.5H241.5V319.5"/>
+        <path class="f-none s-green on d4 h" d="M222 333.5V328.5H227M409 328.5H414V333.5M414 420.5V425.5H409M227 425.5H222V420.5"/>
+        <path class="f-none s-green on d5" d="M256.5 386.5V381.5H261.5M409 381.5H414V386.5M414 420.5V425.5H409M261.5 425.5H256.5V420.5"/>
+        <g class="st">
+          <path class="f-none s-green" d="M222 333.5V328.5H227M409 328.5H414V333.5M414 372.5V377.5H409M227 377.5H222V372.5"/>
+          <circle class="f-fg" cx="436" cy="176.5" r="7.5"/><text class="mono b mid f-bg" x="436" y="179.9" font-size="9.5">2</text>
+          <circle class="f-fg" cx="412.5" cy="255.5" r="7.5"/><text class="mono b mid f-bg" x="412.5" y="258.9" font-size="9.5">3</text>
+          <circle class="f-fg" cx="276" cy="343.5" r="7.5"/><text class="mono b mid f-bg" x="276" y="346.9" font-size="9.5">4</text>
+          <circle class="f-fg" cx="243" cy="403.5" r="7.5"/><text class="mono b mid f-bg" x="243" y="406.9" font-size="9.5">5</text>
+        </g>
+      </g>
+    </g>
+  </g>
+  <rect x="207" y="121" width="241" height="11" fill="url(#fade)"/>
+  <rect class="f-none s-line2" x="28.5" y="86.5" width="420" height="388" rx="10"/>
+  <!-- step 01 reads the header and the unread rows -->
+  <path class="f-none s-green on h" d="M213.5 100.5V95.5H218.5M291.5 95.5H296.5V100.5M296.5 109.5V114.5H291.5M218.5 114.5H213.5V109.5"/>
+  <path class="f-none s-green on" d="M71.5 171.5V166.5H76.5M198.5 166.5H203.5V171.5M203.5 199.5V204.5H198.5M76.5 204.5H71.5V199.5"/>
+  <path class="f-none s-green on h" d="M71.5 214.5V209.5H76.5M198.5 209.5H203.5V214.5M203.5 242.5V247.5H198.5M76.5 247.5H71.5V242.5"/>
+  <g class="st"><circle class="f-fg" cx="192" cy="179" r="7.5"/><text class="mono b mid f-bg" x="192" y="182.4" font-size="9.5">1</text></g>
+  <!-- step 05: WeChat's forward picker (SessionPickerWindow), open only long enough to verify and cancel -->
+  <g class="picker d5 h" filter="url(#lift)">
+    <rect class="f-surface s-line2" x="110.5" y="118.5" width="332" height="258" rx="8"/>
+    <path class="f-none s-line" d="M249.5 119v257"/>
+    <rect class="f-inset" x="120" y="128" width="120" height="16" rx="5"/>
+    <circle class="f-green" cx="126" cy="162" r="5.5"/><path class="f-none s-surface round" stroke-width="1.2" d="M123.4 162.2l1.9 1.9 3.4-3.8"/>
+    <text class="f-fg" x="138" y="165.5" font-size="10">Product Weekly</text>
+    <circle class="f-green" cx="126" cy="184" r="5.5"/><path class="f-none s-surface round" stroke-width="1.2" d="M123.4 184.2l1.9 1.9 3.4-3.8"/>
+    <text class="f-fg" x="138" y="187.5" font-size="10">Chen Mo</text>
+    <circle class="f-none s-line2" cx="126" cy="206" r="5"/>
+    <text class="f-fg" x="138" y="209.5" font-size="10">Finance</text>
+    <circle class="f-none s-line2" cx="126" cy="228" r="5"/>
+    <text class="f-fg" x="138" y="231.5" font-size="10">Ops Alerts</text>
+    <circle class="f-none s-line2" cx="126" cy="250" r="5"/><rect class="f-line" x="138" y="248" width="46" height="4" rx="2"/>
+    <rect class="f-line" x="261" y="130" width="15" height="15" rx="4"/>
+    <text class="f-fg" x="282" y="141" font-size="10">Product Weekly</text>
+    <rect class="f-line" x="261" y="152" width="15" height="15" rx="4"/>
+    <text class="f-fg" x="282" y="163" font-size="10">Chen Mo</text>
+    <rect class="f-none s-line" x="259.5" y="276.5" width="173" height="26" rx="5"/>
+    <path class="f-inset s-line2" d="M267.5 282.5h6.5l4.5 4.5v9.5h-11z"/><path class="f-none s-line2" d="M274 282.5v4.5h4.5"/>
+    <text class="f-fg" x="286" y="293" font-size="10">deck-v4.pdf</text>
+    <text class="f-fg3" x="259.5" y="322" font-size="9.5">Attach a message</text>
+    <path class="f-none s-line" d="M259.5 328.5h173"/>
+    <rect class="f-none s-line2" x="316.5" y="344.5" width="64" height="17" rx="4"/>
+    <text class="mid f-fg3" x="348.5" y="356.3" font-size="9.5">Send To (2)</text>
+    <rect class="f-none s-line2" x="388.5" y="344.5" width="44" height="17" rx="4"/>
+    <text class="mid f-fg" x="410.5" y="356.3" font-size="9.5">Cancel</text>
+    <!-- verified recipients, and the button the dry run clicks -->
+    <path class="f-none s-green" d="M255.5 130.5V125.5H260.5M431.5 125.5H436.5V130.5M436.5 166.5V171.5H431.5M260.5 171.5H255.5V166.5"/>
+    <path class="f-none s-green" d="M384.5 345.5V340.5H389.5M431.5 340.5H436.5V345.5M436.5 360.5V365.5H431.5M389.5 365.5H384.5V360.5"/>
+  </g>
 
   <!-- what the agent sends and receives -->
-  <rect class="f-surface s-line2" x="444.5" y="60.5" width="407" height="319" rx="10"/>
-  <text class="mono f-fg" x="462" y="105" font-size="12">list_recent_chats(unread_only=true)</text>
-  <circle class="f-fg" cx="470" cy="125" r="7.5"/><text class="mono b mid f-bg" x="470" y="128.4" font-size="9.5">1</text>
-  <text class="mono f-fg2" x="486" y="129" font-size="12">{"chat_name": <tspan class="f-greentext">"Ops"</tspan>, "unread_count": <tspan class="f-greentext">3</tspan>}</text>
-  <text class="mono f-fg" x="462" y="167" font-size="12">fetch_messages_by_chat("Design Team")</text>
-  <circle class="f-fg" cx="470" cy="187" r="7.5"/><text class="mono b mid f-bg" x="470" y="190.4" font-size="9.5">2</text>
-  <text class="mono f-fg2" x="486" y="191" font-size="12">{"sender_name": <tspan class="f-greentext">"Lin"</tspan>, "text": <tspan class="f-greentext">"v3 deck is up"</tspan>}</text>
-  <circle class="f-fg" cx="470" cy="211" r="7.5"/><text class="mono b mid f-bg" x="470" y="214.4" font-size="9.5">3</text>
-  <text class="mono f-fg2" x="486" y="215" font-size="12">{"is_voice": true, "text": <tspan class="f-greentext">"Ship it Friday?"</tspan>}</text>
-  <text class="mono f-fg" x="462" y="253" font-size="12">download_chat_media(media_type="file")</text>
-  <circle class="f-fg" cx="470" cy="273" r="7.5"/><text class="mono b mid f-bg" x="470" y="276.4" font-size="9.5">4</text>
-  <text class="mono f-fg2" x="486" y="277" font-size="12">{"saved_path": "/Users/…/<tspan class="f-greentext">deck-v3.pdf</tspan>"}</text>
-  <text class="mono f-fg" x="462" y="315" font-size="12">reply_to_messages_by_chat("Design Team", <tspan class="f-greentext">"On it"</tspan>)</text>
-  <circle class="f-fg" cx="470" cy="335" r="7.5"/><text class="mono b mid f-bg" x="470" y="338.4" font-size="9.5">5</text>
-  <text class="mono f-fg2" x="486" y="339" font-size="12">{"ok": true, "sent": true}</text>
+  <rect class="f-surface s-line2" x="468.5" y="86.5" width="383" height="388" rx="10"/>
+  <!-- step 01 -->
+  <g class="on h">
+    <text class="mono f-fg3" x="484" y="110" font-size="10.5">call</text>
+    <text class="mono f-fg" x="484" y="130" font-size="11.5">list_recent_chats(unread_only=True)</text>
+  </g>
+  <g class="ret h">
+    <path class="f-none s-line" d="M469 144h382"/>
+    <text class="mono f-fg3" x="484" y="163.5" font-size="10.5">returns (abridged)</text>
+    <text class="mono f-fg2" x="484" y="183.5" font-size="11.5">{</text>
+    <text class="mono f-fg2" x="498.2" y="200" font-size="11.5">"ok": true,</text>
+    <text class="mono f-fg2" x="498.2" y="216.5" font-size="11.5">"current_chat": <tspan class="f-greentext">"Design Team"</tspan>,</text>
+    <text class="mono f-fg2" x="498.2" y="233" font-size="11.5">"recent_chats": [</text>
+    <text class="mono f-fg2" x="512.4" y="249.5" font-size="11.5">{"chat_name": <tspan class="f-greentext">"Finance"</tspan>, "unread_count": <tspan class="f-greentext">3</tspan>,</text>
+    <text class="mono f-fg2" x="519.5" y="266" font-size="11.5">"unread_badge": <tspan class="f-greentext">"number"</tspan>},</text>
+    <text class="mono f-fg2" x="512.4" y="282.5" font-size="11.5">{"chat_name": <tspan class="f-greentext">"Ops Alerts"</tspan>,</text>
+    <text class="mono f-fg2" x="519.5" y="299" font-size="11.5">"unread_badge": <tspan class="f-greentext">"dot"</tspan>}</text>
+    <text class="mono f-fg2" x="498.2" y="315.5" font-size="11.5">]</text>
+    <text class="mono f-fg2" x="484" y="332" font-size="11.5">}</text>
+  </g>
+  <!-- step 02 -->
+  <g class="on d2 h">
+    <text class="mono f-fg3" x="484" y="110" font-size="10.5">call</text>
+    <text class="mono f-fg" x="484" y="130" font-size="11.5">fetch_messages_by_chat("Design Team", limit=3)</text>
+  </g>
+  <g class="ret d2 h">
+    <path class="f-none s-line" d="M469 144h382"/>
+    <text class="mono f-fg3" x="484" y="163.5" font-size="10.5">returns (abridged)</text>
+    <text class="mono f-fg2" x="484" y="183.5" font-size="11.5">{</text>
+    <text class="mono f-fg2" x="498.2" y="200" font-size="11.5">"ok": true,</text>
+    <text class="mono f-fg2" x="498.2" y="216.5" font-size="11.5">"messages": [</text>
+    <text class="mono f-fg2" x="512.4" y="233" font-size="11.5">{"sender_name": <tspan class="f-greentext">"Lin Wei"</tspan>, "is_voice": true,</text>
+    <text class="mono f-fg2" x="519.5" y="249.5" font-size="11.5">"voice_transcribed": true,</text>
+    <text class="mono f-fg2" x="519.5" y="266" font-size="11.5">"text": <tspan class="f-greentext">"v3 is up. Page 6 still shows Q2."</tspan>},</text>
+    <text class="mono f-fg2" x="512.4" y="282.5" font-size="11.5">{"sender_name": <tspan class="f-greentext">"Lin Wei"</tspan>,</text>
+    <text class="mono f-fg2" x="519.5" y="299" font-size="11.5">"text": <tspan class="f-greentext">"deck-v3.pdf\n2.4 MB"</tspan>},</text>
+    <text class="mono f-fg2" x="512.4" y="315.5" font-size="11.5">{"sender_name": <tspan class="f-greentext">"Lin Wei"</tspan>,</text>
+    <text class="mono f-fg2" x="519.5" y="332" font-size="11.5">"text": <tspan class="f-greentext">"Can you fix it before Friday?"</tspan>}</text>
+    <text class="mono f-fg2" x="498.2" y="348.5" font-size="11.5">]</text>
+    <text class="mono f-fg2" x="484" y="365" font-size="11.5">}</text>
+  </g>
+  <!-- step 03 -->
+  <g class="on d3 h">
+    <text class="mono f-fg3" x="484" y="110" font-size="10.5">call</text>
+    <text class="mono f-fg" x="484" y="130" font-size="11.5">download_chat_media(</text>
+    <text class="mono f-fg" x="512.4" y="146.5" font-size="11.5">"Design Team",</text>
+    <text class="mono f-fg" x="512.4" y="163" font-size="11.5">query=".pdf",</text>
+    <text class="mono f-fg" x="512.4" y="179.5" font-size="11.5">media_type="file",</text>
+    <text class="mono f-fg" x="484" y="196" font-size="11.5">)</text>
+  </g>
+  <g class="ret d3 h">
+    <path class="f-none s-line" d="M469 210h382"/>
+    <text class="mono f-fg3" x="484" y="229.5" font-size="10.5">returns (abridged)</text>
+    <text class="mono f-fg2" x="484" y="249.5" font-size="11.5">{</text>
+    <text class="mono f-fg2" x="498.2" y="266" font-size="11.5">"ok": true,</text>
+    <text class="mono f-fg2" x="498.2" y="282.5" font-size="11.5">"saved_path": <tspan class="f-greentext">"/Users/…/downloads/deck-v3.pdf"</tspan>,</text>
+    <text class="mono f-fg2" x="498.2" y="299" font-size="11.5">"filename": <tspan class="f-greentext">"deck-v3.pdf"</tspan>,</text>
+    <text class="mono f-fg2" x="498.2" y="315.5" font-size="11.5">"mime_type": <tspan class="f-greentext">"application/pdf"</tspan>,</text>
+    <text class="mono f-fg2" x="498.2" y="332" font-size="11.5">"size_bytes": <tspan class="f-greentext">2516582</tspan>,</text>
+    <text class="mono f-fg2" x="498.2" y="348.5" font-size="11.5">"sender_name": <tspan class="f-greentext">"Lin Wei"</tspan></text>
+    <text class="mono f-fg2" x="484" y="365" font-size="11.5">}</text>
+  </g>
+  <!-- step 04 -->
+  <g class="on d4 h">
+    <text class="mono f-fg3" x="484" y="110" font-size="10.5">call</text>
+    <text class="mono f-fg" x="484" y="130" font-size="11.5">reply_to_messages_by_chat(</text>
+    <text class="mono f-fg" x="512.4" y="146.5" font-size="11.5">"Design Team",</text>
+    <text class="mono f-fg" x="512.4" y="163" font-size="11.5">"Fixed, v4 attached.",</text>
+    <text class="mono f-fg" x="512.4" y="179.5" font-size="11.5">quote_message="Can you fix it before Friday?",</text>
+    <text class="mono f-fg" x="512.4" y="196" font-size="11.5">file_paths=["/Users/me/Work/deck-v4.pdf"],</text>
+    <text class="mono f-fg" x="484" y="212.5" font-size="11.5">)</text>
+  </g>
+  <g class="ret d4 h">
+    <path class="f-none s-line" d="M469 226.5h382"/>
+    <text class="mono f-fg3" x="484" y="246" font-size="10.5">returns (abridged)</text>
+    <text class="mono f-fg2" x="484" y="266" font-size="11.5">{</text>
+    <text class="mono f-fg2" x="498.2" y="282.5" font-size="11.5">"ok": true, "sent": true, "sent_count": 2,</text>
+    <text class="mono f-fg2" x="498.2" y="299" font-size="11.5">"sent_messages": [<tspan class="f-greentext">"Fixed, v4 attached."</tspan>],</text>
+    <text class="mono f-fg2" x="498.2" y="315.5" font-size="11.5">"quoted": {</text>
+    <text class="mono f-fg2" x="512.4" y="332" font-size="11.5">"sender_name": <tspan class="f-greentext">"Lin Wei"</tspan>,</text>
+    <text class="mono f-fg2" x="512.4" y="348.5" font-size="11.5">"text": <tspan class="f-greentext">"Can you fix it before Friday?"</tspan></text>
+    <text class="mono f-fg2" x="498.2" y="365" font-size="11.5">},</text>
+    <text class="mono f-fg2" x="498.2" y="381.5" font-size="11.5">"sent_files": [<tspan class="f-greentext">"/Users/me/Work/deck-v4.pdf"</tspan>]</text>
+    <text class="mono f-fg2" x="484" y="398" font-size="11.5">}</text>
+  </g>
+  <!-- step 05 -->
+  <g class="on d5 h">
+    <text class="mono f-fg3" x="484" y="110" font-size="10.5">call</text>
+    <text class="mono f-fg" x="484" y="130" font-size="11.5">forward_message_by_chat(</text>
+    <text class="mono f-fg" x="512.4" y="146.5" font-size="11.5">to_chat_name=["Product Weekly", "Chen Mo"],</text>
+    <text class="mono f-fg" x="512.4" y="163" font-size="11.5">from_chat_name="Design Team",</text>
+    <text class="mono f-fg" x="512.4" y="179.5" font-size="11.5">query="deck-v4.pdf",</text>
+    <text class="mono f-fg" x="512.4" y="196" font-size="11.5">confirm_forward=False,<tspan class="f-fg3"> # the default</tspan></text>
+    <text class="mono f-fg" x="484" y="212.5" font-size="11.5">)</text>
+  </g>
+  <g class="ret d5 h">
+    <path class="f-none s-line" d="M469 226.5h382"/>
+    <text class="mono f-fg3" x="484" y="246" font-size="10.5">returns (abridged)</text>
+    <text class="mono f-fg2" x="484" y="266" font-size="11.5">{</text>
+    <text class="mono f-fg2" x="498.2" y="282.5" font-size="11.5">"ok": true,</text>
+    <text class="mono f-fg2" x="498.2" y="299" font-size="11.5">"status": <tspan class="f-greentext">"dry_run"</tspan>,</text>
+    <text class="mono f-fg2" x="498.2" y="315.5" font-size="11.5">"forwarded": <tspan class="f-greentext">false</tspan>,</text>
+    <text class="mono f-fg2" x="498.2" y="332" font-size="11.5">"requires_confirmation": <tspan class="f-greentext">true</tspan>,</text>
+    <text class="mono f-fg2" x="498.2" y="348.5" font-size="11.5">"to_chat_names": [<tspan class="f-greentext">"Product Weekly"</tspan>, <tspan class="f-greentext">"Chen Mo"</tspan>],</text>
+    <text class="mono f-fg2" x="498.2" y="365" font-size="11.5">"matched_message": {"filename": <tspan class="f-greentext">"deck-v4.pdf"</tspan>}</text>
+    <text class="mono f-fg2" x="484" y="381.5" font-size="11.5">}</text>
+  </g>
+  <!-- static figure: all five calls, numbered like the window -->
+  <g class="st">
+    <circle class="f-fg" cx="491" cy="108" r="7.5"/><text class="mono b mid f-bg" x="491" y="111.4" font-size="9.5">1</text>
+    <text class="mono f-fg" x="506" y="112" font-size="11.5">list_recent_chats(unread_only=True)</text>
+    <text class="mono f-fg2" x="506" y="128.5" font-size="11.5">{"chat_name": <tspan class="f-greentext">"Finance"</tspan>, "unread_count": <tspan class="f-greentext">3</tspan>}</text>
+    <circle class="f-fg" cx="491" cy="162" r="7.5"/><text class="mono b mid f-bg" x="491" y="165.4" font-size="9.5">2</text>
+    <text class="mono f-fg" x="506" y="166" font-size="11.5">fetch_messages_by_chat("Design Team", limit=3)</text>
+    <text class="mono f-fg2" x="506" y="182.5" font-size="11.5">{"sender_name": <tspan class="f-greentext">"Lin Wei"</tspan>, "is_voice": true}</text>
+    <circle class="f-fg" cx="491" cy="216" r="7.5"/><text class="mono b mid f-bg" x="491" y="219.4" font-size="9.5">3</text>
+    <text class="mono f-fg" x="506" y="220" font-size="11.5">download_chat_media("Design Team",</text>
+    <text class="mono f-fg" x="534.4" y="236.5" font-size="11.5">query=".pdf", media_type="file")</text>
+    <text class="mono f-fg2" x="506" y="253" font-size="11.5">{"saved_path": "/Users/…/<tspan class="f-greentext">deck-v3.pdf</tspan>"}</text>
+    <circle class="f-fg" cx="491" cy="286.5" r="7.5"/><text class="mono b mid f-bg" x="491" y="289.9" font-size="9.5">4</text>
+    <text class="mono f-fg" x="506" y="290.5" font-size="11.5">reply_to_messages_by_chat("Design Team",</text>
+    <text class="mono f-fg" x="534.4" y="307" font-size="11.5">"Fixed, v4 attached.", quote_message="…",</text>
+    <text class="mono f-fg" x="534.4" y="323.5" font-size="11.5">file_paths=["…/deck-v4.pdf"])</text>
+    <text class="mono f-fg2" x="506" y="340" font-size="11.5">{"sent": true, "sent_count": <tspan class="f-greentext">2</tspan>}</text>
+    <circle class="f-fg" cx="491" cy="373.5" r="7.5"/><text class="mono b mid f-bg" x="491" y="376.9" font-size="9.5">5</text>
+    <text class="mono f-fg" x="506" y="377.5" font-size="11.5">forward_message_by_chat(</text>
+    <text class="mono f-fg" x="534.4" y="394" font-size="11.5">["Product Weekly", "Chen Mo"],</text>
+    <text class="mono f-fg" x="534.4" y="410.5" font-size="11.5">query="deck-v4.pdf")</text>
+    <text class="mono f-fg2" x="506" y="427" font-size="11.5">{"status": <tspan class="f-greentext">"dry_run"</tspan>, "forwarded": <tspan class="f-greentext">false</tspan>}</text>
+  </g>
 
-  <!-- pipeline -->
-  <path class="f-none s-line" d="M28 408.5h824"/>
-  <rect class="f-green" x="28" y="407" width="24" height="3"/>
-  <text class="mono f-greentext" x="28" y="435" font-size="11">01</text>
-  <text class="b f-fg" x="52" y="435" font-size="13">Capture</text>
-  <text class="mono f-fg2" x="28" y="455" font-size="11">CGWindowListCreateImage</text>
-  <text class="mono f-fg3" x="28" y="471" font-size="11">one window by CGWindowID</text>
-  <rect class="f-green" x="234" y="407" width="24" height="3"/>
-  <text class="mono f-greentext" x="234" y="435" font-size="11">02</text>
-  <text class="b f-fg" x="258" y="435" font-size="13">Segment</text>
-  <text class="mono f-fg2" x="234" y="455" font-size="11">panes, bubbles, file cards</text>
-  <text class="mono f-fg3" x="234" y="471" font-size="11">voice bars, unread badges</text>
-  <rect class="f-green" x="440" y="407" width="24" height="3"/>
-  <text class="mono f-greentext" x="440" y="435" font-size="11">03</text>
-  <text class="b f-fg" x="464" y="435" font-size="13">Read</text>
-  <text class="mono f-fg2" x="440" y="455" font-size="11">VNRecognizeTextRequest</text>
-  <text class="mono f-fg3" x="440" y="471" font-size="11">zh-Hans, zh-Hant, en-US</text>
-  <rect class="f-green" x="646" y="407" width="24" height="3"/>
-  <text class="mono f-greentext" x="646" y="435" font-size="11">04</text>
-  <text class="b f-fg" x="670" y="435" font-size="13">Act</text>
-  <text class="mono f-fg2" x="646" y="455" font-size="11">CGEvent click, scroll, keys</text>
-  <text class="mono f-fg3" x="646" y="471" font-size="11">NSPasteboard paste, restored</text>
+  <!-- how every call works -->
+  <path class="f-none s-line" d="M28 496.5h824"/>
+  <rect class="f-green" x="28" y="495" width="24" height="3"/>
+  <text class="b f-fg" x="28" y="521" font-size="13">Capture</text>
+  <text class="mono f-fg2" x="28" y="539" font-size="11">CGWindowListCreateImage</text>
+  <text class="mono f-fg3" x="28" y="555" font-size="11">one window by CGWindowID</text>
+  <rect class="f-green" x="234" y="495" width="24" height="3"/>
+  <text class="b f-fg" x="234" y="521" font-size="13">Segment</text>
+  <text class="mono f-fg2" x="234" y="539" font-size="11">panes, bubbles, file cards</text>
+  <text class="mono f-fg3" x="234" y="555" font-size="11">voice bars, unread badges</text>
+  <rect class="f-green" x="440" y="495" width="24" height="3"/>
+  <text class="b f-fg" x="440" y="521" font-size="13">Read</text>
+  <text class="mono f-fg2" x="440" y="539" font-size="11">VNRecognizeTextRequest</text>
+  <text class="mono f-fg3" x="440" y="555" font-size="11">zh-Hans, zh-Hant, en-US</text>
+  <rect class="f-green" x="646" y="495" width="24" height="3"/>
+  <text class="b f-fg" x="646" y="521" font-size="13">Act</text>
+  <text class="mono f-fg2" x="646" y="539" font-size="11">CGEvent click, scroll, keys</text>
+  <text class="mono f-fg3" x="646" y="555" font-size="11">NSPasteboard paste, restored</text>
 </svg>

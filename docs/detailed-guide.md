@@ -47,6 +47,7 @@ The README has the setup commands for [Claude Code, Codex, and Antigravity](../R
 | Case | Command |
 | --- | --- |
 | Claude Code, from inside a session | `/plugin install wechat-mcp --marketplace BiboyQG/WeChat-MCP` |
+| Claude Code, MCP server only, at user scope | `claude mcp add -s user wechat-mcp -- uvx --from git+https://github.com/BiboyQG/WeChat-MCP wechat-mcp` |
 | Antigravity, from a local clone | `agy plugin install ./plugins/wechat-mcp` |
 | PyPI release, without installing | `uvx --from wechat-mcp-server wechat-mcp` |
 | PyPI release, installed | `pip install wechat-mcp-server` or `uv tool install wechat-mcp-server`, then run `wechat-mcp` |
