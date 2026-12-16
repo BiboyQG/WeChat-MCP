@@ -39,32 +39,32 @@
     .ttl { fill: #17181a; }
     .bar { stroke-dasharray: 160; stroke-dashoffset: 136; }
 
-    /* Stepping: one loop is 24s, five steps of 4.8s. Every keyframe set is written for
+    /* Stepping: one loop is 12.5s, five steps of 2.5s. Every keyframe set is written for
        step 01, and d2 to d5 start it at a later step. */
-    .st { animation: st 24s linear infinite; }
-    .on { animation: on 24s linear infinite; }
-    .on2 { animation: on2 24s linear infinite; }
-    .ret { animation: ret 24s linear infinite; }
-    .bar { animation: bar 24s linear infinite; }
-    .num { animation: num 24s linear infinite; }
-    .ttl { animation: ttl 24s linear infinite; }
-    .loop { animation: loop 24s linear infinite; }
-    .above { animation: above 24s ease-out infinite; }
-    .thread { animation: thread 24s ease-out infinite; }
-    .transcript { animation: transcript 24s ease-out infinite; }
-    .sent { animation: sent 24s ease-out infinite; }
-    .sent2 { animation: sent2 24s ease-out infinite; }
-    .picker { animation: picker 24s ease-out infinite; }
-    .d2 { animation-delay: -19.2s; }
-    .d3 { animation-delay: -14.4s; }
-    .d4 { animation-delay: -9.6s; }
-    .d5 { animation-delay: -4.8s; }
+    .st { animation: st 12.5s linear infinite; }
+    .on { animation: on 12.5s linear infinite; }
+    .on2 { animation: on2 12.5s linear infinite; }
+    .ret { animation: ret 12.5s linear infinite; }
+    .bar { animation: bar 12.5s linear infinite; }
+    .num { animation: num 12.5s linear infinite; }
+    .ttl { animation: ttl 12.5s linear infinite; }
+    .loop { animation: loop 12.5s linear infinite; }
+    .above { animation: above 12.5s ease-out infinite; }
+    .thread { animation: thread 12.5s ease-out infinite; }
+    .transcript { animation: transcript 12.5s ease-out infinite; }
+    .sent { animation: sent 12.5s ease-out infinite; }
+    .sent2 { animation: sent2 12.5s ease-out infinite; }
+    .picker { animation: picker 12.5s ease-out infinite; }
+    .d2 { animation-delay: -10s; }
+    .d3 { animation-delay: -7.5s; }
+    .d4 { animation-delay: -5s; }
+    .d5 { animation-delay: -2.5s; }
 
     @keyframes st { 0%, 100% { opacity: 0; } }
     /* Shown for one step, or two. The fade out ends before the next layer fades in, so two never overlap. */
     @keyframes on { 0% { opacity: 0; } 1.2%, 19.6% { opacity: 1; } 20%, 100% { opacity: 0; } }
     @keyframes on2 { 0% { opacity: 0; } 1.2%, 39.6% { opacity: 1; } 40%, 100% { opacity: 0; } }
-    /* The result follows its call by half a second. */
+    /* The result follows its call by a quarter second. */
     @keyframes ret { 0%, 2% { opacity: 0; } 3.2%, 19.6% { opacity: 1; } 20%, 100% { opacity: 0; } }
     /* Step rail. */
     @keyframes bar { 0% { stroke-dashoffset: 160; } 20% { stroke-dashoffset: 0; } 20.01%, 100% { stroke-dashoffset: 160; } }
@@ -92,7 +92,7 @@
 
   <rect class="f-bg s-line" x="0.5" y="0.5" width="879" height="575" rx="12"/>
 
-  <!-- Step rail. The active step's bar fills over its 4.8s; static, every step keeps a tick. -->
+  <!-- Step rail. The active step's bar fills over its 2.5s; static, every step keeps a tick. -->
   <path class="f-none s-line" d="M28 24.5h160"/>
   <path class="f-none s-green bar" stroke-width="3" d="M28 24.5h160"/>
   <text class="mono num" x="28" y="45" font-size="11">01</text>
