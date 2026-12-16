@@ -258,7 +258,7 @@ function WeChatWindow({ lang, step, pick, touch }: WindowProps) {
 }
 
 // How long each step stays up while the walkthrough plays by itself.
-const STEP_MS = 4500
+const STEP_MS = 2500
 
 export function Walkthrough({ lang }: { lang: Lang }) {
   const [step, setStep] = useState(1)
