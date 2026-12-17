@@ -837,6 +837,7 @@ def inspect_recent_chats(
     unread_only: bool = False,
     *,
     max_scrolls: int | None = None,
+    silent: bool = False,
 ) -> dict[str, Any]:
     """
     Inspect WeChat's currently active chat title and left-sidebar session rows
@@ -851,6 +852,7 @@ def inspect_recent_chats(
         limit=limit,
         unread_only=unread_only,
         max_scrolls=max_scrolls,
+        silent=silent,
     )
 
 

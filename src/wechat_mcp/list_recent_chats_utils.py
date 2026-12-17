@@ -2153,6 +2153,7 @@ def inspect_recent_chats(
     unread_only: bool = False,
     *,
     max_scrolls: int | None = None,
+    silent: bool = False,
 ) -> dict[str, Any]:
     """
     Inspect WeChat's currently open chat and left-sidebar sessions with unread badges,
@@ -2162,7 +2163,20 @@ def inspect_recent_chats(
     When `limit` or `unread_only` requires inspecting below the first visible screen,
     scrolls the sidebar downward and reliably rewinds it back to the top in `finally`.
     """
-    pid, snapshot, layout = _wx_ax.get_or_capture_main_window(post_activate_sleep=0.08)
+    if silent:
+        try:
+            pid = _wx_ax._get_running_wechat_pid(required=True)
+            snapshot = _wx_ax.capture_window(_wx_ax.find_main_wechat_window(pid))
+            layout = _wx_ax.detect_main_window_layout(snapshot.image_1x)
+        except Exception as exc:
+            raise RuntimeError(
+                "Silent capture failed. Check that WeChat has a non-minimized "
+                "main window and Screen Recording permission. No activation attempted."
+            ) from exc
+    else:
+        pid, snapshot, layout = _wx_ax.get_or_capture_main_window(
+            post_activate_sleep=0.08
+        )
     current_chat = (
         _wx_ax.extract_chat_title_from_header(snapshot, layout.chat_header)
         if layout.chat_header is not None
@@ -2199,7 +2213,7 @@ def inspect_recent_chats(
         need_scroll = False
 
     accumulated = list(rows0)
-    if need_scroll:
+    if need_scroll and not silent:
         if not unread_only and limit is not None:
             target_complete: int | None = limit
             target_unread: int | None = None
@@ -2399,4 +2413,5 @@ def inspect_recent_chats(
         "returned_count": len(returned),
         "scanned_count": scanned_count,
         "has_more": has_more,
+        **({"scroll_required": need_scroll} if silent else {}),
     }
