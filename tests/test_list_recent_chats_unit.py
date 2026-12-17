@@ -696,6 +696,26 @@ def test_zero_scroll_fast_paths_scroll_stitching_and_finally_rewind(
     monkeypatch.setattr(wx_ax, "post_scroll", fake_scroll)
     monkeypatch.setattr(wx_ax, "ocr_region", fake_ocr)
 
+    with monkeypatch.context() as patch:
+        patch.setattr(wx_ax, "_get_running_wechat_pid", lambda required: 111)
+        patch.setattr(wx_ax, "detect_main_window_layout", lambda image: f_layout)
+        patch.setattr(wx_ax, "get_or_capture_main_window", lambda **kw: pytest.fail("activation"))
+        patch.setattr(wx_ax, "post_scroll", lambda *args: pytest.fail("scroll"))
+        assert not wx_ax.inspect_recent_chats(silent=True)["scroll_required"]
+        limited = wx_ax.inspect_recent_chats(limit=1, silent=True)
+        assert limited["returned_count"] == 1
+        assert not limited["scroll_required"]
+        partial = wx_ax.inspect_recent_chats(limit=20, unread_only=True, silent=True)
+        assert partial["scroll_required"] and partial["has_more"]
+        assert all(row["unread"] for row in partial["recent_chats"])
+
+        def unavailable(pid):
+            raise RuntimeError("No visible windows")
+
+        patch.setattr(wx_ax, "find_main_wechat_window", unavailable)
+        with pytest.raises(RuntimeError, match="Silent capture failed"):
+            wx_ax.inspect_recent_chats(silent=True)
+
     # Default call (limit=None, unread_only=False): strictly ZERO scrolls!
     scroll_events.clear()
     res_default = wx_ax.inspect_recent_chats()

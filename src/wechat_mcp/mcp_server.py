@@ -263,6 +263,7 @@ def _resolve_or_open_chat(target_name: str) -> tuple[str | None, dict[str, Any] 
 def list_recent_chats(
     limit: int | None = None,
     unread_only: bool = False,
+    silent: bool = False,
 ) -> dict[str, Any]:
     """
     Inspect WeChat's currently open chat and recent sessions in the left sidebar,
@@ -274,6 +275,11 @@ def list_recent_chats(
     single instant frame with zero scrolling; when `limit` or `unread_only=True` needs
     deeper rows below the visible fold, scrolls the sidebar downward and rewinds it
     back to the top automatically.
+
+    Set `silent=True` to read only the current viewport without activating WeChat
+    or scrolling. Filters apply to visible rows only. `scroll_required=True`
+    means the requested scan would require interaction. A missing or minimized
+    window may prevent capture. No interactive retry is performed.
 
     Args:
     - `limit`: Optional maximum number of chats to return (`1..100`). When `None` (default),
@@ -317,7 +323,11 @@ def list_recent_chats(
                     "invalid_argument",
                     "unread_only must be a boolean",
                 )
-            info = inspect_recent_chats(limit=limit, unread_only=unread_only)
+            if not isinstance(silent, bool):
+                return _error_payload("invalid_argument", "silent must be a boolean")
+            info = inspect_recent_chats(
+                limit=limit, unread_only=unread_only, silent=silent
+            )
             return {"ok": True, **info}
         except Exception as exc:
             logger.exception("Error in list_recent_chats: %s", exc)

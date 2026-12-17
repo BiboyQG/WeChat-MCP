@@ -40,7 +40,7 @@ def test_mcp_v2_tools_annotations_schemas_and_ergonomics(
     monkeypatch.setattr(
         server_mod,
         "inspect_recent_chats",
-        lambda limit=None, unread_only=False: (
+        lambda limit=None, unread_only=False, silent=False: (
             list_calls.append((limit, unread_only))
             or {
                 "current_chat": "File Transfer",
@@ -297,6 +297,7 @@ def test_mcp_v2_tools_annotations_schemas_and_ergonomics(
 
             # 1. list_recent_chats (schema, default call, filtered call, invalid arguments)
             list_props = by_name["list_recent_chats"].input_schema["properties"]
+            assert list_props["silent"]["default"] is False
             assert "limit" in list_props
             assert list_props["unread_only"]["default"] is False
             r_list = _extract_payload(await client.call_tool("list_recent_chats", {}))
