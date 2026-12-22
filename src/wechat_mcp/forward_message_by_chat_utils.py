@@ -69,6 +69,7 @@ from .forwarded_messages_utils import (
     has_card_footer_hairline,
 )
 from .logging_config import logger
+from .wechat_input import target_window_context
 from .reply_to_messages_by_chat_utils import (
     _NESTED_QUOTE_FOOTER_RE,
     compute_bubble_nudge_px,
@@ -1622,28 +1623,42 @@ def _classify_alert_boxes(boxes: list[OCRTextBox]) -> tuple[str, str, dict[str, 
     return None
 
 
-def _dismiss_alert_window(win_info: dict[str, Any], boxes: list[OCRTextBox] | None = None) -> None:
+def _dismiss_alert_window(
+    win_info: dict[str, Any],
+    boxes: list[OCRTextBox] | None = None,
+    *,
+    pid: int | None = None,
+) -> None:
     """Dismiss a small WeChat alert/notice dialog via its OK/Got-it/Cancel button or Escape."""
-    try:
-        snap = capture_window(win_info)
-        eff_boxes = boxes if boxes is not None else ocr_region(snap)
-        btn = next(
-            (
-                b
-                for b in sorted(eff_boxes, key=lambda item: item.rect.y, reverse=True)
-                if b.text.strip().casefold() in _ALERT_DISMISS_LABELS
-            ),
-            None,
-        )
-        if btn is not None:
-            sx, sy = snap.rect_to_screen_center(btn.rect)
-            click_screen_point(sx, sy)
-            time.sleep(0.12)
-            return
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("Alert button click fallback to Escape: %s", exc)
-    press_escape()
-    time.sleep(0.10)
+    eff_pid = (
+        int(pid)
+        if pid is not None
+        else int(_wx_ax._get_running_wechat_pid(required=False) or 0)
+    )
+    alert_wid = int(win_info.get("window_id", 0))
+    with target_window_context(eff_pid, alert_wid):
+        try:
+            snap = capture_window(win_info)
+            eff_boxes = boxes if boxes is not None else ocr_region(snap)
+            btn = next(
+                (
+                    b
+                    for b in sorted(
+                        eff_boxes, key=lambda item: item.rect.y, reverse=True
+                    )
+                    if b.text.strip().casefold() in _ALERT_DISMISS_LABELS
+                ),
+                None,
+            )
+            if btn is not None:
+                sx, sy = snap.rect_to_screen_center(btn.rect)
+                click_screen_point(sx, sy)
+                time.sleep(0.12)
+                return
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Alert button click fallback to Escape: %s", exc)
+        press_escape()
+        time.sleep(0.10)
 
 
 def _has_same_bounds_sibling(
@@ -2414,12 +2429,12 @@ def _check_post_action_alerts(
         boxes = ocr_region(snap)
         alert = _classify_alert_boxes(boxes)
         if alert is not None:
-            _dismiss_alert_window(win, boxes)
+            _dismiss_alert_window(win, boxes, pid=pid)
             raise ForwardMessageError(alert[0], alert[1], alert[2])
         if win["bounds"].width < 480.0 and win["bounds"].height < 300.0:
             if any(b.text.strip().casefold() in _ALERT_DISMISS_LABELS for b in boxes):
                 notice = " ".join(b.text.strip() for b in boxes if b.text.strip())
-                _dismiss_alert_window(win, boxes)
+                _dismiss_alert_window(win, boxes, pid=pid)
                 raise ForwardMessageError(
                     "forward_rejected_by_wechat",
                     f"WeChat rejected forwarding with notice: {notice}",
@@ -2443,89 +2458,104 @@ def _close_session_picker_window(
     if find_wechat_window_by_id(pid, picker_wid) is None:
         return True
 
-    try:
-        p_win = find_wechat_window_by_id(pid, picker_wid)
-        if p_win is not None:
-            _raise_picker_if_needed(pid, picker_wid, p_win)
-            reuse_cached = (
-                latest_snap is not None
-                and latest_snap.window_id == picker_wid
-                and latest_snap.bounds == p_win["bounds"]
-            )
-            snap = latest_snap if reuse_cached else capture_window(p_win)
-            boxes = (latest_boxes if reuse_cached and latest_boxes is not None else ocr_region(snap))
-            lay = (
-                latest_layout
-                if reuse_cached and latest_layout is not None
-                else detect_session_picker_layout(snap.image_1x, boxes)
-            )
-            r_state = inspect_picker_right_pane(snap, lay, boxes)
-            if r_state.cancel_box is not None:
-                c_probe = Rect(
-                    r_state.cancel_box.rect.x - 8.0,
-                    r_state.cancel_box.rect.y - 4.0,
-                    r_state.cancel_box.rect.width + 16.0,
-                    r_state.cancel_box.rect.height + 8.0,
-                )
-                g_hits, g_tot = count_wechat_green_in_rect(snap.image_1x, c_probe)
-                if g_tot == 0 or (g_hits / g_tot) < 0.05:
-                    cx, cy = snap.rect_to_screen_center(r_state.cancel_box.rect)
-                    click_screen_point(cx, cy)
-                    if poll_until(
-                        lambda: True if find_wechat_window_by_id(pid, picker_wid) is None else None,
-                        timeout=0.75,
-                        interval=0.08,
-                        sleep_first=True,
-                    ):
-                        return True
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("Cancel button click on SessionPickerWindow fell back: %s", exc)
-
-    for _ in range(2):
-        p_cur = find_wechat_window_by_id(pid, picker_wid)
-        if p_cur is None:
-            return True
-        _raise_picker_if_needed(pid, picker_wid, p_cur)
-        press_escape()
-        if poll_until(
-            lambda: True if find_wechat_window_by_id(pid, picker_wid) is None else None,
-            timeout=0.55,
-            interval=0.08,
-            sleep_first=True,
-        ):
-            return True
-
-    p_win = find_wechat_window_by_id(pid, picker_wid)
-    if p_win is not None and not _has_same_bounds_sibling(pid, picker_wid, p_win["bounds"]):
+    with target_window_context(pid, picker_wid):
         try:
-            app_ref = AXUIElementCreateApplication(pid)
-            b: Rect = p_win["bounds"]
-            for ax_win in ax_get(app_ref, kAXWindowsAttribute) or []:
-                pos = axvalue_to_point(ax_get(ax_win, kAXPositionAttribute))
-                sz = axvalue_to_size(ax_get(ax_win, kAXSizeAttribute))
-                if (
-                    pos is not None
-                    and sz is not None
-                    and abs(pos[0] - b.x) <= 8.0
-                    and abs(pos[1] - b.y) <= 8.0
-                    and abs(sz[0] - b.width) <= 12.0
-                    and abs(sz[1] - b.height) <= 12.0
-                ):
-                    close_btn = ax_get(ax_win, kAXCloseButtonAttribute)
-                    if close_btn is not None:
-                        AXUIElementPerformAction(close_btn, kAXPressAction)
-                        break
+            p_win = find_wechat_window_by_id(pid, picker_wid)
+            if p_win is not None:
+                _raise_picker_if_needed(pid, picker_wid, p_win)
+                reuse_cached = (
+                    latest_snap is not None
+                    and latest_snap.window_id == picker_wid
+                    and latest_snap.bounds == p_win["bounds"]
+                )
+                snap = latest_snap if reuse_cached else capture_window(p_win)
+                boxes = (
+                    latest_boxes
+                    if reuse_cached and latest_boxes is not None
+                    else ocr_region(snap)
+                )
+                lay = (
+                    latest_layout
+                    if reuse_cached and latest_layout is not None
+                    else detect_session_picker_layout(snap.image_1x, boxes)
+                )
+                r_state = inspect_picker_right_pane(snap, lay, boxes)
+                if r_state.cancel_box is not None:
+                    c_probe = Rect(
+                        r_state.cancel_box.rect.x - 8.0,
+                        r_state.cancel_box.rect.y - 4.0,
+                        r_state.cancel_box.rect.width + 16.0,
+                        r_state.cancel_box.rect.height + 8.0,
+                    )
+                    g_hits, g_tot = count_wechat_green_in_rect(snap.image_1x, c_probe)
+                    if g_tot == 0 or (g_hits / g_tot) < 0.05:
+                        cx, cy = snap.rect_to_screen_center(r_state.cancel_box.rect)
+                        click_screen_point(cx, cy)
+                        if poll_until(
+                            lambda: True
+                            if find_wechat_window_by_id(pid, picker_wid) is None
+                            else None,
+                            timeout=0.75,
+                            interval=0.08,
+                            sleep_first=True,
+                        ):
+                            return True
         except Exception as exc:  # noqa: BLE001
-            logger.debug("AXCloseButton fallback on SessionPickerWindow skipped: %s", exc)
+            logger.debug("Cancel button click on SessionPickerWindow fell back: %s", exc)
 
-    return bool(
-        poll_until(
-            lambda: True if find_wechat_window_by_id(pid, picker_wid) is None else None,
-            timeout=0.60,
-            interval=0.08,
-            sleep_first=True,
+        for _ in range(2):
+            p_cur = find_wechat_window_by_id(pid, picker_wid)
+            if p_cur is None:
+                return True
+            _raise_picker_if_needed(pid, picker_wid, p_cur)
+            press_escape()
+            if poll_until(
+                lambda: True
+                if find_wechat_window_by_id(pid, picker_wid) is None
+                else None,
+                timeout=0.55,
+                interval=0.08,
+                sleep_first=True,
+            ):
+                return True
+
+        p_win = find_wechat_window_by_id(pid, picker_wid)
+        if p_win is not None and not _has_same_bounds_sibling(
+            pid, picker_wid, p_win["bounds"]
+        ):
+            try:
+                app_ref = AXUIElementCreateApplication(pid)
+                b: Rect = p_win["bounds"]
+                for ax_win in ax_get(app_ref, kAXWindowsAttribute) or []:
+                    pos = axvalue_to_point(ax_get(ax_win, kAXPositionAttribute))
+                    sz = axvalue_to_size(ax_get(ax_win, kAXSizeAttribute))
+                    if (
+                        pos is not None
+                        and sz is not None
+                        and abs(pos[0] - b.x) <= 8.0
+                        and abs(pos[1] - b.y) <= 8.0
+                        and abs(sz[0] - b.width) <= 12.0
+                        and abs(sz[1] - b.height) <= 12.0
+                    ):
+                        close_btn = ax_get(ax_win, kAXCloseButtonAttribute)
+                        if close_btn is not None:
+                            AXUIElementPerformAction(close_btn, kAXPressAction)
+                            break
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(
+                    "AXCloseButton fallback on SessionPickerWindow skipped: %s", exc
+                )
+
+        return bool(
+            poll_until(
+                lambda: True
+                if find_wechat_window_by_id(pid, picker_wid) is None
+                else None,
+                timeout=0.60,
+                interval=0.08,
+                sleep_first=True,
+            )
         )
-    )
 
 
 def _paste_leave_message_and_click_send(
@@ -2813,118 +2843,127 @@ def forward_message_from_open_chat(
 
     with preserve_general_pasteboard():
         try:
-            snapshot, message_area, upward_sign = scroll_to_bottom(pid)
-            target_cand, snapshot, message_area = _find_target_candidate_in_history(
-                pid, main_wid, req, snapshot, message_area, upward_sign, scroll_state
-            )
-
-            if target_cand.kind == "voice":
-                raise ForwardMessageError(
-                    "voice_not_forwardable",
-                    "WeChat does not support forwarding voice messages (or voice transcript sub-bubbles). "
-                    "Call `fetch_messages_by_chat(transcribe_voice=True)` and send the transcript via "
-                    "`reply_to_messages_by_chat` instead.",
-                )
-            if target_cand.kind == "red_packet":
-                raise ForwardMessageError(
-                    "message_not_forwardable",
-                    "WeChat Red Packets and Transfers cannot be forwarded.",
-                    {"reason": "red_packet_or_transfer"},
-                )
-            if target_cand.is_expired_card:
-                raise ForwardMessageError(
-                    "message_not_downloaded",
-                    "Target file card has expired or been cleared in WeChat and cannot be forwarded.",
+            with target_window_context(pid, main_wid):
+                snapshot, message_area, upward_sign = scroll_to_bottom(pid)
+                target_cand, snapshot, message_area = _find_target_candidate_in_history(
+                    pid, main_wid, req, snapshot, message_area, upward_sign, scroll_state
                 )
 
-            target_cand, snapshot, message_area = _nudge_candidate_into_view(
-                pid,
-                main_wid,
-                target_cand,
-                req,
-                snapshot,
-                message_area,
-                upward_sign,
-                scroll_state,
-            )
-
-            pre_wids = {
-                int(w["window_id"])
-                for w in list_all_wechat_cgwindows(pid, min_width=32.0, min_height=20.0)
-            }
-            verdict = ForwardMenuVerdict(menu_detected=False)
-            for secondary in (False, True):
-                rc_lx, rc_ly = compute_forward_right_click_point(
-                    target_cand, message_area, secondary=secondary
-                )
-                rc_sx, rc_sy = snapshot.to_screen_point(rc_lx, rc_ly)
-                right_click_screen_point(rc_sx, rc_sy)
-                menu_may_be_open = True
-                time.sleep(0.16)
-                verdict = _capture_forward_context_menu(
-                    pid, main_wid, pre_wids, rc_sx, rc_sy, target_cand.kind, timeout=1.05
-                )
-                if verdict.menu_detected:
-                    break
-
-            if not verdict.menu_detected:
-                press_escape()
-                time.sleep(0.08)
-                menu_may_be_open = False
-                raise ForwardMessageError(
-                    "forward_menu_not_found",
-                    "Context menu did not appear after right-clicking target message.",
-                )
-
-            if verdict.forward_point is None:
-                press_escape()
-                time.sleep(0.08)
-                menu_may_be_open = False
-                err_code = verdict.reject_code or "message_not_forwardable"
-                if err_code == "voice_not_forwardable":
+                if target_cand.kind == "voice":
                     raise ForwardMessageError(
                         "voice_not_forwardable",
-                        "Target bubble is a WeChat voice message without a 'Forward...' action. "
-                        "Use `fetch_messages_by_chat(transcribe_voice=True)` + `reply_to_messages_by_chat`.",
+                        "WeChat does not support forwarding voice messages (or voice transcript sub-bubbles). "
+                        "Call `fetch_messages_by_chat(transcribe_voice=True)` and send the transcript via "
+                        "`reply_to_messages_by_chat` instead.",
                     )
-                if err_code == "message_not_downloaded":
+                if target_cand.kind == "red_packet":
+                    raise ForwardMessageError(
+                        "message_not_forwardable",
+                        "WeChat Red Packets and Transfers cannot be forwarded.",
+                        {"reason": "red_packet_or_transfer"},
+                    )
+                if target_cand.is_expired_card:
                     raise ForwardMessageError(
                         "message_not_downloaded",
-                        "Target media/file has not been downloaded yet in WeChat. "
-                        "Call `download_chat_media` first, then retry forwarding.",
-                        {"menu_items": list(verdict.menu_items)},
+                        "Target file card has expired or been cleared in WeChat and cannot be forwarded.",
                     )
-                raise ForwardMessageError(
-                    err_code,
-                    "Target message context menu does not offer a 'Forward...' / '转发...' action.",
-                    {
-                        "reason": verdict.reject_reason or "unsupported_type",
-                        "menu_items": list(verdict.menu_items),
-                    },
+
+                target_cand, snapshot, message_area = _nudge_candidate_into_view(
+                    pid,
+                    main_wid,
+                    target_cand,
+                    req,
+                    snapshot,
+                    message_area,
+                    upward_sign,
+                    scroll_state,
                 )
 
-            if (
-                req.message_type != "any"
-                and verdict.resolved_type is not None
-                and verdict.resolved_type != req.message_type
-            ):
-                press_escape()
-                time.sleep(0.08)
+                pre_wids = {
+                    int(w["window_id"])
+                    for w in list_all_wechat_cgwindows(
+                        pid, min_width=32.0, min_height=20.0
+                    )
+                }
+                verdict = ForwardMenuVerdict(menu_detected=False)
+                for secondary in (False, True):
+                    rc_lx, rc_ly = compute_forward_right_click_point(
+                        target_cand, message_area, secondary=secondary
+                    )
+                    rc_sx, rc_sy = snapshot.to_screen_point(rc_lx, rc_ly)
+                    right_click_screen_point(rc_sx, rc_sy)
+                    menu_may_be_open = True
+                    time.sleep(0.16)
+                    verdict = _capture_forward_context_menu(
+                        pid,
+                        main_wid,
+                        pre_wids,
+                        rc_sx,
+                        rc_sy,
+                        target_cand.kind,
+                        timeout=1.05,
+                    )
+                    if verdict.menu_detected:
+                        break
+
+                if not verdict.menu_detected:
+                    press_escape()
+                    time.sleep(0.08)
+                    menu_may_be_open = False
+                    raise ForwardMessageError(
+                        "forward_menu_not_found",
+                        "Context menu did not appear after right-clicking target message.",
+                    )
+
+                if verdict.forward_point is None:
+                    press_escape()
+                    time.sleep(0.08)
+                    menu_may_be_open = False
+                    err_code = verdict.reject_code or "message_not_forwardable"
+                    if err_code == "voice_not_forwardable":
+                        raise ForwardMessageError(
+                            "voice_not_forwardable",
+                            "Target bubble is a WeChat voice message without a 'Forward...' action. "
+                            "Use `fetch_messages_by_chat(transcribe_voice=True)` + `reply_to_messages_by_chat`.",
+                        )
+                    if err_code == "message_not_downloaded":
+                        raise ForwardMessageError(
+                            "message_not_downloaded",
+                            "Target media/file has not been downloaded yet in WeChat. "
+                            "Call `download_chat_media` first, then retry forwarding.",
+                            {"menu_items": list(verdict.menu_items)},
+                        )
+                    raise ForwardMessageError(
+                        err_code,
+                        "Target message context menu does not offer a 'Forward...' / '转发...' action.",
+                        {
+                            "reason": verdict.reject_reason or "unsupported_type",
+                            "menu_items": list(verdict.menu_items),
+                        },
+                    )
+
+                if (
+                    req.message_type != "any"
+                    and verdict.resolved_type is not None
+                    and verdict.resolved_type != req.message_type
+                ):
+                    press_escape()
+                    time.sleep(0.08)
+                    menu_may_be_open = False
+                    raise ForwardMessageError(
+                        "message_type_mismatch",
+                        f"Matched bubble opened a {verdict.resolved_type!r} context menu, "
+                        f"which does not match requested message_type={req.message_type!r}.",
+                        {
+                            "expected_message_type": req.message_type,
+                            "actual_message_type": verdict.resolved_type,
+                            "menu_items": list(verdict.menu_items),
+                        },
+                    )
+
+                click_screen_point(verdict.forward_point[0], verdict.forward_point[1])
                 menu_may_be_open = False
-                raise ForwardMessageError(
-                    "message_type_mismatch",
-                    f"Matched bubble opened a {verdict.resolved_type!r} context menu, "
-                    f"which does not match requested message_type={req.message_type!r}.",
-                    {
-                        "expected_message_type": req.message_type,
-                        "actual_message_type": verdict.resolved_type,
-                        "menu_items": list(verdict.menu_items),
-                    },
-                )
-
-            click_screen_point(verdict.forward_point[0], verdict.forward_point[1])
-            menu_may_be_open = False
-            time.sleep(0.20)
+                time.sleep(0.20)
 
             picker_wid, latest_picker_snap, latest_picker_boxes = (
                 _wait_for_session_picker_or_alert(pid, main_wid, pre_wids, timeout=2.8)
@@ -2935,30 +2974,33 @@ def forward_message_from_open_chat(
 
             verified_recipients: list[str] = []
             expected_selected = 0
-            for target_recipient in req.to_chat_names:
-                prev_expected = expected_selected
-                (
-                    resolved_rec,
-                    expected_selected,
-                    latest_picker_snap,
-                    latest_picker_layout,
-                    latest_picker_boxes,
-                ) = _search_and_select_single_recipient(
-                    pid,
-                    main_wid,
-                    picker_wid,
-                    pre_wids,
-                    target_recipient,
-                    expected_selected,
-                    verified_recipients,
-                    latest_picker_snap,
-                    latest_picker_layout,
-                )
-                if expected_selected > prev_expected and not any(
-                    is_same_chat_name(v, resolved_rec, allow_file_transfer_alias=True)
-                    for v in verified_recipients
-                ):
-                    verified_recipients.append(resolved_rec)
+            with target_window_context(pid, picker_wid):
+                for target_recipient in req.to_chat_names:
+                    prev_expected = expected_selected
+                    (
+                        resolved_rec,
+                        expected_selected,
+                        latest_picker_snap,
+                        latest_picker_layout,
+                        latest_picker_boxes,
+                    ) = _search_and_select_single_recipient(
+                        pid,
+                        main_wid,
+                        picker_wid,
+                        pre_wids,
+                        target_recipient,
+                        expected_selected,
+                        verified_recipients,
+                        latest_picker_snap,
+                        latest_picker_layout,
+                    )
+                    if expected_selected > prev_expected and not any(
+                        is_same_chat_name(
+                            v, resolved_rec, allow_file_transfer_alias=True
+                        )
+                        for v in verified_recipients
+                    ):
+                        verified_recipients.append(resolved_rec)
 
             matched_payload = _format_matched_message_payload(
                 target_cand, verdict.resolved_type
@@ -2996,17 +3038,18 @@ def forward_message_from_open_chat(
                     ),
                 }
 
-            _paste_leave_message_and_click_send(
-                pid,
-                main_wid,
-                picker_wid,
-                pre_wids,
-                req.leave_message,
-                expected_selected,
-                latest_picker_snap,
-                latest_picker_layout,
-                latest_picker_boxes,
-            )
+            with target_window_context(pid, picker_wid):
+                _paste_leave_message_and_click_send(
+                    pid,
+                    main_wid,
+                    picker_wid,
+                    pre_wids,
+                    req.leave_message,
+                    expected_selected,
+                    latest_picker_snap,
+                    latest_picker_layout,
+                    latest_picker_boxes,
+                )
             picker_wid = None
 
             return {
@@ -3040,8 +3083,11 @@ def forward_message_from_open_chat(
                         min_height=64.0,
                         exclude_window_ids=excluded_cleanup,
                     ):
-                        if lingering["bounds"].width < 480.0 and lingering["bounds"].height < 320.0:
-                            _dismiss_alert_window(lingering)
+                        if (
+                            lingering["bounds"].width < 480.0
+                            and lingering["bounds"].height < 320.0
+                        ):
+                            _dismiss_alert_window(lingering, pid=pid)
                         else:
                             _close_session_picker_window(pid, int(lingering["window_id"]))
                 except Exception:  # noqa: BLE001
@@ -3082,12 +3128,13 @@ def forward_message_from_open_chat(
                         if cur_layout.message_area is not None:
                             eff_ma = cur_layout.message_area
                     if eff_ma is not None:
-                        _scroll_down_until_bottom(
-                            pid,
-                            cur_snap,
-                            eff_ma,
-                            -upward_sign,
-                            max_rounds=18,
-                        )
+                        with target_window_context(pid, main_wid):
+                            _scroll_down_until_bottom(
+                                pid,
+                                cur_snap,
+                                eff_ma,
+                                -upward_sign,
+                                max_rounds=18,
+                            )
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("Viewport bottom restore after forward skipped: %s", exc)

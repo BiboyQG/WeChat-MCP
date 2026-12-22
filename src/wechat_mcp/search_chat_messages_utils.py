@@ -43,6 +43,7 @@ from .forwarded_messages_utils import (
 )
 from .logging_config import logger
 from .wechat_errors import find_wechat_operation_error
+from .wechat_input import require_foreground_session, target_window_context
 from .wechat_vision import (
     MAIN_WINDOW_TITLES,
     OCRTextBox,
@@ -1780,76 +1781,94 @@ def verify_chat_exists_zero_click(
             if g_name not in aggregated_groups:
                 aggregated_groups.append(g_name)
 
-    try:
-        _wx_ax.focus_and_type_search(cleaned)
-        search_list = _wx_ax.get_search_list(timeout=2.0)
-        seen_sections: list[str] = []
-        prev_bottom_sec: str | None = None
-        expanded_sections: set[str] = set()
-        last_sig: tuple[tuple[str, float], ...] | None = None
-        stable = 0
-        center = _wx_ax.get_list_center(search_list)
+    search_pid = _wx_ax._get_running_wechat_pid(required=False)
+    with require_foreground_session(
+        search_pid,
+        reason="verify_chat_global_search",
+        extra={"chat_name": cleaned},
+    ):
+        try:
+            if search_pid is not None:
+                try:
+                    main_w = _wx_vis.find_main_wechat_window(search_pid)
+                    ensure_main_window_frontmost(
+                        search_pid,
+                        int(main_w["window_id"]),
+                        main_w["bounds"],
+                        str(main_w.get("title") or "Weixin"),
+                    )
+                except Exception as exc:
+                    if find_wechat_operation_error(exc) is not None:
+                        raise
+            _wx_ax.focus_and_type_search(cleaned)
+            search_list = _wx_ax.get_search_list(timeout=2.0)
+            seen_sections: list[str] = []
+            prev_bottom_sec: str | None = None
+            expanded_sections: set[str] = set()
+            last_sig: tuple[tuple[str, float], ...] | None = None
+            stable = 0
+            center = _wx_ax.get_list_center(search_list)
 
-        for step in range(16):
-            entries = _wx_ax._collect_search_entries(search_list)
-            if not entries:
-                break
-            top_sec, bottom_sec = _wx_ax._resolve_frame_sections(
-                entries, seen_sections, prev_bottom_sec
-            )
-            _merge_candidates(entries, top_sec)
-
-            # Read-only lookup: NEVER click `matched_el`!
-            matched_el = _wx_ax._find_exact_match_in_entries(
-                entries,
-                cleaned,
-                default_section=top_sec,
-                expected_kind=None,
-                allow_most_used_fallback=True,
-            )
-            if matched_el is not None:
-                return _wx_ax._resolved_element_title(matched_el, cleaned), {
-                    "contacts": aggregated_contacts[:15],
-                    "group_chats": aggregated_groups[:15],
-                }
-
-            # Expanding 'View All' inside Cmd+F only unfolds popover rows and never opens a chat.
-            expanded_now = False
-            for sec in ("Contacts", "Group Chats"):
-                if sec not in expanded_sections and _wx_ax._expand_section_in_entries(
-                    entries, sec, default_section=top_sec
-                ):
-                    expanded_sections.add(sec)
-                    expanded_now = True
-                    search_list = _wx_ax.get_search_list(timeout=1.5)
-                    center = _wx_ax.get_list_center(search_list)
+            for step in range(16):
+                entries = _wx_ax._collect_search_entries(search_list)
+                if not entries:
                     break
-            if expanded_now:
-                last_sig = None
-                stable = 0
-                continue
+                top_sec, bottom_sec = _wx_ax._resolve_frame_sections(
+                    entries, seen_sections, prev_bottom_sec
+                )
+                _merge_candidates(entries, top_sec)
 
-            headers = _wx_ax._build_section_headers(entries)
-            if "Chat History" in headers or "Internet search results" in headers:
-                break
+                # Read-only lookup: NEVER click `matched_el`!
+                matched_el = _wx_ax._find_exact_match_in_entries(
+                    entries,
+                    cleaned,
+                    default_section=top_sec,
+                    expected_kind=None,
+                    allow_most_used_fallback=True,
+                )
+                if matched_el is not None:
+                    return _wx_ax._resolved_element_title(matched_el, cleaned), {
+                        "contacts": aggregated_contacts[:15],
+                        "group_chats": aggregated_groups[:15],
+                    }
 
-            sig = tuple((e.text, round(e.y, 0)) for e in entries[-4:])
-            if sig == last_sig:
-                stable += 1
-                if stable >= 2:
+                # Expanding 'View All' inside Cmd+F only unfolds popover rows and never opens a chat.
+                expanded_now = False
+                for sec in ("Contacts", "Group Chats"):
+                    if sec not in expanded_sections and _wx_ax._expand_section_in_entries(
+                        entries, sec, default_section=top_sec
+                    ):
+                        expanded_sections.add(sec)
+                        expanded_now = True
+                        search_list = _wx_ax.get_search_list(timeout=1.5)
+                        center = _wx_ax.get_list_center(search_list)
+                        break
+                if expanded_now:
+                    last_sig = None
+                    stable = 0
+                    continue
+
+                headers = _wx_ax._build_section_headers(entries)
+                if "Chat History" in headers or "Internet search results" in headers:
                     break
-            else:
-                last_sig = sig
-                stable = 0
 
-            prev_bottom_sec = bottom_sec
-            _wx_ax.scroll_popup_down(search_list, center=center)
-    except Exception as exc:
-        if find_wechat_operation_error(exc) is not None:
-            raise
-        logger.debug("Zero-click Cmd+F verification encountered error: %s", exc)
-    finally:
-        _wx_ax.dismiss_search_popup_if_open()
+                sig = tuple((e.text, round(e.y, 0)) for e in entries[-4:])
+                if sig == last_sig:
+                    stable += 1
+                    if stable >= 2:
+                        break
+                else:
+                    last_sig = sig
+                    stable = 0
+
+                prev_bottom_sec = bottom_sec
+                _wx_ax.scroll_popup_down(search_list, center=center)
+        except Exception as exc:
+            if find_wechat_operation_error(exc) is not None:
+                raise
+            logger.debug("Zero-click Cmd+F verification encountered error: %s", exc)
+        finally:
+            _wx_ax.dismiss_search_popup_if_open()
 
     return None, {
         "contacts": aggregated_contacts[:15],
@@ -2470,39 +2489,48 @@ def search_chat_messages_workflow(
     need_zero_click_chat_verify = False
 
     try:
-        ensure_main_window_frontmost(pid, main_wid, main_bounds, main_title)
-        _wx_ax.focus_and_type_search(cleaned_query)
+        search_win: dict[str, Any] | None = None
+        s_snap: WindowSnapshot | None = None
+        with require_foreground_session(
+            pid,
+            reason="open_search_msg_window",
+            extra={"query": cleaned_query},
+        ):
+            ensure_main_window_frontmost(pid, main_wid, main_bounds, main_title)
+            _wx_ax.focus_and_type_search(cleaned_query)
 
-        main_win_live = _wx_vis.find_main_wechat_window(pid)
-        main_bounds = main_win_live["bounds"]
-        triggered = _locate_and_click_chat_history_in_popup(
-            pid, main_bounds, preferred_chat_name=cleaned_chat
-        )
-        if not triggered:
-            _wx_ax.dismiss_search_popup_if_open()
-            if cleaned_chat is None:
-                return {
-                    "ok": True,
-                    "query": cleaned_query,
-                    "scope": "global",
-                    "order": "newest_first",
-                    "matches": [],
-                    "matched_chats": [],
-                    "returned_count": 0,
-                    "offset": 0,
-                    "limit": norm_limit,
-                    "has_more": False,
-                    "next_offset": None,
-                }
-            need_zero_click_chat_verify = True
-        else:
-            search_win, s_snap, owned_by_us = _wait_for_search_msg_window(
-                pid=pid,
-                main_wid=main_wid,
-                pre_wids=pre_wids,
-                pre_search_state=pre_search_state,
-                pre_main_z=pre_main_z,
+            main_win_live = _wx_vis.find_main_wechat_window(pid)
+            main_bounds = main_win_live["bounds"]
+            triggered = _locate_and_click_chat_history_in_popup(
+                pid, main_bounds, preferred_chat_name=cleaned_chat
             )
+            if not triggered:
+                _wx_ax.dismiss_search_popup_if_open()
+                if cleaned_chat is None:
+                    return {
+                        "ok": True,
+                        "query": cleaned_query,
+                        "scope": "global",
+                        "order": "newest_first",
+                        "matches": [],
+                        "matched_chats": [],
+                        "returned_count": 0,
+                        "offset": 0,
+                        "limit": norm_limit,
+                        "has_more": False,
+                        "next_offset": None,
+                    }
+                need_zero_click_chat_verify = True
+            else:
+                search_win, s_snap, owned_by_us = _wait_for_search_msg_window(
+                    pid=pid,
+                    main_wid=main_wid,
+                    pre_wids=pre_wids,
+                    pre_search_state=pre_search_state,
+                    pre_main_z=pre_main_z,
+                )
+
+        if triggered and search_win is not None and s_snap is not None:
             search_wid = int(search_win["window_id"])
             layout = detect_search_msg_window_layout(s_snap.image_1x)
             logger.info(
@@ -2517,32 +2545,33 @@ def search_chat_messages_workflow(
             )
             clicker = _LeftPaneSingleClicker()
 
-            if cleaned_chat is not None:
-                single_res = _execute_single_chat_search(
-                    pid=pid,
-                    search_wid=search_wid,
-                    initial_snap=s_snap,
-                    initial_layout=layout,
-                    cleaned_query=cleaned_query,
-                    cleaned_chat=cleaned_chat,
-                    limit=norm_limit,
-                    offset=norm_offset,
-                    clicker=clicker,
-                )
-                if single_res is not None:
-                    return single_res
-                need_zero_click_chat_verify = True
-            else:
-                return _execute_global_search(
-                    pid=pid,
-                    search_wid=search_wid,
-                    initial_snap=s_snap,
-                    initial_layout=layout,
-                    cleaned_query=cleaned_query,
-                    limit=norm_limit,
-                    max_chats=norm_max_chats,
-                    clicker=clicker,
-                )
+            with target_window_context(pid, search_wid):
+                if cleaned_chat is not None:
+                    single_res = _execute_single_chat_search(
+                        pid=pid,
+                        search_wid=search_wid,
+                        initial_snap=s_snap,
+                        initial_layout=layout,
+                        cleaned_query=cleaned_query,
+                        cleaned_chat=cleaned_chat,
+                        limit=norm_limit,
+                        offset=norm_offset,
+                        clicker=clicker,
+                    )
+                    if single_res is not None:
+                        return single_res
+                    need_zero_click_chat_verify = True
+                else:
+                    return _execute_global_search(
+                        pid=pid,
+                        search_wid=search_wid,
+                        initial_snap=s_snap,
+                        initial_layout=layout,
+                        cleaned_query=cleaned_query,
+                        limit=norm_limit,
+                        max_chats=norm_max_chats,
+                        clicker=clicker,
+                    )
     finally:
         try:
             _wx_ax.dismiss_search_popup_if_open()

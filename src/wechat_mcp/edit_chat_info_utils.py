@@ -29,6 +29,7 @@ from .wechat_accessibility import (
     press_escape,
     press_return,
 )
+from .wechat_input import require_foreground_session
 from .wechat_vision import (
     EXCLUDED_MAIN_WINDOW_TITLES,
     OCRTextBox,
@@ -1656,92 +1657,99 @@ def edit_contact_info(
         if is_ov:
             pre_profile_ids.add(d_snap.window_id)
 
-        card_snap, card_rect, card_boxes, is_modal_form = (
-            _open_contact_profile_or_edit_form(
-                pid,
-                d_snap,
-                d_rect,
-                d_boxes,
-                pre_profile_ids,
-                need_remark=(norm_remark is not None),
-                need_description=(norm_desc is not None),
+        with require_foreground_session(
+            pid,
+            reason="contact_profile_popover",
+            extra={"chat_name": chat_name},
+        ):
+            card_snap, card_rect, card_boxes, is_modal_form = (
+                _open_contact_profile_or_edit_form(
+                    pid,
+                    d_snap,
+                    d_rect,
+                    d_boxes,
+                    pre_profile_ids,
+                    need_remark=(norm_remark is not None),
+                    need_description=(norm_desc is not None),
+                )
             )
-        )
-        card_win_info = {
-            "window_id": card_snap.window_id,
-            "title": card_snap.title,
-            "bounds": card_snap.bounds,
-        }
-        neutral_pt = card_snap.to_screen_point(24.0, 18.0)
+            card_win_info = {
+                "window_id": card_snap.window_id,
+                "title": card_snap.title,
+                "bounds": card_snap.bounds,
+            }
+            neutral_pt = card_snap.to_screen_point(24.0, 18.0)
 
-        if norm_remark is not None:
-            _edit_contact_card_field(
-                pid,
-                card_snap,
-                card_rect,
-                card_boxes,
-                norm_remark,
-                is_modal_form=is_modal_form,
-                is_multiline=False,
-                neutral_pt=neutral_pt,
-                target_labels=_CONTACT_REMARK_LABELS,
-                placeholder_phrases=_CONTACT_REMARK_PLACEHOLDERS,
-                field_display_name="Remark/备注",
-            )
-            updated_fields.append("remark")
+            if norm_remark is not None:
+                _edit_contact_card_field(
+                    pid,
+                    card_snap,
+                    card_rect,
+                    card_boxes,
+                    norm_remark,
+                    is_modal_form=is_modal_form,
+                    is_multiline=False,
+                    neutral_pt=neutral_pt,
+                    target_labels=_CONTACT_REMARK_LABELS,
+                    placeholder_phrases=_CONTACT_REMARK_PLACEHOLDERS,
+                    field_display_name="Remark/备注",
+                )
+                updated_fields.append("remark")
+                if norm_desc is not None:
+                    card_snap = capture_window(card_win_info)
+                    card_boxes = ocr_region(card_snap)
+                    card_rect = Rect(
+                        0.0, 0.0, card_snap.bounds.width, card_snap.bounds.height
+                    )
+
             if norm_desc is not None:
+                _edit_contact_card_field(
+                    pid,
+                    card_snap,
+                    card_rect,
+                    card_boxes,
+                    norm_desc,
+                    is_modal_form=is_modal_form,
+                    is_multiline=True,
+                    neutral_pt=neutral_pt,
+                    target_labels=_CONTACT_DESC_LABELS,
+                    placeholder_phrases=_CONTACT_DESC_PLACEHOLDERS,
+                    field_display_name="Description/描述",
+                )
+                updated_fields.append("description")
+
+            if is_modal_form:
                 card_snap = capture_window(card_win_info)
                 card_boxes = ocr_region(card_snap)
-                card_rect = Rect(0.0, 0.0, card_snap.bounds.width, card_snap.bounds.height)
-
-        if norm_desc is not None:
-            _edit_contact_card_field(
-                pid,
-                card_snap,
-                card_rect,
-                card_boxes,
-                norm_desc,
-                is_modal_form=is_modal_form,
-                is_multiline=True,
-                neutral_pt=neutral_pt,
-                target_labels=_CONTACT_DESC_LABELS,
-                placeholder_phrases=_CONTACT_DESC_PLACEHOLDERS,
-                field_display_name="Description/描述",
-            )
-            updated_fields.append("description")
-
-        if is_modal_form:
-            card_snap = capture_window(card_win_info)
-            card_boxes = ocr_region(card_snap)
-            err_notice = find_save_error_notice(card_boxes)
-            if err_notice is not None:
-                raise ChatInfoEditError(
-                    "save_failed", f"WeChat reported save error: {err_notice}"
-                )
-            confirm_box = find_bottom_action_box(
-                card_boxes, _CONFIRM_LABELS, min_y=card_snap.bounds.height * 0.50
-            )
-            if confirm_box is None:
-                raise ChatInfoEditError(
-                    "confirm_button_not_found",
-                    "Could not locate OK/确定 confirm button on Edit Contact form.",
-                )
-            csx, csy = card_snap.rect_to_screen_center(confirm_box.rect)
-            click_screen_point(csx, csy)
-            time.sleep(0.26)
-        else:
-            # Verify no save error toast appeared on inline commit.
-            try:
-                chk_boxes = ocr_region(capture_window(card_win_info))
-                err_notice = find_save_error_notice(chk_boxes)
+                err_notice = find_save_error_notice(card_boxes)
                 if err_notice is not None:
                     raise ChatInfoEditError(
                         "save_failed", f"WeChat reported save error: {err_notice}"
                     )
-            except ChatInfoEditError:
-                raise
-            except Exception:
-                pass
+                confirm_box = find_bottom_action_box(
+                    card_boxes, _CONFIRM_LABELS, min_y=card_snap.bounds.height * 0.50
+                )
+                if confirm_box is None:
+                    raise ChatInfoEditError(
+                        "confirm_button_not_found",
+                        "Could not locate OK/确定 confirm button on Edit Contact form.",
+                    )
+                csx, csy = card_snap.rect_to_screen_center(confirm_box.rect)
+                click_screen_point(csx, csy)
+                time.sleep(0.26)
+            else:
+                # Verify no save error toast appeared on inline commit.
+                try:
+                    chk_boxes = ocr_region(capture_window(card_win_info))
+                    err_notice = find_save_error_notice(chk_boxes)
+                    if err_notice is not None:
+                        raise ChatInfoEditError(
+                            "save_failed", f"WeChat reported save error: {err_notice}"
+                        )
+                except ChatInfoEditError:
+                    raise
+                except Exception:
+                    pass
     finally:
         if more_pt is not None:
             closed_snap = _close_drawer_and_overlays(

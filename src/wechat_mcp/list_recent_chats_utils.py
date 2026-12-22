@@ -14,6 +14,7 @@ import Vision
 from .forwarded_messages_utils import ensure_main_window_frontmost
 from .logging_config import logger
 from . import wechat_accessibility as _wx_ax
+from .wechat_input import target_window_context
 from .wechat_vision import (
     OCRTextBox,
     Rect,
@@ -2242,6 +2243,8 @@ def inspect_recent_chats(
         stationary_count = 0
         no_progress_count = 0
 
+        sidebar_ctx = target_window_context(pid, snapshot.window_id)
+        sidebar_ctx.__enter__()
         try:
             if upward_sign is None:
                 needs_rewind = True
@@ -2381,6 +2384,7 @@ def inspect_recent_chats(
                     )
                 finally:
                     _wx_ax.invalidate_main_window_cache()
+            sidebar_ctx.__exit__(None, None, None)
 
     if default_single_frame or exhausted:
         usable = accumulated

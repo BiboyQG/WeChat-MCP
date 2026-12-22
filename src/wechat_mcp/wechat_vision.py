@@ -1060,6 +1060,14 @@ def capture_window(window_info: dict[str, Any]) -> WindowSnapshot:
         if _query_window_sharing_state(window_id) == 0:
             _raise_window_sharing_disabled(window_id, bounds)
 
+    from .wechat_input import note_captured_window
+
+    note_captured_window(
+        window_id=window_id,
+        bounds=bounds,
+        layer=int(window_info.get("layer", 0)),
+    )
+
     return WindowSnapshot(
         window_id=window_id,
         title=str(window_info.get("title", "")),

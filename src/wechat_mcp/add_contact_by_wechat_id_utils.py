@@ -8,6 +8,7 @@ import Quartz
 
 from .logging_config import logger
 from .wechat_errors import find_wechat_operation_error
+from .wechat_input import require_foreground_session, target_window_context
 from .wechat_accessibility import (
     KEY_W,
     _collect_search_entries,
@@ -144,21 +145,24 @@ def _close_window_if_open(pid: int, title_or_titles: str | tuple[str, ...]) -> N
     if win is None:
         return
 
-    bounds: Rect = win["bounds"]
-    click_screen_point(bounds.center[0], bounds.y + 14.0)
-    time.sleep(0.08)
-    send_key_with_modifiers(KEY_W, Quartz.kCGEventFlagMaskCommand)
-    time.sleep(0.25)
+    with target_window_context(pid, int(win["window_id"])):
+        bounds: Rect = win["bounds"]
+        click_screen_point(bounds.center[0], bounds.y + 14.0)
+        time.sleep(0.08)
+        send_key_with_modifiers(KEY_W, Quartz.kCGEventFlagMaskCommand)
+        time.sleep(0.25)
 
     win = _find_window_by_titles(pid, titles)
     if win is not None:
-        press_escape()
+        with target_window_context(pid, int(win["window_id"])):
+            press_escape()
         time.sleep(0.2)
 
     win = _find_window_by_titles(pid, titles)
     if win is not None:
         b2: Rect = win["bounds"]
-        click_screen_point(b2.x + 14.0, b2.y + 14.0)
+        with target_window_context(pid, int(win["window_id"])):
+            click_screen_point(b2.x + 14.0, b2.y + 14.0)
         time.sleep(0.25)
 
 
@@ -294,7 +298,8 @@ def _click_add_to_contacts_button(pid: int, timeout: float = 5.0) -> None:
         )
         if add_btn is not None:
             logger.info("Clicking 'Add to Contacts' button at %s", add_btn.rect)
-            click_screen_point(*snap.rect_to_screen_center(add_btn.rect))
+            with target_window_context(pid, int(win["window_id"])):
+                click_screen_point(*snap.rect_to_screen_center(add_btn.rect))
             time.sleep(0.45)
             return
 
@@ -700,40 +705,48 @@ def _configure_friend_request_window(
     boxes = ocr_region(snap)
     msg_pt, remark_pt = compute_friend_request_field_points(snap.bounds, boxes)
 
-    if friending_msg is not None:
-        click_screen_point(*snap.to_screen_point(*msg_pt))
-        time.sleep(0.15)
-        paste_text(friending_msg, select_all=True)
-        time.sleep(0.2)
-        logger.info("Updated friending message text")
-
-    if remark is not None:
-        if remark_pt is None:
-            logger.warning("Could not locate Alias/Remark section in Send Friend Request window")
-        else:
-            click_screen_point(*snap.to_screen_point(*remark_pt))
+    with target_window_context(pid, int(request_window["window_id"])):
+        if friending_msg is not None:
+            click_screen_point(*snap.to_screen_point(*msg_pt))
             time.sleep(0.15)
-            paste_text(remark, select_all=True)
+            paste_text(friending_msg, select_all=True)
             time.sleep(0.2)
-            logger.info("Updated remark/alias text")
+            logger.info("Updated friending message text")
 
-    if privacy_mode == "chats_only":
-        snap, boxes = _click_privacy_option(
-            pid, snap, boxes, request_window, _PRIVACY_CHATS_ONLY_LABELS
-        )
-        logger.info("Privacy set to Chats Only")
-    else:
-        snap, boxes = _click_privacy_option(
-            pid, snap, boxes, request_window, _PRIVACY_ALL_LABELS
-        )
-        logger.info("Privacy set to Chats, Moments, WeRun, etc.")
+        if remark is not None:
+            if remark_pt is None:
+                logger.warning(
+                    "Could not locate Alias/Remark section in Send Friend Request window"
+                )
+            else:
+                click_screen_point(*snap.to_screen_point(*remark_pt))
+                time.sleep(0.15)
+                paste_text(remark, select_all=True)
+                time.sleep(0.2)
+                logger.info("Updated remark/alias text")
 
-        snap, boxes = _set_checkbox_by_title(
-            pid, snap, boxes, request_window, _HIDE_MY_POSTS_LABELS, hide_my_posts
-        )
-        snap, boxes = _set_checkbox_by_title(
-            pid, snap, boxes, request_window, _HIDE_THEIR_POSTS_LABELS, hide_their_posts
-        )
+        if privacy_mode == "chats_only":
+            snap, boxes = _click_privacy_option(
+                pid, snap, boxes, request_window, _PRIVACY_CHATS_ONLY_LABELS
+            )
+            logger.info("Privacy set to Chats Only")
+        else:
+            snap, boxes = _click_privacy_option(
+                pid, snap, boxes, request_window, _PRIVACY_ALL_LABELS
+            )
+            logger.info("Privacy set to Chats, Moments, WeRun, etc.")
+
+            snap, boxes = _set_checkbox_by_title(
+                pid, snap, boxes, request_window, _HIDE_MY_POSTS_LABELS, hide_my_posts
+            )
+            snap, boxes = _set_checkbox_by_title(
+                pid,
+                snap,
+                boxes,
+                request_window,
+                _HIDE_THEIR_POSTS_LABELS,
+                hide_their_posts,
+            )
 
     return privacy_mode, snap, boxes
 
@@ -781,26 +794,31 @@ def add_contact_by_wechat_id(
         _cleanup_friend_dialogs(pid)
 
         logger.info("Typing WeChat ID into global search")
-        focus_and_type_search(clean_id)
+        with require_foreground_session(
+            pid,
+            reason="add_contact_global_search",
+            extra={"wechat_id": clean_id},
+        ):
+            focus_and_type_search(clean_id)
 
-        if not _click_search_weixin_id_card():
-            error_msg = (
-                "Could not find a 'Search Weixin ID' entry in WeChat's global search results "
-                "(verify the ID is a valid 6-20 character WeChat ID or phone number)."
-            )
-            logger.warning(
-                "add_contact_by_wechat_id(%s) failed at Search Weixin ID step",
-                clean_id,
-            )
-            return {
-                "ok": False,
-                "error_code": "search_entry_not_found",
-                "error": error_msg,
-                "wechat_id": clean_id,
-                "stage": "search_wechat_id",
-            }
+            if not _click_search_weixin_id_card():
+                error_msg = (
+                    "Could not find a 'Search Weixin ID' entry in WeChat's global search results "
+                    "(verify the ID is a valid 6-20 character WeChat ID or phone number)."
+                )
+                logger.warning(
+                    "add_contact_by_wechat_id(%s) failed at Search Weixin ID step",
+                    clean_id,
+                )
+                return {
+                    "ok": False,
+                    "error_code": "search_entry_not_found",
+                    "error": error_msg,
+                    "wechat_id": clean_id,
+                    "stage": "search_wechat_id",
+                }
 
-        add_window = _wait_for_titled_window(pid, _ADD_CONTACTS_TITLES, timeout=5.0)
+            add_window = _wait_for_titled_window(pid, _ADD_CONTACTS_TITLES, timeout=5.0)
         if add_window is None:
             error_msg = (
                 "The 'Add Contacts' window did not appear after selecting "
@@ -911,7 +929,8 @@ def add_contact_by_wechat_id(
             }
 
         logger.info("Clicking 'OK' to send friend request at %s", ok_box.rect)
-        click_screen_point(*final_snap.rect_to_screen_center(ok_box.rect))
+        with target_window_context(pid, int(request_window["window_id"])):
+            click_screen_point(*final_snap.rect_to_screen_center(ok_box.rect))
 
         dismissed = poll_until(
             lambda: True

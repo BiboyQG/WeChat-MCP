@@ -31,6 +31,7 @@ from .edit_chat_info_utils import (
     locate_drawer_first_member_avatar,
 )
 from .logging_config import logger
+from .wechat_input import require_foreground_session, target_window_context
 from .wechat_accessibility import (
     FILE_TRANSFER_NAMES,
     _cluster_and_merge_lines,
@@ -1840,16 +1841,34 @@ def get_chat_info_for_open_chat(
         # Clear `latest_verified_drawer` before opening Profile Card so `finally`
         # always re-probes whether `Escape` also closed the drawer.
         latest_verified_drawer = None
-        card_snap, card_boxes = _open_contact_profile_card_readonly(
-            pid, d_snap, d_rect, d_boxes, pre_profile_ids
-        )
-        profile_fields = parse_contact_profile_card(
-            card_snap, card_boxes, effective_title
-        )
+        with require_foreground_session(
+            pid,
+            reason="contact_profile_popover",
+            extra={"chat_name": effective_title},
+        ):
+            card_snap, card_boxes = _open_contact_profile_card_readonly(
+                pid, d_snap, d_rect, d_boxes, pre_profile_ids
+            )
+            profile_fields = parse_contact_profile_card(
+                card_snap, card_boxes, effective_title
+            )
 
         if mute is None or pin is None:
-            press_escape()
-            time.sleep(0.16)
+            still_cards = list_wechat_overlay_windows(
+                pid,
+                min_width=80.0,
+                min_height=48.0,
+                include_aux_layer0=True,
+                exclude_window_ids=pre_profile_ids,
+            )
+            if still_cards:
+                card_wid = int(still_cards[0].get("window_id", 0))
+                if card_wid > 0:
+                    with target_window_context(pid, card_wid):
+                        press_escape()
+                else:
+                    press_escape()
+                time.sleep(0.16)
             cur_opened = _capture_open_drawer(
                 pid, pre_overlay_ids=baseline_overlays, chat_pane_x=pre_pane_x
             )

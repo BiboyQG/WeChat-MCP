@@ -32,6 +32,13 @@ import Quartz
 
 from .logging_config import logger
 from .wechat_errors import find_wechat_operation_error
+from .wechat_input import (
+    is_background_delivery_enabled,
+    is_in_foreground_lease,
+    is_live_wechat_pid,
+    require_foreground_session,
+    target_window_context,
+)
 from .wechat_accessibility import (
     KEY_1,
     KEY_2,
@@ -40,6 +47,7 @@ from .wechat_accessibility import (
     KEY_DELETE,
     KEY_G,
     KEY_RETURN,
+    _get_running_wechat_pid,
     activate_wechat,
     ax_get,
     axvalue_to_point,
@@ -484,6 +492,12 @@ def _raise_wechat_window(pid: int, win_info: dict[str, Any]) -> bool:
     Raise a specific top-level WeChat window above other WeChat windows via AXWindow
     matching on title/bounds so clicks and pastes never hit an occluding main window.
     """
+    if (
+        is_background_delivery_enabled()
+        and not is_in_foreground_lease()
+        and is_live_wechat_pid(pid)
+    ):
+        return True
     try:
         ax_app = AXUIElementCreateApplication(pid)
         ax_windows = ax_get(ax_app, kAXWindowsAttribute) or []
@@ -723,21 +737,25 @@ def locate_moments_camera_button(
 
 def _trigger_window_moments_menu() -> bool:
     """Invoke macOS native Menu Bar 'Window -> Moments' / '窗口 -> 朋友圈' if present."""
-    try:
-        ax_app = get_wechat_ax_app()
-        menubar = ax_get(ax_app, kAXMenuBarAttribute)
-        if menubar is None:
+    with require_foreground_session(
+        _get_running_wechat_pid(required=False),
+        reason="moments_menu_bar",
+    ):
+        try:
+            ax_app = get_wechat_ax_app()
+            menubar = ax_get(ax_app, kAXMenuBarAttribute)
+            if menubar is None:
+                return False
+            for menu_bar_item in ax_get(menubar, kAXChildrenAttribute) or []:
+                if ax_get(menu_bar_item, kAXTitleAttribute) not in _WINDOW_MENU_TITLES:
+                    continue
+                for submenu in ax_get(menu_bar_item, kAXChildrenAttribute) or []:
+                    for item in ax_get(submenu, kAXChildrenAttribute) or []:
+                        if ax_get(item, kAXTitleAttribute) in MOMENTS_WINDOW_TITLES:
+                            err = AXUIElementPerformAction(item, kAXPressAction)
+                            return err == 0
+        except Exception:  # noqa: BLE001
             return False
-        for menu_bar_item in ax_get(menubar, kAXChildrenAttribute) or []:
-            if ax_get(menu_bar_item, kAXTitleAttribute) not in _WINDOW_MENU_TITLES:
-                continue
-            for submenu in ax_get(menu_bar_item, kAXChildrenAttribute) or []:
-                for item in ax_get(submenu, kAXChildrenAttribute) or []:
-                    if ax_get(item, kAXTitleAttribute) in MOMENTS_WINDOW_TITLES:
-                        err = AXUIElementPerformAction(item, kAXPressAction)
-                        return err == 0
-    except Exception:  # noqa: BLE001
-        return False
     return False
 
 
@@ -778,7 +796,8 @@ def _dismiss_save_draft_dialog_if_present(pid: int) -> bool:
         snap = capture_window(win)
         for box in ocr_region(snap):
             if box.text.strip().lower() in ("discard", "don't save", "不保留"):
-                click_screen_point(*snap.rect_to_screen_center(box.rect))
+                with target_window_context(pid, int(win["window_id"])):
+                    click_screen_point(*snap.rect_to_screen_center(box.rect))
                 time.sleep(0.35)
                 return True
     return False
@@ -805,10 +824,11 @@ def _discard_existing_composer(
         cancel_box = find_bottom_action_box(
             boxes, _CANCEL_LABELS, snap.bounds.height * 0.62
         )
-        if cancel_box is not None:
-            click_screen_point(*snap.rect_to_screen_center(cancel_box.rect))
-        else:
-            press_escape()
+        with target_window_context(pid, wid):
+            if cancel_box is not None:
+                click_screen_point(*snap.rect_to_screen_center(cancel_box.rect))
+            else:
+                press_escape()
 
         def _probe_discarded() -> bool | None:
             _dismiss_save_draft_dialog_if_present(pid)
@@ -903,7 +923,8 @@ def _open_moments_timeline(
             _trigger_window_moments_menu()
             time.sleep(0.2)
         b: Rect = standalone["bounds"]
-        click_screen_point(b.center[0], b.y + 12.0)
+        with target_window_context(pid, int(standalone["window_id"])):
+            click_screen_point(b.center[0], b.y + 12.0)
         time.sleep(0.2)
         return standalone, None, True, False
 
@@ -913,7 +934,8 @@ def _open_moments_timeline(
     top_sidebar = ocr_region(main_snap, Rect(sb_x, 0.0, sb_w, 56.0))
     was_discover = any(_is_discover_header_text(b.text) for b in top_sidebar)
 
-    send_key_with_modifiers(KEY_4, Quartz.kCGEventFlagMaskCommand)
+    with target_window_context(pid, int(main_win["window_id"])):
+        send_key_with_modifiers(KEY_4, Quartz.kCGEventFlagMaskCommand)
     time.sleep(0.45)
 
     standalone = _find_standalone_moments_window(pid)
@@ -928,7 +950,15 @@ def _open_moments_timeline(
         Rect(sb_x, 0.0, sb_w, min(380.0, main_snap.bounds.height)),
     )
     has_discover = any(_is_discover_header_text(b.text) for b in sidebar_boxes)
-    if not has_discover:
+    moments_row = next(
+        (
+            b
+            for b in sidebar_boxes
+            if b.rect.y >= 42.0 and _is_moments_row_text(b.text)
+        ),
+        None,
+    )
+    if not has_discover and moments_row is None and sb_w >= 110.0:
         if _trigger_window_moments_menu():
             time.sleep(0.45)
             standalone = _find_standalone_moments_window(pid)
@@ -942,15 +972,15 @@ def _open_moments_timeline(
                 Rect(sb_x, 0.0, sb_w, min(380.0, main_snap.bounds.height)),
             )
             has_discover = any(_is_discover_header_text(b.text) for b in sidebar_boxes)
+            moments_row = next(
+                (
+                    b
+                    for b in sidebar_boxes
+                    if b.rect.y >= 42.0 and _is_moments_row_text(b.text)
+                ),
+                None,
+            )
 
-    moments_row = next(
-        (
-            b
-            for b in sidebar_boxes
-            if b.rect.y >= 42.0 and _is_moments_row_text(b.text)
-        ),
-        None,
-    )
     if moments_row is None and not has_discover and sb_w >= 110.0:
         raise RuntimeError(
             "Could not open WeChat Moments view (neither standalone window nor Discover sidebar appeared)"
@@ -964,7 +994,8 @@ def _open_moments_timeline(
     if not _is_discover_row_selected(
         main_snap.image_1x, target_row_rect, sidebar_span=(sb_x, sb_x + sb_w)
     ):
-        click_screen_point(*main_snap.rect_to_screen_center(target_row_rect))
+        with target_window_context(pid, int(main_win["window_id"])):
+            click_screen_point(*main_snap.rect_to_screen_center(target_row_rect))
         time.sleep(0.4)
         standalone = _find_standalone_moments_window(pid)
         if standalone is not None:
@@ -974,10 +1005,23 @@ def _open_moments_timeline(
     return main_win, main_snap, False, not was_discover
 
 
-def _restore_chats_tab_if_switched(switched_tab: bool) -> None:
-    if switched_tab:
+def _restore_chats_tab_if_switched(
+    switched_tab: bool, pid: int | None = None
+) -> None:
+    if not switched_tab:
+        return
+    main_wid = 0
+    if pid is not None:
+        try:
+            main_wid = int(find_main_wechat_window(pid).get("window_id", 0))
+        except Exception:  # noqa: BLE001
+            main_wid = 0
+    if pid is not None and main_wid > 0:
+        with target_window_context(pid, main_wid):
+            send_key_with_modifiers(KEY_1, Quartz.kCGEventFlagMaskCommand)
+    else:
         send_key_with_modifiers(KEY_1, Quartz.kCGEventFlagMaskCommand)
-        time.sleep(0.2)
+    time.sleep(0.2)
 
 
 def _capture_composer_ready_state(
@@ -1071,7 +1115,8 @@ def _open_or_reuse_text_composer(
         sx,
         sy,
     )
-    long_press_screen_point(sx, sy, hold_seconds=1.4)
+    with target_window_context(pid, tl_snap.window_id):
+        long_press_screen_point(sx, sy, hold_seconds=1.4)
     time.sleep(0.35)
 
     found = _wait_for_composer_window(pid, before_wids, timeout=timeout)
@@ -1091,13 +1136,14 @@ def _open_or_reuse_text_composer(
             "Retrying Moments camera long-press at fallback local=(%.1f, 28.0)",
             fallback_x,
         )
-        long_press_screen_point(fsx, fsy, hold_seconds=1.4)
+        with target_window_context(pid, retry_snap.window_id):
+            long_press_screen_point(fsx, fsy, hold_seconds=1.4)
         time.sleep(0.35)
         found = _wait_for_composer_window(pid, before_wids, timeout=2.5)
         if found is not None:
             return found[0], found[1], switched_tab
 
-    _restore_chats_tab_if_switched(switched_tab)
+    _restore_chats_tab_if_switched(switched_tab, pid=pid)
 
     raise RuntimeError(
         "Timed out waiting for Moments text composer dialog after long-pressing camera button"
@@ -1141,53 +1187,71 @@ def _open_media_composer(
         cam_x,
         cam_y,
     )
-    click_screen_point(sx, sy)
-    open_panel = _wait_for_open_panel(timeout=3.0)
-
-    if open_panel is None:
-        # If WeChat had a previously saved media draft, short-clicking the camera button
-        # restores that saved draft composer instead of opening Select File; discard it and re-click.
-        restored_draft, _ = _find_open_composer_and_timeline(pid)
-        if restored_draft is not None:
-            logger.info(
-                "Discarding previously saved Moments draft (wid=%d) before opening Select File",
-                restored_draft[0].window_id,
-            )
-            _discard_existing_composer(pid, restored_draft)
-            before_wids = {w["window_id"] for w in list_wechat_windows(pid)}
+    with require_foreground_session(
+        pid,
+        reason="macos_open_panel",
+        allow_hid_input=False,
+    ):
+        if is_standalone:
+            _raise_wechat_window(pid, timeline_win)
+        with target_window_context(pid, tl_snap.window_id):
             click_screen_point(sx, sy)
-            open_panel = _wait_for_open_panel(timeout=3.0)
+        open_panel = _wait_for_open_panel(timeout=3.0)
 
-    if open_panel is None:
-        retry_snap, fallback_x = _fallback_camera_local_x(
-            pid, timeline_win, tl_snap, cam_x, is_standalone
-        )
-        if (
-            retry_snap.window_id != tl_snap.window_id
-            or abs(fallback_x - cam_x) > 6.0
-            or abs(28.0 - cam_y) > 5.0
-        ):
-            fsx, fsy = retry_snap.to_screen_point(fallback_x, 28.0)
-            click_screen_point(fsx, fsy)
-            open_panel = _wait_for_open_panel(timeout=2.5)
+        if open_panel is None:
+            # If WeChat had a previously saved media draft, short-clicking the camera button
+            # restores that saved draft composer instead of opening Select File; discard it and re-click.
+            restored_draft, _ = _find_open_composer_and_timeline(pid)
+            if restored_draft is not None:
+                logger.info(
+                    "Discarding previously saved Moments draft (wid=%d) before opening Select File",
+                    restored_draft[0].window_id,
+                )
+                _discard_existing_composer(pid, restored_draft)
+                before_wids = {w["window_id"] for w in list_wechat_windows(pid)}
+                with target_window_context(pid, tl_snap.window_id):
+                    click_screen_point(sx, sy)
+                open_panel = _wait_for_open_panel(timeout=3.0)
 
-    if open_panel is None:
-        _close_open_panel_if_present()
-        _restore_chats_tab_if_switched(switched_tab)
-        raise RuntimeError(
-            "Timed out waiting for macOS Select File panel after clicking Moments camera button"
-        )
+        if open_panel is None:
+            retry_snap, fallback_x = _fallback_camera_local_x(
+                pid, timeline_win, tl_snap, cam_x, is_standalone
+            )
+            if (
+                retry_snap.window_id != tl_snap.window_id
+                or abs(fallback_x - cam_x) > 6.0
+                or abs(28.0 - cam_y) > 5.0
+            ):
+                fsx, fsy = retry_snap.to_screen_point(fallback_x, 28.0)
+                with target_window_context(pid, retry_snap.window_id):
+                    click_screen_point(fsx, fsy)
+                open_panel = _wait_for_open_panel(timeout=2.5)
 
-    try:
-        _select_staged_files_in_open_panel(
-            open_panel=open_panel,
-            staged_dir=staged_dir,
-            expected_count=len(media_files),
-        )
-    except Exception:
-        _close_open_panel_if_present()
-        _restore_chats_tab_if_switched(switched_tab)
-        raise
+        if open_panel is None:
+            _close_open_panel_if_present()
+            _restore_chats_tab_if_switched(switched_tab, pid=pid)
+            raise RuntimeError(
+                "Timed out waiting for macOS Select File panel after clicking Moments camera button"
+            )
+
+        try:
+            with require_foreground_session(
+                pid,
+                reason="macos_open_panel",
+                allow_hid_input=True,
+            ):
+                try:
+                    _select_staged_files_in_open_panel(
+                        open_panel=open_panel,
+                        staged_dir=staged_dir,
+                        expected_count=len(media_files),
+                    )
+                except Exception:
+                    _close_open_panel_if_present()
+                    raise
+        except Exception:
+            _restore_chats_tab_if_switched(switched_tab, pid=pid)
+            raise
 
     time.sleep(0.15)
     found = _wait_for_composer_window(pid, before_wids, timeout=timeout)
@@ -1195,7 +1259,7 @@ def _open_media_composer(
         return found[0], found[1], switched_tab
 
     _close_open_panel_if_present()
-    _restore_chats_tab_if_switched(switched_tab)
+    _restore_chats_tab_if_switched(switched_tab, pid=pid)
     raise RuntimeError(
         "Timed out waiting for Moments composer dialog after confirming media files"
     )
@@ -1245,153 +1309,161 @@ def publish_moment(
                 pid
             )
         composer_wid = composer_snap.window_id
+        with target_window_context(pid, composer_wid):
+            if has_text:
+                had_existing_draft = (not has_media) and _is_post_button_enabled(
+                    composer_snap.image_1x, composer_boxes, composer_snap.bounds
+                )
+                text_pt = compute_moments_text_input_point(
+                    composer_snap.bounds, composer_boxes
+                )
+                click_screen_point(*composer_snap.to_screen_point(*text_pt))
+                time.sleep(0.15)
 
-        if has_text:
-            had_existing_draft = (not has_media) and _is_post_button_enabled(
-                composer_snap.image_1x, composer_boxes, composer_snap.bounds
-            )
-            text_pt = compute_moments_text_input_point(
-                composer_snap.bounds, composer_boxes
-            )
-            click_screen_point(*composer_snap.to_screen_point(*text_pt))
-            time.sleep(0.15)
-
-            if had_existing_draft:
-                for _ in range(2):
-                    send_key_with_modifiers(KEY_A, Quartz.kCGEventFlagMaskCommand)
-                    time.sleep(0.06)
-                    send_key_with_modifiers(KEY_DELETE, 0)
-                    time.sleep(0.16)
-                    chk_win = _find_window_by_id(pid, composer_wid)
-                    if chk_win is None:
+                if had_existing_draft:
+                    for _ in range(2):
+                        send_key_with_modifiers(KEY_A, Quartz.kCGEventFlagMaskCommand)
+                        time.sleep(0.06)
+                        send_key_with_modifiers(KEY_DELETE, 0)
+                        time.sleep(0.16)
+                        chk_win = _find_window_by_id(pid, composer_wid)
+                        if chk_win is None:
+                            return {
+                                "ok": False,
+                                "error_code": "ui_step_failed",
+                                "error": "Moments composer window closed unexpectedly while clearing existing draft",
+                                "content": clean_content,
+                                "media_paths": media_str_list,
+                                "stage": "set_text",
+                            }
+                        chk_snap = capture_window(chk_win)
+                        chk_boxes = ocr_region(chk_snap)
+                        if not _is_post_button_enabled(
+                            chk_snap.image_1x, chk_boxes, chk_snap.bounds
+                        ):
+                            break
+                        retry_clear_pt = compute_moments_text_input_point(
+                            chk_snap.bounds, chk_boxes
+                        )
+                        click_screen_point(*chk_snap.to_screen_point(*retry_clear_pt))
+                        time.sleep(0.15)
+                    else:
                         return {
                             "ok": False,
                             "error_code": "ui_step_failed",
-                            "error": "Moments composer window closed unexpectedly while clearing existing draft",
+                            "error": "Could not clear existing draft in Moments composer before updating text",
                             "content": clean_content,
                             "media_paths": media_str_list,
                             "stage": "set_text",
                         }
-                    chk_snap = capture_window(chk_win)
-                    chk_boxes = ocr_region(chk_snap)
-                    if not _is_post_button_enabled(
-                        chk_snap.image_1x, chk_boxes, chk_snap.bounds
-                    ):
-                        break
-                    retry_clear_pt = compute_moments_text_input_point(
-                        chk_snap.bounds, chk_boxes
+
+                paste_text(clean_content, select_all=not had_existing_draft)
+                time.sleep(0.25)
+
+            refreshed_win = _find_window_by_id(pid, composer_wid)
+            if refreshed_win is None:
+                return {
+                    "ok": False,
+                    "error_code": "ui_step_failed",
+                    "error": "Moments composer window closed unexpectedly before finalizing post",
+                    "content": clean_content,
+                    "media_paths": media_str_list,
+                    "stage": "set_text",
+                }
+
+            expects_placeholder_gone = (
+                has_text
+                and not clean_content.strip().lower().startswith(_PLACEHOLDER_PREFIXES)
+            )
+            if not has_text and _is_post_button_enabled(
+                composer_snap.image_1x, composer_boxes, composer_snap.bounds
+            ):
+                refreshed_snap = composer_snap
+                refreshed_boxes = composer_boxes
+                post_ready = True
+            else:
+                refreshed_snap, refreshed_boxes, post_ready = (
+                    _capture_composer_ready_state(
+                        refreshed_win, expects_placeholder_gone
                     )
-                    click_screen_point(*chk_snap.to_screen_point(*retry_clear_pt))
-                    time.sleep(0.15)
-                else:
-                    return {
-                        "ok": False,
-                        "error_code": "ui_step_failed",
-                        "error": "Could not clear existing draft in Moments composer before updating text",
-                        "content": clean_content,
-                        "media_paths": media_str_list,
-                        "stage": "set_text",
-                    }
+                )
 
-            paste_text(clean_content, select_all=not had_existing_draft)
-            time.sleep(0.25)
+            if has_text and not post_ready:
+                retry_pt = compute_moments_text_input_point(
+                    refreshed_snap.bounds, refreshed_boxes
+                )
+                click_screen_point(*refreshed_snap.to_screen_point(*retry_pt))
+                time.sleep(0.15)
+                paste_text(clean_content, select_all=True)
+                time.sleep(0.25)
+                refreshed_win = _find_window_by_id(pid, composer_wid) or refreshed_win
+                refreshed_snap, refreshed_boxes, post_ready = (
+                    _capture_composer_ready_state(
+                        refreshed_win, expects_placeholder_gone
+                    )
+                )
 
-        refreshed_win = _find_window_by_id(pid, composer_wid)
-        if refreshed_win is None:
-            return {
-                "ok": False,
-                "error_code": "ui_step_failed",
-                "error": "Moments composer window closed unexpectedly before finalizing post",
-                "content": clean_content,
-                "media_paths": media_str_list,
-                "stage": "set_text",
-            }
+            if not post_ready:
+                return {
+                    "ok": False,
+                    "error_code": "ui_step_failed",
+                    "error": "Moments composer is not ready to post (text or media failed to populate)",
+                    "content": clean_content,
+                    "media_paths": media_str_list,
+                    "stage": "set_text",
+                }
 
-        expects_placeholder_gone = (
-            has_text
-            and not clean_content.strip().lower().startswith(_PLACEHOLDER_PREFIXES)
-        )
-        if not has_text and _is_post_button_enabled(
-            composer_snap.image_1x, composer_boxes, composer_snap.bounds
-        ):
-            refreshed_snap = composer_snap
-            refreshed_boxes = composer_boxes
-            post_ready = True
-        else:
-            refreshed_snap, refreshed_boxes, post_ready = _capture_composer_ready_state(
-                refreshed_win, expects_placeholder_gone
+            if not publish:
+                logger.info(
+                    "Moments composer ready (media_count=%d); publish=False so leaving draft open",
+                    len(resolved_media),
+                )
+                return {
+                    "ok": True,
+                    "content": clean_content,
+                    "media_paths": media_str_list,
+                    "media_count": len(resolved_media),
+                    "posted": False,
+                }
+
+            post_box = find_bottom_action_box(
+                refreshed_boxes, _POST_LABELS, refreshed_snap.bounds.height * 0.62
             )
+            if post_box is None:
+                error_msg = "Could not find 'Post' button in Moments composer"
+                logger.warning(error_msg)
+                return {
+                    "ok": False,
+                    "error_code": "ui_step_failed",
+                    "error": error_msg,
+                    "content": clean_content,
+                    "media_paths": media_str_list,
+                    "stage": "post_button",
+                }
 
-        if has_text and not post_ready:
-            retry_pt = compute_moments_text_input_point(
-                refreshed_snap.bounds, refreshed_boxes
-            )
-            click_screen_point(*refreshed_snap.to_screen_point(*retry_pt))
-            time.sleep(0.15)
-            paste_text(clean_content, select_all=True)
-            time.sleep(0.25)
-            refreshed_win = _find_window_by_id(pid, composer_wid) or refreshed_win
-            refreshed_snap, refreshed_boxes, post_ready = _capture_composer_ready_state(
-                refreshed_win, expects_placeholder_gone
-            )
-
-        if not post_ready:
-            return {
-                "ok": False,
-                "error_code": "ui_step_failed",
-                "error": "Moments composer is not ready to post (text or media failed to populate)",
-                "content": clean_content,
-                "media_paths": media_str_list,
-                "stage": "set_text",
-            }
-
-        if not publish:
             logger.info(
-                "Moments composer ready (media_count=%d); publish=False so leaving draft open",
-                len(resolved_media),
+                "Clicking 'Post' button in Moments composer at %s", post_box.rect
             )
-            return {
-                "ok": True,
-                "content": clean_content,
-                "media_paths": media_str_list,
-                "media_count": len(resolved_media),
-                "posted": False,
-            }
+            click_screen_point(*refreshed_snap.rect_to_screen_center(post_box.rect))
 
-        post_box = find_bottom_action_box(
-            refreshed_boxes, _POST_LABELS, refreshed_snap.bounds.height * 0.62
-        )
-        if post_box is None:
-            error_msg = "Could not find 'Post' button in Moments composer"
-            logger.warning(error_msg)
-            return {
-                "ok": False,
-                "error_code": "ui_step_failed",
-                "error": error_msg,
-                "content": clean_content,
-                "media_paths": media_str_list,
-                "stage": "post_button",
-            }
+            closed = poll_until(
+                lambda: True
+                if _find_window_by_id(pid, composer_wid) is None
+                else None,
+                timeout=8.0 if has_media else 3.5,
+                interval=0.18,
+            )
+            if not closed:
+                return {
+                    "ok": False,
+                    "error_code": "ui_step_failed",
+                    "error": "Moments composer window remained open after clicking 'Post'",
+                    "content": clean_content,
+                    "media_paths": media_str_list,
+                    "stage": "post_button",
+                }
 
-        logger.info("Clicking 'Post' button in Moments composer at %s", post_box.rect)
-        click_screen_point(*refreshed_snap.rect_to_screen_center(post_box.rect))
-
-        closed = poll_until(
-            lambda: True if _find_window_by_id(pid, composer_wid) is None else None,
-            timeout=8.0 if has_media else 3.5,
-            interval=0.18,
-        )
-        if not closed:
-            return {
-                "ok": False,
-                "error_code": "ui_step_failed",
-                "error": "Moments composer window remained open after clicking 'Post'",
-                "content": clean_content,
-                "media_paths": media_str_list,
-                "stage": "post_button",
-            }
-
-        _restore_chats_tab_if_switched(switched_tab)
+        _restore_chats_tab_if_switched(switched_tab, pid=pid)
 
         logger.info("Moments post submitted successfully")
         return {

@@ -26,6 +26,12 @@ import Quartz
 from . import wechat_accessibility as _wx_ax
 from .logging_config import logger
 from .wechat_errors import find_wechat_operation_error
+from .wechat_input import (
+    is_background_delivery_enabled,
+    is_in_foreground_lease,
+    is_live_wechat_pid,
+    target_window_context,
+)
 from .wechat_accessibility import (
     KEY_W,
     _cluster_and_merge_lines,
@@ -1878,6 +1884,12 @@ def _find_matching_ax_window(
 
 
 def _raise_window_by_id(pid: int, target_win: dict[str, Any]) -> None:
+    if (
+        is_background_delivery_enabled()
+        and not is_in_foreground_lease()
+        and is_live_wechat_pid(pid)
+    ):
+        return
     ax_win = _find_matching_ax_window(
         pid, target_win["bounds"], str(target_win.get("title") or "")
     )
@@ -1953,61 +1965,79 @@ def _close_owned_popup_window(
     if live is None:
         return
 
-    # Stage 1: click popup title bar safely (only if unoccluded) + press Escape when frontmost
-    b1: Rect = live["bounds"]
-    if _is_point_unoccluded_for_window(wins1, popup_wid, b1.center[0], b1.y + 14.0):
-        click_screen_point(b1.center[0], b1.y + 14.0)
-        time.sleep(0.06)
-    cur_wins = list_wechat_windows(pid)
-    if cur_wins and cur_wins[0]["window_id"] == popup_wid:
-        press_escape()
-        if poll_until(_gone, timeout=0.48, interval=0.06, sleep_first=True):
-            return
+    def _try_ax_close_button() -> bool:
+        cur_live = _get_live_popup()
+        if cur_live is None:
+            return True
+        ax_win = _find_matching_ax_window(
+            pid,
+            cur_live["bounds"],
+            str(cur_live.get("title") or ""),
+            exclude_main=True,
+        )
+        if ax_win is not None:
+            try:
+                close_btn = ax_get(ax_win, kAXCloseButtonAttribute)
+                if close_btn is not None:
+                    AXUIElementPerformAction(close_btn, kAXPressAction)
+                    if poll_until(_gone, timeout=0.48, interval=0.06, sleep_first=True):
+                        return True
+            except Exception:
+                pass
+        return _get_live_popup() is None
 
-    # Stage 2: AXCloseButton press (focus-independent; strictly excludes main window)
-    live = _get_live_popup()
-    if live is None:
-        return
-    ax_win = _find_matching_ax_window(
-        pid,
-        live["bounds"],
-        str(live.get("title") or ""),
-        exclude_main=True,
+    prefer_bg_close = (
+        is_background_delivery_enabled()
+        and not is_in_foreground_lease()
+        and is_live_wechat_pid(pid)
     )
-    if ax_win is not None:
-        try:
-            close_btn = ax_get(ax_win, kAXCloseButtonAttribute)
-            if close_btn is not None:
-                AXUIElementPerformAction(close_btn, kAXPressAction)
-                if poll_until(_gone, timeout=0.48, interval=0.06, sleep_first=True):
-                    return
-        except Exception:
-            pass
-
-    # Stage 3: traffic-light red close button + verified-frontmost Cmd+W (never touches main window)
-    wins3 = list_wechat_windows(pid)
-    live = next((w for w in wins3 if w["window_id"] == popup_wid), None)
-    if live is None:
+    if prefer_bg_close and _try_ax_close_button():
         return
-    b3: Rect = live["bounds"]
-    if wins3 and wins3[0]["window_id"] == popup_wid and _is_point_unoccluded_for_window(
-        wins3, popup_wid, b3.x + 14.0, b3.y + 14.0
-    ):
-        click_screen_point(b3.x + 14.0, b3.y + 14.0)
-        if poll_until(_gone, timeout=0.40, interval=0.06, sleep_first=True):
+
+    with target_window_context(pid, popup_wid):
+        # Stage 1: click popup title bar safely (only if unoccluded) + press Escape when frontmost
+        b1: Rect = live["bounds"]
+        if _is_point_unoccluded_for_window(wins1, popup_wid, b1.center[0], b1.y + 14.0):
+            click_screen_point(b1.center[0], b1.y + 14.0)
+            time.sleep(0.06)
+        cur_wins = list_wechat_windows(pid)
+        if prefer_bg_close or (cur_wins and cur_wins[0]["window_id"] == popup_wid):
+            press_escape()
+            if poll_until(_gone, timeout=0.48, interval=0.06, sleep_first=True):
+                return
+
+        # Stage 2: AXCloseButton press (focus-independent; strictly excludes main window)
+        if _try_ax_close_button():
             return
 
-    wins4 = list_wechat_windows(pid)
-    live = next((w for w in wins4 if w["window_id"] == popup_wid), None)
-    if live is not None:
-        b4: Rect = live["bounds"]
-        if _is_point_unoccluded_for_window(wins4, popup_wid, b4.center[0], b4.y + 14.0):
-            click_screen_point(b4.center[0], b4.y + 14.0)
-            time.sleep(0.08)
-        cur_wins = list_wechat_windows(pid)
-        if cur_wins and cur_wins[0]["window_id"] == popup_wid:
-            send_key_with_modifiers(KEY_W, Quartz.kCGEventFlagMaskCommand)
-            poll_until(_gone, timeout=0.40, interval=0.06, sleep_first=True)
+        # Stage 3: traffic-light red close button + verified-frontmost Cmd+W (never touches main window)
+        wins3 = list_wechat_windows(pid)
+        live = next((w for w in wins3 if w["window_id"] == popup_wid), None)
+        if live is None:
+            return
+        b3: Rect = live["bounds"]
+        if (
+            prefer_bg_close or (wins3 and wins3[0]["window_id"] == popup_wid)
+        ) and _is_point_unoccluded_for_window(
+            wins3, popup_wid, b3.x + 14.0, b3.y + 14.0
+        ):
+            click_screen_point(b3.x + 14.0, b3.y + 14.0)
+            if poll_until(_gone, timeout=0.40, interval=0.06, sleep_first=True):
+                return
+
+        wins4 = list_wechat_windows(pid)
+        live = next((w for w in wins4 if w["window_id"] == popup_wid), None)
+        if live is not None:
+            b4: Rect = live["bounds"]
+            if _is_point_unoccluded_for_window(
+                wins4, popup_wid, b4.center[0], b4.y + 14.0
+            ):
+                click_screen_point(b4.center[0], b4.y + 14.0)
+                time.sleep(0.08)
+            cur_wins = list_wechat_windows(pid)
+            if prefer_bg_close or (cur_wins and cur_wins[0]["window_id"] == popup_wid):
+                send_key_with_modifiers(KEY_W, Quartz.kCGEventFlagMaskCommand)
+                poll_until(_gone, timeout=0.40, interval=0.06, sleep_first=True)
 
 
 def _scroll_popup_to_top(
@@ -2087,7 +2117,8 @@ def expand_forwarded_card(
         pre_hist_state[wid] = (w["title"], z_idx, sig)
 
     sx, sy = main_snapshot.to_screen_point(*card.click_point)
-    click_screen_point(sx, sy)
+    with target_window_context(pid, main_wid):
+        click_screen_point(sx, sy)
 
     start_t = time.monotonic()
     poll_ticks = {"n": 0}
@@ -2174,6 +2205,8 @@ def expand_forwarded_card(
     truncated = False
     error_msg: str | None = None
 
+    popup_ctx = target_window_context(pid, popup_wid)
+    popup_ctx.__enter__()
     try:
         content_area = detect_popup_content_area(psnap.image_1x)
         eff_up_sign = upward_sign if upward_sign in (1, -1) else 1
@@ -2412,6 +2445,7 @@ def expand_forwarded_card(
         error_msg = str(exc)
         truncated = True
     finally:
+        popup_ctx.__exit__(None, None, None)
         if owned_by_us:
             _close_owned_popup_window(pid, popup_wid, main_wid, popup_win)
         else:

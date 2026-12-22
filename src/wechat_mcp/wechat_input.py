@@ -1,0 +1,813 @@
+from __future__ import annotations
+
+from contextlib import contextmanager
+import ctypes
+from dataclasses import dataclass
+import os
+import struct
+import threading
+import time
+from typing import Any, Iterator, Literal
+
+import AppKit
+import objc
+import Quartz
+
+from .logging_config import logger
+from .wechat_errors import WeChatOperationError
+from .wechat_vision import (
+    Rect,
+    find_main_wechat_window,
+    find_wechat_window_by_id,
+    list_all_wechat_cgwindows,
+)
+
+WECHAT_BUNDLE_ID = "com.tencent.xinWeChat"
+
+DeliveryMode = Literal["auto", "background", "foreground"]
+VALID_DELIVERY_MODES: tuple[DeliveryMode, ...] = ("auto", "background", "foreground")
+
+_KEY_RETURN = 36
+_KEY_DELETE = 51
+_KEY_A = 0
+_KEY_LEFT = 123
+_KEY_RIGHT = 124
+_KEY_DOWN = 125
+_KEY_UP = 126
+
+_MODIFIER_KEYCODES: tuple[tuple[int, int], ...] = (
+    (Quartz.kCGEventFlagMaskCommand, 0x37),
+    (Quartz.kCGEventFlagMaskShift, 0x38),
+    (Quartz.kCGEventFlagMaskAlternate, 0x3A),
+    (Quartz.kCGEventFlagMaskControl, 0x3B),
+)
+
+_CONFIGURED_DELIVERY_MODE: DeliveryMode | None = None
+_FORCE_ROUTED_FOR_TESTS = False
+_INPUT_STATE = threading.local()
+_EVENT_GROUP_LOCK = threading.Lock()
+_EVENT_GROUP_SEQ = 1000
+
+
+@dataclass(frozen=True)
+class WindowRouteTarget:
+    """Resolved background event target in both global screen and window-local coordinates."""
+
+    pid: int
+    window_id: int
+    layer: int
+    bounds: Rect
+    screen_x: float
+    screen_y: float
+    local_x: float
+    local_y: float
+
+
+class _NativeBindings:
+    """Lazy `ctypes` bindings for macOS CoreGraphics/SkyLight per-window background routing."""
+
+    _loaded = False
+    _set_window_location: Any = None
+    _get_process_for_pid: Any = None
+    _slps_post_record: Any = None
+
+    @classmethod
+    def ensure_loaded(cls) -> None:
+        if cls._loaded:
+            return
+        cg_lib = ctypes.CDLL(
+            "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"
+        )
+        sl_lib = ctypes.CDLL(
+            "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight"
+        )
+        as_lib = ctypes.CDLL(
+            "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"
+        )
+
+        set_win_loc = cg_lib.CGEventSetWindowLocation
+        set_win_loc.argtypes = [ctypes.c_void_p, ctypes.c_double, ctypes.c_double]
+        set_win_loc.restype = None
+
+        get_psn = as_lib.GetProcessForPID
+        get_psn.argtypes = [ctypes.c_int32, ctypes.POINTER(ctypes.c_uint32)]
+        get_psn.restype = ctypes.c_int32
+
+        slps_post = sl_lib.SLPSPostEventRecordTo
+        slps_post.argtypes = [
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint8),
+        ]
+        slps_post.restype = ctypes.c_int32
+
+        cls._set_window_location = set_win_loc
+        cls._get_process_for_pid = get_psn
+        cls._slps_post_record = slps_post
+        cls._loaded = True
+
+    @classmethod
+    def set_window_location(cls, event: Any, local_x: float, local_y: float) -> None:
+        cls.ensure_loaded()
+        cls._set_window_location(objc.pyobjc_id(event), float(local_x), float(local_y))
+
+    @classmethod
+    def post_slps_window_focus(cls, pid: int, window_id: int, *, active: bool) -> int:
+        cls.ensure_loaded()
+        psn = (ctypes.c_uint32 * 2)(0, 0)
+        rc = int(cls._get_process_for_pid(int(pid), psn))
+        if rc != 0:
+            return rc
+        raw = bytearray(0xF8)
+        raw[0x04] = 0xF8
+        raw[0x08] = 0x0D
+        raw[0x8A] = 0x01 if active else 0x02
+        struct.pack_into("<I", raw, 0x3C, int(window_id) & 0xFFFFFFFF)
+        rec = (ctypes.c_uint8 * 0xF8).from_buffer(raw)
+        return int(cls._slps_post_record(psn, rec))
+
+
+def normalize_delivery_mode(raw: str | None) -> DeliveryMode:
+    """Validate and normalize a delivery mode string (`auto`, `background`, `foreground`)."""
+    if raw is None or not raw.strip():
+        return "auto"
+    cleaned = raw.strip().lower()
+    if cleaned not in VALID_DELIVERY_MODES:
+        raise WeChatOperationError(
+            "invalid_configuration",
+            (
+                f"Invalid WeChat-MCP delivery mode {raw!r}; expected one of "
+                f"{', '.join(VALID_DELIVERY_MODES)}."
+            ),
+        )
+    return cleaned  # type: ignore[return-value]
+
+
+def set_delivery_mode(mode: DeliveryMode | str | None) -> DeliveryMode:
+    """Configure process-wide delivery mode (`None` resets to `WECHAT_MCP_DELIVERY_MODE` / `auto`)."""
+    global _CONFIGURED_DELIVERY_MODE
+    if mode is None:
+        _CONFIGURED_DELIVERY_MODE = None
+        return get_delivery_mode()
+    normalized = normalize_delivery_mode(str(mode))
+    _CONFIGURED_DELIVERY_MODE = normalized
+    return normalized
+
+
+def get_delivery_mode() -> DeliveryMode:
+    """Resolve effective delivery mode: thread-local override > CLI config > env var > `'auto'`."""
+    override: DeliveryMode | None = getattr(_INPUT_STATE, "mode_override", None)
+    if override is not None:
+        return override
+    if _CONFIGURED_DELIVERY_MODE is not None:
+        return _CONFIGURED_DELIVERY_MODE
+    return normalize_delivery_mode(os.environ.get("WECHAT_MCP_DELIVERY_MODE"))
+
+
+@contextmanager
+def delivery_mode_override(mode: DeliveryMode | str) -> Iterator[DeliveryMode]:
+    """Temporarily override delivery mode on the current thread."""
+    normalized = normalize_delivery_mode(str(mode))
+    prev = getattr(_INPUT_STATE, "mode_override", None)
+    _INPUT_STATE.mode_override = normalized
+    try:
+        yield normalized
+    finally:
+        _INPUT_STATE.mode_override = prev
+
+
+def is_background_delivery_enabled() -> bool:
+    """Return True when effective delivery mode prefers background (`auto` or `background`)."""
+    return get_delivery_mode() != "foreground"
+
+
+def is_in_foreground_lease() -> bool:
+    """Return True while executing inside an active `require_foreground_session` block."""
+    return int(getattr(_INPUT_STATE, "lease_depth", 0)) > 0
+
+
+def is_hid_lease_active() -> bool:
+    """Return True while inside a `require_foreground_session(..., allow_hid_input=True)` block."""
+    return bool(getattr(_INPUT_STATE, "lease_allow_hid", False))
+
+
+def is_hid_input_allowed() -> bool:
+    """Return True when desktop-global `kCGHIDEventTap` dispatch is currently permitted."""
+    return get_delivery_mode() == "foreground" or is_hid_lease_active()
+
+
+def is_live_wechat_pid(pid: int | None) -> bool:
+    """
+    Return True when `pid` belongs to a live `com.tencent.xinWeChat` process
+    (or `_FORCE_ROUTED_FOR_TESTS` is active in unit tests).
+    """
+    if pid is None or pid <= 0:
+        return False
+    if _FORCE_ROUTED_FOR_TESTS:
+        return True
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        return False
+    try:
+        app = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(
+            int(pid)
+        )
+        return app is not None and str(app.bundleIdentifier() or "") == WECHAT_BUNDLE_ID
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _next_event_group() -> int:
+    global _EVENT_GROUP_SEQ
+    with _EVENT_GROUP_LOCK:
+        _EVENT_GROUP_SEQ = (_EVENT_GROUP_SEQ + 1) & 0x7FFFFFFF
+        if _EVENT_GROUP_SEQ == 0:
+            _EVENT_GROUP_SEQ = 1
+        return _EVENT_GROUP_SEQ
+
+
+def _captured_map() -> dict[int, tuple[Rect, int]]:
+    cmap: dict[int, tuple[Rect, int]] | None = getattr(
+        _INPUT_STATE, "captured_windows", None
+    )
+    if cmap is None:
+        cmap = {}
+        _INPUT_STATE.captured_windows = cmap
+    return cmap
+
+
+def _slps_set() -> set[tuple[int, int]]:
+    focused: set[tuple[int, int]] | None = getattr(_INPUT_STATE, "slps_focused", None)
+    if focused is None:
+        focused = set()
+        _INPUT_STATE.slps_focused = focused
+    return focused
+
+
+def note_captured_window(window_id: int, bounds: Rect, layer: int = 0) -> None:
+    """Record a captured window's geometry for accurate local-coordinate routing in this turn."""
+    if window_id > 0:
+        _captured_map()[int(window_id)] = (bounds, int(layer))
+
+
+@contextmanager
+def target_window_context(pid: int, window_id: int) -> Iterator[None]:
+    """Pin background pointer/keyboard routing on this thread to `window_id` when unoccluded by overlays."""
+    prev = getattr(_INPUT_STATE, "pinned_target", None)
+    _INPUT_STATE.pinned_target = (int(pid), int(window_id))
+    try:
+        yield
+    finally:
+        _INPUT_STATE.pinned_target = prev
+
+
+def _post_event_to_pid(pid: int, event: Any) -> None:
+    Quartz.CGEventPostToPid(int(pid), event)
+
+
+def _set_window_location(event: Any, local_x: float, local_y: float) -> None:
+    _NativeBindings.set_window_location(event, local_x, local_y)
+
+
+def _post_slps_focus(pid: int, window_id: int, *, active: bool) -> int:
+    return _NativeBindings.post_slps_window_focus(pid, window_id, active=active)
+
+
+def _create_private_event_source() -> Any:
+    return Quartz.CGEventSourceCreate(Quartz.kCGEventSourceStatePrivate)
+
+
+def _stamp_pointer_routing_fields(
+    event: Any,
+    target: WindowRouteTarget,
+    event_group: int,
+) -> None:
+    Quartz.CGEventSetLocation(event, Quartz.CGPoint(target.screen_x, target.screen_y))
+    _set_window_location(event, target.local_x, target.local_y)
+    Quartz.CGEventSetIntegerValueField(
+        event, Quartz.kCGEventTargetUnixProcessID, int(target.pid)
+    )
+    Quartz.CGEventSetIntegerValueField(event, 51, int(target.window_id))
+    Quartz.CGEventSetIntegerValueField(event, 58, int(event_group))
+    Quartz.CGEventSetIntegerValueField(event, 91, int(target.window_id))
+    Quartz.CGEventSetIntegerValueField(event, 92, int(target.window_id))
+
+
+def ensure_slps_key_window(pid: int, window_id: int) -> None:
+    """Establish target-only in-process key-window authority without changing OS frontmost app."""
+    focused = _slps_set()
+    key = (int(pid), int(window_id))
+    last_kb: tuple[int, int] | None = getattr(_INPUT_STATE, "last_slps_active", None)
+    if last_kb == key:
+        return
+    if last_kb is not None and last_kb[0] == int(pid) and last_kb[1] != int(window_id):
+        try:
+            _post_slps_focus(last_kb[0], last_kb[1], active=False)
+        except Exception:  # noqa: BLE001
+            pass
+    rc = _post_slps_focus(int(pid), int(window_id), active=True)
+    if rc == 0:
+        focused.add(key)
+        _INPUT_STATE.last_slps_active = key
+        time.sleep(0.012)
+
+
+def cleanup_turn_input_state() -> None:
+    """
+    Release any background `SLPS` pseudo-key window states and park synthetic hover
+    at turn exit so tooltips or deactivated floating panels never linger.
+    """
+    focused = list(_slps_set())
+    _slps_set().clear()
+    _INPUT_STATE.last_slps_active = None
+    _INPUT_STATE.last_keyboard_wid = None
+    _INPUT_STATE.captured_windows = {}
+
+    if not focused:
+        return
+
+    try:
+        front_app = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
+        front_pid = int(front_app.processIdentifier()) if front_app is not None else -1
+    except Exception:  # noqa: BLE001
+        front_pid = -1
+
+    for pid, wid in focused:
+        if pid == front_pid or not is_live_wechat_pid(pid):
+            continue
+        try:
+            live = find_wechat_window_by_id(pid, wid)
+            if live is not None:
+                b: Rect = live["bounds"]
+                src = _create_private_event_source()
+                park = WindowRouteTarget(
+                    pid=pid,
+                    window_id=wid,
+                    layer=int(live.get("layer", 0)),
+                    bounds=b,
+                    screen_x=b.x + 2.0,
+                    screen_y=b.y + 2.0,
+                    local_x=2.0,
+                    local_y=2.0,
+                )
+                mv = Quartz.CGEventCreateMouseEvent(
+                    src,
+                    Quartz.kCGEventMouseMoved,
+                    Quartz.CGPoint(park.screen_x, park.screen_y),
+                    Quartz.kCGMouseButtonLeft,
+                )
+                _stamp_pointer_routing_fields(mv, park, _next_event_group())
+                Quartz.CGEventSetFlags(mv, 0)
+                _post_event_to_pid(pid, mv)
+            _post_slps_focus(pid, wid, active=False)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def resolve_target_window_at_point(
+    pid: int, sx: float, sy: float
+) -> WindowRouteTarget | None:
+    """
+    Resolve the exact WeChat `CGWindow` at global screen coordinates `(sx, sy)` ordered
+    by `(-layer, z_order)` so context menus (`layer=21`) and popovers (`layer=3`) take
+    precedence over standard (`layer=0`) windows.
+
+    Returns `None` only when `is_hid_input_allowed()` is True and `(sx, sy)` targets an
+    external macOS dialog (such as `NSOpenPanel` / `NSSavePanel`); raises
+    `WeChatOperationError("foreground_required", ...)` when background-only.
+    """
+    live_windows = list_all_wechat_cgwindows(pid, min_width=16.0, min_height=16.0)
+    by_id = {int(w["window_id"]): w for w in live_windows}
+    captured = _captured_map()
+
+    def _build_target(win: dict[str, Any], ref_bounds: Rect | None = None) -> WindowRouteTarget:
+        wid = int(win["window_id"])
+        live_b: Rect = win["bounds"]
+        origin_b = ref_bounds if ref_bounds is not None else live_b
+        lx = max(0.0, min(live_b.width - 1.0, float(sx) - origin_b.x))
+        ly = max(0.0, min(live_b.height - 1.0, float(sy) - origin_b.y))
+        return WindowRouteTarget(
+            pid=int(pid),
+            window_id=wid,
+            layer=int(win.get("layer", 0)),
+            bounds=live_b,
+            screen_x=live_b.x + lx,
+            screen_y=live_b.y + ly,
+            local_x=lx,
+            local_y=ly,
+        )
+
+    ordered = [
+        w
+        for _, w in sorted(
+            enumerate(live_windows),
+            key=lambda pair: (-int(pair[1].get("layer", 0)), pair[0]),
+        )
+    ]
+
+    pinned: tuple[int, int] | None = getattr(_INPUT_STATE, "pinned_target", None)
+    if pinned is not None and pinned[0] == int(pid) and pinned[1] in by_id:
+        p_win = by_id[pinned[1]]
+        p_layer = int(p_win.get("layer", 0))
+        cap_b = captured.get(pinned[1], (p_win["bounds"], p_layer))[0]
+        higher_hit = next(
+            (
+                w
+                for w in ordered
+                if int(w.get("layer", 0)) > p_layer
+                and w["bounds"].contains_point(sx, sy)
+            ),
+            None,
+        )
+        if higher_hit is not None:
+            return _build_target(higher_hit)
+        if p_win["bounds"].contains_point(sx, sy):
+            return _build_target(p_win)
+        if cap_b.contains_point(sx, sy):
+            return _build_target(p_win, ref_bounds=cap_b)
+
+    for win in ordered:
+        if win["bounds"].contains_point(sx, sy):
+            return _build_target(win)
+
+    for wid, (cap_bounds, _cap_layer) in reversed(list(captured.items())):
+        if wid in by_id and cap_bounds.contains_point(sx, sy):
+            return _build_target(by_id[wid], ref_bounds=cap_bounds)
+
+    if is_hid_input_allowed():
+        return None
+
+    raise WeChatOperationError(
+        "foreground_required",
+        (
+            f"Target point ({sx:.1f}, {sy:.1f}) is outside all visible WeChat windows "
+            "(for example, an external macOS system dialog) and cannot be clicked in background mode."
+        ),
+        hint="Use --delivery-mode auto (or WECHAT_MCP_DELIVERY_MODE=auto) to allow temporary foreground interaction for system dialogs.",
+        extra={"reason": "external_system_window"},
+    )
+
+
+def resolve_keyboard_window_id(pid: int) -> int:
+    """Resolve the active target `CGWindowID` for background keyboard delivery."""
+    pinned: tuple[int, int] | None = getattr(_INPUT_STATE, "pinned_target", None)
+    if pinned is not None and pinned[0] == int(pid):
+        if find_wechat_window_by_id(pid, pinned[1]) is not None:
+            return pinned[1]
+
+    last_wid: int | None = getattr(_INPUT_STATE, "last_keyboard_wid", None)
+    if last_wid is not None and find_wechat_window_by_id(pid, last_wid) is not None:
+        return last_wid
+
+    main_win = find_main_wechat_window(pid)
+    return int(main_win["window_id"])
+
+
+def post_routed_click(
+    pid: int,
+    sx: float,
+    sy: float,
+    *,
+    button: Literal["left", "right"] = "left",
+    hold_seconds: float = 0.025,
+) -> bool:
+    """
+    Dispatch a window-routed left/right mouse click (or long-press) to `pid` without
+    warping the physical cursor or activating WeChat.
+
+    Returns `True` if delivered via background window routing, or `False` when
+    `is_hid_input_allowed()` authorized fallback to desktop-global HID for an external dialog.
+    """
+    target = resolve_target_window_at_point(pid, sx, sy)
+    if target is None:
+        return False
+
+    pinned: tuple[int, int] | None = getattr(_INPUT_STATE, "pinned_target", None)
+    if target.layer < 20 or pinned == (int(pid), target.window_id):
+        _INPUT_STATE.last_keyboard_wid = target.window_id
+        ensure_slps_key_window(pid, target.window_id)
+
+    src = _create_private_event_source()
+    grp = _next_event_group()
+    is_right = button == "right"
+    cg_btn = Quartz.kCGMouseButtonRight if is_right else Quartz.kCGMouseButtonLeft
+    down_type = (
+        Quartz.kCGEventRightMouseDown if is_right else Quartz.kCGEventLeftMouseDown
+    )
+    up_type = Quartz.kCGEventRightMouseUp if is_right else Quartz.kCGEventLeftMouseUp
+    btn_num = 1 if is_right else 0
+
+    def _emit(ev_type: int, click_state: int) -> None:
+        ev = Quartz.CGEventCreateMouseEvent(
+            src,
+            ev_type,
+            Quartz.CGPoint(target.screen_x, target.screen_y),
+            cg_btn,
+        )
+        _stamp_pointer_routing_fields(ev, target, grp)
+        Quartz.CGEventSetFlags(ev, 0)
+        Quartz.CGEventSetIntegerValueField(ev, 1, int(click_state))
+        Quartz.CGEventSetIntegerValueField(ev, 3, int(btn_num))
+        Quartz.CGEventSetIntegerValueField(ev, 7, 3)
+        _post_event_to_pid(pid, ev)
+
+    _emit(Quartz.kCGEventMouseMoved, 0)
+    time.sleep(0.012)
+    _emit(down_type, 1)
+    try:
+        time.sleep(max(0.025, float(hold_seconds)))
+    finally:
+        _emit(up_type, 1)
+    return True
+
+
+def post_routed_scroll(
+    pid: int,
+    sx: float,
+    sy: float,
+    pixel_delta: int,
+) -> bool:
+    """
+    Dispatch a window-routed pixel scroll-wheel event to `pid` without moving the
+    physical cursor or raising/activating WeChat.
+    """
+    target = resolve_target_window_at_point(pid, sx, sy)
+    if target is None:
+        return False
+
+    src = _create_private_event_source()
+    grp = _next_event_group()
+
+    mv = Quartz.CGEventCreateMouseEvent(
+        src,
+        Quartz.kCGEventMouseMoved,
+        Quartz.CGPoint(target.screen_x, target.screen_y),
+        Quartz.kCGMouseButtonLeft,
+    )
+    _stamp_pointer_routing_fields(mv, target, grp)
+    Quartz.CGEventSetFlags(mv, 0)
+    _post_event_to_pid(pid, mv)
+    time.sleep(0.008)
+
+    ev = Quartz.CGEventCreateScrollWheelEvent(
+        src, Quartz.kCGScrollEventUnitPixel, 1, int(pixel_delta)
+    )
+    _stamp_pointer_routing_fields(ev, target, grp)
+    Quartz.CGEventSetFlags(ev, 0)
+    _post_event_to_pid(pid, ev)
+    return True
+
+
+def post_routed_key(
+    pid: int,
+    keycode: int,
+    flags: int = 0,
+    *,
+    window_id: int | None = None,
+) -> None:
+    """
+    Dispatch a process-routed virtual key press with isolated modifier keyDown/keyUp
+    framing after establishing `SLPS` target-window keyboard focus.
+    """
+    wid = int(window_id) if window_id is not None else resolve_keyboard_window_id(pid)
+    ensure_slps_key_window(pid, wid)
+    src = _create_private_event_source()
+    eff_flags = int(flags)
+
+    active_mods: list[tuple[int, int]] = []
+    running_mask = 0
+    for mask, mod_kc in _MODIFIER_KEYCODES:
+        if eff_flags & mask:
+            running_mask |= mask
+            active_mods.append((running_mask, mod_kc))
+            md = Quartz.CGEventCreateKeyboardEvent(src, mod_kc, True)
+            Quartz.CGEventSetFlags(md, running_mask)
+            Quartz.CGEventSetIntegerValueField(
+                md, Quartz.kCGEventTargetUnixProcessID, int(pid)
+            )
+            _post_event_to_pid(pid, md)
+            time.sleep(0.002)
+
+    for is_down in (True, False):
+        ev = Quartz.CGEventCreateKeyboardEvent(src, int(keycode), is_down)
+        Quartz.CGEventSetFlags(ev, eff_flags)
+        Quartz.CGEventSetIntegerValueField(
+            ev, Quartz.kCGEventTargetUnixProcessID, int(pid)
+        )
+        _post_event_to_pid(pid, ev)
+        time.sleep(0.002)
+
+    for mask_before, mod_kc in reversed(active_mods):
+        for m_bit, candidate_kc in _MODIFIER_KEYCODES:
+            if candidate_kc == mod_kc:
+                running_mask &= ~m_bit
+                break
+        mu = Quartz.CGEventCreateKeyboardEvent(src, mod_kc, False)
+        Quartz.CGEventSetFlags(mu, running_mask)
+        Quartz.CGEventSetIntegerValueField(
+            mu, Quartz.kCGEventTargetUnixProcessID, int(pid)
+        )
+        _post_event_to_pid(pid, mu)
+        time.sleep(0.001)
+
+
+def clear_routed_focused_text(pid: int) -> None:
+    """
+    Select all and clear text in the focused Qt 6 input field (`QLineEdit` or `QTextEdit`)
+    in the background using `Cmd+A -> Delete` followed by an idempotent cursor-range clear.
+    """
+    wid = resolve_keyboard_window_id(pid)
+    post_routed_key(pid, _KEY_A, Quartz.kCGEventFlagMaskCommand, window_id=wid)
+    time.sleep(0.03)
+    post_routed_key(pid, _KEY_DELETE, 0, window_id=wid)
+    time.sleep(0.025)
+
+    # Idempotent non-menu-equivalent fallback covering multiline QTextEdit and single-line QLineEdit
+    cmd = Quartz.kCGEventFlagMaskCommand
+    cmd_shift = Quartz.kCGEventFlagMaskCommand | Quartz.kCGEventFlagMaskShift
+    post_routed_key(pid, _KEY_UP, cmd, window_id=wid)
+    post_routed_key(pid, _KEY_LEFT, cmd, window_id=wid)
+    post_routed_key(pid, _KEY_DOWN, cmd_shift, window_id=wid)
+    post_routed_key(pid, _KEY_RIGHT, cmd_shift, window_id=wid)
+    post_routed_key(pid, _KEY_DELETE, 0, window_id=wid)
+    time.sleep(0.03)
+
+
+def chunk_utf16_safe(line: str, max_utf16_units: int = 16) -> list[str]:
+    """
+    Split `line` into chunks of at most `max_utf16_units` UTF-16 code units without
+    ever splitting supplementary-plane surrogate pairs (Emoji / rare CJK).
+    """
+    if not line:
+        return []
+    limit = max(2, int(max_utf16_units))
+    chunks: list[str] = []
+    buf: list[str] = []
+    units = 0
+    for ch in line:
+        ch_units = 2 if ord(ch) > 0xFFFF else 1
+        if buf and units + ch_units > limit:
+            chunks.append("".join(buf))
+            buf = [ch]
+            units = ch_units
+        else:
+            buf.append(ch)
+            units += ch_units
+    if buf:
+        chunks.append("".join(buf))
+    return chunks
+
+
+def type_routed_unicode_text(
+    pid: int,
+    text: str,
+    *,
+    select_all: bool = False,
+) -> bool:
+    """
+    Type Unicode text (CJK, ASCII, Emoji, and multi-line paragraphs) directly into the
+    focused WeChat input widget via `CGEventKeyboardSetUnicodeString` + `CGEventPostToPid`,
+    never touching `NSPasteboard.generalPasteboard()`.
+
+    Multi-line `\n` breaks are emitted as `Shift+Return` soft newlines so WeChat's
+    composer never submits prematurely. Returns `False` if `text` contains tabs or raw
+    control characters (`< 0x20`), allowing callers to fall back to clipboard paste.
+    """
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    if any(ord(ch) < 32 and ch != "\n" for ch in normalized):
+        return False
+
+    wid = resolve_keyboard_window_id(pid)
+    ensure_slps_key_window(pid, wid)
+    if select_all:
+        clear_routed_focused_text(pid)
+
+    if not normalized:
+        return True
+
+    src = _create_private_event_source()
+    lines = normalized.split("\n")
+    for line_idx, line in enumerate(lines):
+        for chunk in chunk_utf16_safe(line, max_utf16_units=16):
+            utf16_units = len(chunk.encode("utf-16-le")) // 2
+            kd = Quartz.CGEventCreateKeyboardEvent(src, 0, True)
+            Quartz.CGEventSetFlags(kd, 0)
+            Quartz.CGEventKeyboardSetUnicodeString(kd, utf16_units, chunk)
+            Quartz.CGEventSetIntegerValueField(
+                kd, Quartz.kCGEventTargetUnixProcessID, int(pid)
+            )
+            _post_event_to_pid(pid, kd)
+            time.sleep(0.002)
+
+            ku = Quartz.CGEventCreateKeyboardEvent(src, 0, False)
+            Quartz.CGEventSetFlags(ku, 0)
+            Quartz.CGEventKeyboardSetUnicodeString(ku, 0, "")
+            Quartz.CGEventSetIntegerValueField(
+                ku, Quartz.kCGEventTargetUnixProcessID, int(pid)
+            )
+            _post_event_to_pid(pid, ku)
+            time.sleep(0.003)
+
+        if line_idx + 1 < len(lines):
+            post_routed_key(
+                pid, _KEY_RETURN, Quartz.kCGEventFlagMaskShift, window_id=wid
+            )
+            time.sleep(0.015)
+
+    time.sleep(0.06)
+    return True
+
+
+@contextmanager
+def require_foreground_session(
+    pid: int | None,
+    *,
+    reason: str,
+    allow_hid_input: bool = False,
+    extra: dict[str, Any] | None = None,
+) -> Iterator[None]:
+    """
+    Gate operations that macOS WindowServer restricts to the frontmost process
+    (such as reading WeChat's `hidesOnDeactivate` `layer=3` global search popover
+    or driving external `NSOpenPanel` / `NSSavePanel` system sheets).
+
+    - `background` mode: refuses immediately with `WeChatOperationError("foreground_required", ...)`.
+    - `foreground` mode: executes directly (WeChat is already activated in foreground).
+    - `auto` mode: activates WeChat for the duration of the block (still using zero-cursor-warp
+      window-routed clicks on WeChat windows) and restores the user's prior frontmost
+      application in `finally` if WeChat is still frontmost.
+    """
+    mode = get_delivery_mode()
+    if mode == "background":
+        merged_extra = {"reason": reason, **(extra or {})}
+        raise WeChatOperationError(
+            "foreground_required",
+            (
+                f"Operation ({reason}) requires temporary WeChat foreground visibility "
+                "under macOS WindowServer, which is disallowed in 'background' delivery mode."
+            ),
+            hint=(
+                "Use --delivery-mode auto (or WECHAT_MCP_DELIVERY_MODE=auto) to permit "
+                "brief focus handoff with automatic focus restore, or open the target chat "
+                "in WeChat's visible sidebar beforehand."
+            ),
+            extra=merged_extra,
+        )
+
+    depth = int(getattr(_INPUT_STATE, "lease_depth", 0))
+    prev_allow_hid = bool(getattr(_INPUT_STATE, "lease_allow_hid", False))
+    _INPUT_STATE.lease_depth = depth + 1
+    if allow_hid_input:
+        _INPUT_STATE.lease_allow_hid = True
+
+    if mode == "foreground" or depth > 0 or not is_live_wechat_pid(pid):
+        try:
+            yield
+        finally:
+            _INPUT_STATE.lease_depth = depth
+            _INPUT_STATE.lease_allow_hid = prev_allow_hid
+        return
+
+    assert pid is not None
+    ws = AppKit.NSWorkspace.sharedWorkspace()
+    prev_app = ws.frontmostApplication()
+    prev_pid = int(prev_app.processIdentifier()) if prev_app is not None else None
+    wx_app = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(
+        int(pid)
+    )
+    switched_focus = False
+
+    try:
+        if wx_app is not None and prev_pid != int(pid):
+            wx_app.activateWithOptions_(AppKit.NSApplicationActivateIgnoringOtherApps)
+            switched_focus = True
+            deadline = time.monotonic() + 0.28
+            while time.monotonic() < deadline:
+                if bool(wx_app.isActive()):
+                    break
+                time.sleep(0.02)
+        yield
+    finally:
+        _INPUT_STATE.lease_depth = depth
+        _INPUT_STATE.lease_allow_hid = prev_allow_hid
+        if switched_focus:
+            _INPUT_STATE.last_slps_active = None
+        if switched_focus and prev_app is not None and prev_pid != int(pid):
+            try:
+                is_term = getattr(prev_app, "isTerminated", None)
+                still_alive = not (callable(is_term) and bool(is_term()))
+                cur_front = ws.frontmostApplication()
+                cur_front_pid = (
+                    int(cur_front.processIdentifier())
+                    if cur_front is not None
+                    else None
+                )
+                if still_alive and cur_front_pid == int(pid):
+                    prev_app.activateWithOptions_(
+                        AppKit.NSApplicationActivateIgnoringOtherApps
+                    )
+                    restore_dl = time.monotonic() + 0.15
+                    while time.monotonic() < restore_dl:
+                        if bool(prev_app.isActive()):
+                            break
+                        time.sleep(0.015)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Failed to restore previous frontmost app focus: %s", exc)

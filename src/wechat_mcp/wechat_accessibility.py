@@ -40,13 +40,32 @@ from Quartz import (
 )
 
 from .logging_config import logger
-from .wechat_errors import find_wechat_operation_error
+from .wechat_errors import WeChatOperationError, find_wechat_operation_error
+from .wechat_input import (
+    DeliveryMode,
+    cleanup_turn_input_state,
+    clear_routed_focused_text,
+    delivery_mode_override,
+    get_delivery_mode,
+    is_background_delivery_enabled,
+    is_hid_lease_active,
+    is_in_foreground_lease,
+    is_live_wechat_pid,
+    post_routed_click,
+    post_routed_key,
+    post_routed_scroll,
+    require_foreground_session,
+    set_delivery_mode,
+    target_window_context,
+    type_routed_unicode_text,
+)
 from .wechat_vision import (
     MainWindowLayout,
     OCRTextBox,
     Rect,
     WindowSnapshot,
     capture_window,
+    compute_region_signature,
     compute_row_profile,
     detect_main_window_layout,
     estimate_vertical_shift,
@@ -55,7 +74,10 @@ from .wechat_vision import (
     is_primary_text_box,
     max_vertical_shift_for_profile,
     ocr_region,
+    signatures_match,
 )
+
+_ORIG_CGEVENT_POST = CGEventPost
 
 WECHAT_BUNDLE_ID = "com.tencent.xinWeChat"
 
@@ -230,6 +252,7 @@ def invalidate_main_window_cache() -> None:
     """Invalidate any cached main-window or search-popup snapshot for the current turn."""
     _TURN_CACHE.entry = None
     _TURN_CACHE.search_popup = None
+    _TURN_CACHE.last_main_target = None
 
 
 @contextmanager
@@ -243,6 +266,7 @@ def wechat_turn_cache() -> Iterator[None]:
     if depth == 0:
         _TURN_CACHE.entry = None
         _TURN_CACHE.search_popup = None
+        _TURN_CACHE.last_main_target = None
     _TURN_CACHE.depth = depth + 1
     try:
         yield
@@ -252,6 +276,8 @@ def wechat_turn_cache() -> Iterator[None]:
         if new_depth == 0:
             _TURN_CACHE.entry = None
             _TURN_CACHE.search_popup = None
+            _TURN_CACHE.last_main_target = None
+            cleanup_turn_input_state()
 
 
 def is_wechat_green_rgb(r: int, g: int, b: int) -> bool:
@@ -415,26 +441,75 @@ def _get_running_wechat_pid(required: bool = False) -> int | None:
     )
     if not apps:
         if required:
-            raise RuntimeError("WeChat is not running")
+            raise WeChatOperationError(
+                "wechat_not_running",
+                "WeChat is not running",
+                hint="Launch WeChat for Mac and sign in before calling WeChat-MCP tools.",
+            )
         return None
     return int(apps[0].processIdentifier())
 
 
+def _resolve_routed_wechat_pid() -> int | None:
+    """
+    Return the running WeChat PID when window-routed background event delivery is active,
+    no `allow_hid_input=True` external system dialog lease is active, and `CGEventPost`
+    has not been monkeypatched by unit tests.
+    """
+    if not is_background_delivery_enabled():
+        return None
+    if is_hid_lease_active():
+        return None
+    if CGEventPost is not _ORIG_CGEVENT_POST:
+        return None
+    pid = _get_running_wechat_pid(required=False)
+    if pid is None or not is_live_wechat_pid(pid):
+        return None
+    return pid
+
+
 def activate_wechat() -> int:
-    """Bring WeChat to the foreground and return its process identifier (PID)."""
+    """
+    Return WeChat's PID, keeping WeChat in the background when `auto` / `background`
+    delivery is active (outside an explicit foreground lease) and bringing WeChat
+    to the foreground only in `foreground` mode or inside `require_foreground_session`.
+    """
     global _LAST_ACTIVATE_WAS_ALREADY_ACTIVE
     apps = AppKit.NSRunningApplication.runningApplicationsWithBundleIdentifier_(
         WECHAT_BUNDLE_ID
     )
     if not apps:
         _LAST_ACTIVATE_WAS_ALREADY_ACTIVE = False
-        raise RuntimeError("WeChat is not running")
+        raise WeChatOperationError(
+            "wechat_not_running",
+            "WeChat is not running",
+            hint="Launch WeChat for Mac and sign in before calling WeChat-MCP tools.",
+        )
 
     app = apps[0]
+    pid = int(app.processIdentifier())
+    if is_background_delivery_enabled() and not is_in_foreground_lease():
+        is_hidden_fn = getattr(app, "isHidden", None)
+        if (
+            get_delivery_mode() == "auto"
+            and callable(is_hidden_fn)
+            and bool(is_hidden_fn())
+        ):
+            unhide_fn = getattr(app, "unhide", None)
+            if callable(unhide_fn):
+                unhide_fn()
+                time.sleep(0.08)
+        _LAST_ACTIVATE_WAS_ALREADY_ACTIVE = True
+        logger.debug(
+            "Resolved WeChat in background without activation (mode=%s, pid=%s)",
+            get_delivery_mode(),
+            pid,
+        )
+        return pid
+
     is_active_fn = getattr(app, "isActive", None)
     was_active = bool(is_active_fn()) if callable(is_active_fn) else False
     app.activateWithOptions_(AppKit.NSApplicationActivateIgnoringOtherApps)
-    pid = int(app.processIdentifier())
     _LAST_ACTIVATE_WAS_ALREADY_ACTIVE = was_active
     if was_active:
         logger.debug(
@@ -485,6 +560,7 @@ def get_or_capture_main_window(
     main_win = eff_find_win(pid)
     snapshot = eff_capture(main_win)
     layout = eff_layout(snapshot.image_1x)
+    _TURN_CACHE.last_main_target = (pid, snapshot.window_id)
     if in_turn:
         _TURN_CACHE.entry = _MainWindowCacheEntry(
             pid=pid,
@@ -874,6 +950,10 @@ def find_chat_element_by_name(chat_name: str) -> ScreenTarget | None:
 
 def send_key_with_modifiers(keycode: int, flags: int) -> None:
     invalidate_main_window_cache()
+    routed_pid = _resolve_routed_wechat_pid()
+    if routed_pid is not None:
+        post_routed_key(routed_pid, keycode, flags)
+        return
     event_down = CGEventCreateKeyboardEvent(None, keycode, True)
     CGEventSetFlags(event_down, flags)
     event_up = CGEventCreateKeyboardEvent(None, keycode, False)
@@ -945,17 +1025,30 @@ def write_file_urls_to_pasteboard(
 
 def paste_text(text: str, select_all: bool = False) -> None:
     """
-    Paste text into the currently focused WeChat input via NSPasteboard + Cmd+V,
-    restoring all original pasteboard items (or clearing if originally empty).
+    Enter text into the currently focused WeChat input field.
+
+    When background window-routed delivery is active, types Unicode directly via
+    `CGEventKeyboardSetUnicodeString` + `CGEventPostToPid` without touching
+    `NSPasteboard`; falls back to lossless `NSPasteboard` + `Cmd+V` for control
+    characters, external system file dialogs, or `foreground` mode.
     """
     invalidate_main_window_cache()
+    routed_pid = _resolve_routed_wechat_pid()
+    if routed_pid is not None and type_routed_unicode_text(
+        routed_pid, text, select_all=select_all
+    ):
+        return
+
     with preserve_general_pasteboard() as pb:
         pb.clearContents()
         pb.setString_forType_(text, AppKit.NSPasteboardTypeString)
         time.sleep(0.06)
         if select_all:
-            send_key_with_modifiers(KEY_A, kCGEventFlagMaskCommand)  # Cmd+A
-            time.sleep(0.05)
+            if routed_pid is not None:
+                clear_routed_focused_text(routed_pid)
+            else:
+                send_key_with_modifiers(KEY_A, kCGEventFlagMaskCommand)  # Cmd+A
+                time.sleep(0.05)
         send_key_with_modifiers(KEY_V, kCGEventFlagMaskCommand)  # Cmd+V
         time.sleep(0.12)
 
@@ -966,6 +1059,10 @@ def clear_focused_text() -> None:
     (`Cmd+A` followed by `Delete`), avoiding empty-pasteboard `Cmd+V` no-ops.
     """
     invalidate_main_window_cache()
+    routed_pid = _resolve_routed_wechat_pid()
+    if routed_pid is not None:
+        clear_routed_focused_text(routed_pid)
+        return
     send_key_with_modifiers(KEY_A, kCGEventFlagMaskCommand)
     time.sleep(0.05)
     send_key_with_modifiers(KEY_DELETE, 0)
@@ -991,16 +1088,32 @@ def dismiss_search_popup_if_open() -> None:
         main_win = find_main_wechat_window(pid)
     except RuntimeError:
         return
+    main_wid = int(main_win.get("window_id", 0))
     for _ in range(2):
-        if find_search_popup_window(pid, main_win["bounds"], min_height=40.0) is None:
+        popup = find_search_popup_window(pid, main_win["bounds"], min_height=40.0)
+        if popup is None:
             break
-        press_escape()
+        esc_wid = (
+            int(popup.get("window_id", 0))
+            if popup["bounds"].y <= main_win["bounds"].y + 14.0
+            else main_wid
+        ) or main_wid
+        if esc_wid > 0:
+            with target_window_context(pid, esc_wid):
+                press_escape()
+        else:
+            press_escape()
         time.sleep(0.15)
 
 
 def click_screen_point(cx: float, cy: float) -> None:
     """Synthesize a single left mouse click at global macOS screen coordinates (cx, cy)."""
     invalidate_main_window_cache()
+    routed_pid = _resolve_routed_wechat_pid()
+    if routed_pid is not None and post_routed_click(
+        routed_pid, float(cx), float(cy), button="left"
+    ):
+        return
     pt = CGPoint(float(cx), float(cy))
     event_down = CGEventCreateMouseEvent(None, kCGEventLeftMouseDown, pt, 0)
     CGEventSetIntegerValueField(event_down, kCGMouseEventClickState, 1)
@@ -1016,6 +1129,11 @@ def right_click_screen_point(cx: float, cy: float) -> None:
     (`kCGEventRightMouseDown`/`Up` with `kCGMouseButtonRight`) to open Qt context menus.
     """
     invalidate_main_window_cache()
+    routed_pid = _resolve_routed_wechat_pid()
+    if routed_pid is not None and post_routed_click(
+        routed_pid, float(cx), float(cy), button="right"
+    ):
+        return
     pt = CGPoint(float(cx), float(cy))
     move_evt = CGEventCreateMouseEvent(None, kCGEventMouseMoved, pt, 0)
     CGEventPost(kCGHIDEventTap, move_evt)
@@ -1038,6 +1156,15 @@ def long_press_screen_point(
 ) -> None:
     """Synthesize a long left mouse press at global macOS screen coordinates (cx, cy)."""
     invalidate_main_window_cache()
+    routed_pid = _resolve_routed_wechat_pid()
+    if routed_pid is not None and post_routed_click(
+        routed_pid,
+        float(cx),
+        float(cy),
+        button="left",
+        hold_seconds=max(0.025, float(hold_seconds)),
+    ):
+        return
     pt = CGPoint(float(cx), float(cy))
     event_down = CGEventCreateMouseEvent(None, kCGEventLeftMouseDown, pt, 0)
     CGEventSetIntegerValueField(event_down, kCGMouseEventClickState, 1)
@@ -1087,7 +1214,9 @@ def _is_empty_search_popup(popup_info: dict[str, Any]) -> bool:
     return False
 
 
-def _click_collapsed_search_bar_if_present(pid: int, main_bounds: Rect) -> None:
+def _click_collapsed_search_bar_if_present(
+    pid: int, main_bounds: Rect
+) -> int | None:
     """Focus the floating top search input pill when WeChat is in collapsed (<550pt) mode."""
     collapsed_bar = find_search_popup_window(pid, main_bounds, min_height=40.0)
     if (
@@ -1095,8 +1224,15 @@ def _click_collapsed_search_bar_if_present(pid: int, main_bounds: Rect) -> None:
         and collapsed_bar["bounds"].y <= main_bounds.y + 14.0
     ):
         cb = collapsed_bar["bounds"]
-        click_screen_point(cb.x + min(110.0, cb.width * 0.40), cb.y + 28.0)
+        cb_wid = int(collapsed_bar.get("window_id", 0))
+        if cb_wid > 0:
+            with target_window_context(pid, cb_wid):
+                click_screen_point(cb.x + min(110.0, cb.width * 0.40), cb.y + 28.0)
+        else:
+            click_screen_point(cb.x + min(110.0, cb.width * 0.40), cb.y + 28.0)
         time.sleep(0.08)
+        return cb_wid if cb_wid > 0 else None
+    return None
 
 
 def focus_and_type_search(text: str) -> None:
@@ -1109,19 +1245,26 @@ def focus_and_type_search(text: str) -> None:
     if not _LAST_ACTIVATE_WAS_ALREADY_ACTIVE:
         time.sleep(0.12)
 
+    main_win = find_main_wechat_window(pid)
+    main_wid = int(main_win.get("window_id", 0))
+
     # Command+F focuses the global search field across all WeChat window sizes
     # (in collapsed <550pt mode it animates open a floating top search bar).
-    send_key_with_modifiers(KEY_F, kCGEventFlagMaskCommand)
+    with target_window_context(pid, main_wid):
+        send_key_with_modifiers(KEY_F, kCGEventFlagMaskCommand)
     time.sleep(0.28)
     main_win = find_main_wechat_window(pid)
-    _click_collapsed_search_bar_if_present(pid, main_win["bounds"])
-    paste_text(text, select_all=True)
+    main_wid = int(main_win.get("window_id", main_wid))
+    collapsed_wid = _click_collapsed_search_bar_if_present(pid, main_win["bounds"])
+    with target_window_context(pid, collapsed_wid or main_wid):
+        paste_text(text, select_all=True)
     time.sleep(0.38)
 
     # Fallback: if a populated search results popup (>=85pt tall) did not appear,
     # or is still showing the empty-input 'Recent Searches' overlay, click the search
     # bar pill (or magnifying-glass button in collapsed mode) directly and re-paste.
     main_win = find_main_wechat_window(pid)
+    main_wid = int(main_win.get("window_id", main_wid))
     popup = find_search_popup_window(pid, main_win["bounds"])
     if popup is None or _is_empty_search_popup(popup):
         logger.debug("Search query not populated after Cmd+F; clicking search bar region")
@@ -1135,10 +1278,12 @@ def focus_and_type_search(text: str) -> None:
         )
         pill_y = sb.y + sb.height * 0.52
         sx, sy = snap.to_screen_point(pill_x, pill_y)
-        click_screen_point(sx, sy)
+        with target_window_context(pid, main_wid):
+            click_screen_point(sx, sy)
         time.sleep(0.24)
-        _click_collapsed_search_bar_if_present(pid, main_win["bounds"])
-        paste_text(text, select_all=True)
+        collapsed_wid = _click_collapsed_search_bar_if_present(pid, main_win["bounds"])
+        with target_window_context(pid, collapsed_wid or main_wid):
+            paste_text(text, select_all=True)
         time.sleep(0.42)
 
 
@@ -1838,6 +1983,173 @@ def _select_contact_from_search_results(
     }
 
 
+_ORIG_FIND_CHAT_ELEMENT_BY_NAME = find_chat_element_by_name
+_ORIG_COLLECT_CHAT_ELEMENTS = collect_chat_elements
+
+
+def _match_scrollable_sidebar_target(
+    targets: dict[str, ScreenTarget],
+    chat_name: str,
+) -> tuple[str, ScreenTarget] | None:
+    """
+    Match `chat_name` against visible `sidebar_list` OCR targets while refusing
+    ellipsis-truncated row titles (`'...'` / `'…'`) unless explicitly requested.
+    """
+    cleaned = chat_name.strip()
+    if not cleaned:
+        return None
+    want_ellipsis = cleaned.endswith(("...", "…"))
+
+    def _eligible(row_title: str) -> bool:
+        return want_ellipsis or not row_title.rstrip().endswith(("...", "…"))
+
+    if cleaned in targets and _eligible(cleaned):
+        return cleaned, targets[cleaned]
+
+    target_low = cleaned.casefold()
+    for title, el in targets.items():
+        if not _eligible(title):
+            continue
+        t_low = title.strip().casefold()
+        if t_low == target_low:
+            return title, el
+        if target_low in FILE_TRANSFER_NAMES and t_low in FILE_TRANSFER_NAMES:
+            return title, el
+    return None
+
+
+def _open_chat_via_background_sidebar_scroll(
+    chat_name: str,
+    max_scrolls: int = 6,
+) -> dict[str, Any] | None:
+    """
+    Scroll WeChat's `layer=0` session sidebar in the background to locate and click
+    a recent conversation without invoking the `hidesOnDeactivate` `layer=3` global
+    search popover, always rewinding the sidebar back to the top on exit.
+    """
+    pid, snapshot, layout = get_or_capture_main_window()
+    sb = layout.sidebar_list
+    if sb.width < 110.0 or max_scrolls <= 0:
+        return None
+
+    from .list_recent_chats_utils import (
+        _is_sidebar_bottom_visible,
+        extract_sidebar_chat_rows,
+    )
+
+    rows0 = extract_sidebar_chat_rows(
+        snapshot, sb, ocr_fn=ocr_region, detect_badges=False
+    )
+    if _is_sidebar_bottom_visible(snapshot.image_1x, sb, rows0):
+        return None
+
+    top_sig_0 = compute_region_signature(
+        snapshot.image_1x, sb, grid_size=(48, 72), insets=(4, 4, 14, 4)
+    )
+    last_sig = top_sig_0
+    main_win: dict[str, Any] = {
+        "window_id": snapshot.window_id,
+        "title": snapshot.title,
+        "bounds": snapshot.bounds,
+    }
+    needs_rewind = False
+    upward_sign: int | None = None
+    scrolled_steps = 0
+    stationary = 0
+
+    with target_window_context(pid, snapshot.window_id):
+        try:
+            upward_sign = get_upward_scroll_sign(main_win, sb)
+            needs_rewind = True
+            while scrolled_steps < max_scrolls and sb.width >= 110.0:
+                step_px = (
+                    max(60.0, sb.height * 0.45)
+                    if sb.height < 260.0
+                    else max(115.0, min(sb.height * 0.50, sb.height - 140.0))
+                )
+                step_lines = compute_scroll_lines(step_px, min_lines=3, max_lines=36)
+                center = snapshot.rect_to_screen_center(sb)
+                post_scroll(center, -upward_sign * step_lines)
+                scrolled_steps += 1
+                time.sleep(0.16)
+
+                main_win = find_main_wechat_window(pid)
+                prev_bounds = snapshot.bounds
+                snapshot = capture_window(main_win)
+                if (snapshot.bounds.width, snapshot.bounds.height) != (
+                    prev_bounds.width,
+                    prev_bounds.height,
+                ):
+                    layout = detect_main_window_layout(snapshot.image_1x)
+                    sb = layout.sidebar_list
+                    if sb.width < 110.0:
+                        break
+
+                cur_sig = compute_region_signature(
+                    snapshot.image_1x, sb, grid_size=(48, 72), insets=(4, 4, 14, 4)
+                )
+                if signatures_match(cur_sig, last_sig):
+                    stationary += 1
+                    if stationary >= 2:
+                        break
+                    continue
+                stationary = 0
+                last_sig = cur_sig
+
+                targets = extract_sidebar_chat_targets(snapshot, sb)
+                hit = _match_scrollable_sidebar_target(targets, chat_name)
+                if hit is not None:
+                    matched_title, target_el = hit
+                    logger.info(
+                        "Found chat %r in sidebar after %d background scroll step(s)",
+                        chat_name,
+                        scrolled_steps,
+                    )
+                    click_element_center(target_el)
+                    time.sleep(0.32)
+                    return {
+                        "chat_name": _resolved_element_title(target_el, matched_title)
+                    }
+        finally:
+            if needs_rewind and sb.width >= 110.0:
+                try:
+                    eff_sign = upward_sign if upward_sign is not None else 1
+                    prev_rew = last_sig
+                    rew_stat = 0
+                    for _ in range(max(10, scrolled_steps + 4)):
+                        center = snapshot.rect_to_screen_center(sb)
+                        for burst_i in range(3):
+                            post_scroll(center, eff_sign * 90)
+                            if burst_i < 2:
+                                time.sleep(0.015)
+                        time.sleep(0.10)
+                        main_win = find_main_wechat_window(pid)
+                        snapshot = capture_window(main_win)
+                        rew_sig = compute_region_signature(
+                            snapshot.image_1x,
+                            sb,
+                            grid_size=(48, 72),
+                            insets=(4, 4, 14, 4),
+                        )
+                        if top_sig_0 and signatures_match(rew_sig, top_sig_0):
+                            break
+                        if prev_rew and signatures_match(rew_sig, prev_rew):
+                            rew_stat += 1
+                            if rew_stat >= 2:
+                                break
+                        else:
+                            rew_stat = 0
+                        prev_rew = rew_sig
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug(
+                        "Failed to rewind sidebar after background chat lookup: %s",
+                        exc,
+                    )
+                finally:
+                    invalidate_main_window_cache()
+    return None
+
+
 def open_chat_for_contact(
     chat_name: str,
     expected_kind: Literal["contact", "group"] | None = None,
@@ -1846,10 +2158,11 @@ def open_chat_for_contact(
     """
     Open a chat for a given name (contact or group).
 
-    First checks the visible left session list sidebar via OCR (unless `force_search`
-    is True); if not found, opens global search (Cmd+F) and searches Contacts /
-    Group Chats for an exact match, returning `{"chat_name": matched_title}` on
-    success or structured `{"error": ..., "candidates": ...}` when no exact match exists.
+    First checks the visible left session list sidebar via OCR (and bounded background
+    sidebar scrolling when background delivery is enabled and `expected_kind` is None);
+    if not found, gates global search (`Cmd+F` `layer=3` popover) through
+    `require_foreground_session` so `background` mode refuses without stealing focus
+    and `auto` mode restores the user's active app immediately after opening the chat.
     """
     logger.info(
         "Opening chat for name: %s (expected_kind=%s, force_search=%s)",
@@ -1862,62 +2175,96 @@ def open_chat_for_contact(
         element = find_chat_element_by_name(chat_name)
         if element is not None:
             logger.info("Found chat %r in sidebar, clicking center", chat_name)
-            click_element_center(element)
+            cached = getattr(_TURN_CACHE, "entry", None)
+            target_ctx = (
+                (cached.pid, cached.snapshot.window_id)
+                if cached is not None and cached.snapshot.window_id > 0
+                else (
+                    getattr(_TURN_CACHE, "last_main_target", None)
+                    if (
+                        find_chat_element_by_name is _ORIG_FIND_CHAT_ELEMENT_BY_NAME
+                        and collect_chat_elements is _ORIG_COLLECT_CHAT_ELEMENTS
+                    )
+                    else None
+                )
+            )
+            if target_ctx is not None and target_ctx[1] > 0:
+                with target_window_context(target_ctx[0], target_ctx[1]):
+                    click_element_center(element)
+            else:
+                click_element_center(element)
             time.sleep(0.35)
             return {"chat_name": _resolved_element_title(element, chat_name)}
 
-    logger.info("Chat %r not used from sidebar, using global search", chat_name)
-    focus_and_type_search(chat_name)
-
-    try:
-        matched_title, candidates = _select_contact_from_search_results(
-            chat_name, expected_kind=expected_kind
-        )
         if (
-            matched_title is None
-            and expected_kind is None
-            and chat_name.strip().lower() in FILE_TRANSFER_NAMES
+            expected_kind is None
+            and is_background_delivery_enabled()
+            and find_chat_element_by_name is _ORIG_FIND_CHAT_ELEMENT_BY_NAME
+            and collect_chat_elements is _ORIG_COLLECT_CHAT_ELEMENTS
+            and _resolve_routed_wechat_pid() is not None
         ):
-            # In WeChat 4.2 global search, multi-word 'File Transfer' can omit the
-            # 'Features' section when group/history matches exist, and localized builds
-            # index either 'File' ('Features -> File Transfer') or '文件传输助手'.
-            for alt_query in ("File", "文件传输助手"):
-                if alt_query.lower() == chat_name.strip().lower():
-                    continue
-                dismiss_search_popup_if_open()
-                time.sleep(0.12)
-                focus_and_type_search(alt_query)
-                matched_title, _ = _select_contact_from_search_results(chat_name)
-                if matched_title is not None:
-                    break
-        if matched_title is not None:
-            logger.info("Opened chat for %s via search results", chat_name)
-            time.sleep(0.4)
-            return {"chat_name": matched_title}
+            scrolled_open = _open_chat_via_background_sidebar_scroll(chat_name)
+            if scrolled_open is not None:
+                return scrolled_open
 
-        error_msg = (
-            "Could not find an exact match for the requested chat name in "
-            "WeChat's Contacts or Group Chats search results. Returning "
-            "related contact and group names so the LLM can choose a more "
-            "specific chat to open."
-        )
-        logger.warning(
-            "open_chat_for_contact(%s) returning candidates instead of opening a chat",
-            chat_name,
-        )
-        return {
-            "error": error_msg,
-            "chat_name": chat_name,
-            "candidates": candidates,
-        }
-    except Exception as exc:
-        dismiss_search_popup_if_open()
-        logger.exception(
-            "Error while selecting chat %s from search results: %s",
-            chat_name,
-            exc,
-        )
-        raise
+    logger.info("Chat %r not used from sidebar, using global search", chat_name)
+    search_pid = _get_running_wechat_pid(required=False)
+    with require_foreground_session(
+        search_pid,
+        reason="global_search_popup",
+        extra={"chat_name": chat_name},
+    ):
+        focus_and_type_search(chat_name)
+
+        try:
+            matched_title, candidates = _select_contact_from_search_results(
+                chat_name, expected_kind=expected_kind
+            )
+            if (
+                matched_title is None
+                and expected_kind is None
+                and chat_name.strip().lower() in FILE_TRANSFER_NAMES
+            ):
+                # In WeChat 4.2 global search, multi-word 'File Transfer' can omit the
+                # 'Features' section when group/history matches exist, and localized builds
+                # index either 'File' ('Features -> File Transfer') or '文件传输助手'.
+                for alt_query in ("File", "文件传输助手"):
+                    if alt_query.lower() == chat_name.strip().lower():
+                        continue
+                    dismiss_search_popup_if_open()
+                    time.sleep(0.12)
+                    focus_and_type_search(alt_query)
+                    matched_title, _ = _select_contact_from_search_results(chat_name)
+                    if matched_title is not None:
+                        break
+            if matched_title is not None:
+                logger.info("Opened chat for %s via search results", chat_name)
+                time.sleep(0.4)
+                return {"chat_name": matched_title}
+
+            error_msg = (
+                "Could not find an exact match for the requested chat name in "
+                "WeChat's Contacts or Group Chats search results. Returning "
+                "related contact and group names so the LLM can choose a more "
+                "specific chat to open."
+            )
+            logger.warning(
+                "open_chat_for_contact(%s) returning candidates instead of opening a chat",
+                chat_name,
+            )
+            return {
+                "error": error_msg,
+                "chat_name": chat_name,
+                "candidates": candidates,
+            }
+        except Exception as exc:
+            dismiss_search_popup_if_open()
+            logger.exception(
+                "Error while selecting chat %s from search results: %s",
+                chat_name,
+                exc,
+            )
+            raise
 
 
 def axvalue_to_point(ax_value: Any) -> tuple[float, float] | None:
@@ -1952,7 +2299,29 @@ def get_list_center(target: dict[str, Any] | Rect) -> tuple[float, float]:
 
 _CACHED_UPWARD_SCROLL_SIGN: int | None = None
 _CACHED_PX_PER_LINE: float = 14.0
+_CALIBRATED_SIGN_TRANSPORT: tuple[int, str] | None = None
 _PIXEL_SCROLL_UNIT_PX: int = 14
+
+
+def _active_scroll_transport_tag() -> str:
+    if (
+        is_background_delivery_enabled()
+        and CGEventPost is _ORIG_CGEVENT_POST
+        and is_live_wechat_pid(_get_running_wechat_pid(required=False))
+    ):
+        return "routed"
+    return "hid"
+
+
+def _sync_scroll_calibration_transport() -> None:
+    global _CACHED_UPWARD_SCROLL_SIGN, _CACHED_PX_PER_LINE, _CALIBRATED_SIGN_TRANSPORT
+    if _CACHED_UPWARD_SCROLL_SIGN is None or _CALIBRATED_SIGN_TRANSPORT is None:
+        return
+    cal_sign, cal_tag = _CALIBRATED_SIGN_TRANSPORT
+    if cal_sign == _CACHED_UPWARD_SCROLL_SIGN and cal_tag != _active_scroll_transport_tag():
+        _CACHED_UPWARD_SCROLL_SIGN = None
+        _CACHED_PX_PER_LINE = 14.0
+        _CALIBRATED_SIGN_TRANSPORT = None
 
 
 def compute_scroll_lines(
@@ -1978,7 +2347,8 @@ def get_upward_scroll_sign(
     Also caches the measured pixels-per-line gain so short and tall viewports scroll
     by consistent fractional viewport steps.
     """
-    global _CACHED_UPWARD_SCROLL_SIGN, _CACHED_PX_PER_LINE
+    global _CACHED_UPWARD_SCROLL_SIGN, _CACHED_PX_PER_LINE, _CALIBRATED_SIGN_TRANSPORT
+    _sync_scroll_calibration_transport()
     if _CACHED_UPWARD_SCROLL_SIGN is not None:
         return _CACHED_UPWARD_SCROLL_SIGN
 
@@ -2054,6 +2424,10 @@ def get_upward_scroll_sign(
                 if moved_up
                 else (-1 if trial_delta > 0 else 1)
             )
+            _CALIBRATED_SIGN_TRANSPORT = (
+                _CACHED_UPWARD_SCROLL_SIGN,
+                _active_scroll_transport_tag(),
+            )
             a1, a2 = abs(dy1), abs(dy2)
             if min(a1, a2) * 2 < max(a1, a2):
                 # Step 2 partially clamped against scroll boundary; use the unclipped step
@@ -2102,6 +2476,10 @@ def get_upward_scroll_sign(
 
     if boundary_fallback_sign is not None:
         _CACHED_UPWARD_SCROLL_SIGN = boundary_fallback_sign
+        _CALIBRATED_SIGN_TRANSPORT = (
+            _CACHED_UPWARD_SCROLL_SIGN,
+            _active_scroll_transport_tag(),
+        )
         if boundary_fallback_gain is not None:
             _CACHED_PX_PER_LINE = max(
                 _CACHED_PX_PER_LINE, min(96.0, boundary_fallback_gain)
@@ -2126,8 +2504,14 @@ def post_scroll(center: tuple[float, float], delta_lines: int) -> None:
     unit semantics while enabling multi-bubble half-page steps and fast bottom parking.
     """
     invalidate_main_window_cache()
+    _sync_scroll_calibration_transport()
     cx, cy = center
     pixel_delta = int(round(delta_lines * _PIXEL_SCROLL_UNIT_PX))
+    routed_pid = _resolve_routed_wechat_pid()
+    if routed_pid is not None and post_routed_scroll(
+        routed_pid, float(cx), float(cy), pixel_delta
+    ):
+        return
     event = CGEventCreateScrollWheelEvent(
         None, kCGScrollEventUnitPixel, 1, pixel_delta
     )

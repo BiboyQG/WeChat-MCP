@@ -17,6 +17,7 @@ from .forwarded_messages_utils import (
     expand_forwarded_card,
 )
 from .logging_config import logger
+from .wechat_input import target_window_context
 from .voice_transcription_utils import (
     VoiceState,
     format_voice_placeholder,
@@ -1433,30 +1434,33 @@ def scroll_to_bottom(pid: int) -> tuple[WindowSnapshot, Rect, int]:
     ensure_main_window_frontmost(
         pid, snapshot.window_id, snapshot.bounds, snapshot.title
     )
-    was_calibrated = _wx_ax._CACHED_UPWARD_SCROLL_SIGN is not None
-    win_info = {
-        "window_id": snapshot.window_id,
-        "title": snapshot.title,
-        "bounds": snapshot.bounds,
-    }
-    upward_sign = get_upward_scroll_sign(win_info, layout.message_area)
-    downward_sign = -upward_sign
+    with target_window_context(pid, snapshot.window_id):
+        was_calibrated = _wx_ax._CACHED_UPWARD_SCROLL_SIGN is not None
+        win_info = {
+            "window_id": snapshot.window_id,
+            "title": snapshot.title,
+            "bounds": snapshot.bounds,
+        }
+        upward_sign = get_upward_scroll_sign(win_info, layout.message_area)
+        downward_sign = -upward_sign
 
-    if not was_calibrated:
-        main_win = find_main_wechat_window(pid)
-        snapshot = capture_window(main_win)
+        if not was_calibrated:
+            main_win = find_main_wechat_window(pid)
+            snapshot = capture_window(main_win)
 
-    message_area = layout.message_area
-    if snapshot.image_1x.size != layout.window_size:
-        layout = detect_main_window_layout(snapshot.image_1x)
-        if layout.message_area is None:
-            raise RuntimeError("Lost WeChat chat message area after scroll calibration")
         message_area = layout.message_area
+        if snapshot.image_1x.size != layout.window_size:
+            layout = detect_main_window_layout(snapshot.image_1x)
+            if layout.message_area is None:
+                raise RuntimeError(
+                    "Lost WeChat chat message area after scroll calibration"
+                )
+            message_area = layout.message_area
 
-    _wx_ax.invalidate_main_window_cache()
-    snapshot, message_area = _scroll_down_until_bottom(
-        pid, snapshot, message_area, downward_sign, max_rounds=18
-    )
+        _wx_ax.invalidate_main_window_cache()
+        snapshot, message_area = _scroll_down_until_bottom(
+            pid, snapshot, message_area, downward_sign, max_rounds=18
+        )
     return snapshot, message_area, upward_sign
 
 
@@ -2041,6 +2045,8 @@ def _collect_recent_messages_raw(
     snapshot_stale = False
     exhausted = False
 
+    msg_ctx = target_window_context(pid, snapshot.window_id)
+    msg_ctx.__enter__()
     try:
         while True:
             cur_sig = _message_area_signature(snapshot.image_1x, message_area)
@@ -2654,6 +2660,7 @@ def _collect_recent_messages_raw(
                     "Best-effort bottom viewport restore failed after upward scan: %s",
                     exc,
                 )
+        msg_ctx.__exit__(None, None, None)
 
     return messages, exhausted
 

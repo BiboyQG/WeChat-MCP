@@ -1173,5 +1173,30 @@ def test_mcp_server_surfaces_structured_wechat_operation_errors(
     assert e_ver.value.error_code == "window_sharing_disabled"
 
 
+def test_mcp_server_cli_delivery_mode_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import wechat_mcp.wechat_input as wx_in
+
+    monkeypatch.setattr(wx_in, "_CONFIGURED_DELIVERY_MODE", None)
+    configured: list[str] = []
+    monkeypatch.setattr(
+        server_mod.mcp,
+        "run",
+        lambda **_kw: configured.append(server_mod.get_delivery_mode()),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["wechat-mcp", "--transport", "stdio", "--delivery-mode", "background"],
+    )
+    try:
+        server_mod.main()
+        assert configured == ["background"]
+    finally:
+        server_mod.set_delivery_mode(None)
+
+
+
 
 

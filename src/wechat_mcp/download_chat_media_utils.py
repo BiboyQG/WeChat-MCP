@@ -49,6 +49,7 @@ from .forwarded_messages_utils import (
     has_card_footer_hairline,
 )
 from .logging_config import logger
+from .wechat_input import require_foreground_session, target_window_context
 from .reply_to_messages_by_chat_utils import (
     _NESTED_QUOTE_FOOTER_RE,
     compute_bubble_nudge_px,
@@ -2334,13 +2335,14 @@ def _inspect_and_handle_media_modals(
 
         def _click_button(labels: frozenset[str], fallback_esc: bool = True) -> None:
             btns = [b for b in boxes if matches_menu_label(b.text, labels)]
-            if btns:
-                target = max(btns, key=lambda b: b.rect.y)
-                click_screen_point(*snap.rect_to_screen_center(target.rect))
-                time.sleep(0.22)
-            elif fallback_esc:
-                press_escape()
-                time.sleep(0.18)
+            with target_window_context(pid, int(dlg["window_id"])):
+                if btns:
+                    target = max(btns, key=lambda b: b.rect.y)
+                    click_screen_point(*snap.rect_to_screen_center(target.rect))
+                    time.sleep(0.22)
+                elif fallback_esc:
+                    press_escape()
+                    time.sleep(0.18)
 
         if find_box_matching_phrases(boxes, _SECURITY_RISK_MODAL_PHRASES) is not None:
             _click_button(_MODAL_CANCEL_LABELS)
@@ -2461,154 +2463,167 @@ def _drive_save_panel_to_staging_dir(
     `saveAsNameTextField`, wait for file write stability, and move to a temp file
     in `output_dir`.
     """
-    click_screen_point(trigger_pt[0], trigger_pt[1])
-    ax_app: Any | None = None
+    with require_foreground_session(
+        pid,
+        reason="macos_save_panel",
+        allow_hid_input=False,
+    ):
+        click_screen_point(trigger_pt[0], trigger_pt[1])
+        ax_app: Any | None = None
 
-    def _probe_save_panel() -> Any | str | None:
-        nonlocal ax_app
-        modal_state = _inspect_and_handle_media_modals(pid, pre_window_ids)
-        if modal_state in ("expired", "security_blocked", "download_failed"):
-            return modal_state
-        try:
-            if ax_app is None:
-                ax_app = get_wechat_ax_app()
-            return _find_save_panel_ax(ax_app)
-        except Exception:  # noqa: BLE001
-            ax_app = None
-            return None
+        def _probe_save_panel() -> Any | str | None:
+            nonlocal ax_app
+            modal_state = _inspect_and_handle_media_modals(pid, pre_window_ids)
+            if modal_state in ("expired", "security_blocked", "download_failed"):
+                return modal_state
+            try:
+                if ax_app is None:
+                    ax_app = get_wechat_ax_app()
+                return _find_save_panel_ax(ax_app)
+            except Exception:  # noqa: BLE001
+                ax_app = None
+                return None
 
-    panel_or_err = poll_until(
-        _probe_save_panel, timeout=3.8, interval=0.12, sleep_first=True
-    )
-    if panel_or_err == "expired":
-        raise MediaDownloadError(
-            "media_expired",
-            "Target media has expired or been cleared in WeChat and cannot be downloaded.",
+        panel_or_err = poll_until(
+            _probe_save_panel, timeout=3.8, interval=0.12, sleep_first=True
         )
-    if panel_or_err == "security_blocked":
-        raise MediaDownloadError(
-            "media_extract_failed",
-            "WeChat blocked saving this file due to a file-type security warning.",
-            extra={"stage": "save_panel"},
-        )
-    if panel_or_err == "download_failed":
-        raise MediaDownloadError(
-            "media_extract_failed",
-            "WeChat reported that downloading this media failed.",
-            extra={"stage": "download"},
-        )
-    if panel_or_err is None:
-        raise MediaDownloadError(
-            "media_extract_failed",
-            "Timed out waiting for macOS Save panel after clicking Save as / Download to.",
-            extra={"stage": "save_panel"},
-        )
-
-    save_panel = panel_or_err
-    panel_completed = False
-    try:
-        if ax_app is None:
-            ax_app = get_wechat_ax_app()
-
-        goto_win = _find_ax_by_identifier(
-            save_panel, "GoToWindow"
-        ) or _find_ax_by_identifier(ax_app, "GoToWindow")
-        if goto_win is None:
-            send_key_with_modifiers(
-                KEY_G, Quartz.kCGEventFlagMaskCommand | Quartz.kCGEventFlagMaskShift
+        if panel_or_err == "expired":
+            raise MediaDownloadError(
+                "media_expired",
+                "Target media has expired or been cleared in WeChat and cannot be downloaded.",
             )
-            goto_win = poll_until(
-                lambda: _find_ax_by_identifier(save_panel, "GoToWindow")
-                or _find_ax_by_identifier(ax_app, "GoToWindow"),
-                timeout=1.8,
-                interval=0.10,
-                sleep_first=True,
-            )
-        if goto_win is None:
+        if panel_or_err == "security_blocked":
             raise MediaDownloadError(
                 "media_extract_failed",
-                "Could not open 'Go to Folder' sheet inside macOS Save panel.",
+                "WeChat blocked saving this file due to a file-type security warning.",
+                extra={"stage": "save_panel"},
+            )
+        if panel_or_err == "download_failed":
+            raise MediaDownloadError(
+                "media_extract_failed",
+                "WeChat reported that downloading this media failed.",
+                extra={"stage": "download"},
+            )
+        if panel_or_err is None:
+            raise MediaDownloadError(
+                "media_extract_failed",
+                "Timed out waiting for macOS Save panel after clicking Save as / Download to.",
                 extra={"stage": "save_panel"},
             )
 
-        path_tf = _find_ax_by_identifier(goto_win, "PathTextField")
-        if path_tf is None:
-            raise MediaDownloadError(
-                "media_extract_failed",
-                "Could not locate PathTextField inside Save panel 'Go to Folder' sheet.",
-                extra={"stage": "save_panel"},
-            )
+        save_panel = panel_or_err
+        panel_completed = False
+        with require_foreground_session(
+            pid,
+            reason="macos_save_panel",
+            allow_hid_input=True,
+        ):
+            try:
+                if ax_app is None:
+                    ax_app = get_wechat_ax_app()
 
-        tf_pos = axvalue_to_point(ax_get(path_tf, kAXPositionAttribute))
-        tf_sz = axvalue_to_size(ax_get(path_tf, kAXSizeAttribute))
-        if tf_pos is not None and tf_sz is not None:
-            click_screen_point(tf_pos[0] + tf_sz[0] * 0.5, tf_pos[1] + tf_sz[1] * 0.5)
-            time.sleep(0.10)
+                goto_win = _find_ax_by_identifier(
+                    save_panel, "GoToWindow"
+                ) or _find_ax_by_identifier(ax_app, "GoToWindow")
+                if goto_win is None:
+                    send_key_with_modifiers(
+                        KEY_G,
+                        Quartz.kCGEventFlagMaskCommand | Quartz.kCGEventFlagMaskShift,
+                    )
+                    goto_win = poll_until(
+                        lambda: _find_ax_by_identifier(save_panel, "GoToWindow")
+                        or _find_ax_by_identifier(ax_app, "GoToWindow"),
+                        timeout=1.8,
+                        interval=0.10,
+                        sleep_first=True,
+                    )
+                if goto_win is None:
+                    raise MediaDownloadError(
+                        "media_extract_failed",
+                        "Could not open 'Go to Folder' sheet inside macOS Save panel.",
+                        extra={"stage": "save_panel"},
+                    )
 
-        paste_text(str(stage_dir), select_all=True)
-        time.sleep(0.35)
-        send_key_with_modifiers(KEY_RETURN, 0)
+                path_tf = _find_ax_by_identifier(goto_win, "PathTextField")
+                if path_tf is None:
+                    raise MediaDownloadError(
+                        "media_extract_failed",
+                        "Could not locate PathTextField inside Save panel 'Go to Folder' sheet.",
+                        extra={"stage": "save_panel"},
+                    )
 
-        goto_closed = poll_until(
-            lambda: True
-            if (
-                _find_ax_by_identifier(save_panel, "GoToWindow") is None
-                and _find_ax_by_identifier(ax_app, "GoToWindow") is None
-            )
-            else None,
-            timeout=0.85,
-            interval=0.10,
-            sleep_first=True,
-        )
-        if not goto_closed:
-            # Dismiss macOS path autocomplete suggestion dropdown and confirm directory navigation.
-            send_key_with_modifiers(KEY_RETURN, 0)
-            goto_closed = poll_until(
-                lambda: True
-                if (
-                    _find_ax_by_identifier(save_panel, "GoToWindow") is None
-                    and _find_ax_by_identifier(ax_app, "GoToWindow") is None
+                tf_pos = axvalue_to_point(ax_get(path_tf, kAXPositionAttribute))
+                tf_sz = axvalue_to_size(ax_get(path_tf, kAXSizeAttribute))
+                if tf_pos is not None and tf_sz is not None:
+                    click_screen_point(
+                        tf_pos[0] + tf_sz[0] * 0.5, tf_pos[1] + tf_sz[1] * 0.5
+                    )
+                    time.sleep(0.10)
+
+                paste_text(str(stage_dir), select_all=True)
+                time.sleep(0.35)
+                send_key_with_modifiers(KEY_RETURN, 0)
+
+                goto_closed = poll_until(
+                    lambda: True
+                    if (
+                        _find_ax_by_identifier(save_panel, "GoToWindow") is None
+                        and _find_ax_by_identifier(ax_app, "GoToWindow") is None
+                    )
+                    else None,
+                    timeout=0.85,
+                    interval=0.10,
+                    sleep_first=True,
                 )
-                else None,
-                timeout=1.6,
-                interval=0.10,
-                sleep_first=True,
-            )
-        if not goto_closed:
-            raise MediaDownloadError(
-                "media_extract_failed",
-                f"Save panel 'Go to Folder' sheet did not navigate to {stage_dir}",
-                extra={"stage": "save_panel"},
-            )
-        time.sleep(0.20)
+                if not goto_closed:
+                    # Dismiss macOS path autocomplete suggestion dropdown and confirm directory navigation.
+                    send_key_with_modifiers(KEY_RETURN, 0)
+                    goto_closed = poll_until(
+                        lambda: True
+                        if (
+                            _find_ax_by_identifier(save_panel, "GoToWindow") is None
+                            and _find_ax_by_identifier(ax_app, "GoToWindow") is None
+                        )
+                        else None,
+                        timeout=1.6,
+                        interval=0.10,
+                        sleep_first=True,
+                    )
+                if not goto_closed:
+                    raise MediaDownloadError(
+                        "media_extract_failed",
+                        f"Save panel 'Go to Folder' sheet did not navigate to {stage_dir}",
+                        extra={"stage": "save_panel"},
+                    )
+                time.sleep(0.20)
 
-        ok_btn = _find_ax_by_identifier(save_panel, "OKButton")
-        if ok_btn is None or ax_get(ok_btn, kAXEnabledAttribute) is False:
-            raise MediaDownloadError(
-                "media_extract_failed",
-                "Save panel 'Save' (OKButton) is missing or disabled.",
-                extra={"stage": "save_panel"},
-            )
-        err = AXUIElementPerformAction(ok_btn, kAXPressAction)
-        if err != 0:
-            send_key_with_modifiers(KEY_RETURN, 0)
+                ok_btn = _find_ax_by_identifier(save_panel, "OKButton")
+                if ok_btn is None or ax_get(ok_btn, kAXEnabledAttribute) is False:
+                    raise MediaDownloadError(
+                        "media_extract_failed",
+                        "Save panel 'Save' (OKButton) is missing or disabled.",
+                        extra={"stage": "save_panel"},
+                    )
+                err = AXUIElementPerformAction(ok_btn, kAXPressAction)
+                if err != 0:
+                    send_key_with_modifiers(KEY_RETURN, 0)
 
-        closed = poll_until(
-            lambda: True if _find_save_panel_ax(ax_app) is None else None,
-            timeout=2.4,
-            interval=0.12,
-            sleep_first=True,
-        )
-        if not closed:
-            raise MediaDownloadError(
-                "media_extract_failed",
-                "Save panel remained open after pressing Save.",
-                extra={"stage": "save_panel"},
-            )
-        panel_completed = True
-    finally:
-        if not panel_completed:
-            _close_save_panel_if_present()
+                closed = poll_until(
+                    lambda: True if _find_save_panel_ax(ax_app) is None else None,
+                    timeout=2.4,
+                    interval=0.12,
+                    sleep_first=True,
+                )
+                if not closed:
+                    raise MediaDownloadError(
+                        "media_extract_failed",
+                        "Save panel remained open after pressing Save.",
+                        extra={"stage": "save_panel"},
+                    )
+                panel_completed = True
+            finally:
+                if not panel_completed:
+                    _close_save_panel_if_present()
 
     wait_timeout = 30.0 if is_cloud_download else 6.0
     required_stable_checks = 3 if is_cloud_download else 2
@@ -3304,6 +3319,8 @@ def download_chat_media_from_open_chat(
 
     seen_physical: list[_SeenMediaEntry] = []
 
+    media_main_ctx = target_window_context(pid, snapshot.window_id)
+    media_main_ctx.__enter__()
     try:
         while True:
             can_scroll_more = (not at_top) and (scrolls < max_scrolls)
@@ -3603,4 +3620,5 @@ def download_chat_media_from_open_chat(
                     "Best-effort bottom viewport restore failed after media scan: %s",
                     exc,
                 )
+        media_main_ctx.__exit__(None, None, None)
         _wx_ax.invalidate_main_window_cache()
