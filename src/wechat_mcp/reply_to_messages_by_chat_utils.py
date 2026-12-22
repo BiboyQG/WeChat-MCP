@@ -28,6 +28,7 @@ from .fetch_messages_by_chat_utils import (
     unwrap_bubble_lines,
 )
 from .logging_config import logger
+from .wechat_errors import find_wechat_operation_error
 from .voice_transcription_utils import (
     compute_safe_voice_bar_point,
     format_voice_placeholder,
@@ -3001,7 +3002,10 @@ def _detect_paste_modal_or_scrim(
         try:
             m_snap = capture_window(modal_win)
         except RuntimeError as exc:
-            if "screen recording" in str(exc).lower():
+            if (
+                find_wechat_operation_error(exc) is not None
+                or "screen recording" in str(exc).lower()
+            ):
                 raise
             continue
         m_boxes = ocr_region(m_snap)

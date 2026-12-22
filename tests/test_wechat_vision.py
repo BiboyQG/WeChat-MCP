@@ -1181,3 +1181,116 @@ def test_estimate_vertical_shift_on_short_and_narrow_message_area() -> None:
         est = estimate_vertical_shift(prof_a, prof_b, max_shift_ratio=0.72)
         assert abs(est - true_dy) <= 1
 
+
+def test_capture_window_cgrect_null_and_window_sharing_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import wechat_mcp.wechat_vision as wv
+    from wechat_mcp.wechat_errors import WeChatOperationError
+
+    monkeypatch.setattr(wv.Quartz, "CGPreflightScreenCaptureAccess", lambda: True)
+
+    recorded_rects: list[object] = []
+    bounds = Rect(x=2999.0, y=1481.0, width=520.0, height=360.0)
+
+    def fake_create_image(rect, _list_opt, _wid, _img_opt):
+        recorded_rects.append(rect)
+        return "FAKE_CG_IMAGE"
+
+    monkeypatch.setattr(wv.Quartz, "CGWindowListCreateImage", fake_create_image)
+    monkeypatch.setattr(
+        wv,
+        "cgimage_to_pil",
+        lambda _cg: make_dark_wechat_window(width=1040, height=720),
+    )
+
+    snap = wv.capture_window(
+        {"window_id": 42, "title": "Weixin", "bounds": bounds, "sharing_state": 1}
+    )
+    assert recorded_rects == [wv.Quartz.CGRectNull]
+    assert snap.image_1x.size == (520, 360)
+    assert snap.bounds == bounds
+
+    # 1. Explicit sharing_state=0 in window_info fails immediately before CGWindowListCreateImage
+    recorded_rects.clear()
+    with pytest.raises(WeChatOperationError) as exc_info:
+        wv.capture_window(
+            {"window_id": 42, "title": "Weixin", "bounds": bounds, "sharing_state": 0}
+        )
+    assert exc_info.value.error_code == "window_sharing_disabled"
+    assert exc_info.value.hint and "截图时隐藏当前窗口" in exc_info.value.hint
+    assert recorded_rects == []
+
+    # 2. Issue #28 path: list_wechat_windows omits sharing_state (3-key dict), CGWindowListCreateImage
+    # returns an all-black frame, and live kCGWindowSharingState query confirms sharing=0.
+    monkeypatch.setattr(
+        wv,
+        "cgimage_to_pil",
+        lambda _cg: Image.new("RGB", (1040, 720), (0, 0, 0)),
+    )
+    monkeypatch.setattr(
+        wv.Quartz,
+        "CGWindowListCopyWindowInfo",
+        lambda _opts, wid: [{"kCGWindowNumber": wid, "kCGWindowSharingState": 0}],
+    )
+    with pytest.raises(WeChatOperationError) as exc_black:
+        wv.capture_window({"window_id": 99, "title": "Weixin", "bounds": bounds})
+    assert exc_black.value.error_code == "window_sharing_disabled"
+    assert exc_black.value.hint is not None
+
+    # 3. When live kCGWindowSharingState is 1, a dark image is NOT misclassified as sharing=0.
+    monkeypatch.setattr(
+        wv.Quartz,
+        "CGWindowListCopyWindowInfo",
+        lambda _opts, wid: [{"kCGWindowNumber": wid, "kCGWindowSharingState": 1}],
+    )
+    dark_snap = wv.capture_window({"window_id": 99, "title": "Weixin", "bounds": bounds})
+    assert dark_snap.image_1x.size == (520, 360)
+
+
+def test_find_main_wechat_window_diagnoses_hidden_minimized_and_other_space(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import wechat_mcp.wechat_vision as wv
+    from wechat_mcp.wechat_errors import WeChatOperationError
+
+    # Even if a >=450x320 non-main auxiliary window is on screen, minimized main window
+    # must raise window_minimized rather than mis-selecting the auxiliary window!
+    aux_only = [
+        {
+            "window_id": 501,
+            "title": "Some Detached Preview",
+            "bounds": Rect(100.0, 100.0, 640.0, 480.0),
+        }
+    ]
+    monkeypatch.setattr(wv, "list_wechat_windows", lambda _pid: aux_only)
+
+    monkeypatch.setattr(
+        wv, "_inspect_wechat_app_window_state", lambda _pid: (True, False, False)
+    )
+    with pytest.raises(WeChatOperationError) as e_hid:
+        find_main_wechat_window(777)
+    assert e_hid.value.error_code == "app_hidden"
+
+    monkeypatch.setattr(
+        wv, "_inspect_wechat_app_window_state", lambda _pid: (False, True, False)
+    )
+    with pytest.raises(WeChatOperationError) as e_min:
+        find_main_wechat_window(777)
+    assert e_min.value.error_code == "window_minimized"
+
+    monkeypatch.setattr(
+        wv, "_inspect_wechat_app_window_state", lambda _pid: (False, False, True)
+    )
+    with pytest.raises(WeChatOperationError) as e_sp:
+        find_main_wechat_window(777)
+    assert e_sp.value.error_code == "window_on_other_space"
+
+    # When no hidden/minimized/other-space main window exists, fallback candidate selection still works.
+    monkeypatch.setattr(
+        wv, "_inspect_wechat_app_window_state", lambda _pid: (False, False, False)
+    )
+    chosen = find_main_wechat_window(777)
+    assert chosen["window_id"] == 501
+
+

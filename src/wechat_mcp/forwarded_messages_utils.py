@@ -25,6 +25,7 @@ import Quartz
 
 from . import wechat_accessibility as _wx_ax
 from .logging_config import logger
+from .wechat_errors import find_wechat_operation_error
 from .wechat_accessibility import (
     KEY_W,
     _cluster_and_merge_lines,
@@ -2079,7 +2080,9 @@ def expand_forwarded_card(
             ws = capture_window(w)
             full_r = Rect(0.0, 0.0, float(ws.image_1x.width), float(ws.image_1x.height))
             sig = compute_region_signature(ws.image_1x, full_r, grid_size=(48, 48))
-        except Exception:
+        except Exception as exc:
+            if find_wechat_operation_error(exc) is not None:
+                raise
             sig = b""
         pre_hist_state[wid] = (w["title"], z_idx, sig)
 
@@ -2399,6 +2402,8 @@ def expand_forwarded_card(
                 content_area = detect_popup_content_area(psnap.image_1x)
                 cached_boxes = []
     except Exception as exc:
+        if find_wechat_operation_error(exc) is not None:
+            raise
         logger.warning(
             "Error while reading forwarded Chat History popup (%r): %s",
             resolved_title,

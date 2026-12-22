@@ -54,6 +54,7 @@ from .wechat_accessibility import (
     open_chat_for_contact,
     wechat_turn_cache,
 )
+from .wechat_errors import find_wechat_operation_error
 
 try:
     _PACKAGE_VERSION = version("wechat-mcp-server")
@@ -158,6 +159,14 @@ def _error_payload(error_code: str, error: str, **extra: Any) -> dict[str, Any]:
     }
 
 
+def _exception_error_payload(exc: BaseException, **default_extra: Any) -> dict[str, Any]:
+    op_err = find_wechat_operation_error(exc)
+    if op_err is not None:
+        merged = {**default_extra, **op_err.to_error_fields()}
+        return _error_payload(op_err.error_code, op_err.message, **merged)
+    return _error_payload("unexpected_error", str(exc), **default_extra)
+
+
 def _reply_failure(
     chat_name: Any,
     error_code: str,
@@ -199,6 +208,9 @@ def _run_chat_info_edit(
             )
         return action(chat_name)
     except ChatInfoEditError as c_exc:
+        op_err = find_wechat_operation_error(c_exc)
+        if op_err is not None:
+            return _exception_error_payload(op_err, chat_name=chat_name)
         logger.warning(
             "%s failed for chat=%r (%s): %s",
             tool_name,
@@ -210,7 +222,7 @@ def _run_chat_info_edit(
         return _error_payload(c_exc.error_code, c_exc.message, **extra)
     except Exception as exc:
         logger.exception("Error in %s for chat=%r: %s", tool_name, chat_name, exc)
-        return _error_payload("unexpected_error", str(exc), chat_name=chat_name)
+        return _exception_error_payload(exc, chat_name=chat_name)
 
 
 def _resolve_or_open_chat(target_name: str) -> tuple[str | None, dict[str, Any] | None]:
@@ -321,7 +333,7 @@ def list_recent_chats(
             return {"ok": True, **info}
         except Exception as exc:
             logger.exception("Error in list_recent_chats: %s", exc)
-            return _error_payload("unexpected_error", str(exc))
+            return _exception_error_payload(exc)
 
 
 @mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
@@ -444,7 +456,7 @@ def fetch_messages_by_chat(
                 chat_name,
                 exc,
             )
-            return _error_payload("unexpected_error", str(exc), chat_name=chat_name)
+            return _exception_error_payload(exc, chat_name=chat_name)
 
 
 @mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
@@ -520,6 +532,10 @@ def search_chat_messages(
                 max_chats=max_chats,
             )
         except SearchChatMessagesError as s_exc:
+            op_err = find_wechat_operation_error(s_exc)
+            if op_err is not None:
+                extra = {"chat_name": chat_name} if chat_name is not None else {}
+                return _exception_error_payload(op_err, **extra)
             logger.warning(
                 "search_chat_messages failed (%s) for query=%r chat=%r: %s",
                 s_exc.error_code,
@@ -536,7 +552,7 @@ def search_chat_messages(
                 exc,
             )
             extra = {"chat_name": chat_name} if chat_name is not None else {}
-            return _error_payload("unexpected_error", str(exc), **extra)
+            return _exception_error_payload(exc, **extra)
 
 
 @mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
@@ -586,6 +602,9 @@ def get_chat_info(
 
             return get_chat_info_for_open_chat(resolved_chat=resolved_chat)
         except ChatInfoEditError as exc:
+            op_err = find_wechat_operation_error(exc)
+            if op_err is not None:
+                return _exception_error_payload(op_err, chat_name=chat_name)
             logger.warning(
                 "get_chat_info failed (%s) for chat=%r: %s",
                 exc.error_code,
@@ -604,7 +623,7 @@ def get_chat_info(
                 chat_name,
                 exc,
             )
-            return _error_payload("unexpected_error", str(exc), chat_name=chat_name)
+            return _exception_error_payload(exc, chat_name=chat_name)
 
 
 @mcp.tool(annotations=_LOCAL_WRITE_ANNOTATIONS)
@@ -701,6 +720,9 @@ def download_chat_media(
                 occurrence=occurrence,
             )
         except MediaDownloadError as m_exc:
+            op_err = find_wechat_operation_error(m_exc)
+            if op_err is not None:
+                return _exception_error_payload(op_err, chat_name=effective_chat)
             logger.warning(
                 "download_chat_media failed for chat=%r (%s): %s",
                 effective_chat,
@@ -719,11 +741,7 @@ def download_chat_media(
                 effective_chat,
                 exc,
             )
-            return _error_payload(
-                "unexpected_error",
-                str(exc),
-                chat_name=effective_chat,
-            )
+            return _exception_error_payload(exc, chat_name=effective_chat)
 
 
 @mcp.tool(annotations=_ACTION_ANNOTATIONS)
@@ -903,37 +921,42 @@ def reply_to_messages_by_chat(
                 result["sent_files"] = sent_files
             return result
         except FileSendError as f_exc:
+            op_err = find_wechat_operation_error(f_exc)
             logger.warning(
                 "File send failed for chat=%r (%s): %s",
                 effective_chat,
-                f_exc.error_code,
-                f_exc.message,
+                op_err.error_code if op_err is not None else f_exc.error_code,
+                op_err.message if op_err is not None else f_exc.message,
             )
             extra_err: dict[str, Any] = {}
             if quoted_info is not None:
                 extra_err["quoted"] = quoted_info
             if f_exc.failed_file is not None:
                 extra_err["failed_file"] = f_exc.failed_file
+            if op_err is not None:
+                extra_err.update(op_err.to_error_fields())
             return _reply_failure(
                 effective_chat,
-                f_exc.error_code,
-                f_exc.message,
+                op_err.error_code if op_err is not None else f_exc.error_code,
+                op_err.message if op_err is not None else f_exc.message,
                 extra=extra_err,
                 sent_messages=sent_messages,
                 sent_files=f_exc.sent_files,
                 include_sent_files=True,
             )
         except QuoteReplyError as q_exc:
+            op_err = find_wechat_operation_error(q_exc)
             logger.warning(
                 "Quote reply failed for chat=%r (%s): %s",
                 effective_chat,
-                q_exc.error_code,
-                q_exc.message,
+                op_err.error_code if op_err is not None else q_exc.error_code,
+                op_err.message if op_err is not None else q_exc.message,
             )
             return _reply_failure(
                 effective_chat,
-                q_exc.error_code,
-                q_exc.message,
+                op_err.error_code if op_err is not None else q_exc.error_code,
+                op_err.message if op_err is not None else q_exc.message,
+                extra=op_err.to_error_fields() if op_err is not None else None,
                 sent_messages=sent_messages,
                 sent_files=sent_files,
                 include_sent_files=has_file_request,
@@ -944,12 +967,17 @@ def reply_to_messages_by_chat(
                 effective_chat,
                 exc,
             )
-            extra_unexp = {"quoted": quoted_info} if quoted_info is not None else None
+            op_err = find_wechat_operation_error(exc)
+            extra_unexp: dict[str, Any] = (
+                {"quoted": quoted_info} if quoted_info is not None else {}
+            )
+            if op_err is not None:
+                extra_unexp.update(op_err.to_error_fields())
             return _reply_failure(
                 effective_chat,
-                "unexpected_error",
-                str(exc),
-                extra=extra_unexp,
+                op_err.error_code if op_err is not None else "unexpected_error",
+                op_err.message if op_err is not None else str(exc),
+                extra=extra_unexp or None,
                 sent_messages=sent_messages,
                 sent_files=sent_files,
                 include_sent_files=has_file_request,
@@ -1068,6 +1096,9 @@ def forward_message_by_chat(
                 pre_cleaned=True,
             )
         except ForwardMessageError as f_exc:
+            op_err = find_wechat_operation_error(f_exc)
+            if op_err is not None:
+                return _exception_error_payload(op_err, from_chat_name=effective_from)
             logger.warning(
                 "forward_message_by_chat failed for from=%r -> to=%r (%s): %s",
                 effective_from,
@@ -1088,11 +1119,7 @@ def forward_message_by_chat(
                 req.to_chat_names,
                 exc,
             )
-            return _error_payload(
-                "unexpected_error",
-                str(exc),
-                from_chat_name=effective_from,
-            )
+            return _exception_error_payload(exc, from_chat_name=effective_from)
 
 
 @mcp.tool(annotations=_LOCAL_EDIT_ANNOTATIONS)
@@ -1219,7 +1246,7 @@ def add_contact_by_wechat_id(
                 wechat_id,
                 exc,
             )
-            return _error_payload("unexpected_error", str(exc), wechat_id=wechat_id)
+            return _exception_error_payload(exc, wechat_id=wechat_id)
 
 
 @mcp.tool(annotations=_ACTION_ANNOTATIONS)
@@ -1257,9 +1284,8 @@ def publish_moment(
             )
         except Exception as exc:
             logger.exception("Error in publish_moment: %s", exc)
-            return _error_payload(
-                "unexpected_error",
-                str(exc),
+            return _exception_error_payload(
+                exc,
                 content=content,
                 media_paths=media_paths or [],
             )

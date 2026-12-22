@@ -1055,3 +1055,123 @@ def test_turn_scoped_frame_cache_reuses_unchanged_frame_and_invalidates_on_click
     assert header_calls == 1
 
 
+def test_mcp_server_surfaces_structured_wechat_operation_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from wechat_mcp.search_chat_messages_utils import SearchChatMessagesError
+    from wechat_mcp.wechat_errors import WeChatOperationError
+
+    sharing_err = WeChatOperationError(
+        "window_sharing_disabled",
+        "WeChat window has kCGWindowSharingState=0",
+        hint="Disable Hide current window when taking screenshot",
+    )
+
+    monkeypatch.setattr(
+        server_mod,
+        "inspect_recent_chats",
+        lambda **_kw: (_ for _ in ()).throw(sharing_err),
+    )
+    r_list = server_mod.list_recent_chats()
+    assert r_list["ok"] is False
+    assert r_list["error_code"] == "window_sharing_disabled"
+    assert "截图" in r_list["hint"] or "screenshot" in r_list["hint"]
+
+    # Re-wrapped SearchChatMessagesError(...) from WeChatOperationError preserves underlying error_code
+    def wrapped_search(**_kw):
+        try:
+            raise WeChatOperationError(
+                "window_minimized",
+                "WeChat main window is minimized",
+                hint="Unminimize from Dock",
+            )
+        except Exception as exc:
+            raise SearchChatMessagesError(
+                "search_window_unavailable", f"Unavailable: {exc}"
+            ) from exc
+
+    monkeypatch.setattr(server_mod, "search_chat_messages_workflow", wrapped_search)
+    r_search = server_mod.search_chat_messages(query="hello")
+    assert r_search["ok"] is False
+    assert r_search["error_code"] == "window_minimized"
+    assert r_search["hint"] == "Unminimize from Dock"
+
+    # reply_to_messages_by_chat preserves structured error_code + partial sent_messages
+    monkeypatch.setattr(
+        server_mod,
+        "_resolve_or_open_chat",
+        lambda _name: ("Alice", None),
+    )
+    monkeypatch.setattr(server_mod, "send_messages", lambda msgs: list(msgs))
+    monkeypatch.setattr(
+        server_mod,
+        "ensure_composer_ready_for_files",
+        lambda **_kw: None,
+    )
+
+    def fail_files(_files, **_kw):
+        raise WeChatOperationError(
+            "foreground_required",
+            "Foreground interaction required",
+            hint="Use --delivery-mode auto",
+            extra={"reason": "file_panel"},
+        )
+
+    monkeypatch.setattr(server_mod, "send_files", fail_files)
+    monkeypatch.setattr(
+        server_mod,
+        "validate_reply_file_paths",
+        lambda _fp: ([Path("/tmp/a.txt")], True),
+    )
+    r_reply = server_mod.reply_to_messages_by_chat(
+        chat_name="Alice",
+        reply_message="hello",
+        file_paths=["/tmp/a.txt"],
+    )
+    assert r_reply["ok"] is False
+    assert r_reply["error_code"] == "foreground_required"
+    assert r_reply["sent"] is True
+    assert r_reply["sent_messages"] == ["hello"]
+    assert r_reply["sent_files"] == []
+    assert r_reply["reason"] == "file_panel"
+
+    # Nested catch sites re-raise WeChatOperationError instead of downgrading to fallback errors
+    import wechat_mcp.add_contact_by_wechat_id_utils as add_mod
+    import wechat_mcp.search_chat_messages_utils as search_mod
+
+    monkeypatch.setattr(
+        wx_ax,
+        "capture_window",
+        lambda _w: (_ for _ in ()).throw(sharing_err),
+    )
+    with pytest.raises(WeChatOperationError) as e_pop:
+        wx_ax._is_empty_search_popup(
+            {"window_id": 7, "bounds": Rect(0.0, 0.0, 300.0, 200.0)}
+        )
+    assert e_pop.value.error_code == "window_sharing_disabled"
+
+    monkeypatch.setattr(
+        add_mod,
+        "get_search_list",
+        lambda: (_ for _ in ()).throw(
+            WeChatOperationError("window_minimized", "Minimized")
+        ),
+    )
+    monkeypatch.setattr(add_mod, "dismiss_search_popup_if_open", lambda: None)
+    with pytest.raises(WeChatOperationError) as e_add:
+        add_mod._click_search_weixin_id_card()
+    assert e_add.value.error_code == "window_minimized"
+
+    monkeypatch.setattr(search_mod._wx_ax, "get_current_chat_name", lambda: "Other")
+    monkeypatch.setattr(
+        search_mod._wx_ax,
+        "inspect_recent_chats",
+        lambda **_kw: (_ for _ in ()).throw(sharing_err),
+    )
+    with pytest.raises(WeChatOperationError) as e_ver:
+        search_mod.verify_chat_exists_zero_click("Alice")
+    assert e_ver.value.error_code == "window_sharing_disabled"
+
+
+
+

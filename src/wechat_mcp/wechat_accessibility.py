@@ -40,6 +40,7 @@ from Quartz import (
 )
 
 from .logging_config import logger
+from .wechat_errors import find_wechat_operation_error
 from .wechat_vision import (
     MainWindowLayout,
     OCRTextBox,
@@ -1071,8 +1072,10 @@ def _is_empty_search_popup(popup_info: dict[str, Any]) -> bool:
             if box.text.strip().lower() in _EMPTY_SEARCH_HEADERS:
                 _TURN_CACHE.search_popup = None
                 return True
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
         _TURN_CACHE.search_popup = None
+        if find_wechat_operation_error(exc) is not None:
+            raise
         return False
     _TURN_CACHE.search_popup = (
         popup_info["window_id"],

@@ -5,13 +5,14 @@ from dataclasses import dataclass
 import math
 from operator import sub
 import re
-from typing import Any
+from typing import Any, Never
 
 import Quartz
 import Vision
 from PIL import Image, ImageChops
 
 from .logging_config import logger
+from .wechat_errors import WeChatOperationError
 
 MAIN_WINDOW_TITLES = frozenset({"Weixin", "微信", "WeChat"})
 SEARCH_MSG_WINDOW_TITLES = frozenset(
@@ -177,13 +178,24 @@ class MainWindowLayout:
     composer_area: Rect | None
 
 
+WINDOW_SHARING_DISABLED_HINT = (
+    "Disable 'Hide current window when taking screenshot' in WeChat "
+    "(微信 -> 设置 -> 快捷键 -> 截图时隐藏当前窗口, or trigger and cancel one WeChat "
+    "screenshot / restart WeChat to reset a stuck sharingType=0 state), and check "
+    "whether enterprise DLP or anti-screen-capture software forces NSWindowSharingNone."
+)
+
+
 def ensure_screen_recording_permission() -> None:
-    """Raise RuntimeError if macOS Screen Recording permission is missing."""
+    """Raise WeChatOperationError if macOS Screen Recording permission is missing."""
     if not Quartz.CGPreflightScreenCaptureAccess():
-        raise RuntimeError(
-            "macOS Screen Recording permission is required for WeChat-MCP vision "
-            "detection. Enable it in System Settings -> Privacy & Security -> "
-            "Screen Recording for your terminal application, then restart the terminal."
+        raise WeChatOperationError(
+            "screen_recording_denied",
+            (
+                "macOS Screen Recording permission is required for WeChat-MCP vision "
+                "detection. Enable it in System Settings -> Privacy & Security -> "
+                "Screen Recording for your terminal application, then restart the terminal."
+            ),
         )
 
 
@@ -205,10 +217,12 @@ def _iter_visible_wechat_cgwindows(pid: int) -> Iterator[dict[str, Any]]:
         if raw_id is None:
             continue
         bounds = win.get("kCGWindowBounds") or {}
+        raw_sharing = win.get("kCGWindowSharingState")
         yield {
             "window_id": int(raw_id),
             "title": str(win.get("kCGWindowName") or ""),
             "layer": int(win.get("kCGWindowLayer", 0)),
+            "sharing_state": 1 if raw_sharing is None else int(raw_sharing),
             "bounds": Rect(
                 x=float(bounds.get("X", 0.0)),
                 y=float(bounds.get("Y", 0.0)),
@@ -752,17 +766,142 @@ def estimate_vertical_shift(
     return best_dy
 
 
+def _query_window_sharing_state(window_id: int) -> int | None:
+    """Query live `kCGWindowSharingState` for `window_id` from WindowServer (`0` = `kCGWindowSharingNone`)."""
+    raw_windows = (
+        Quartz.CGWindowListCopyWindowInfo(
+            Quartz.kCGWindowListOptionIncludingWindow, window_id
+        )
+        or []
+    )
+    for win in raw_windows:
+        if win.get("kCGWindowNumber") == window_id:
+            raw_state = win.get("kCGWindowSharingState")
+            return None if raw_state is None else int(raw_state)
+    return None
+
+
+def _inspect_wechat_app_window_state(pid: int) -> tuple[bool, bool, bool]:
+    """
+    Inspect live WeChat application/window state for `pid` when no on-screen main
+    window is visible, returning `(is_hidden, has_minimized_main, has_offspace_main)`.
+
+    Verified against `bundleIdentifier() == "com.tencent.xinWeChat"` so synthetic
+    unit-test PIDs never inspect unrelated host processes.
+    """
+    try:
+        import AppKit
+        from ApplicationServices import (
+            AXUIElementCopyAttributeValue,
+            AXUIElementCreateApplication,
+            AXValueGetType,
+            AXValueGetValue,
+            kAXValueCGSizeType,
+        )
+    except Exception:  # noqa: BLE001
+        return (False, False, False)
+
+    app = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+    if app is None or str(app.bundleIdentifier() or "") != "com.tencent.xinWeChat":
+        return (False, False, False)
+
+    ensure_screen_recording_permission()
+    if bool(app.isHidden()):
+        return (True, False, False)
+
+    has_minimized_main = False
+    ax_app = AXUIElementCreateApplication(pid)
+    err, ax_windows = AXUIElementCopyAttributeValue(ax_app, "AXWindows", None)
+    if err == 0 and ax_windows:
+        for ax_win in ax_windows:
+            e_min, is_min = AXUIElementCopyAttributeValue(ax_win, "AXMinimized", None)
+            if e_min != 0 or not bool(is_min):
+                continue
+            _, raw_title = AXUIElementCopyAttributeValue(ax_win, "AXTitle", None)
+            title = str(raw_title or "").strip()
+            if title in MAIN_WINDOW_TITLES:
+                has_minimized_main = True
+                break
+            if is_excluded_main_window_title(title):
+                continue
+            _, raw_size = AXUIElementCopyAttributeValue(ax_win, "AXSize", None)
+            if raw_size is not None and AXValueGetType(raw_size) == kAXValueCGSizeType:
+                ok_sz, cg_size = AXValueGetValue(raw_size, kAXValueCGSizeType, None)
+                if ok_sz and float(cg_size.width) >= 450.0 and float(cg_size.height) >= 320.0:
+                    has_minimized_main = True
+                    break
+
+    if has_minimized_main:
+        return (False, True, False)
+
+    all_opts = (
+        Quartz.kCGWindowListOptionAll | Quartz.kCGWindowListExcludeDesktopElements
+    )
+    all_windows = (
+        Quartz.CGWindowListCopyWindowInfo(all_opts, Quartz.kCGNullWindowID) or []
+    )
+    has_offspace_main = False
+    for win in all_windows:
+        if win.get("kCGWindowOwnerPID") != pid:
+            continue
+        if int(win.get("kCGWindowLayer", 0)) != 0:
+            continue
+        if float(win.get("kCGWindowAlpha", 1.0)) <= 0.01:
+            continue
+        if bool(win.get("kCGWindowIsOnscreen")):
+            continue
+        title = str(win.get("kCGWindowName") or "").strip()
+        bounds = win.get("kCGWindowBounds") or {}
+        if (
+            title in MAIN_WINDOW_TITLES
+            and float(bounds.get("Width", 0.0)) >= 450.0
+            and float(bounds.get("Height", 0.0)) >= 320.0
+        ):
+            has_offspace_main = True
+            break
+
+    return (False, False, has_offspace_main)
+
+
+def diagnose_missing_main_window(pid: int) -> WeChatOperationError | None:
+    """
+    Return a structured `WeChatOperationError` when WeChat's main window is absent
+    from the current on-screen window list due to `Cmd+H` hide, `Cmd+M` minimize,
+    or living on another macOS Desktop Space.
+    """
+    is_hidden, has_minimized_main, has_offspace_main = _inspect_wechat_app_window_state(
+        pid
+    )
+    if is_hidden:
+        return WeChatOperationError(
+            "app_hidden",
+            "WeChat is currently hidden (Cmd+H), so its main window surface cannot be captured.",
+            hint="Unhide WeChat so its main window is mapped on screen, then retry.",
+        )
+    if has_minimized_main:
+        return WeChatOperationError(
+            "window_minimized",
+            "WeChat's main window is minimized to the Dock, so its window surface cannot be captured.",
+            hint="Unminimize the main WeChat window from the Dock (keeping it in the background is fine), then retry.",
+        )
+    if has_offspace_main:
+        return WeChatOperationError(
+            "window_on_other_space",
+            "WeChat's main window is on another macOS Desktop Space or closed/unmapped from the active Space.",
+            hint="Place the main WeChat window on an active Desktop Space (or assign WeChat to 'All Desktops' in Dock Options).",
+        )
+    return None
+
+
 def find_main_wechat_window(pid: int) -> dict[str, Any]:
     """
     Locate the main WeChat window across arbitrary displays and window managers.
 
-    Prefers an explicit main window title ('Weixin' / '微信') and falls
-    back to the largest non-dialog layer-0 WeChat window (>= 450x320 pt).
+    Prefers an explicit main window title ('Weixin' / '微信') and diagnoses hidden,
+    minimized, or other-Space main windows before falling back to the largest
+    non-dialog layer-0 WeChat window (>= 450x320 pt).
     """
     windows = list_wechat_windows(pid)
-    if not windows:
-        raise RuntimeError("No visible WeChat windows found on screen")
-
     titled = [
         w
         for w in windows
@@ -772,6 +911,13 @@ def find_main_wechat_window(pid: int) -> dict[str, Any]:
     ]
     if titled:
         return max(titled, key=lambda w: w["bounds"].width * w["bounds"].height)
+
+    diag_err = diagnose_missing_main_window(pid)
+    if diag_err is not None:
+        raise diag_err
+
+    if not windows:
+        raise RuntimeError("No visible WeChat windows found on screen")
 
     candidates = [
         w
@@ -864,22 +1010,39 @@ def cgimage_to_pil(cg_image: Any) -> Image.Image:
     ).convert("RGB")
 
 
+def _raise_window_sharing_disabled(window_id: int, bounds: Rect) -> Never:
+    raise WeChatOperationError(
+        "window_sharing_disabled",
+        (
+            f"WeChat window (window_id={window_id}, {int(round(bounds.width))}x"
+            f"{int(round(bounds.height))}) has kCGWindowSharingState=0 "
+            "(kCGWindowSharingNone), blocking macOS WindowServer screen capture."
+        ),
+        hint=WINDOW_SHARING_DISABLED_HINT,
+    )
+
+
 def capture_window(window_info: dict[str, Any]) -> WindowSnapshot:
     """
-    Capture a single WeChat window by CGWindowID so multi-monitor negative coordinates
-    and overlapping windows do not corrupt the frame.
+    Capture a single WeChat window's full unclipped backing buffer by CGWindowID via
+    `Quartz.CGRectNull` so multi-monitor negative coordinates, overlapping windows,
+    and off-edge / Stage Manager / Show Desktop positions never clip the frame.
     """
     ensure_screen_recording_permission()
     bounds: Rect = window_info["bounds"]
     window_id: int = window_info["window_id"]
-    cg_rect = Quartz.CGRectMake(bounds.x, bounds.y, bounds.width, bounds.height)
+    if window_info.get("sharing_state") == 0:
+        _raise_window_sharing_disabled(window_id, bounds)
+
     cg_image = Quartz.CGWindowListCreateImage(
-        cg_rect,
+        Quartz.CGRectNull,
         Quartz.kCGWindowListOptionIncludingWindow,
         window_id,
         Quartz.kCGWindowImageBoundsIgnoreFraming,
     )
     if cg_image is None:
+        if _query_window_sharing_state(window_id) == 0:
+            _raise_window_sharing_disabled(window_id, bounds)
         raise RuntimeError(
             f"CGWindowListCreateImage failed for window_id={window_id} ({bounds})"
         )
@@ -891,6 +1054,11 @@ def capture_window(window_info: dict[str, Any]) -> WindowSnapshot:
         pil_1x = pil_native
     else:
         pil_1x = pil_native.resize((target_w, target_h), Image.Resampling.BILINEAR)
+
+    extrema = pil_1x.getextrema()
+    if extrema and max(hi for _, hi in extrema) <= 2:
+        if _query_window_sharing_state(window_id) == 0:
+            _raise_window_sharing_disabled(window_id, bounds)
 
     return WindowSnapshot(
         window_id=window_id,

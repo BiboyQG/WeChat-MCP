@@ -7,6 +7,7 @@ from PIL import Image
 import Quartz
 
 from .logging_config import logger
+from .wechat_errors import find_wechat_operation_error
 from .wechat_accessibility import (
     KEY_W,
     _collect_search_entries,
@@ -203,8 +204,10 @@ def _click_search_weixin_id_card() -> bool:
 
     try:
         search_list = get_search_list()
-    except RuntimeError:
+    except RuntimeError as exc:
         dismiss_search_popup_if_open()
+        if find_wechat_operation_error(exc) is not None:
+            raise
         logger.warning("Search results popup did not appear while looking for 'Search Weixin ID'")
         return False
 
@@ -824,6 +827,16 @@ def add_contact_by_wechat_id(
             }
         except RuntimeError as exc:
             _cleanup_friend_dialogs(pid)
+            op_err = find_wechat_operation_error(exc)
+            if op_err is not None:
+                return {
+                    "ok": False,
+                    "error_code": op_err.error_code,
+                    "error": op_err.message,
+                    "wechat_id": clean_id,
+                    "stage": "click_add_to_contacts_button",
+                    **op_err.to_error_fields(),
+                }
             return {
                 "ok": False,
                 "error_code": "ui_step_failed",
@@ -939,6 +952,15 @@ def add_contact_by_wechat_id(
                 _cleanup_friend_dialogs(pid)
             except Exception:  # noqa: BLE001
                 pass
+        op_err = find_wechat_operation_error(exc)
+        if op_err is not None:
+            return {
+                "ok": False,
+                "error_code": op_err.error_code,
+                "error": op_err.message,
+                "wechat_id": clean_id or wechat_id,
+                **op_err.to_error_fields(),
+            }
         logger.exception(
             "Error while adding contact by WeChat ID %s: %s", wechat_id, exc
         )

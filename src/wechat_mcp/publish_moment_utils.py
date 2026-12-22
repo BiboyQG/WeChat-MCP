@@ -31,6 +31,7 @@ from PIL import Image
 import Quartz
 
 from .logging_config import logger
+from .wechat_errors import find_wechat_operation_error
 from .wechat_accessibility import (
     KEY_1,
     KEY_2,
@@ -1401,6 +1402,16 @@ def publish_moment(
             "posted": True,
         }
     except Exception as exc:  # noqa: BLE001
+        op_err = find_wechat_operation_error(exc)
+        if op_err is not None:
+            return {
+                "ok": False,
+                "error_code": op_err.error_code,
+                "error": op_err.message,
+                "content": clean_content,
+                "media_paths": media_str_list,
+                **op_err.to_error_fields(),
+            }
         logger.exception("Error while publishing moment: %s", exc)
         return {
             "ok": False,

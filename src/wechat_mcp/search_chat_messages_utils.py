@@ -42,6 +42,7 @@ from .forwarded_messages_utils import (
     merge_newer_forwarded_messages,
 )
 from .logging_config import logger
+from .wechat_errors import find_wechat_operation_error
 from .wechat_vision import (
     MAIN_WINDOW_TITLES,
     OCRTextBox,
@@ -1758,6 +1759,8 @@ def verify_chat_exists_zero_click(
             if r_name and is_matching_search_chat_name(r_name, cleaned):
                 return r_name, empty_candidates
     except Exception as exc:
+        if find_wechat_operation_error(exc) is not None:
+            raise
         logger.debug("Zero-click sidebar check skipped during chat verification: %s", exc)
 
     if cleaned.casefold() in _wx_ax.FILE_TRANSFER_NAMES:
@@ -1842,6 +1845,8 @@ def verify_chat_exists_zero_click(
             prev_bottom_sec = bottom_sec
             _wx_ax.scroll_popup_down(search_list, center=center)
     except Exception as exc:
+        if find_wechat_operation_error(exc) is not None:
+            raise
         logger.debug("Zero-click Cmd+F verification encountered error: %s", exc)
     finally:
         _wx_ax.dismiss_search_popup_if_open()
@@ -2454,7 +2459,9 @@ def search_chat_messages_workflow(
             ws = _wx_vis.capture_window(w)
             full_r = Rect(0.0, 0.0, float(ws.image_1x.width), float(ws.image_1x.height))
             sig = compute_region_signature(ws.image_1x, full_r, grid_size=(48, 48))
-        except Exception:
+        except Exception as exc:
+            if find_wechat_operation_error(exc) is not None:
+                raise
             sig = b""
         pre_search_state[wid] = (z_idx, sig)
 
