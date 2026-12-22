@@ -1375,6 +1375,9 @@ def _scroll_down_until_bottom(
     message_area: Rect,
     downward_sign: int,
     max_rounds: int = 18,
+    *,
+    min_confirm_rounds: int = 1,
+    target_bottom_sig: bytes | None = None,
 ) -> tuple[WindowSnapshot, Rect]:
     """
     Drive the active chat viewport all the way to the newest messages at the bottom using
@@ -1382,8 +1385,11 @@ def _scroll_down_until_bottom(
     """
     cur_size = snapshot.image_1x.size
     last_sig = _message_area_signature(snapshot.image_1x, message_area)
+    if target_bottom_sig is not None and _signatures_match(last_sig, target_bottom_sig):
+        return snapshot, message_area
     moved_any = False
     stable = 0
+    initial_confirm = max(1, int(min_confirm_rounds))
 
     for _ in range(max_rounds):
         center = snapshot.rect_to_screen_center(message_area)
@@ -1404,9 +1410,11 @@ def _scroll_down_until_bottom(
             stable = 0
             continue
         sig = _message_area_signature(snapshot.image_1x, message_area)
+        if target_bottom_sig is not None and _signatures_match(sig, target_bottom_sig):
+            break
         if _signatures_match(sig, last_sig):
             stable += 1
-            if not moved_any or stable >= 2:
+            if stable >= (2 if moved_any else initial_confirm):
                 break
         else:
             moved_any = True

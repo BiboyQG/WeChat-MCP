@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import threading
 import time
 from typing import Any
 
@@ -759,6 +760,19 @@ def _trigger_window_moments_menu() -> bool:
     return False
 
 
+_MOMENTS_NAV_STATE = threading.local()
+
+
+def _try_capture_window(win: dict[str, Any]) -> WindowSnapshot | None:
+    """Capture `win`, returning `None` on transient unbacked `CGWindow`s while preserving `WeChatOperationError`."""
+    try:
+        return capture_window(win)
+    except RuntimeError as exc:
+        if find_wechat_operation_error(exc) is not None:
+            raise
+        return None
+
+
 def _find_open_composer_and_timeline(
     pid: int,
 ) -> tuple[tuple[WindowSnapshot, list[OCRTextBox]] | None, dict[str, Any] | None]:
@@ -774,12 +788,16 @@ def _find_open_composer_and_timeline(
             continue
         b: Rect = win["bounds"]
         if 240.0 <= b.width <= 560.0 and 240.0 <= b.height <= 820.0:
-            snap = capture_window(win)
+            snap = _try_capture_window(win)
+            if snap is None:
+                continue
             boxes = ocr_region(snap)
             if is_moments_composer_boxes(b, boxes):
                 composer = (snap, boxes)
                 continue
         if b.width >= 360.0 and b.height >= 420.0:
+            if _try_capture_window(win) is None:
+                continue
             standalone_timeline = win
 
     return composer, standalone_timeline
@@ -793,7 +811,9 @@ def _dismiss_save_draft_dialog_if_present(pid: int) -> bool:
         b: Rect = win["bounds"]
         if not (180.0 <= b.width <= 380.0 and 100.0 <= b.height <= 240.0):
             continue
-        snap = capture_window(win)
+        snap = _try_capture_window(win)
+        if snap is None:
+            continue
         for box in ocr_region(snap):
             if box.text.strip().lower() in ("discard", "don't save", "不保留"):
                 with target_window_context(pid, int(win["window_id"])):
@@ -904,8 +924,81 @@ def _find_standalone_moments_window(pid: int) -> dict[str, Any] | None:
             continue
         b: Rect = win["bounds"]
         if b.width >= 360.0 and b.height >= 420.0:
+            if _try_capture_window(win) is None:
+                continue
             return win
     return None
+
+
+def _detect_nav_rail_icon_slots(
+    image_1x: Image.Image,
+) -> list[tuple[float, float, bool]]:
+    """
+    Scan WeChat 4.2's left `nav_rail` below the top user avatar (`y >= 96`) to locate
+    vertical navigation icon slots `(local_cx, local_cy, is_green_selected)`.
+
+    Ignores bright red unread badge pixels (`#FA5151`) so unread badges never merge
+    or shift adjacent icon centers; returns `[]` on synthetic blank test canvases.
+    """
+    w, h = image_1x.size
+    if w < 120 or h < 220:
+        return []
+    try:
+        nav_w = float(detect_main_window_layout(image_1x).nav_rail.width)
+    except Exception:  # noqa: BLE001
+        nav_w = 60.0
+    nav_w = max(44.0, min(80.0, nav_w))
+
+    x0 = max(8, int(round(nav_w * 0.22)))
+    x1 = min(w, max(x0 + 6, int(round(nav_w * 0.78))))
+    y_start = 96
+    y_end = min(h - 64, 420)
+    if y_end <= y_start or x1 <= x0:
+        return []
+
+    rgb = image_1x if image_1x.mode == "RGB" else image_1x.convert("RGB")
+    px = rgb.load()
+    if px is None:
+        return []
+    bg_r, bg_g, bg_b = px[min(w - 1, 6), min(h - 1, max(y_start, min(380, h - 24)))]
+
+    active_ys: list[int] = []
+    for y in range(y_start, y_end):
+        row_hits = 0
+        for x in range(x0, x1, 2):
+            r, g, b = px[x, y]
+            # Skip bright red unread badge dots so they don't bridge adjacent slots.
+            if r >= 165 and (r - g) >= 50 and (r - b) >= 50:
+                continue
+            if max(abs(r - bg_r), abs(g - bg_g), abs(b - bg_b)) >= 18:
+                row_hits += 1
+        if row_hits >= 2:
+            active_ys.append(y)
+
+    bands: list[tuple[int, int]] = []
+    for y in active_ys:
+        if not bands or (y - bands[-1][1]) > 10:
+            bands.append((y, y))
+        else:
+            bands[-1] = (bands[-1][0], y)
+
+    cx = nav_w * 0.5
+    slots: list[tuple[float, float, bool]] = []
+    for y0, y1 in bands:
+        band_h = y1 - y0 + 1
+        if not (8 <= band_h <= 38):
+            continue
+        cy = (y0 + y1) * 0.5
+        if slots and (cy - slots[-1][1]) < 28.0:
+            continue
+        green_hits, _ = count_wechat_green_in_rect(
+            rgb,
+            Rect(8.0, float(max(0, y0 - 2)), max(16.0, nav_w - 16.0), float(band_h + 4)),
+            step_x=2,
+            step_y=2,
+        )
+        slots.append((cx, cy, green_hits >= 3))
+    return slots
 
 
 def _open_moments_timeline(
@@ -913,8 +1006,9 @@ def _open_moments_timeline(
 ) -> tuple[dict[str, Any], WindowSnapshot | None, bool, bool]:
     """
     Ensure WeChat's Moments timeline is visible (either in an existing standalone
-    'Moments' window or embedded in the main 'Weixin' window via Cmd+4 / Window->Moments),
-    returning `(window_info, cached_snapshot_or_none, is_standalone, switched_from_non_discover)`.
+    'Moments' window or embedded in the main 'Weixin' window via background `nav_rail`
+    icon click, `Cmd+4`, or `Window -> Moments`), returning
+    `(window_info, cached_snapshot_or_none, is_standalone, switched_from_non_discover)`.
     """
     if standalone is None:
         standalone = _find_standalone_moments_window(pid)
@@ -934,57 +1028,105 @@ def _open_moments_timeline(
     top_sidebar = ocr_region(main_snap, Rect(sb_x, 0.0, sb_w, 56.0))
     was_discover = any(_is_discover_header_text(b.text) for b in top_sidebar)
 
-    with target_window_context(pid, int(main_win["window_id"])):
-        send_key_with_modifiers(KEY_4, Quartz.kCGEventFlagMaskCommand)
-    time.sleep(0.45)
-
-    standalone = _find_standalone_moments_window(pid)
-    if standalone is not None:
-        return standalone, None, True, not was_discover
-
-    main_win = find_main_wechat_window(pid)
-    main_snap = capture_window(main_win)
-    sb_x, sb_w = _discover_sidebar_span(main_snap.image_1x)
-    sidebar_boxes = ocr_region(
-        main_snap,
-        Rect(sb_x, 0.0, sb_w, min(380.0, main_snap.bounds.height)),
+    nav_slots = _detect_nav_rail_icon_slots(main_snap.image_1x)
+    _MOMENTS_NAV_STATE.restore_slot = next(
+        ((sx, sy) for sx, sy, is_g in nav_slots if is_g),
+        (nav_slots[0][0], nav_slots[0][1]) if nav_slots else None,
     )
-    has_discover = any(_is_discover_header_text(b.text) for b in sidebar_boxes)
-    moments_row = next(
-        (
-            b
-            for b in sidebar_boxes
-            if b.rect.y >= 42.0 and _is_moments_row_text(b.text)
-        ),
-        None,
-    )
-    if not has_discover and moments_row is None and sb_w >= 110.0:
-        if _trigger_window_moments_menu():
+
+    def _inspect_embedded_discover(
+        snap: WindowSnapshot,
+    ) -> tuple[float, float, bool, OCRTextBox | None]:
+        cur_x, cur_w = _discover_sidebar_span(snap.image_1x)
+        s_boxes = ocr_region(
+            snap,
+            Rect(cur_x, 0.0, cur_w, min(380.0, snap.bounds.height)),
+        )
+        h_disc = any(_is_discover_header_text(b.text) for b in s_boxes)
+        m_row = next(
+            (
+                b
+                for b in s_boxes
+                if b.rect.y >= 42.0 and _is_moments_row_text(b.text)
+            ),
+            None,
+        )
+        return cur_x, cur_w, h_disc, m_row
+
+    nav_opened = False
+    attempted_switch = False
+    has_discover = was_discover
+    moments_row: OCRTextBox | None = None
+    try:
+        if not was_discover and len(nav_slots) >= 3:
+            # Standard WeChat 4.2 left rail slots below avatar: [Chats(0), Contacts(1), Favorites(2), Moments(3), ...]
+            candidate_indices = [
+                idx
+                for idx in (3, 2, 4)
+                if idx < len(nav_slots) and not nav_slots[idx][2]
+            ]
+            for idx in candidate_indices:
+                slot_x, slot_y, _ = nav_slots[idx]
+                attempted_switch = True
+                with target_window_context(pid, int(main_win["window_id"])):
+                    click_screen_point(*main_snap.to_screen_point(slot_x, slot_y))
+                time.sleep(0.45)
+
+                standalone = _find_standalone_moments_window(pid)
+                if standalone is not None:
+                    return standalone, None, True, True
+
+                main_win = find_main_wechat_window(pid)
+                main_snap = capture_window(main_win)
+                sb_x, sb_w, has_discover, moments_row = _inspect_embedded_discover(
+                    main_snap
+                )
+                if has_discover or moments_row is not None:
+                    nav_opened = True
+                    break
+                if sb_w < 110.0:
+                    new_slots = _detect_nav_rail_icon_slots(main_snap.image_1x)
+                    if idx < len(new_slots) and new_slots[idx][2]:
+                        nav_opened = True
+                        break
+
+        if not nav_opened:
+            attempted_switch = True
+            with target_window_context(pid, int(main_win["window_id"])):
+                send_key_with_modifiers(KEY_4, Quartz.kCGEventFlagMaskCommand)
             time.sleep(0.45)
+
             standalone = _find_standalone_moments_window(pid)
             if standalone is not None:
                 return standalone, None, True, not was_discover
+
             main_win = find_main_wechat_window(pid)
             main_snap = capture_window(main_win)
-            sb_x, sb_w = _discover_sidebar_span(main_snap.image_1x)
-            sidebar_boxes = ocr_region(
-                main_snap,
-                Rect(sb_x, 0.0, sb_w, min(380.0, main_snap.bounds.height)),
-            )
-            has_discover = any(_is_discover_header_text(b.text) for b in sidebar_boxes)
-            moments_row = next(
-                (
-                    b
-                    for b in sidebar_boxes
-                    if b.rect.y >= 42.0 and _is_moments_row_text(b.text)
-                ),
-                None,
-            )
+            sb_x, sb_w, has_discover, moments_row = _inspect_embedded_discover(main_snap)
 
-    if moments_row is None and not has_discover and sb_w >= 110.0:
-        raise RuntimeError(
-            "Could not open WeChat Moments view (neither standalone window nor Discover sidebar appeared)"
-        )
+        if not has_discover and moments_row is None and sb_w >= 110.0:
+            if _trigger_window_moments_menu():
+                attempted_switch = True
+                time.sleep(0.45)
+                standalone = _find_standalone_moments_window(pid)
+                if standalone is not None:
+                    return standalone, None, True, not was_discover
+                main_win = find_main_wechat_window(pid)
+                main_snap = capture_window(main_win)
+                sb_x, sb_w, has_discover, moments_row = _inspect_embedded_discover(
+                    main_snap
+                )
+
+        if moments_row is None and not has_discover and sb_w >= 110.0:
+            raise RuntimeError(
+                "Could not open WeChat Moments view (neither standalone window nor Discover sidebar appeared)"
+            )
+    except Exception:
+        if not was_discover and attempted_switch:
+            _restore_chats_tab_if_switched(True, pid=pid)
+        else:
+            _MOMENTS_NAV_STATE.restore_slot = None
+        raise
 
     target_row_rect = (
         moments_row.rect
@@ -1008,20 +1150,46 @@ def _open_moments_timeline(
 def _restore_chats_tab_if_switched(
     switched_tab: bool, pid: int | None = None
 ) -> None:
+    restore_slot: tuple[float, float] | None = getattr(
+        _MOMENTS_NAV_STATE, "restore_slot", None
+    )
+    _MOMENTS_NAV_STATE.restore_slot = None
     if not switched_tab:
         return
-    main_wid = 0
-    if pid is not None:
-        try:
-            main_wid = int(find_main_wechat_window(pid).get("window_id", 0))
-        except Exception:  # noqa: BLE001
-            main_wid = 0
-    if pid is not None and main_wid > 0:
-        with target_window_context(pid, main_wid):
+    try:
+        main_win: dict[str, Any] | None = None
+        main_wid = 0
+        if pid is not None:
+            try:
+                main_win = find_main_wechat_window(pid)
+                main_wid = int(main_win.get("window_id", 0))
+            except Exception:  # noqa: BLE001
+                main_win = None
+                main_wid = 0
+        if restore_slot is None and main_win is not None:
+            try:
+                snap = capture_window(main_win)
+            except Exception:  # noqa: BLE001
+                snap = None
+            if snap is not None:
+                slots = _detect_nav_rail_icon_slots(snap.image_1x)
+                if slots:
+                    restore_slot = (slots[0][0], slots[0][1])
+
+        if pid is not None and main_wid > 0:
+            with target_window_context(pid, main_wid):
+                if restore_slot is not None and main_win is not None:
+                    b: Rect = main_win["bounds"]
+                    click_screen_point(b.x + restore_slot[0], b.y + restore_slot[1])
+                else:
+                    send_key_with_modifiers(KEY_1, Quartz.kCGEventFlagMaskCommand)
+        elif pid is None:
             send_key_with_modifiers(KEY_1, Quartz.kCGEventFlagMaskCommand)
-    else:
-        send_key_with_modifiers(KEY_1, Quartz.kCGEventFlagMaskCommand)
-    time.sleep(0.2)
+        else:
+            return
+        time.sleep(0.2)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Best-effort Chats tab restore failed: %s", exc)
 
 
 def _capture_composer_ready_state(
@@ -1044,7 +1212,9 @@ def _wait_for_composer_window(
                 b: Rect = win["bounds"]
                 if not (240.0 <= b.width <= 560.0 and 240.0 <= b.height <= 820.0):
                     continue
-                snap = capture_window(win)
+                snap = _try_capture_window(win)
+                if snap is None:
+                    continue
                 boxes = ocr_region(snap)
                 if is_moments_composer_boxes(b, boxes):
                     return snap, boxes
@@ -1096,58 +1266,60 @@ def _open_or_reuse_text_composer(
     timeline_win, tl_snap_opt, is_standalone, switched_tab = _open_moments_timeline(
         pid, standalone=standalone
     )
-    before_wids = {w["window_id"] for w in list_wechat_windows(pid)}
+    try:
+        before_wids = {w["window_id"] for w in list_wechat_windows(pid)}
 
-    tl_snap = tl_snap_opt if tl_snap_opt is not None else capture_window(timeline_win)
-    min_cam_x = (
-        0
-        if is_standalone
-        else int(sum(_discover_sidebar_span(tl_snap.image_1x))) + 4
-    )
-    cam_x, cam_y = locate_moments_camera_button(
-        tl_snap.image_1x, is_standalone=is_standalone, min_x=min_cam_x
-    )
-    sx, sy = tl_snap.to_screen_point(cam_x, cam_y)
-    logger.info(
-        "Long-pressing Moments camera button at local=(%.1f, %.1f) screen=(%.1f, %.1f)",
-        cam_x,
-        cam_y,
-        sx,
-        sy,
-    )
-    with target_window_context(pid, tl_snap.window_id):
-        long_press_screen_point(sx, sy, hold_seconds=1.4)
-    time.sleep(0.35)
-
-    found = _wait_for_composer_window(pid, before_wids, timeout=timeout)
-    if found is not None:
-        return found[0], found[1], switched_tab
-
-    retry_snap, fallback_x = _fallback_camera_local_x(
-        pid, timeline_win, tl_snap, cam_x, is_standalone
-    )
-    if (
-        retry_snap.window_id != tl_snap.window_id
-        or abs(fallback_x - cam_x) > 6.0
-        or abs(28.0 - cam_y) > 5.0
-    ):
-        fsx, fsy = retry_snap.to_screen_point(fallback_x, 28.0)
-        logger.info(
-            "Retrying Moments camera long-press at fallback local=(%.1f, 28.0)",
-            fallback_x,
+        tl_snap = tl_snap_opt if tl_snap_opt is not None else capture_window(timeline_win)
+        min_cam_x = (
+            0
+            if is_standalone
+            else int(sum(_discover_sidebar_span(tl_snap.image_1x))) + 4
         )
-        with target_window_context(pid, retry_snap.window_id):
-            long_press_screen_point(fsx, fsy, hold_seconds=1.4)
+        cam_x, cam_y = locate_moments_camera_button(
+            tl_snap.image_1x, is_standalone=is_standalone, min_x=min_cam_x
+        )
+        sx, sy = tl_snap.to_screen_point(cam_x, cam_y)
+        logger.info(
+            "Long-pressing Moments camera button at local=(%.1f, %.1f) screen=(%.1f, %.1f)",
+            cam_x,
+            cam_y,
+            sx,
+            sy,
+        )
+        with target_window_context(pid, tl_snap.window_id):
+            long_press_screen_point(sx, sy, hold_seconds=1.4)
         time.sleep(0.35)
-        found = _wait_for_composer_window(pid, before_wids, timeout=2.5)
+
+        found = _wait_for_composer_window(pid, before_wids, timeout=timeout)
         if found is not None:
             return found[0], found[1], switched_tab
 
-    _restore_chats_tab_if_switched(switched_tab, pid=pid)
+        retry_snap, fallback_x = _fallback_camera_local_x(
+            pid, timeline_win, tl_snap, cam_x, is_standalone
+        )
+        if (
+            retry_snap.window_id != tl_snap.window_id
+            or abs(fallback_x - cam_x) > 6.0
+            or abs(28.0 - cam_y) > 5.0
+        ):
+            fsx, fsy = retry_snap.to_screen_point(fallback_x, 28.0)
+            logger.info(
+                "Retrying Moments camera long-press at fallback local=(%.1f, 28.0)",
+                fallback_x,
+            )
+            with target_window_context(pid, retry_snap.window_id):
+                long_press_screen_point(fsx, fsy, hold_seconds=1.4)
+            time.sleep(0.35)
+            found = _wait_for_composer_window(pid, before_wids, timeout=2.5)
+            if found is not None:
+                return found[0], found[1], switched_tab
 
-    raise RuntimeError(
-        "Timed out waiting for Moments text composer dialog after long-pressing camera button"
-    )
+        raise RuntimeError(
+            "Timed out waiting for Moments text composer dialog after long-pressing camera button"
+        )
+    except Exception:
+        _restore_chats_tab_if_switched(switched_tab, pid=pid)
+        raise
 
 
 def _open_media_composer(
@@ -1169,72 +1341,71 @@ def _open_media_composer(
     timeline_win, tl_snap_opt, is_standalone, switched_tab = _open_moments_timeline(
         pid, standalone=standalone
     )
-    before_wids = {w["window_id"] for w in list_wechat_windows(pid)}
+    try:
+        before_wids = {w["window_id"] for w in list_wechat_windows(pid)}
 
-    tl_snap = tl_snap_opt if tl_snap_opt is not None else capture_window(timeline_win)
-    min_cam_x = (
-        0
-        if is_standalone
-        else int(sum(_discover_sidebar_span(tl_snap.image_1x))) + 4
-    )
-    cam_x, cam_y = locate_moments_camera_button(
-        tl_snap.image_1x, is_standalone=is_standalone, min_x=min_cam_x
-    )
-    sx, sy = tl_snap.to_screen_point(cam_x, cam_y)
-    logger.info(
-        "Clicking Moments camera button for %d media file(s) at local=(%.1f, %.1f)",
-        len(media_files),
-        cam_x,
-        cam_y,
-    )
-    with require_foreground_session(
-        pid,
-        reason="macos_open_panel",
-        allow_hid_input=False,
-    ):
-        if is_standalone:
-            _raise_wechat_window(pid, timeline_win)
-        with target_window_context(pid, tl_snap.window_id):
-            click_screen_point(sx, sy)
-        open_panel = _wait_for_open_panel(timeout=3.0)
+        tl_snap = tl_snap_opt if tl_snap_opt is not None else capture_window(timeline_win)
+        min_cam_x = (
+            0
+            if is_standalone
+            else int(sum(_discover_sidebar_span(tl_snap.image_1x))) + 4
+        )
+        cam_x, cam_y = locate_moments_camera_button(
+            tl_snap.image_1x, is_standalone=is_standalone, min_x=min_cam_x
+        )
+        sx, sy = tl_snap.to_screen_point(cam_x, cam_y)
+        logger.info(
+            "Clicking Moments camera button for %d media file(s) at local=(%.1f, %.1f)",
+            len(media_files),
+            cam_x,
+            cam_y,
+        )
+        with require_foreground_session(
+            pid,
+            reason="macos_open_panel",
+            allow_hid_input=False,
+        ):
+            if is_standalone:
+                _raise_wechat_window(pid, timeline_win)
+            with target_window_context(pid, tl_snap.window_id):
+                click_screen_point(sx, sy)
+            open_panel = _wait_for_open_panel(timeout=3.0)
 
-        if open_panel is None:
-            # If WeChat had a previously saved media draft, short-clicking the camera button
-            # restores that saved draft composer instead of opening Select File; discard it and re-click.
-            restored_draft, _ = _find_open_composer_and_timeline(pid)
-            if restored_draft is not None:
-                logger.info(
-                    "Discarding previously saved Moments draft (wid=%d) before opening Select File",
-                    restored_draft[0].window_id,
+            if open_panel is None:
+                # If WeChat had a previously saved media draft, short-clicking the camera button
+                # restores that saved draft composer instead of opening Select File; discard it and re-click.
+                restored_draft, _ = _find_open_composer_and_timeline(pid)
+                if restored_draft is not None:
+                    logger.info(
+                        "Discarding previously saved Moments draft (wid=%d) before opening Select File",
+                        restored_draft[0].window_id,
+                    )
+                    _discard_existing_composer(pid, restored_draft)
+                    before_wids = {w["window_id"] for w in list_wechat_windows(pid)}
+                    with target_window_context(pid, tl_snap.window_id):
+                        click_screen_point(sx, sy)
+                    open_panel = _wait_for_open_panel(timeout=3.0)
+
+            if open_panel is None:
+                retry_snap, fallback_x = _fallback_camera_local_x(
+                    pid, timeline_win, tl_snap, cam_x, is_standalone
                 )
-                _discard_existing_composer(pid, restored_draft)
-                before_wids = {w["window_id"] for w in list_wechat_windows(pid)}
-                with target_window_context(pid, tl_snap.window_id):
-                    click_screen_point(sx, sy)
-                open_panel = _wait_for_open_panel(timeout=3.0)
+                if (
+                    retry_snap.window_id != tl_snap.window_id
+                    or abs(fallback_x - cam_x) > 6.0
+                    or abs(28.0 - cam_y) > 5.0
+                ):
+                    fsx, fsy = retry_snap.to_screen_point(fallback_x, 28.0)
+                    with target_window_context(pid, retry_snap.window_id):
+                        click_screen_point(fsx, fsy)
+                    open_panel = _wait_for_open_panel(timeout=2.5)
 
-        if open_panel is None:
-            retry_snap, fallback_x = _fallback_camera_local_x(
-                pid, timeline_win, tl_snap, cam_x, is_standalone
-            )
-            if (
-                retry_snap.window_id != tl_snap.window_id
-                or abs(fallback_x - cam_x) > 6.0
-                or abs(28.0 - cam_y) > 5.0
-            ):
-                fsx, fsy = retry_snap.to_screen_point(fallback_x, 28.0)
-                with target_window_context(pid, retry_snap.window_id):
-                    click_screen_point(fsx, fsy)
-                open_panel = _wait_for_open_panel(timeout=2.5)
+            if open_panel is None:
+                _close_open_panel_if_present()
+                raise RuntimeError(
+                    "Timed out waiting for macOS Select File panel after clicking Moments camera button"
+                )
 
-        if open_panel is None:
-            _close_open_panel_if_present()
-            _restore_chats_tab_if_switched(switched_tab, pid=pid)
-            raise RuntimeError(
-                "Timed out waiting for macOS Select File panel after clicking Moments camera button"
-            )
-
-        try:
             with require_foreground_session(
                 pid,
                 reason="macos_open_panel",
@@ -1249,20 +1420,19 @@ def _open_media_composer(
                 except Exception:
                     _close_open_panel_if_present()
                     raise
-        except Exception:
-            _restore_chats_tab_if_switched(switched_tab, pid=pid)
-            raise
 
-    time.sleep(0.15)
-    found = _wait_for_composer_window(pid, before_wids, timeout=timeout)
-    if found is not None:
-        return found[0], found[1], switched_tab
+        time.sleep(0.15)
+        found = _wait_for_composer_window(pid, before_wids, timeout=timeout)
+        if found is not None:
+            return found[0], found[1], switched_tab
 
-    _close_open_panel_if_present()
-    _restore_chats_tab_if_switched(switched_tab, pid=pid)
-    raise RuntimeError(
-        "Timed out waiting for Moments composer dialog after confirming media files"
-    )
+        _close_open_panel_if_present()
+        raise RuntimeError(
+            "Timed out waiting for Moments composer dialog after confirming media files"
+        )
+    except Exception:
+        _restore_chats_tab_if_switched(switched_tab, pid=pid)
+        raise
 
 
 def _find_window_by_id(pid: int, window_id: int) -> dict[str, Any] | None:
@@ -1298,6 +1468,8 @@ def publish_moment(
         publish,
     )
 
+    pid: int | None = None
+    should_restore_tab = False
     try:
         pid = activate_wechat()
         if has_media:
@@ -1308,6 +1480,7 @@ def publish_moment(
             composer_snap, composer_boxes, switched_tab = _open_or_reuse_text_composer(
                 pid
             )
+        should_restore_tab = switched_tab
         composer_wid = composer_snap.window_id
         with target_window_context(pid, composer_wid):
             if has_text:
@@ -1418,6 +1591,7 @@ def publish_moment(
                     "Moments composer ready (media_count=%d); publish=False so leaving draft open",
                     len(resolved_media),
                 )
+                should_restore_tab = False
                 return {
                     "ok": True,
                     "content": clean_content,
@@ -1463,7 +1637,8 @@ def publish_moment(
                     "stage": "post_button",
                 }
 
-        _restore_chats_tab_if_switched(switched_tab, pid=pid)
+        _restore_chats_tab_if_switched(should_restore_tab, pid=pid)
+        should_restore_tab = False
 
         logger.info("Moments post submitted successfully")
         return {
@@ -1493,3 +1668,6 @@ def publish_moment(
             "media_paths": media_str_list,
             "stage": "unexpected_error",
         }
+    finally:
+        if should_restore_tab:
+            _restore_chats_tab_if_switched(True, pid=pid)

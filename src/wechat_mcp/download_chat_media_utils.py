@@ -53,6 +53,7 @@ from .wechat_input import require_foreground_session, target_window_context
 from .reply_to_messages_by_chat_utils import (
     _NESTED_QUOTE_FOOTER_RE,
     compute_bubble_nudge_px,
+    normalize_quote_query,
 )
 from .voice_transcription_utils import find_voice_related_bubble_indices
 from .wechat_accessibility import (
@@ -146,7 +147,7 @@ _SHARED_SHOW_IN_FINDER_LABELS = frozenset(
         "在访达中显示",
     }
 )
-_IMAGE_EXCLUSIVE_LABELS = (
+_TRUE_IMAGE_EXCLUSIVE_LABELS = (
     _ADD_STICKER_LABELS
     | _EXTRACT_TEXT_LABELS
     | frozenset(
@@ -154,12 +155,11 @@ _IMAGE_EXCLUSIVE_LABELS = (
             "open in new window",
             "用窗口打开",
             "用視窗開啟",
-            "edit",
-            "编辑",
-            "編輯",
         }
     )
 )
+_EDIT_MENU_LABELS = frozenset({"edit", "编辑", "編輯"})
+_IMAGE_EXCLUSIVE_LABELS = _TRUE_IMAGE_EXCLUSIVE_LABELS | _EDIT_MENU_LABELS
 
 _KNOWN_MENU_LABELS = (
     _VIDEO_EXCLUSIVE_LABELS
@@ -283,6 +283,15 @@ _VIDEO_DURATION_RE = re.compile(r"^\d{1,2}:\d{2}(?::\d{2})?$")
 _FILE_CARD_SIZE_RE = re.compile(
     r"(?:^|[\s·•|(\[（])\d+(?:[.,]\d{1,2})?\s*(?:B|KB|MB|GB|TB)(?:$|[\s·•|)\]）])",
     re.IGNORECASE,
+)
+# WeChat 4.2 renders compact uppercase sizes without trailing 'B' (e.g. '2.3K', '1.5M');
+# restrict to standalone metadata lines (case-sensitive uppercase unit) so conversational
+# text bubbles like '10k' or '4K video' are never misclassified as file cards.
+_FILE_CARD_COMPACT_SIZE_LINE_RE = re.compile(
+    r"^\s*\d+(?:[.,]\d{1,2})?\s*[KMGT]"
+    r"(?:$|[\s·•|/(\[（-]+(?:微信电脑版|电脑版|WeChat|Weixin"
+    r"|downloaded|not\s+downloaded|downloading|paused|saved\s+as|file\s+expired|expired|file\s+cleared|cleared"
+    r"|已下载|未下载|下载中|已暂停|已另存|文件已过期|已过期|文件已被清理|已被清理|已清理|电脑端已接收|手机端已接收)?\s*$)"
 )
 _FILE_CARD_STATUS_RE = re.compile(
     r"(?:downloaded|not\s+downloaded|downloading|paused|saved\s+as|file\s+expired|expired|file\s+cleared|cleared"
@@ -1334,7 +1343,12 @@ def _classify_file_card_candidate(
     is_expired = False
     for idx, ln in enumerate(left_lines):
         t = ln.text.strip()
-        is_meta = bool(_FILE_CARD_SIZE_RE.search(t) or _FILE_CARD_STATUS_RE.search(t))
+        is_compact_size = idx > 0 and bool(_FILE_CARD_COMPACT_SIZE_LINE_RE.match(t))
+        is_meta = bool(
+            _FILE_CARD_SIZE_RE.search(t)
+            or _FILE_CARD_STATUS_RE.search(t)
+            or is_compact_size
+        )
         if is_meta and (idx > 0 or len(left_lines) == 1):
             has_size_or_status = True
             meta_start_idx = min(meta_start_idx, idx)
@@ -1385,7 +1399,13 @@ def _classify_file_card_candidate(
     )
     filename_hint = "".join(ln.text.strip() for ln in title_lines).strip() or None
 
-    if has_size_or_status and stats["flat_ratio"] >= 0.62 and icon_density >= 0.06:
+    has_ext_title = bool(filename_hint and _FILENAME_EXT_RE.search(filename_hint))
+    min_meta_icon_density = 0.018 if has_ext_title else 0.06
+    if (
+        has_size_or_status
+        and stats["flat_ratio"] >= 0.62
+        and icon_density >= min_meta_icon_density
+    ):
         return (True, filename_hint, is_expired)
 
     if (
@@ -1466,7 +1486,7 @@ def candidate_matches_query(cand: MediaCandidate, query: str | None) -> bool:
     """Return True when `cand` matches optional `query` (handling wrapped/elided filenames)."""
     if query is None:
         return True
-    nq = " ".join(query.strip().split()).casefold()
+    nq = normalize_quote_query(query).casefold()
     if not nq:
         return True
     if not cand.matched_text and not cand.filename_hint:
@@ -1475,11 +1495,13 @@ def candidate_matches_query(cand: MediaCandidate, query: str | None) -> bool:
     nq_nospace = nq.replace(" ", "")
     targets: list[str] = []
     if cand.filename_hint:
-        targets.append(" ".join(cand.filename_hint.split()).casefold())
+        targets.append(normalize_quote_query(cand.filename_hint).casefold())
     if cand.matched_text:
-        targets.append(" ".join(cand.matched_text.split()).casefold())
-        no_nl = "".join(
-            ln.strip() for ln in cand.matched_text.splitlines() if ln.strip()
+        targets.append(normalize_quote_query(cand.matched_text).casefold())
+        no_nl = normalize_quote_query(
+            "".join(
+                ln.strip() for ln in cand.matched_text.splitlines() if ln.strip()
+            )
         ).casefold()
         if no_nl not in targets:
             targets.append(no_nl)
@@ -2013,8 +2035,11 @@ def classify_media_context_menu(
     has_file_open = any(
         matches_menu_label(b.text, _FILE_OPEN_EXCLUSIVE_LABELS) for b in boxes
     )
-    has_image_exclusive = any(
-        matches_menu_label(b.text, _IMAGE_EXCLUSIVE_LABELS) for b in boxes
+    has_true_image_exclusive = any(
+        matches_menu_label(b.text, _TRUE_IMAGE_EXCLUSIVE_LABELS) for b in boxes
+    )
+    has_edit_label = any(
+        matches_menu_label(b.text, _EDIT_MENU_LABELS) for b in boxes
     )
     has_open_with = any(
         matches_menu_label(b.text, _FILE_OPEN_WITH_ONLY_LABELS) for b in boxes
@@ -2022,10 +2047,12 @@ def classify_media_context_menu(
 
     if has_file_dl or has_file_open:
         resolved_type: ResolvedMediaType = "file"
-    elif has_image_exclusive:
+    elif has_true_image_exclusive:
         resolved_type = "image"
     elif has_open_with:
         resolved_type = "file"
+    elif has_edit_label:
+        resolved_type = "image"
     else:
         resolved_type = stage1_type
 
@@ -2828,26 +2855,25 @@ def _extract_accepted_candidate(
                 extra={"stage": "context_menu"},
             )
 
-    # Channel B1: Direct Save as… or Download to... via NSSavePanel into empty staging dir.
+    # Channel B2 (preferred over NSSavePanel for undownloaded/in-progress cloud files):
+    # trigger in-chat Download in the background, poll completion, and extract via Copy -> public.file-url.
     save_or_dl_pt = cur_verdict.save_as_point or cur_verdict.download_to_point
     is_cloud_dl = (
         cur_verdict.save_as_point is None
         and cur_verdict.download_to_point is not None
     )
 
-    if save_or_dl_pt is None:
-        # Channel B2: Only in-place Download / Continue / Pause Download is available.
+    if cur_verdict.save_as_point is None and (
+        cur_verdict.download_point is not None
+        or cur_verdict.pause_download_point is not None
+    ):
         if cur_verdict.download_point is not None:
             click_screen_point(*cur_verdict.download_point)
-        elif cur_verdict.pause_download_point is not None:
-            press_escape()
         else:
             press_escape()
-            raise MediaDownloadError(
-                "media_extract_failed",
-                "Context menu did not expose Save as or Download actions.",
-                extra={"stage": "context_menu"},
-            )
+        # The context menu is now dismissed; clear stale menu points until re-opened.
+        save_or_dl_pt = None
+        is_cloud_dl = False
 
         dl_deadline = time.monotonic() + 30.0
         while True:
@@ -2905,27 +2931,48 @@ def _extract_accepted_candidate(
                         extra={"stage": "context_menu"},
                     )
 
+            if cur_verdict.save_as_point is not None:
+                save_or_dl_pt = cur_verdict.save_as_point
+                is_cloud_dl = False
+                break
+
             save_or_dl_pt = cur_verdict.save_as_point or cur_verdict.download_to_point
             is_cloud_dl = (
                 cur_verdict.save_as_point is None
                 and cur_verdict.download_to_point is not None
             )
-            if save_or_dl_pt is not None:
-                break
 
             if time.monotonic() >= dl_deadline:
-                press_escape()
+                if save_or_dl_pt is None:
+                    press_escape()
                 break
             if cur_verdict.download_point is not None:
                 click_screen_point(*cur_verdict.download_point)
-            else:
+                save_or_dl_pt = None
+                is_cloud_dl = False
+            elif cur_verdict.pause_download_point is not None:
                 press_escape()
+                save_or_dl_pt = None
+                is_cloud_dl = False
+            else:
+                if save_or_dl_pt is not None:
+                    break
+                press_escape()
+                save_or_dl_pt = None
+                is_cloud_dl = False
 
         if save_or_dl_pt is None:
             raise MediaDownloadError(
                 "media_download_timeout",
                 "File download did not reach a saveable state within 30 seconds.",
             )
+    elif save_or_dl_pt is None:
+        press_escape()
+        raise MediaDownloadError(
+            "media_extract_failed",
+            "Context menu did not expose Save as or Download actions.",
+            extra={"stage": "context_menu"},
+        )
 
     stage_dir = _create_save_staging_dir(staging_root)
     try:
@@ -3304,6 +3351,7 @@ def download_chat_media_from_open_chat(
     } | pre_overlay_ids
 
     snapshot, message_area, upward_sign = scroll_to_bottom(pid)
+    initial_bottom_sig = _message_area_signature(snapshot.image_1x, message_area)
     step_px = max(18.0, _compute_upward_step_px(message_area))
     max_scrolls = max(8, min(48, int(round(2400.0 / step_px))))
 
@@ -3549,6 +3597,8 @@ def download_chat_media_from_open_chat(
                     if not skipped_top_clipped:
                         break
                 else:
+                    viewport_moved = True
+                    at_bottom = False
                     zero_shift_scrolls += 1
                     if zero_shift_scrolls >= 2:
                         at_top = True
@@ -3599,7 +3649,7 @@ def download_chat_media_from_open_chat(
         if stage_dir is not None:
             shutil.rmtree(stage_dir, ignore_errors=True)
 
-        if viewport_moved:
+        if viewport_moved or scrolls > 0:
             try:
                 cur_win = find_main_wechat_window(pid)
                 cur_snap = capture_window(cur_win)
@@ -3614,6 +3664,8 @@ def download_chat_media_from_open_chat(
                     cur_ma,
                     -upward_sign,
                     max_rounds=max(18, scrolls + 4),
+                    min_confirm_rounds=2,
+                    target_bottom_sig=initial_bottom_sig,
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.warning(

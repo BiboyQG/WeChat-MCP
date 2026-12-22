@@ -1905,7 +1905,12 @@ def _wait_for_search_msg_window(
             w_title = str(w.get("title") or "").strip()
             if w_title in UNIQUE_CHAT_SEARCH_WINDOW_TITLES:
                 continue
-            snap = _wx_vis.capture_window(w)
+            try:
+                snap = _wx_vis.capture_window(w)
+            except RuntimeError as exc:
+                if find_wechat_operation_error(exc) is not None:
+                    raise
+                continue
             if is_search_msg_window_title(w_title):
                 return (w, snap, True)
             top_boxes = _wx_vis.ocr_region(
@@ -1930,7 +1935,12 @@ def _wait_for_search_msg_window(
                 if wid not in pre_search_state:
                     continue
                 _old_z, old_sig = pre_search_state[wid]
-                snap = _wx_vis.capture_window(w)
+                try:
+                    snap = _wx_vis.capture_window(w)
+                except RuntimeError as exc:
+                    if find_wechat_operation_error(exc) is not None:
+                        raise
+                    continue
                 full_r = Rect(
                     0.0, 0.0, float(snap.image_1x.width), float(snap.image_1x.height)
                 )

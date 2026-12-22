@@ -656,3 +656,105 @@ def test_moments_collapsed_discover_sidebar_and_narrow_embedded_camera_button(
     cam_x, cam_y = mod.locate_moments_camera_button(wide_img, is_standalone=False, min_x=524)
     assert abs(cam_x - 641.0) <= 4.0 and abs(cam_y - 27.0) <= 4.0
 
+
+def test_moments_nav_rail_background_switch_restore_and_transient_unbacked_window(
+    monkeypatch,
+) -> None:
+    import pytest
+    import wechat_mcp.publish_moment_utils as mod
+    from wechat_mcp.wechat_errors import WeChatOperationError
+    from conftest import make_dark_wechat_window, make_snapshot
+
+    # 1. Paint 4 realistic left nav_rail icons (Chats=green@118, Contacts@168+red badge, Favorites@216, Moments@264)
+    img = make_dark_wechat_window(880, 720, nav_x=60, sidebar_x=290, header_y=52, composer_y=560)
+    dw = ImageDraw.Draw(img)
+    dw.rectangle((20, 110, 40, 126), fill=(7, 193, 96))  # green active Chats icon
+    dw.rectangle((38, 104, 46, 112), fill=(250, 81, 81))  # red unread badge dot
+    dw.rectangle((20, 160, 40, 176), fill=(165, 165, 170))  # Contacts
+    dw.rectangle((20, 208, 40, 224), fill=(165, 165, 170))  # Favorites
+    dw.rectangle((20, 256, 40, 272), fill=(165, 165, 170))  # Moments
+
+    slots = mod._detect_nav_rail_icon_slots(img)
+    assert len(slots) == 4
+    assert slots[0][2] is True and all(not s[2] for s in slots[1:])
+    assert abs(slots[3][1] - 264.0) <= 3.0
+
+    # Clicking Moments slot switches state to Discover without sending Cmd+4 or menu bar action
+    state = {"discover": False}
+    clicks: list[tuple[float, float]] = []
+    keys: list[int] = []
+    snap = make_snapshot(img, window_id=11)
+
+    def fake_click(sx: float, sy: float) -> None:
+        clicks.append((sx, sy))
+        if sx < 60.0 and abs(sy - 264.0) <= 10.0:
+            state["discover"] = True
+
+    monkeypatch.setattr(mod, "_find_standalone_moments_window", lambda _p: None)
+    monkeypatch.setattr(mod, "find_main_wechat_window", lambda _p: {"window_id": 11, "bounds": snap.bounds})
+    monkeypatch.setattr(mod, "capture_window", lambda _w: snap)
+    monkeypatch.setattr(
+        mod,
+        "ocr_region",
+        lambda _s, _r=None: (
+            [
+                OCRTextBox("Discover", Rect(76.0, 21.0, 61.0, 14.0), 0.99),
+                OCRTextBox("Moments", Rect(104.0, 69.0, 63.0, 14.0), 0.99),
+            ]
+            if state["discover"]
+            else []
+        ),
+    )
+    monkeypatch.setattr(mod, "click_screen_point", fake_click)
+    monkeypatch.setattr(mod, "send_key_with_modifiers", lambda kc, _fl: keys.append(kc))
+    monkeypatch.setattr(
+        mod,
+        "_trigger_window_moments_menu",
+        lambda: (_ for _ in ()).throw(AssertionError("menu bar must not be triggered")),
+    )
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+
+    _, _, is_st, switched = mod._open_moments_timeline(777)
+    assert is_st is False and switched is True
+    assert keys == []
+    assert any(cx < 60.0 and abs(cy - 264.0) <= 6.0 for cx, cy in clicks)
+
+    clicks.clear()
+    mod._restore_chats_tab_if_switched(True, pid=777)
+    assert keys == []
+    assert len(clicks) == 1 and clicks[0][0] < 60.0 and abs(clicks[0][1] - 118.0) <= 6.0
+
+    # 2. Transient unbacked CGWindow (`RuntimeError`) is skipped in both composer & standalone checks,
+    #    while `WeChatOperationError` propagates!
+    ghost_win = {"window_id": 701, "title": "Moments", "bounds": Rect(100, 100, 360, 480)}
+    monkeypatch.setattr(mod, "list_wechat_windows", lambda _p: [ghost_win])
+    monkeypatch.setattr(
+        mod,
+        "capture_window",
+        lambda _w: (_ for _ in ()).throw(RuntimeError("CGWindowListCreateImage failed")),
+    )
+    assert mod._find_open_composer_and_timeline(777) == (None, None)
+    assert mod._find_standalone_moments_window(777) is None
+
+    # 3. _restore_chats_tab_if_switched when main window disappears does not leak Cmd+1 or raise
+    keys.clear()
+    monkeypatch.setattr(
+        mod,
+        "find_main_wechat_window",
+        lambda _p: (_ for _ in ()).throw(RuntimeError("window closed")),
+    )
+    mod._restore_chats_tab_if_switched(True, pid=777)
+    assert keys == []
+
+    monkeypatch.setattr(
+        mod,
+        "capture_window",
+        lambda _w: (_ for _ in ()).throw(
+            WeChatOperationError("window_sharing_disabled", "sharing=0")
+        ),
+    )
+    with pytest.raises(WeChatOperationError) as exc_info:
+        mod._find_open_composer_and_timeline(777)
+    assert exc_info.value.error_code == "window_sharing_disabled"
+
+

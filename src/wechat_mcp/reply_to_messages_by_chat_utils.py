@@ -1123,8 +1123,28 @@ def send_messages(messages: list[str]) -> list[str]:
     return cleaned
 
 
+_QUOTE_FULLWIDTH_TRANS = str.maketrans(
+    {
+        "［": "[",
+        "］": "]",
+        "（": "(",
+        "）": ")",
+        "｛": "{",
+        "｝": "}",
+        "：": ":",
+        "，": ",",
+        "！": "!",
+        "？": "?",
+    }
+)
+_BRACKET_ADJ_SPACE_RE = re.compile(
+    r"([\[\(\{\]\)\}])\s+(?=[\u3400-\u9fff])|(?<=[\u3400-\u9fff])\s+([\[\(\{\]\)\}])"
+)
+
+
 def normalize_quote_query(text: str) -> str:
-    return " ".join(text.split())
+    folded = " ".join(text.translate(_QUOTE_FULLWIDTH_TRANS).split())
+    return _BRACKET_ADJ_SPACE_RE.sub(lambda m: m.group(1) or m.group(2), folded)
 
 
 def is_short_quote_query(norm_query: str) -> bool:

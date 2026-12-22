@@ -2197,8 +2197,7 @@ def open_chat_for_contact(
             return {"chat_name": _resolved_element_title(element, chat_name)}
 
         if (
-            expected_kind is None
-            and is_background_delivery_enabled()
+            is_background_delivery_enabled()
             and find_chat_element_by_name is _ORIG_FIND_CHAT_ELEMENT_BY_NAME
             and collect_chat_elements is _ORIG_COLLECT_CHAT_ELEMENTS
             and _resolve_routed_wechat_pid() is not None

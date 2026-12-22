@@ -368,6 +368,14 @@ def test_context_menu_truth_table_classifier() -> None:
     assert v_undl.accepted is True and v_undl.resolved_type == "file"
     assert v_undl.download_point is not None and v_undl.download_to_point is not None
 
+    # 7b. WeChat 4.2.1 downloaded file card (`Edit` + `Open With...` + `Save as...`, no `Open`) -> file!
+    v_file_421 = classify_media_context_menu(
+        _mk(["Copy", "Edit", "Forward...", 'Show in "Finder"', "Save as...", "Open With...", "Delete"]),
+        from_overlay_window=True,
+        stage1_type="file",
+    )
+    assert v_file_421.accepted is True and v_file_421.resolved_type == "file"
+
     # 8. Plain text bubble (`Copy` + `Translate` + `Quote`, no `Save as…`) -> reject!
     v_txt = classify_media_context_menu(
         _mk(["Copy", "Forward...", "Quote", "Translate", "Search"]),
@@ -1096,5 +1104,175 @@ def test_narrow_xlsx_gif_show_in_finder_split_gap_clip_and_b2_expired_modal(
             pre_window_ids=set(),
         )
     assert exc_b2_exp.value.error_code == "media_expired"
+
+
+def test_wechat_42_compact_file_size_low_icon_density_rewind_and_bg_cloud_copy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # 1. WeChat 4.2 compact '2.3K' file card with thin '.txt' outline icon (icon_density ~ 0.025)
+    img = Image.new("RGB", (700, 500), (25, 25, 26))
+    dw = ImageDraw.Draw(img)
+    card_r = Rect(410.0, 120.0, 236.0, 86.0)
+    dw.rectangle((410, 120, 645, 205), fill=(44, 44, 46))
+    # Paint thin 1px document outline icon (~4% density) in right-hand icon slot
+    dw.rectangle((602, 134, 628, 168), outline=(180, 180, 185), width=1)
+    lines_2k = (
+        OCRTextBox("bgtest-1364-2kb.txt", Rect(422.0, 132.0, 136.0, 16.0), 0.99),
+        OCRTextBox("2.3K", Rect(422.0, 156.0, 32.0, 14.0), 0.99),
+        OCRTextBox("微信电脑版", Rect(422.0, 182.0, 62.0, 13.0), 0.98),
+    )
+    stats = dl_mod._sample_bubble_surface_stats(img, card_r, lines_2k)
+    ok_file, fname, expired = dl_mod._classify_file_card_candidate(
+        img, card_r, lines_2k, list(lines_2k), 340.0, stats
+    )
+    assert (ok_file, fname, expired) == (True, "bgtest-1364-2kb.txt", False)
+
+    # Conversational bubble containing lowercase '10k' or '4K video' must NOT match compact size regex
+    chat_lines = (
+        OCRTextBox("Budget update", Rect(422.0, 132.0, 96.0, 16.0), 0.99),
+        OCRTextBox("around 10k total", Rect(422.0, 156.0, 110.0, 16.0), 0.99),
+    )
+    ok_chat, _, _ = dl_mod._classify_file_card_candidate(
+        img, card_r, chat_lines, list(chat_lines), 340.0, stats
+    )
+    assert ok_chat is False
+
+    # 2. Fullwidth bracket query matching (`[v2026]` vs OCR `［v2026］纪要.pdf`)
+    cand_fw = MediaCandidate(
+        bubble_rect=card_r,
+        sender="OTHER",
+        inferred_type="file",
+        matched_text="［v2026］纪要.pdf\n2.3K",
+        filename_hint="［v2026］纪要.pdf",
+    )
+    assert dl_mod.candidate_matches_query(cand_fw, "[v2026]纪要.pdf") is True
+
+    # 3. Cloud file with BOTH `download_point` and `download_to_point` prefers background
+    #    in-chat Download -> Copy (`Channel B2`) without touching NSSavePanel!
+    monkeypatch.setattr(dl_mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(dl_mod, "find_main_wechat_window", lambda _p: {"window_id": 1, "bounds": Rect(0, 0, 700, 500)})
+    snap_stub = make_snapshot(img)
+    monkeypatch.setattr(dl_mod, "capture_window", lambda _w: snap_stub)
+    clicked_pts: list[tuple[float, float]] = []
+    monkeypatch.setattr(dl_mod, "click_screen_point", lambda x, y: clicked_pts.append((x, y)))
+    monkeypatch.setattr(dl_mod, "_wait_for_in_chat_file_download", lambda *_a, **_kw: True)
+    monkeypatch.setattr(
+        dl_mod,
+        "_open_candidate_context_menu",
+        lambda *_a, **_kw: ContextMenuVerdict(
+            menu_detected=True,
+            accepted=True,
+            resolved_type="file",
+            copy_point=(420.0, 140.0),
+            save_as_point=(420.0, 220.0),
+        ),
+    )
+    copied_file = tmp_path / "cloud_bg.pdf"
+    copied_file.write_bytes(b"%PDF-1.4 background copy")
+    monkeypatch.setattr(
+        dl_mod,
+        "_try_extract_via_copy",
+        lambda *_a, **_kw: dl_mod._ExtractedRawFile(
+            temp_path=copied_file,
+            source_filename="cloud_bg.pdf",
+            from_raw_clipboard_bitmap=False,
+            extraction_method="clipboard_file_url",
+        ),
+    )
+    monkeypatch.setattr(
+        dl_mod,
+        "_drive_save_panel_to_staging_dir",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("NSSavePanel must not be called")),
+    )
+    extracted, _ = dl_mod._extract_accepted_candidate(
+        999,
+        snap_stub,
+        Rect(300, 52, 400, 380),
+        cand_fw,
+        ContextMenuVerdict(
+            menu_detected=True,
+            accepted=True,
+            resolved_type="file",
+            download_point=(420.0, 160.0),
+            download_to_point=(420.0, 190.0),
+        ),
+        output_dir=tmp_path,
+        pre_overlay_ids=set(),
+        pre_window_ids=set(),
+    )
+    assert extracted.extraction_method == "clipboard_file_url"
+    assert (420.0, 160.0) in clicked_pts
+
+    # 3b. If deadline expires right after dismissing context menu, stale `download_to_point`
+    #     must NOT be clicked via NSSavePanel; `media_download_timeout` is raised cleanly.
+    fake_now = {"t": 100.0}
+    monkeypatch.setattr(dl_mod.time, "monotonic", lambda: fake_now["t"])
+    monkeypatch.setattr(
+        dl_mod,
+        "_open_candidate_context_menu",
+        lambda *_a, **_kw: ContextMenuVerdict(
+            menu_detected=True,
+            accepted=True,
+            resolved_type="file",
+            download_point=(420.0, 160.0),
+            download_to_point=(420.0, 190.0),
+        ),
+    )
+    monkeypatch.setattr(
+        dl_mod,
+        "click_screen_point",
+        lambda _x, _y: fake_now.__setitem__("t", fake_now["t"] + 31.0),
+    )
+    with pytest.raises(MediaDownloadError) as exc_to:
+        dl_mod._extract_accepted_candidate(
+            999,
+            snap_stub,
+            Rect(300, 52, 400, 380),
+            cand_fw,
+            ContextMenuVerdict(
+                menu_detected=True,
+                accepted=True,
+                resolved_type="file",
+                download_point=(420.0, 160.0),
+                download_to_point=(420.0, 190.0),
+            ),
+            output_dir=tmp_path,
+            pre_overlay_ids=set(),
+            pre_window_ids=set(),
+        )
+    assert exc_to.value.error_code == "media_download_timeout"
+
+    # 4. `_scroll_down_until_bottom` with `min_confirm_rounds=2` does not abort when frame 0 lags
+    import wechat_mcp.fetch_messages_by_chat_utils as fm_mod
+
+    bot_img = Image.new("RGB", (700, 500), (20, 20, 20))
+    ImageDraw.Draw(bot_img).rectangle((340, 260, 520, 340), fill=(7, 193, 96))
+    top_img = Image.new("RGB", (700, 500), (20, 20, 20))
+    ImageDraw.Draw(top_img).rectangle((340, 90, 520, 170), fill=(90, 90, 210))
+    ma = Rect(300.0, 52.0, 380.0, 380.0)
+    bot_sig = fm_mod._message_area_signature(bot_img, ma)
+    frames = iter(
+        [
+            make_snapshot(top_img),  # frame 0 lagged (unchanged!)
+            make_snapshot(bot_img),  # frame 1 reached bottom!
+        ]
+    )
+    scroll_calls: list[int] = []
+    monkeypatch.setattr(fm_mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(fm_mod, "post_scroll", lambda _c, d: scroll_calls.append(d))
+    monkeypatch.setattr(fm_mod, "find_main_wechat_window", lambda _p: {"window_id": 1, "bounds": Rect(0, 0, 700, 500)})
+    monkeypatch.setattr(fm_mod, "capture_window", lambda _w: next(frames))
+
+    end_snap, _ = fm_mod._scroll_down_until_bottom(
+        999,
+        make_snapshot(top_img),
+        ma,
+        downward_sign=-1,
+        min_confirm_rounds=2,
+        target_bottom_sig=bot_sig,
+    )
+    assert len(scroll_calls) == 6  # survived frame-0 lag and converged on frame 1!
+    assert fm_mod._signatures_match(fm_mod._message_area_signature(end_snap.image_1x, ma), bot_sig)
+
 
 

@@ -1896,5 +1896,34 @@ def test_send_quoted_messages_returns_sparse_sender_name_for_group_other_only(
     assert quoted_dm == {"sender": "OTHER", "text": "Group proposal ready"}
 
 
+def test_normalize_quote_query_folds_fullwidth_cjk_brackets_without_nfkc_corruption() -> None:
+    import wechat_mcp.reply_to_messages_by_chat_utils as rmu
+    from wechat_mcp.fetch_messages_by_chat_utils import LocatedChatMessage
+
+    msg = LocatedChatMessage(
+        sender="ME",
+        text="［V2026.12.22］端到端测试（第一轮）：引用锚点",
+        bubble_rect=Rect(360.0, 200.0, 260.0, 44.0),
+        line_boxes=(
+            OCRTextBox(
+                "［V2026.12.22］端到端测试（第一轮）：引用锚点",
+                Rect(368.0, 212.0, 240.0, 18.0),
+                0.99,
+            ),
+        ),
+    )
+    assert (
+        rmu.score_quote_candidate(
+            msg, "[v2026.12.22]端到端测试(第一轮): 引用锚点", quote_sender="ME"
+        )
+        == 3
+    )
+    # Must NOT apply destructive NFKC folding to circled numbers, superscripts, or ellipsis
+    assert "①" in rmu.normalize_quote_query("步骤 ①：测试 x²…")
+    assert "²" in rmu.normalize_quote_query("步骤 ①：测试 x²…")
+    assert "…" in rmu.normalize_quote_query("步骤 ①：测试 x²…")
+
+
+
 
 

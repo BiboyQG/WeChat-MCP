@@ -69,6 +69,7 @@ from .forwarded_messages_utils import (
     has_card_footer_hairline,
 )
 from .logging_config import logger
+from .wechat_errors import find_wechat_operation_error
 from .wechat_input import target_window_context
 from .reply_to_messages_by_chat_utils import (
     _NESTED_QUOTE_FOOTER_RE,
@@ -156,11 +157,14 @@ _FILE_MENU_COMPANION_LABELS = (
     | _FILE_OPEN_WITH_ONLY_LABELS
     | _SHARED_SHOW_IN_FINDER_LABELS
 )
-_STRICT_IMAGE_MENU_LABELS = (
-    _ADD_STICKER_LABELS
-    | _EXTRACT_TEXT_LABELS
-    | frozenset({"edit", "编辑", "編輯"})
+_OPEN_IN_NEW_WINDOW_LABELS = frozenset(
+    {"open in new window", "用窗口打开", "用視窗開啟"}
 )
+_TRUE_STRICT_IMAGE_MENU_LABELS = (
+    _ADD_STICKER_LABELS | _EXTRACT_TEXT_LABELS | _OPEN_IN_NEW_WINDOW_LABELS
+)
+_EDIT_MENU_LABELS = frozenset({"edit", "编辑", "編輯"})
+_STRICT_IMAGE_MENU_LABELS = _TRUE_STRICT_IMAGE_MENU_LABELS | _EDIT_MENU_LABELS
 _CANCEL_BUTTON_LABELS = frozenset({"cancel", "取消"})
 _ALERT_DISMISS_LABELS = frozenset(
     {"ok", "got it", "close", "cancel", "确定", "確定", "我知道了", "好的", "关闭", "關閉", "取消"}
@@ -1244,10 +1248,12 @@ def classify_forward_context_menu(
         or any(matches_menu_label(b.text, _FILE_MENU_COMPANION_LABELS) for b in boxes)
     ):
         resolved = "file"
-    elif any(matches_menu_label(b.text, _STRICT_IMAGE_MENU_LABELS) for b in boxes):
+    elif any(matches_menu_label(b.text, _TRUE_STRICT_IMAGE_MENU_LABELS) for b in boxes):
         resolved = "image"
     elif any(matches_menu_label(b.text, _FILE_OPEN_WITH_ONLY_LABELS) for b in boxes):
         resolved = "file"
+    elif any(matches_menu_label(b.text, _EDIT_MENU_LABELS) for b in boxes):
+        resolved = "image"
     elif any(matches_menu_label(b.text, _SAVE_AS_MENU_LABELS) for b in boxes):
         resolved = stage1_kind if stage1_kind in ("file", "video") else "image"
     elif stage1_kind in ("text", "image", "file", "card", "video"):
@@ -1715,7 +1721,12 @@ def _wait_for_session_picker_or_alert(
             exclude_window_ids=excluded,
         )
         for win in new_wins:
-            snap = capture_window(win)
+            try:
+                snap = capture_window(win)
+            except RuntimeError as exc:
+                if find_wechat_operation_error(exc) is not None:
+                    raise
+                continue
             boxes = ocr_region(snap)
             alert = _classify_alert_boxes(boxes)
             if alert is not None:

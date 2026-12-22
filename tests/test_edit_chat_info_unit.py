@@ -1151,3 +1151,37 @@ def test_embedded_drawer_detection_and_close_with_wide_sidebar(
     assert len(flow_escapes) == 1
 
 
+def test_open_chat_for_contact_scrolls_sidebar_when_expected_kind_is_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import wechat_mcp.wechat_accessibility as wx_ax
+    from conftest import make_dark_wechat_window, make_snapshot
+
+    scrolled_calls: list[str] = []
+    img = make_dark_wechat_window(900, 700, nav_x=60, sidebar_x=290, header_y=52, composer_y=550)
+    snap = make_snapshot(img, window_id=1)
+    monkeypatch.setattr(wx_ax, "find_chat_element_by_name", wx_ax._ORIG_FIND_CHAT_ELEMENT_BY_NAME)
+    monkeypatch.setattr(wx_ax, "collect_chat_elements", wx_ax._ORIG_COLLECT_CHAT_ELEMENTS)
+    monkeypatch.setattr(wx_ax, "is_background_delivery_enabled", lambda: True)
+    monkeypatch.setattr(wx_ax, "_resolve_routed_wechat_pid", lambda: 777)
+    monkeypatch.setattr(wx_ax, "activate_wechat", lambda: 777)
+    monkeypatch.setattr(wx_ax, "find_main_wechat_window", lambda _p: {"window_id": 1, "bounds": snap.bounds})
+    monkeypatch.setattr(wx_ax, "capture_window", lambda _w: snap)
+    monkeypatch.setattr(wx_ax, "ocr_region", lambda *_a, **_kw: [])
+    monkeypatch.setattr(
+        wx_ax,
+        "_open_chat_via_background_sidebar_scroll",
+        lambda name: scrolled_calls.append(name) or {"chat_name": name},
+    )
+    monkeypatch.setattr(
+        wx_ax,
+        "focus_and_type_search",
+        lambda _n: (_ for _ in ()).throw(AssertionError("global search must not run")),
+    )
+
+    res = wx_ax.open_chat_for_contact("iclr2027 开会", expected_kind="group")
+    assert res == {"chat_name": "iclr2027 开会"}
+    assert scrolled_calls == ["iclr2027 开会"]
+
+
+
