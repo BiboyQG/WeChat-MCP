@@ -38,7 +38,7 @@
 - Attach relevant log snippets from `logs/wechat_mcp.log` when debugging Vision or Accessibility issues.
 
 ## Release Checklist
-Every new release (`vX.Y.Z`) must complete all of the following steps in order:
+Releases use UTC date-based CalVer (`YYYY.M.D` with no leading zeros on month or day, e.g. `2026.12.22`, `2027.1.5`, and Git tag `vYYYY.M.D`; if a second hotfix release is ever needed on the same UTC date, append `.1`, `.2` as `YYYY.M.D.1`). Every new release (`vYYYY.M.D`) must complete all of the following steps in order:
 1. **Version Bump, Docs & Validation**:
    - Bump the version across `pyproject.toml`, `src/wechat_mcp/mcp_server.py` (`_PACKAGE_VERSION` fallback), `plugins/wechat-mcp/plugin.json`, and `plugins/wechat-mcp/.claude-plugin/plugin.json`.
    - Run `uv sync` to update `uv.lock` (required because `.github/workflows/publish.yml` runs `uv sync --locked --dev`).
