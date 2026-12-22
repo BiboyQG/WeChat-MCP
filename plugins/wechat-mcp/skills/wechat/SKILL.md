@@ -64,8 +64,10 @@ When asked to check multiple chats or catch up on unread updates:
 
 ## 6. macOS Permission & Runtime Troubleshooting
 
-If a tool fails with a Screen Recording, Accessibility, or missing-window error:
-1. Confirm **WeChat for Mac (`4.x+`)** is running and logged in with a visible main window (`Weixin` / `微信`).
-2. Guide the user to grant **both** permissions to their terminal or coding-agent host app in **System Settings → Privacy & Security**:
+If a tool fails with a permission, window-visibility, or delivery-mode error (`error_code` and `hint` in the returned payload):
+1. **`wechat_not_running` / `window_minimized` / `app_hidden` / `window_on_other_space`**: Confirm **WeChat for Mac (`4.x+`)** is running, signed in, unminimized from the Dock, and located on the current macOS Desktop Space (it does not need to be frontmost — by default `wechat-mcp` operates WeChat in the background without stealing focus or moving the user's cursor).
+2. **`window_sharing_disabled`**: WeChat set `kCGWindowSharingState = 0`, causing macOS to return all-black window captures. Guide the user to open WeChat **Settings → General / Shortcuts** (`设置 → 通用 / 快捷键`) and uncheck **"Hide current window when taking screenshot"** (`截图时隐藏当前窗口`).
+3. **`foreground_required`**: The server was started in strict `--delivery-mode background` (`WECHAT_MCP_DELIVERY_MODE=background`) and hit an operation that macOS `WindowServer` restricts to the active app (`Cmd+F` global search dropdown for off-sidebar chats, 1-on-1 Contact Profile Card popovers, or `NSOpenPanel`/`NSSavePanel` file dialogs). Advise switching to `auto` mode (default, which briefly hands focus over and restores the user's active app) or opening the target chat in WeChat's visible sidebar first.
+4. **`screen_recording_denied` / Accessibility failures**: Guide the user to grant **both** permissions to their terminal or coding-agent host app in **System Settings → Privacy & Security**:
    - **Accessibility**
    - **Screen & System Audio Recording** (restart the terminal/host app after toggling).

@@ -3,7 +3,7 @@
 # WeChat MCP
 
 A local MCP server for WeChat on macOS.<br>
-It reads the window with Apple Vision OCR and acts through synthetic input.
+It reads WeChat in the background with Apple Vision OCR and acts through window-routed input without moving your cursor.
 
 [Website](https://banghaochi.com/WeChat-MCP/) | [PyPI](https://pypi.org/project/wechat-mcp-server/) | [Detailed Guide](docs/detailed-guide.md) | English | [中文](docs/README_zh.md)
 
@@ -66,7 +66,7 @@ To run the PyPI release instead of the Git head, replace `git+https://github.com
 
 ## Tools
 
-Each name links to its signature and return payload. Shared error codes are under [Conventions](docs/detailed-guide.md#conventions). Opening a chat marks it read, as a click would. `list_recent_chats` and `search_chat_messages` never open one.
+Each name links to its signature and return payload. Shared error codes are under [Conventions](docs/detailed-guide.md#conventions). By default (`--delivery-mode auto` / `WECHAT_MCP_DELIVERY_MODE=auto`), tools keep WeChat in the background without stealing focus or warping your pointer, briefly handing focus over and restoring your active app only when macOS WindowServer requires it (or set `background` for strict zero-focus-steal mode). Opening a chat marks it read, as a click would. `list_recent_chats` and `search_chat_messages` never open one.
 
 | Tool | What it does |
 | --- | --- |

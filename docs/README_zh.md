@@ -3,7 +3,7 @@
 # WeChat MCP
 
 运行在本机的微信 Mac 版 MCP 服务器。<br>
-用 Apple Vision OCR 读取窗口画面，用模拟输入完成操作。
+在后台用 Apple Vision OCR 读取窗口画面，用窗口定向输入完成操作，不挪动你的鼠标。
 
 [官网](https://banghaochi.com/WeChat-MCP/) | [PyPI](https://pypi.org/project/wechat-mcp-server/) | [详细指南（英文）](detailed-guide.md) | [English](../README.md) | 中文
 
@@ -66,7 +66,7 @@ mkdir -p ~/.gemini/config/skills/wechat && curl -fsSL https://raw.githubusercont
 
 ## 工具
 
-点击工具名可跳到它的签名和返回结构，通用错误码见[约定](detailed-guide.md#conventions)。打开会话会像手动点开一样把它标为已读，`list_recent_chats` 和 `search_chat_messages` 不会打开任何会话。
+点击工具名可跳到它的签名和返回结构，通用错误码见[约定](detailed-guide.md#conventions)。默认模式（`--delivery-mode auto` / `WECHAT_MCP_DELIVERY_MODE=auto`）下工具全程优先在后台定向执行，不抢焦点、不挪动鼠标光标，仅在 macOS WindowServer 强制要求前台可见（如全局搜索浮层、资料卡浮层或系统文件面板）时短暂借用焦点并自动切回原应用（也可设为 `background` 严格禁止切焦点）。打开会话会像手动点开一样把它标为已读，`list_recent_chats` 和 `search_chat_messages` 不会打开任何会话。
 
 | 工具 | 作用 |
 | --- | --- |
