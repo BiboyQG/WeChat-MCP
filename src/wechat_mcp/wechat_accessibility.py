@@ -8,6 +8,7 @@ import re
 import threading
 import time
 from typing import Any, Callable, Iterator, Literal, Sequence, TypeVar
+import unicodedata
 
 import AppKit
 import Quartz
@@ -367,6 +368,142 @@ def matches_menu_label(text: str, labels: frozenset[str]) -> bool:
     return bool(stripped_icon) and stripped_icon.casefold() in labels
 
 
+_EMOJI_ATOM_PATTERN = (
+    r"(?:[0-9#*]\ufe0f?\u20e3"
+    r"|[\U0001f1e6-\U0001f1ff]{2}"
+    r"|[\u231a-\u23f3\u2600-\u27bf\u2b05-\u2b07\u2b50\u2b55\u3297\u3299\U0001f000-\U0001faff]"
+    r"(?:[\ufe0e\ufe0f\U0001f3fb-\U0001f3ff]|\u200d[\u231a-\u23f3\u2600-\u27bf\u2b05-\u2b07\u2b50\u2b55\u3297\u3299\U0001f000-\U0001faff\ufe0e\ufe0f\U0001f3fb-\U0001f3ff]+)*)"
+)
+_EMOJI_CLUSTER_RE = re.compile(_EMOJI_ATOM_PATTERN)
+_EMOJI_GROUP_RE = re.compile(rf"{_EMOJI_ATOM_PATTERN}(?:\s*{_EMOJI_ATOM_PATTERN})*")
+_EMOJI_SUFFIX_SUB_RE = re.compile(
+    r"(?:\.{2,}|…|[(\[（［]\s*\d+\s*[)\]）］]|[-_－]\s*\d)"
+)
+
+
+def _is_emoji_word_char(ch: str) -> bool:
+    cat = unicodedata.category(ch)
+    return cat.startswith("L") or cat == "Nd"
+
+
+def _normalize_emoji_cluster(cluster: str) -> str:
+    return cluster.replace("\ufe0f", "").replace("\ufe0e", "")
+
+
+def _compile_emoji_literal_seg(seg: str, *, is_tail: bool) -> re.Pattern[str]:
+    if not seg:
+        return re.compile(r"")
+    tokens = [re.escape(tok) for tok in seg.split() if tok]
+    if not tokens:
+        return re.compile(r"\s*")
+    prefix_ws = r"\s*" if seg[0].isspace() else ""
+    suffix_ws = "" if is_tail else (r"\s*" if seg[-1].isspace() else "")
+    return re.compile(prefix_ws + r"\s+".join(tokens) + suffix_ws, re.IGNORECASE)
+
+
+def _is_valid_emoji_ocr_sub(
+    raw_sub: str,
+    n_clusters: int,
+    allowed_emojis: frozenset[str],
+    has_left_sp: bool,
+    has_right_sp: bool,
+) -> bool:
+    compact_sub = "".join(raw_sub.split())
+    if len(compact_sub) > min(6, 2 * n_clusters):
+        return False
+    if _EMOJI_SUFFIX_SUB_RE.search(raw_sub):
+        return False
+    for em in _EMOJI_CLUSTER_RE.findall(raw_sub):
+        if _normalize_emoji_cluster(em) not in allowed_emojis:
+            return False
+    if any(
+        _is_emoji_word_char(a) and _is_emoji_word_char(b)
+        for a, b in zip(raw_sub, raw_sub[1:])
+    ):
+        return False
+    wd_count = sum(1 for ch in compact_sub if _is_emoji_word_char(ch))
+    if wd_count > n_clusters:
+        return False
+    if wd_count > 0:
+        if not has_left_sp and raw_sub[:1].isspace():
+            return False
+        if not has_right_sp and raw_sub[-1:].isspace():
+            return False
+    return True
+
+
+def matches_emoji_ocr_chat_title(ocr_title: str, requested_name: str) -> bool:
+    """
+    Match a Vision-OCR chat title against an emoji-bearing `requested_name`.
+
+    Apple Vision (`VNRecognizeTextRequest`) cannot emit color emoji codepoints and
+    substitutes each emoji cluster with `0..2` visual lookalike glyphs (e.g.
+    `'♿FinNLP@ACL♿'` -> `'③FinNLP@ACL&'`, `'1️⃣产品需求群'` -> `'①产品需求群'`).
+    Strictly rejects unrequested ellipsis truncations, bracketed/hyphenated group
+    numbers, mismatched emoji, and multi-character word/number substitutions in O(N).
+    """
+    req = requested_name.strip()
+    cand = ocr_title.strip()
+    if not req or not cand or not _EMOJI_CLUSTER_RE.search(req):
+        return False
+    if cand.endswith(("..", "…")) and not req.endswith(("..", "…")):
+        return False
+    literal_core = re.sub(r"\s+", "", _EMOJI_GROUP_RE.sub("", req))
+    if len(literal_core) < 3:
+        return False
+
+    lit_res: list[re.Pattern[str]] = []
+    group_specs: list[tuple[int, frozenset[str], bool, bool]] = []
+    pos = 0
+    for m in _EMOJI_GROUP_RE.finditer(req):
+        lit_res.append(_compile_emoji_literal_seg(req[pos : m.start()], is_tail=False))
+        clusters = _EMOJI_CLUSTER_RE.findall(m.group(0))
+        n_clusters = max(1, len(clusters))
+        allowed = frozenset(_normalize_emoji_cluster(c) for c in clusters)
+        has_left_space = (m.start() > 0 and req[m.start() - 1].isspace()) or (
+            " " in m.group(0)
+        )
+        has_right_space = (m.end() < len(req) and req[m.end()].isspace()) or (
+            " " in m.group(0)
+        )
+        group_specs.append((n_clusters, allowed, has_left_space, has_right_space))
+        pos = m.end()
+    lit_res.append(_compile_emoji_literal_seg(req[pos:], is_tail=True))
+
+    m0 = lit_res[0].match(cand, 0)
+    if m0 is None:
+        return False
+
+    failed: set[tuple[int, int]] = set()
+
+    def _match_from(idx: int, cpos: int) -> bool:
+        if idx == len(group_specs):
+            return cpos == len(cand)
+        if (idx, cpos) in failed:
+            return False
+        n_cl, allowed_em, left_sp, right_sp = group_specs[idx]
+        max_end = min(len(cand), cpos + min(8, 2 * n_cl + 2))
+        next_lit = lit_res[idx + 1]
+        is_last = idx + 1 == len(group_specs)
+        for end_pos in range(cpos, max_end + 1):
+            if not _is_valid_emoji_ocr_sub(
+                cand[cpos:end_pos], n_cl, allowed_em, left_sp, right_sp
+            ):
+                continue
+            m_next = next_lit.match(cand, end_pos)
+            if m_next is None:
+                continue
+            if is_last:
+                if m_next.end() == len(cand):
+                    return True
+            elif _match_from(idx + 1, m_next.end()):
+                return True
+        failed.add((idx, cpos))
+        return False
+
+    return _match_from(0, m0.end())
+
+
 def is_same_chat_name(
     current_title: str | None,
     target_name: str,
@@ -375,7 +512,8 @@ def is_same_chat_name(
 ) -> bool:
     """
     Return True when `current_title` matches `target_name` case-insensitively
-    (optionally treating `'File Transfer'` and `'文件传输助手'` as equivalent).
+    (optionally treating `'File Transfer'` and `'文件传输助手'` as equivalent, and
+    tolerating Vision OCR approximations of color emoji runs in `target_name`).
     """
     if current_title is None:
         return False
@@ -386,6 +524,8 @@ def is_same_chat_name(
     cur_fold = cur_clean.casefold()
     tgt_fold = tgt_clean.casefold()
     if cur_fold == tgt_fold:
+        return True
+    if matches_emoji_ocr_chat_title(cur_clean, tgt_clean):
         return True
     return (
         allow_file_transfer_alias
@@ -942,6 +1082,7 @@ def find_chat_element_by_name(chat_name: str) -> ScreenTarget | None:
             el
             for name, el in chat_elements.items()
             if re.sub(r"\s+", "", name.strip().lower()) == target_compact
+            or matches_emoji_ocr_chat_title(name, chat_name)
         ]
         if len(ws_hits) == 1:
             return ws_hits[0]
@@ -1567,10 +1708,12 @@ def _find_exact_match_in_entries(
         entry_clean = entry.text.strip()
         is_exact = entry_clean == target
         is_ci = entry_clean.lower() == target_lower
-        is_ws = (
-            not is_ci
-            and len(target_compact) >= 3
-            and re.sub(r"\s+", "", entry_clean.lower()) == target_compact
+        is_ws = not is_ci and (
+            (
+                len(target_compact) >= 3
+                and re.sub(r"\s+", "", entry_clean.lower()) == target_compact
+            )
+            or matches_emoji_ocr_chat_title(entry_clean, target)
         )
         is_file_transfer_alias = (
             expected_kind is None
@@ -1776,7 +1919,13 @@ def scroll_popup_up(
 def _resolved_element_title(element: Any, fallback_name: str) -> str:
     raw = str(getattr(element, "text", "") or "").strip()
     if raw:
-        return _normalize_chat_title(raw) or raw
+        norm = _normalize_chat_title(raw) or raw
+        if (
+            norm.casefold() != fallback_name.strip().casefold()
+            and matches_emoji_ocr_chat_title(norm, fallback_name)
+        ):
+            return fallback_name.strip()
+        return norm
     return fallback_name.strip()
 
 
@@ -1821,7 +1970,7 @@ def _select_contact_from_search_results(
             for e in entries:
                 if not e.is_header and not e.is_view_all:
                     if _classify_section(e, hdrs, default_section=default_sec) == opposite_sec:
-                        explicit_opposite.add(e.text.strip().casefold())
+                        explicit_opposite.add(e.text.strip())
         partial = _summarize_search_candidates(entries, default_section=default_sec)
         for name in partial["contacts"]:
             if name not in aggregated_contacts:
@@ -1968,7 +2117,10 @@ def _select_contact_from_search_results(
         scrolled_steps += 1
 
     if top_most_used_el is not None and expected_kind is not None:
-        if contact_name.strip().casefold() in explicit_opposite:
+        if any(
+            is_same_chat_name(opp, contact_name, allow_file_transfer_alias=False)
+            for opp in explicit_opposite
+        ):
             top_most_used_el = None
 
     if top_most_used_el is not None:
@@ -2036,6 +2188,7 @@ def _match_scrollable_sidebar_target(
         return cleaned, targets[cleaned]
 
     target_low = cleaned.casefold()
+    emoji_hits: list[tuple[str, ScreenTarget]] = []
     for title, el in targets.items():
         if not _eligible(title):
             continue
@@ -2044,6 +2197,10 @@ def _match_scrollable_sidebar_target(
             return title, el
         if target_low in FILE_TRANSFER_NAMES and t_low in FILE_TRANSFER_NAMES:
             return title, el
+        if matches_emoji_ocr_chat_title(title, cleaned):
+            emoji_hits.append((title, el))
+    if len(emoji_hits) == 1:
+        return emoji_hits[0]
     return None
 
 
@@ -2138,7 +2295,7 @@ def _open_chat_via_background_sidebar_scroll(
                         click_element_center(target_el)
                     time.sleep(0.32)
                     return {
-                        "chat_name": _resolved_element_title(target_el, matched_title)
+                        "chat_name": _resolved_element_title(target_el, chat_name)
                     }
         finally:
             if needs_rewind and sb.width >= 110.0:

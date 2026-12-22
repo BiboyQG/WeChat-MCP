@@ -56,6 +56,7 @@ from .wechat_accessibility import (
     get_current_chat_name,
     inspect_recent_chats,
     is_same_chat_name,
+    matches_emoji_ocr_chat_title,
     open_chat_for_contact,
     wechat_turn_cache,
 )
@@ -261,6 +262,11 @@ def _resolve_or_open_chat(target_name: str) -> tuple[str | None, dict[str, Any] 
         same_chat,
     )
     if same_chat and current_chat is not None:
+        if (
+            current_chat.casefold() != cleaned.casefold()
+            and matches_emoji_ocr_chat_title(current_chat, cleaned)
+        ):
+            return cleaned, None
         return current_chat, None
 
     open_result = open_chat_for_contact(cleaned)

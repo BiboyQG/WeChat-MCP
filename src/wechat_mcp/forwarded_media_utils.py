@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 import shutil
@@ -166,6 +167,35 @@ def forwarded_card_matches_query(
             continue
         if nq in h or (len(nq_ns) >= 2 and nq_ns in h.replace(" ", "")):
             return True
+    if len(nq_ns) >= 8:
+        raw_lines = [ln.strip() for ln in loc_msg.text.splitlines() if ln.strip()]
+        start_idx = min(len(raw_lines), max(1, card.title_line_count))
+        preview_lines = raw_lines[start_idx:]
+        if preview_lines:
+            last_low = " ".join(preview_lines[-1].split()).casefold()
+            last_stem = (
+                last_low.rstrip(".…").strip()
+                if last_low.endswith(("..", "…"))
+                else ""
+            )
+            if last_low in (
+                "chat history",
+                "group chat history",
+                "聊天记录",
+                "聊天記錄",
+            ) or last_stem.startswith(
+                ("chat hist", "group chat hist", "聊天记", "聊天記")
+            ):
+                preview_lines = preview_lines[:-1]
+        for line in preview_lines:
+            cand = MediaCandidate(
+                bubble_rect=Rect(0.0, 0.0, 200.0, 40.0),
+                sender="OTHER",
+                inferred_type="file",
+                matched_text=line,
+            )
+            if candidate_matches_query(cand, forwarded_query):
+                return True
     return False
 
 
@@ -211,6 +241,7 @@ def cleanup_forwarded_session(session: OpenedForwardedCardSession | None) -> Non
             try:
                 if owned_by_us:
                     _close_owned_popup_window(pid, p_wid, main_wid, popup_win)
+                    time.sleep(0.08)
                 else:
                     main_live = next(
                         (w for w in list_wechat_windows(pid) if w["window_id"] == main_wid),
@@ -267,7 +298,7 @@ def locate_and_open_outer_forwarded_card(
     snapshot, message_area, upward_sign = scroll_to_bottom(pid)
     initial_bottom_sig = _message_area_signature(snapshot.image_1x, message_area)
     step_px = max(18.0, _compute_upward_step_px(message_area))
-    max_scrolls = max(8, min(48, int(round(2400.0 / step_px))))
+    max_scrolls = max(28, min(56, int(round(9600.0 / step_px))))
 
     scrolls = 0
     zero_shift_scrolls = 0
@@ -440,6 +471,7 @@ def locate_and_open_outer_forwarded_card(
                         target_det.title,
                         ensure_host_front=True,
                     )
+                    time.sleep(0.06)
                 if found_popup is None:
                     raise error_cls(
                         "forwarded_card_not_found",
@@ -476,6 +508,7 @@ def locate_and_open_outer_forwarded_card(
                 if new_layout.message_area is not None:
                     message_area = new_layout.message_area
                     session.message_area = message_area
+                    step_px = max(18.0, _compute_upward_step_px(message_area))
 
             next_prof = compute_row_profile(next_snap.image_1x, message_area)
             shift_dy = estimate_vertical_shift(
@@ -483,21 +516,63 @@ def locate_and_open_outer_forwarded_card(
             )
             next_sig = _message_area_signature(next_snap.image_1x, message_area)
             if shift_dy <= 0:
-                last_scroll_stationary = True
-                snapshot = next_snap
                 if signatures_match(next_sig, prev_sig):
+                    last_scroll_stationary = True
+                    snapshot = next_snap
                     at_top = True
                     if not skipped_top_clipped:
                         break
                 else:
-                    viewport_moved = True
-                    session.viewport_moved = True
-                    at_bottom = False
-                    zero_shift_scrolls += 1
-                    if zero_shift_scrolls >= 2:
-                        at_top = True
-                        if not skipped_top_clipped:
-                            break
+                    micro_dy: int | None = None
+                    if frame_cards:
+                        probe_r = min(
+                            (fc[1].bubble_rect for fc in frame_cards),
+                            key=lambda r: (r.y <= message_area.y + 4.0, r.bottom),
+                        )
+                        old_csig = _bubble_visual_sig(snapshot.image_1x, probe_r)
+                        for m_dy in range(0, 17):
+                            sh_r = Rect(
+                                probe_r.x,
+                                probe_r.y + float(m_dy),
+                                probe_r.width,
+                                probe_r.height,
+                            )
+                            if sh_r.bottom <= message_area.bottom + 4.0 and signatures_match(
+                                _bubble_visual_sig(next_snap.image_1x, sh_r),
+                                old_csig,
+                                max_mean_diff=1.2,
+                                max_channel_diff=18,
+                            ):
+                                micro_dy = m_dy
+                                break
+                    snapshot = next_snap
+                    if micro_dy is not None:
+                        last_scroll_stationary = micro_dy == 0
+                        if micro_dy > 0:
+                            viewport_moved = True
+                            session.viewport_moved = True
+                            at_bottom = False
+                            for entry in seen_physical:
+                                entry.y_top += float(micro_dy)
+                                entry.y_bot += float(micro_dy)
+                        zero_shift_scrolls += 1
+                        if zero_shift_scrolls >= 3:
+                            at_top = True
+                            if not skipped_top_clipped:
+                                break
+                    else:
+                        last_scroll_stationary = False
+                        viewport_moved = True
+                        session.viewport_moved = True
+                        at_bottom = False
+                        for entry in seen_physical:
+                            entry.y_top += step_px
+                            entry.y_bot += step_px
+                        zero_shift_scrolls += 1
+                        if zero_shift_scrolls >= 8:
+                            at_top = True
+                            if not skipped_top_clipped:
+                                break
             else:
                 last_scroll_stationary = False
                 zero_shift_scrolls = 0
@@ -1283,6 +1358,15 @@ def download_forwarded_media_from_open_chat(
             extra={"sub_index": idx_1, "kind": eff_k},
         )
 
+    focus_guard = ExitStack()
+    focus_guard.enter_context(
+        require_foreground_session(
+            pid,
+            reason="forwarded_session_guard",
+            allow_hid_input=False,
+            activate_on_enter=False,
+        )
+    )
     try:
         session, initial_psnap = locate_and_open_outer_forwarded_card(
             sender=sender,
@@ -1366,6 +1450,13 @@ def download_forwarded_media_from_open_chat(
                 # Undownloaded file cards inside ChatHistoryWindow only expose ['Forward...'] on right-click.
                 press_escape()
                 time.sleep(0.12)
+                check_file_card_size_limit(
+                    sub_m.text,
+                    sub_m.file_name,
+                    max_size_mb,
+                    explicit_size=sub_m.file_size,
+                    explicit_status="not_downloaded",
+                )
                 psnap = _trigger_forwarded_file_download_via_preview(
                     pid,
                     session.main_wid,
@@ -1401,6 +1492,27 @@ def download_forwarded_media_from_open_chat(
                 )
 
             assert verdict.resolved_type is not None
+            if (
+                verdict.resolved_type == "file"
+                and verdict.save_as_point is None
+                and (
+                    verdict.download_to_point is not None
+                    or verdict.download_point is not None
+                    or verdict.pause_download_point is not None
+                )
+            ):
+                try:
+                    check_file_card_size_limit(
+                        sub_m.text,
+                        sub_m.file_name,
+                        max_size_mb,
+                        explicit_size=sub_m.file_size,
+                        explicit_status="not_downloaded",
+                    )
+                except MediaDownloadError:
+                    press_escape()
+                    time.sleep(0.08)
+                    raise
             if media_type != "any" and verdict.resolved_type != media_type:
                 press_escape()
                 raise MediaDownloadError(
@@ -1477,4 +1589,7 @@ def download_forwarded_media_from_open_chat(
             pass
         if stage_dir is not None:
             shutil.rmtree(stage_dir, ignore_errors=True)
-        cleanup_forwarded_session(session)
+        try:
+            cleanup_forwarded_session(session)
+        finally:
+            focus_guard.close()

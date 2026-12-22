@@ -966,3 +966,79 @@ def test_sidebar_targets_header_title_and_search_across_sidebar_widths(
         cx, _ = clicks[0]
         assert 72.0 <= cx <= min(float(sb_x - 45), 180.0)
 
+
+def test_emoji_bearing_chat_name_matches_vision_ocr_lookalikes() -> None:
+    assert wx_ax.matches_emoji_ocr_chat_title("③FinNLP@ACL&", "♿FinNLP@ACL♿") is True
+    assert wx_ax.matches_emoji_ocr_chat_title("& FinNLP@ACL &", "♿FinNLP@ACL♿") is True
+    assert wx_ax.matches_emoji_ocr_chat_title("DIY ILLINI", "DIY ILLINI🍃💻") is True
+    assert wx_ax.matches_emoji_ocr_chat_title("①产品需求群", "1️⃣产品需求群") is True
+    assert wx_ax.matches_emoji_ocr_chat_title("③FinNLP@ACL 2026&", "♿FinNLP@ACL♿") is False
+    assert wx_ax.matches_emoji_ocr_chat_title("DIY ILLINI 2026", "DIY ILLINI🍃💻") is False
+    assert wx_ax.matches_emoji_ocr_chat_title("DIY ILLINI ２０２６", "DIY ILLINI🍃💻") is False
+    assert wx_ax.matches_emoji_ocr_chat_title("DIY ILLINI ＡＢ", "DIY ILLINI🍃💻") is False
+    assert wx_ax.matches_emoji_ocr_chat_title("DIY ILLINI(2)", "DIY ILLINI🍃💻") is False
+    assert wx_ax.matches_emoji_ocr_chat_title("DIY ILLINI（2）", "DIY ILLINI🍃💻") is False
+    assert wx_ax.matches_emoji_ocr_chat_title("DIY ILLINI-2", "DIY ILLINI🍃") is False
+    assert wx_ax.matches_emoji_ocr_chat_title("DIY ILLINI 新生群", "DIY ILLINI🍃💻") is False
+    assert wx_ax.matches_emoji_ocr_chat_title("DIY ILLINI...", "DIY ILLINI🍃💻") is False
+    assert wx_ax.matches_emoji_ocr_chat_title("🔥FinNLP@ACL🔥", "♿FinNLP@ACL♿") is False
+    assert wx_ax.matches_emoji_ocr_chat_title("FinNLP@ACL v2", "♿FinNLP@ACL♿") is False
+    assert wx_ax.matches_emoji_ocr_chat_title("相亲相爱一家人", "👨‍👩‍👧‍👦一家人") is False
+    assert wx_ax.matches_emoji_ocr_chat_title("unrelated", "🔥 " * 12 + "GroupChat") is False
+    assert wx_ax.matches_emoji_ocr_chat_title("a" * 36 + "!", "🔥a" * 18 + "GroupChat") is False
+    assert wx_ax.matches_emoji_ocr_chat_title("Alice", "Alice") is False
+    assert wx_ax.is_same_chat_name("③FinNLP@ACL&", "♿FinNLP@ACL♿") is True
+
+    el = wx_ax.ScreenTarget(120.0, 140.0, Rect(60.0, 125.0, 180.0, 20.0), text="③FinNLP@ACL&")
+    entries = [
+        wx_ax.SearchEntry(el, "Group Chats", 80.0, is_header=True),
+        wx_ax.SearchEntry(el, "③FinNLP@ACL&", 125.0),
+    ]
+    matched = wx_ax._find_exact_match_in_entries(entries, "♿FinNLP@ACL♿")
+    assert matched is el
+    assert wx_ax._resolved_element_title(el, "♿FinNLP@ACL♿") == "♿FinNLP@ACL♿"
+
+
+def test_select_contact_rejects_most_used_emoji_group_when_contact_expected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    el = wx_ax.ScreenTarget(120.0, 60.0, Rect(60.0, 52.0, 180.0, 20.0), text="③FinNLP@ACL&")
+    frame_idx = {"step": 0}
+    frames = [
+        [
+            wx_ax.SearchEntry(None, "Most Used", 20.0, is_header=True),
+            wx_ax.SearchEntry(el, "③FinNLP@ACL&", 52.0),
+        ],
+        [
+            wx_ax.SearchEntry(None, "Group Chats", 20.0, is_header=True),
+            wx_ax.SearchEntry(el, "③FinNLP@ACL&", 52.0),
+        ],
+    ]
+    monkeypatch.setattr(
+        wx_ax,
+        "get_search_list",
+        lambda: {"window_id": 88, "title": "", "bounds": Rect(0, 0, 300, 400)},
+    )
+    monkeypatch.setattr(
+        wx_ax,
+        "_collect_search_entries",
+        lambda _sl: frames[min(frame_idx["step"], len(frames) - 1)],
+    )
+    monkeypatch.setattr(wx_ax, "get_list_center", lambda _sl: (150.0, 200.0))
+    monkeypatch.setattr(
+        wx_ax,
+        "scroll_popup_down",
+        lambda *_a, **_kw: frame_idx.__setitem__("step", frame_idx["step"] + 1),
+    )
+    monkeypatch.setattr(wx_ax, "scroll_popup_up", lambda *_a, **_kw: None)
+    clicked: list[str] = []
+    monkeypatch.setattr(wx_ax, "click_element_center", lambda item: clicked.append(item.text))
+
+    matched_title, _ = wx_ax._select_contact_from_search_results(
+        "♿FinNLP@ACL♿", expected_kind="contact"
+    )
+    assert matched_title is None
+    assert clicked == []
+
+
+

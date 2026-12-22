@@ -783,3 +783,139 @@ def test_duplicate_photos_across_scrolled_popup_frames_exact_dp_index(
     assert loc.raw_entry.item_rect is not None
     assert loc.raw_entry.item_rect.y >= 200.0
 
+
+def test_forwarded_card_matches_query_tolerates_preview_ocr_jitter_without_title_collision() -> None:
+    card = DetectedForwardedCard(
+        title="Chat History for 杨阳",
+        title_line_count=1,
+        bubble_rect=Rect(369.0, 163.0, 247.0, 140.0),
+        click_point=(420.0, 210.0),
+    )
+    loc = LocatedChatMessage(
+        sender="OTHER",
+        text=(
+            "Chat History for 杨阳\n"
+            "杨阳：[File] datas.zip\n"
+            "杨阳：这是我模型搞了好几轮的结果\n"
+            "Chat History"
+        ),
+        bubble_rect=card.bubble_rect,
+        line_boxes=(),
+        sender_name="杨阳",
+    )
+    assert fmedia_mod.forwarded_card_matches_query(card, loc, "杨阳：[File] datas.zipl")
+    assert not fmedia_mod.forwarded_card_matches_query(card, loc, "Chat History for 张伟")
+    assert not fmedia_mod.forwarded_card_matches_query(card, loc, "Chat History for Bob")
+
+    narrow_loc = LocatedChatMessage(
+        sender="OTHER",
+        text=(
+            "Chat History for 杨阳\n"
+            "杨阳：[File] datas.zip\n"
+            "Chat Hist..."
+        ),
+        bubble_rect=card.bubble_rect,
+        line_boxes=(),
+        sender_name="杨阳",
+    )
+    assert not fmedia_mod.forwarded_card_matches_query(card, narrow_loc, "Chat History for 张伟")
+    assert not fmedia_mod.forwarded_card_matches_query(card, narrow_loc, "Chat History for Bob")
+
+
+def test_drive_save_panel_ax_fallback_clicks_path_field_and_sends_two_returns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import nullcontext
+
+    stage_dir = tmp_path / "stage"
+    out_dir = tmp_path / "out"
+    stage_dir.mkdir()
+    out_dir.mkdir()
+
+    path_tf = {
+        dl_mod.kAXIdentifierAttribute: "PathTextField",
+        dl_mod.kAXValueAttribute: "",
+        dl_mod.kAXFocusedAttribute: True,
+    }
+    ok_btn = {
+        dl_mod.kAXIdentifierAttribute: "OKButton",
+        dl_mod.kAXEnabledAttribute: True,
+    }
+    goto_win = {
+        dl_mod.kAXIdentifierAttribute: "GoToWindow",
+        "children": [path_tf],
+    }
+    save_panel: dict[str, Any] = {
+        dl_mod.kAXIdentifierAttribute: "save-panel",
+        "children": [goto_win, ok_btn],
+    }
+    panel_open = {"open": True}
+    clicks: list[tuple[float, float]] = []
+    pasted: list[str] = []
+    return_presses = {"after_paste": 0}
+
+    def fake_find_ax(root: Any, ident: str) -> Any | None:
+        if not isinstance(root, dict):
+            return None
+        if root.get(dl_mod.kAXIdentifierAttribute) == ident:
+            return root
+        for ch in root.get("children", []):
+            hit = fake_find_ax(ch, ident)
+            if hit is not None:
+                return hit
+        return None
+
+    def fake_set_attr(el: Any, attr: str, val: Any) -> int:
+        el[attr] = val
+        return 0
+
+    def fake_send_key(key: int, _mods: int) -> None:
+        if key == dl_mod.KEY_RETURN and pasted:
+            return_presses["after_paste"] += 1
+            # First Return after paste dismisses autocomplete; second confirms GoToWindow.
+            if return_presses["after_paste"] >= 2:
+                save_panel["children"] = [ok_btn]
+
+    def fake_perform_action(el: Any, _act: str) -> int:
+        if el is ok_btn:
+            (stage_dir / "report.md").write_bytes(b"# saved via fallback\n")
+            panel_open["open"] = False
+        return 0
+
+    monkeypatch.setattr(dl_mod, "require_foreground_session", lambda *_a, **_kw: nullcontext())
+    monkeypatch.setattr(dl_mod, "click_screen_point", lambda x, y: clicks.append((x, y)))
+    monkeypatch.setattr(dl_mod, "_inspect_and_handle_media_modals", lambda *_a: None)
+    monkeypatch.setattr(dl_mod, "get_wechat_ax_app", lambda: {"app": True})
+    monkeypatch.setattr(dl_mod, "_find_save_panel_ax", lambda _app: save_panel if panel_open["open"] else None)
+    monkeypatch.setattr(dl_mod, "_find_ax_by_identifier", fake_find_ax)
+    monkeypatch.setattr(dl_mod, "ax_get", lambda el, attr: el.get(attr) if isinstance(el, dict) else None)
+    monkeypatch.setattr(dl_mod, "axvalue_to_point", lambda _v: (400.0, 300.0))
+    monkeypatch.setattr(dl_mod, "axvalue_to_size", lambda _v: (200.0, 24.0))
+    monkeypatch.setattr(dl_mod, "AXUIElementSetAttributeValue", fake_set_attr)
+    monkeypatch.setattr(dl_mod, "AXUIElementPerformAction", fake_perform_action)
+    monkeypatch.setattr(dl_mod, "paste_text", lambda txt, select_all=True: pasted.append(txt))
+    monkeypatch.setattr(dl_mod, "send_key_with_modifiers", fake_send_key)
+    monkeypatch.setattr(dl_mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        dl_mod,
+        "poll_until",
+        lambda fn, **_kw: fn(),
+    )
+
+    extracted = dl_mod._drive_save_panel_to_staging_dir(
+        1234,
+        (200.0, 150.0),
+        stage_dir,
+        set(),
+        is_cloud_download=False,
+        output_dir=out_dir,
+    )
+    assert clicks == [(200.0, 150.0), (500.0, 312.0)]
+    assert pasted == [str(stage_dir)]
+    assert return_presses["after_paste"] == 2
+    assert extracted.source_filename == "report.md"
+    assert extracted.temp_path.read_bytes() == b"# saved via fallback\n"
+
+
+
+

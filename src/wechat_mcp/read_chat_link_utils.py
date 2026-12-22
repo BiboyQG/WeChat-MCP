@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 import math
@@ -17,6 +17,7 @@ from .download_chat_media_utils import (
     _RED_PACKET_OR_TRANSFER_RE,
     _SeenMediaEntry,
     _VIDEO_DURATION_RE,
+    _bubble_visual_sig,
     _has_center_video_play_badge,
     _is_other_plain_text_bubble,
     _make_seen_media_entry,
@@ -1342,6 +1343,16 @@ def _read_forwarded_chat_link(
             extra={"sub_index": idx_1, "kind": eff_k},
         )
 
+    pid = activate_wechat()
+    focus_guard = ExitStack()
+    focus_guard.enter_context(
+        require_foreground_session(
+            pid,
+            reason="forwarded_session_guard",
+            allow_hid_input=False,
+            activate_on_enter=False,
+        )
+    )
     try:
         session, initial_psnap = locate_and_open_outer_forwarded_card(
             sender=req.sender,
@@ -1416,7 +1427,10 @@ def _read_forwarded_chat_link(
             payload["content_error"] = content_err
         return payload
     finally:
-        cleanup_forwarded_session(session)
+        try:
+            cleanup_forwarded_session(session)
+        finally:
+            focus_guard.close()
 
 
 def _read_main_chat_link(
@@ -1432,7 +1446,7 @@ def _read_main_chat_link(
     initial_bounds = snapshot.bounds
     initial_bottom_sig = _message_area_signature(snapshot.image_1x, message_area)
     step_px = max(18.0, _compute_upward_step_px(message_area))
-    max_history_scrolls = max(8, min(48, int(round(2400.0 / step_px))))
+    max_history_scrolls = max(28, min(56, int(round(9600.0 / step_px))))
 
     scrolls = 0
     zero_shift_scrolls = 0
@@ -1669,6 +1683,7 @@ def _read_main_chat_link(
                 new_layout = detect_main_window_layout(next_snap.image_1x)
                 if new_layout.message_area is not None:
                     message_area = new_layout.message_area
+                    step_px = max(18.0, _compute_upward_step_px(message_area))
 
             next_prof = compute_row_profile(next_snap.image_1x, message_area)
             shift_dy = estimate_vertical_shift(
@@ -1676,20 +1691,61 @@ def _read_main_chat_link(
             )
             next_sig = _message_area_signature(next_snap.image_1x, message_area)
             if shift_dy <= 0:
-                last_scroll_stationary = True
-                snapshot = next_snap
                 if signatures_match(next_sig, prev_sig):
+                    last_scroll_stationary = True
+                    snapshot = next_snap
                     at_top = True
                     if not skipped_top_clipped:
                         break
                 else:
-                    viewport_moved = True
-                    at_bottom = False
-                    zero_shift_scrolls += 1
-                    if zero_shift_scrolls >= 2:
-                        at_top = True
-                        if not skipped_top_clipped:
-                            break
+                    micro_dy: int | None = None
+                    if frame_links:
+                        probe_r = min(
+                            (fl.bubble_rect for fl in frame_links),
+                            key=lambda r: (r.y <= message_area.y + 4.0, r.bottom),
+                        )
+                        old_lsig = _bubble_visual_sig(snapshot.image_1x, probe_r)
+                        for m_dy in range(0, 17):
+                            sh_r = Rect(
+                                probe_r.x,
+                                probe_r.y + float(m_dy),
+                                probe_r.width,
+                                probe_r.height,
+                            )
+                            if sh_r.bottom <= message_area.bottom + 4.0 and signatures_match(
+                                _bubble_visual_sig(next_snap.image_1x, sh_r),
+                                old_lsig,
+                                max_mean_diff=1.2,
+                                max_channel_diff=18,
+                            ):
+                                micro_dy = m_dy
+                                break
+                    snapshot = next_snap
+                    if micro_dy is not None:
+                        last_scroll_stationary = micro_dy == 0
+                        if micro_dy > 0:
+                            viewport_moved = True
+                            at_bottom = False
+                            for entry in seen_physical:
+                                entry.y_top += float(micro_dy)
+                                entry.y_bot += float(micro_dy)
+                        zero_shift_scrolls += 1
+                        if zero_shift_scrolls >= 3:
+                            at_top = True
+                            if not skipped_top_clipped:
+                                break
+                    else:
+                        last_scroll_stationary = False
+                        viewport_moved = True
+                        at_bottom = False
+                        for entry in seen_physical:
+                            entry.y_top += step_px
+                            entry.y_bot += step_px
+                        zero_shift_scrolls += 1
+                        if zero_shift_scrolls >= 8:
+                            at_top = True
+                            if not skipped_top_clipped:
+                                break
             else:
                 last_scroll_stationary = False
                 zero_shift_scrolls = 0

@@ -16,13 +16,16 @@ from typing import Any, Callable, Literal
 import AppKit
 from ApplicationServices import (
     AXUIElementPerformAction,
+    AXUIElementSetAttributeValue,
     kAXChildrenAttribute,
     kAXEnabledAttribute,
+    kAXFocusedAttribute,
     kAXIdentifierAttribute,
     kAXPositionAttribute,
     kAXPressAction,
     kAXRoleAttribute,
     kAXSizeAttribute,
+    kAXValueAttribute,
 )
 from PIL import Image
 import Quartz
@@ -2784,41 +2787,71 @@ def _drive_save_panel_to_staging_dir(
 
                 tf_pos = axvalue_to_point(ax_get(path_tf, kAXPositionAttribute))
                 tf_sz = axvalue_to_size(ax_get(path_tf, kAXSizeAttribute))
-                if tf_pos is not None and tf_sz is not None:
-                    click_screen_point(
-                        tf_pos[0] + tf_sz[0] * 0.5, tf_pos[1] + tf_sz[1] * 0.5
+                target_stage_str = str(stage_dir)
+                ax_set_ok = False
+                try:
+                    focus_err = AXUIElementSetAttributeValue(
+                        path_tf, kAXFocusedAttribute, True
                     )
-                    time.sleep(0.10)
-
-                paste_text(str(stage_dir), select_all=True)
-                time.sleep(0.35)
-                send_key_with_modifiers(KEY_RETURN, 0)
-
-                goto_closed = poll_until(
-                    lambda: True
-                    if (
-                        _find_ax_by_identifier(save_panel, "GoToWindow") is None
-                        and _find_ax_by_identifier(ax_app, "GoToWindow") is None
+                    set_err = AXUIElementSetAttributeValue(
+                        path_tf, kAXValueAttribute, target_stage_str
                     )
-                    else None,
-                    timeout=0.85,
-                    interval=0.10,
-                    sleep_first=True,
-                )
-                if not goto_closed:
-                    # Dismiss macOS path autocomplete suggestion dropdown and confirm directory navigation.
-                    send_key_with_modifiers(KEY_RETURN, 0)
-                    goto_closed = poll_until(
-                        lambda: True
+                    if set_err == 0 and (
+                        focus_err == 0 or bool(ax_get(path_tf, kAXFocusedAttribute))
+                    ):
+                        ax_set_ok = (
+                            ax_get(path_tf, kAXFocusedAttribute) is not False
+                            and str(ax_get(path_tf, kAXValueAttribute) or "").strip()
+                            == target_stage_str
+                        )
+                except Exception:  # noqa: BLE001
+                    ax_set_ok = False
+
+                def _is_goto_closed() -> bool | None:
+                    return (
+                        True
                         if (
                             _find_ax_by_identifier(save_panel, "GoToWindow") is None
                             and _find_ax_by_identifier(ax_app, "GoToWindow") is None
                         )
-                        else None,
-                        timeout=1.6,
+                        else None
+                    )
+
+                goto_closed: bool | None = None
+                if ax_set_ok:
+                    time.sleep(0.08)
+                    send_key_with_modifiers(KEY_RETURN, 0)
+                    goto_closed = poll_until(
+                        _is_goto_closed,
+                        timeout=0.85,
                         interval=0.10,
                         sleep_first=True,
                     )
+
+                if not goto_closed:
+                    if tf_pos is not None and tf_sz is not None:
+                        click_screen_point(
+                            tf_pos[0] + tf_sz[0] * 0.5, tf_pos[1] + tf_sz[1] * 0.5
+                        )
+                        time.sleep(0.10)
+                    paste_text(target_stage_str, select_all=True)
+                    time.sleep(0.35)
+                    send_key_with_modifiers(KEY_RETURN, 0)
+                    goto_closed = poll_until(
+                        _is_goto_closed,
+                        timeout=0.85,
+                        interval=0.10,
+                        sleep_first=True,
+                    )
+                    if not goto_closed:
+                        # Dismiss macOS path autocomplete suggestion dropdown and confirm directory navigation.
+                        send_key_with_modifiers(KEY_RETURN, 0)
+                        goto_closed = poll_until(
+                            _is_goto_closed,
+                            timeout=1.6,
+                            interval=0.10,
+                            sleep_first=True,
+                        )
                 if not goto_closed:
                     raise MediaDownloadError(
                         "media_extract_failed",
@@ -3781,11 +3814,19 @@ def download_chat_media_from_open_chat(
                     continue
 
                 if verdict.resolved_type == "file":
+                    menu_proves_undownloaded = verdict.save_as_point is None and (
+                        verdict.download_to_point is not None
+                        or verdict.download_point is not None
+                        or verdict.pause_download_point is not None
+                    )
                     try:
                         check_file_card_size_limit(
                             nudged_cand.matched_text,
                             nudged_cand.filename_hint,
                             float(max_size_mb),
+                            explicit_status=(
+                                "not_downloaded" if menu_proves_undownloaded else None
+                            ),
                         )
                     except MediaDownloadError:
                         press_escape()
