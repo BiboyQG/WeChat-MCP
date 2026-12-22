@@ -934,6 +934,15 @@ def find_chat_element_by_name(chat_name: str) -> ScreenTarget | None:
         for alias in FILE_TRANSFER_NAMES:
             if alias in lowered:
                 return lowered[alias]
+    target_compact = re.sub(r"\s+", "", target_low)
+    if len(target_compact) >= 3:
+        ws_hits = [
+            el
+            for name, el in chat_elements.items()
+            if re.sub(r"\s+", "", name.strip().lower()) == target_compact
+        ]
+        if len(ws_hits) == 1:
+            return ws_hits[0]
     return None
 
 
@@ -1168,10 +1177,11 @@ def long_press_screen_point(
 
 def click_element_center(target: ScreenTarget | tuple[float, float]) -> None:
     """Synthesize a left mouse click at the visual center of a ScreenTarget or coordinate pair."""
-    if isinstance(target, ScreenTarget):
-        click_screen_point(target.screen_x, target.screen_y)
-    else:
-        click_screen_point(float(target[0]), float(target[1]))
+    with passive_click_context():
+        if isinstance(target, ScreenTarget):
+            click_screen_point(target.screen_x, target.screen_y)
+        else:
+            click_screen_point(float(target[0]), float(target[1]))
 
 
 _EMPTY_SEARCH_HEADERS = frozenset(

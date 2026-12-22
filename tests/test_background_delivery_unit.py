@@ -39,6 +39,12 @@ def test_click_intent_slps_routing_and_native_bindings_fallback(
             "bounds": Rect(100.0, 100.0, 800.0, 600.0),
         },
         {
+            "window_id": 250,
+            "layer": 3,
+            "title": "",
+            "bounds": Rect(140.0, 140.0, 320.0, 240.0),
+        },
+        {
             "window_id": 301,
             "layer": 21,
             "title": "",
@@ -64,9 +70,17 @@ def test_click_intent_slps_routing_and_native_bindings_fallback(
 
     # 1. Passive navigation click updates last_keyboard_wid WITHOUT sending SLPS
     with wx_in.passive_click_context():
-        assert wx_in.post_routed_click(555, 160.0, 180.0, button="left") is True
+        assert wx_in.post_routed_click(555, 520.0, 180.0, button="left") is True
     assert slps_calls == []
     assert wx_in._INPUT_STATE.last_keyboard_wid == 100
+
+    # 1b. Clicking inside unpinned layer-3 GlobalSearchPopup (250) must NOT promote 250 via SLPS
+    #     (which would defocus main_wid's search QLineEdit) or clobber last_keyboard_wid (100).
+    wx_in._INPUT_STATE.last_slps_active = (555, 100)
+    assert wx_in.post_routed_click(555, 180.0, 180.0, button="left") is True
+    assert slps_calls == []
+    assert wx_in._INPUT_STATE.last_keyboard_wid == 100
+    wx_in._INPUT_STATE.last_slps_active = None
 
     # 2. Clicking a layer-21 menu item when SLPS was not yet active backfills SLPS onto host (100), never 301
     assert wx_in.post_routed_click(555, 260.0, 260.0, button="left") is True
@@ -76,7 +90,7 @@ def test_click_intent_slps_routing_and_native_bindings_fallback(
     wx_in._INPUT_STATE.__dict__.clear()
     slps_calls.clear()
     with wx_in.passive_click_context():
-        assert wx_in.post_routed_click(555, 160.0, 180.0, button="right") is True
+        assert wx_in.post_routed_click(555, 520.0, 180.0, button="right") is True
     assert slps_calls == [(555, 100, True)]
 
     # 4. Graceful HID fallback if private CoreGraphics/SkyLight symbols ever fail to load
@@ -377,6 +391,83 @@ def test_activate_wechat_and_foreground_session_focus_restore(
         state["front_pid"] = 999  # User clicked another app
     assert state["front_pid"] == 999
     assert state["activations"] == [("activate", 555)]
+
+    # 4. Right-click context menu self-activation restores prior frontmost app immediately on layer-21 click
+    state["front_pid"] = 888
+    state["activations"].clear()
+    menu_wins = [
+        {"window_id": 100, "layer": 0, "title": "Weixin", "bounds": Rect(100, 100, 800, 600)},
+        {"window_id": 301, "layer": 21, "title": "", "bounds": Rect(240, 240, 150, 120)},
+    ]
+    monkeypatch.setattr(wx_in, "list_all_wechat_cgwindows", lambda _p, **_kw: list(menu_wins))
+    monkeypatch.setattr(
+        wx_in,
+        "find_wechat_window_by_id",
+        lambda _p, wid: next((w for w in menu_wins if w["window_id"] == wid), None),
+    )
+    monkeypatch.setattr(wx_in, "find_main_wechat_window", lambda _p: menu_wins[0])
+    monkeypatch.setattr(wx_in, "_set_window_location", lambda *_a: None)
+    monkeypatch.setattr(wx_in, "_post_slps_focus", lambda *_a, **_kw: 0)
+    monkeypatch.setattr(
+        wx_in,
+        "_post_event_to_pid",
+        lambda _p, ev: (
+            state.__setitem__("front_pid", 555)
+            if Quartz.CGEventGetType(ev) == Quartz.kCGEventRightMouseDown
+            else None
+        ),
+    )
+    assert wx_in.post_routed_click(555, 160.0, 180.0, button="right") is True
+    assert state["front_pid"] == 555  # Simulates HIToolbox/NSMenu popup activation
+    assert wx_in.post_routed_click(555, 260.0, 260.0, button="left") is True
+    assert state["front_pid"] == 888  # Immediately restored to user_app on menu item click!
+    assert state["activations"] == [("activate", 888)]
+
+    # 5. Right-click NSMenu self-activation followed by require_foreground_session (e.g. Save As... NSSavePanel)
+    #    adopts stolen_by_menu_prev_pid and restores user_app (888) upon exiting the lease!
+    state["front_pid"] = 888
+    state["activations"].clear()
+    assert wx_in.post_routed_click(555, 160.0, 180.0, button="right") is True
+    assert state["front_pid"] == 555
+    with wx_in.require_foreground_session(555, reason="macos_save_panel", allow_hid_input=True):
+        assert wx_in.post_routed_click(555, 260.0, 260.0, button="left") is True
+        assert state["front_pid"] == 555
+    assert state["front_pid"] == 888
+    assert state["activations"] == [("activate", 888)]
+
+    # 6. Right-click that does NOT spawn a menu / promote WeChat must NOT lock stale prev_pid
+    #    when the user switches from app 888 -> app 999 before the next right-click.
+    app_999 = _FakeApp(999, "dev.zed.Zed")
+    fake_running_app.runningApplicationWithProcessIdentifier_ = lambda pid: (
+        wx_app if pid == 555 else (app_999 if pid == 999 else user_app)
+    )
+    fake_appkit.NSWorkspace = SimpleNamespace(
+        sharedWorkspace=lambda: SimpleNamespace(
+            frontmostApplication=lambda: (
+                wx_app if state["front_pid"] == 555 else (app_999 if state["front_pid"] == 999 else user_app)
+            )
+        )
+    )
+    state["front_pid"] = 888
+    state["activations"].clear()
+    monkeypatch.setattr(wx_in, "_post_event_to_pid", lambda *_a: None)  # No NSMenu self-activation
+    assert wx_in.post_routed_click(555, 160.0, 180.0, button="right") is True
+    assert state["front_pid"] == 888
+    state["front_pid"] = 999  # User switches to Zed (999)
+    monkeypatch.setattr(
+        wx_in,
+        "_post_event_to_pid",
+        lambda _p, ev: (
+            state.__setitem__("front_pid", 555)
+            if Quartz.CGEventGetType(ev) == Quartz.kCGEventRightMouseDown
+            else None
+        ),
+    )
+    assert wx_in.post_routed_click(555, 160.0, 180.0, button="right") is True
+    assert state["front_pid"] == 555
+    assert wx_in.post_routed_click(555, 260.0, 260.0, button="left") is True
+    assert state["front_pid"] == 999
+    assert state["activations"] == [("activate", 999)]
 
 
 def test_background_sidebar_scroll_open_and_rewind(

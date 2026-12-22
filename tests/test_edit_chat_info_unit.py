@@ -1257,6 +1257,58 @@ def test_modal_and_overlay_escape_pins_target_window_context(
     eci._close_drawer_and_overlays(555, set(), (800.0, 26.0))
     assert escape_targets == [None, (555, 88), (555, 99)]
 
+    # WeChat 4.2.1 254pt contact drawer: 'Add' caption at y=110 (2pt higher than 'Leo' at y=112)
+    # must NEVER be selected over slot-0 contact 'Leo' at x=850..874.
+    d_254 = Rect(826.0, 0.0, 254.0, 1080.0)
+    av_lx, av_ly = eci.locate_drawer_first_member_avatar(
+        Image.new("RGB", (1080, 1080), (30, 30, 31)),
+        d_254,
+        [
+            OCRTextBox("Add", Rect(898.0, 110.0, 26.0, 10.0), 0.99),
+            OCRTextBox("Leo", Rect(850.0, 112.0, 24.0, 10.0), 0.99),
+            OCRTextBox("Search Chat History", Rect(838.0, 160.0, 118.0, 14.0), 0.99),
+        ],
+    )
+    assert 850.0 <= av_lx <= 875.0
+    assert 80.0 <= av_ly <= 94.0
+
+    # Layer-3 overlay Chat Info drawer in _scroll_and_edit_group_field must pin target_window_context
+    # to f_snap.window_id (88) so typing/Return never leaks back to main_wid (1).
+    field_targets: list[tuple[int, int] | None] = []
+    ov_field_snap = WindowSnapshot(
+        88,
+        "",
+        Rect(700.0, 100.0, 280.0, 600.0),
+        None,
+        Image.new("RGB", (280, 600), (42, 42, 44)),
+    )
+    monkeypatch.setattr(
+        eci,
+        "_scroll_container_to_field",
+        lambda *_a, **_kw: (
+            ov_field_snap,
+            Rect(0.0, 0.0, 280.0, 600.0),
+            [],
+            (120.0, 240.0),
+            "OldRemark",
+        ),
+    )
+    monkeypatch.setattr(
+        eci,
+        "_edit_field_at_point",
+        lambda *_a, **_kw: field_targets.append(
+            getattr(wx_in._INPUT_STATE, "pinned_target", None)
+        ),
+    )
+    eci._scroll_and_edit_group_field(
+        555,
+        set(),
+        "NewRemark",
+        target_labels=eci._GROUP_REMARK_LABELS,
+        placeholder_phrases=eci._GROUP_REMARK_PLACEHOLDERS,
+    )
+    assert field_targets == [(555, 88)]
+
 
 
 

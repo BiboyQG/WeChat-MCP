@@ -14,6 +14,8 @@ import objc
 import Quartz
 
 from .logging_config import logger
+
+_ORIG_APPKIT = AppKit
 from .wechat_errors import WeChatOperationError
 from .wechat_vision import (
     Rect,
@@ -68,7 +70,10 @@ class _NativeBindings:
     _available = False
     _set_window_location: Any = None
     _get_process_for_pid: Any = None
+    _get_process_pid: Any = None
     _slps_post_record: Any = None
+    _slps_get_front_process: Any = None
+    _slps_set_front_process: Any = None
 
     @classmethod
     def ensure_loaded(cls) -> bool:
@@ -104,6 +109,33 @@ class _NativeBindings:
             cls._set_window_location = set_win_loc
             cls._get_process_for_pid = get_psn
             cls._slps_post_record = slps_post
+            try:
+                get_pid = as_lib.GetProcessPID
+                get_pid.argtypes = [
+                    ctypes.POINTER(ctypes.c_uint32),
+                    ctypes.POINTER(ctypes.c_int32),
+                ]
+                get_pid.restype = ctypes.c_int32
+
+                slps_get_front = sl_lib._SLPSGetFrontProcess
+                slps_get_front.argtypes = [ctypes.POINTER(ctypes.c_uint32)]
+                slps_get_front.restype = ctypes.c_int32
+
+                slps_set_front = sl_lib._SLPSSetFrontProcessWithOptions
+                slps_set_front.argtypes = [
+                    ctypes.POINTER(ctypes.c_uint32),
+                    ctypes.c_uint32,
+                    ctypes.c_uint32,
+                ]
+                slps_set_front.restype = ctypes.c_int32
+
+                cls._get_process_pid = get_pid
+                cls._slps_get_front_process = slps_get_front
+                cls._slps_set_front_process = slps_set_front
+            except Exception:  # noqa: BLE001
+                cls._get_process_pid = None
+                cls._slps_get_front_process = None
+                cls._slps_set_front_process = None
             cls._available = True
         except Exception as exc:  # noqa: BLE001
             cls._available = False
@@ -134,6 +166,40 @@ class _NativeBindings:
         struct.pack_into("<I", raw, 0x3C, int(window_id) & 0xFFFFFFFF)
         rec = (ctypes.c_uint8 * 0xF8).from_buffer(raw)
         return int(cls._slps_post_record(psn, rec))
+
+    @classmethod
+    def get_frontmost_pid(cls) -> int | None:
+        if (
+            not cls.ensure_loaded()
+            or cls._slps_get_front_process is None
+            or cls._get_process_pid is None
+        ):
+            return None
+        psn = (ctypes.c_uint32 * 2)(0, 0)
+        if int(cls._slps_get_front_process(psn)) != 0:
+            return None
+        out_pid = ctypes.c_int32(0)
+        if int(cls._get_process_pid(psn, ctypes.byref(out_pid))) != 0:
+            return None
+        return int(out_pid.value) if out_pid.value > 0 else None
+
+    @classmethod
+    def set_front_process(cls, pid: int, window_id: int = 0) -> bool:
+        if (
+            not cls.ensure_loaded()
+            or cls._slps_set_front_process is None
+            or cls._get_process_for_pid is None
+        ):
+            return False
+        psn = (ctypes.c_uint32 * 2)(0, 0)
+        if int(cls._get_process_for_pid(int(pid), psn)) != 0:
+            return False
+        # kCPSUserGenerated = 0x200 satisfies macOS 14-27 Cooperative Activation checks.
+        return int(
+            cls._slps_set_front_process(
+                psn, int(max(0, window_id)) & 0xFFFFFFFF, 0x200
+            )
+        ) == 0
 
 
 def is_routed_backend_available() -> bool:
@@ -287,11 +353,57 @@ def ensure_slps_key_window(pid: int, window_id: int) -> None:
         time.sleep(0.012)
 
 
+def _is_pid_active(target_pid: int, app_obj: Any, ws: Any = None) -> bool:
+    cur_front = _get_live_frontmost_pid(ws)
+    if cur_front > 0:
+        return cur_front == int(target_pid)
+    return app_obj is not None and bool(app_obj.isActive())
+
+
+def _restore_menu_borrowed_focus_if_needed(wechat_pid: int | None = None) -> None:
+    """
+    If WeChat's native `NSMenu`/`QMenu` popup handler promoted WeChat to frontmost during a
+    background right-click context menu, restore the user's prior frontmost app as soon as
+    the context menu closes (provided the user did not switch to a third app).
+    """
+    prev_pid: int | None = getattr(_INPUT_STATE, "stolen_by_menu_prev_pid", None)
+    wx_pid: int | None = wechat_pid or getattr(
+        _INPUT_STATE, "stolen_by_menu_wx_pid", None
+    )
+    _INPUT_STATE.stolen_by_menu_prev_pid = None
+    _INPUT_STATE.stolen_by_menu_wx_pid = None
+    if prev_pid is None or wx_pid is None or prev_pid <= 0 or prev_pid == int(wx_pid):
+        return
+    try:
+        cur_front = _get_live_frontmost_pid()
+        if cur_front != int(wx_pid):
+            return
+        prev_app = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(
+            int(prev_pid)
+        )
+        is_term = (
+            getattr(prev_app, "isTerminated", None) if prev_app is not None else None
+        )
+        if callable(is_term) and bool(is_term()):
+            return
+        _INPUT_STATE.last_slps_active = None
+        _activate_process(int(prev_pid), prev_app, window_id=0)
+        deadline = time.monotonic() + 0.12
+        while time.monotonic() < deadline:
+            if _is_pid_active(int(prev_pid), prev_app):
+                break
+            time.sleep(0.015)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Failed to restore focus after context menu: %s", exc)
+
+
 def cleanup_turn_input_state() -> None:
     """
-    Release any background `SLPS` pseudo-key window states and park synthetic hover
-    at turn exit so tooltips or deactivated floating panels never linger.
+    Release any background `SLPS` pseudo-key window states, restore focus if a right-click
+    context menu promoted WeChat, and park synthetic hover at turn exit so tooltips or
+    deactivated floating panels never linger.
     """
+    _restore_menu_borrowed_focus_if_needed()
     focused = list(_slps_set())
     _slps_set().clear()
     _INPUT_STATE.last_slps_active = None
@@ -301,11 +413,7 @@ def cleanup_turn_input_state() -> None:
     if not focused:
         return
 
-    try:
-        front_app = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
-        front_pid = int(front_app.processIdentifier()) if front_app is not None else -1
-    except Exception:  # noqa: BLE001
-        front_pid = -1
+    front_pid = _get_live_frontmost_pid()
 
     for pid, wid in focused:
         if pid == front_pid or not is_live_wechat_pid(pid):
@@ -468,16 +576,25 @@ def post_routed_click(
         else (intent or getattr(_INPUT_STATE, "click_intent", "focus"))
     )
     pinned: tuple[int, int] | None = getattr(_INPUT_STATE, "pinned_target", None)
-    if target.layer < 20 or pinned == (int(pid), target.window_id):
+    if target.layer == 0 or pinned == (int(pid), target.window_id):
         _INPUT_STATE.last_keyboard_wid = target.window_id
         if eff_intent in ("focus", "menu_open"):
             ensure_slps_key_window(pid, target.window_id)
     elif getattr(_INPUT_STATE, "last_slps_active", None) is None:
         ensure_slps_key_window(pid, resolve_keyboard_window_id(pid))
 
+    is_right = button == "right"
+    if is_right and not is_in_foreground_lease():
+        cur_front = _get_live_frontmost_pid()
+        if cur_front > 0 and cur_front != int(pid):
+            _wait_for_user_typing_pause()
+            cur_front = _get_live_frontmost_pid()
+            if cur_front > 0 and cur_front != int(pid):
+                _INPUT_STATE.stolen_by_menu_prev_pid = int(cur_front)
+                _INPUT_STATE.stolen_by_menu_wx_pid = int(pid)
+
     src = _create_private_event_source()
     grp = _next_event_group()
-    is_right = button == "right"
     cg_btn = Quartz.kCGMouseButtonRight if is_right else Quartz.kCGMouseButtonLeft
     down_type = (
         Quartz.kCGEventRightMouseDown if is_right else Quartz.kCGEventLeftMouseDown
@@ -506,6 +623,14 @@ def post_routed_click(
         time.sleep(max(0.025, float(hold_seconds)))
     finally:
         _emit(up_type, 1)
+    if (
+        not is_right
+        and target.layer >= 20
+        and not is_in_foreground_lease()
+        and getattr(_INPUT_STATE, "stolen_by_menu_prev_pid", None) is not None
+    ):
+        time.sleep(0.04)
+        _restore_menu_borrowed_focus_if_needed(int(pid))
     return True
 
 
@@ -597,6 +722,19 @@ def post_routed_key(
         )
         _post_event_to_pid(pid, mu)
         time.sleep(0.001)
+
+    if (
+        int(keycode) == 53
+        and eff_flags == 0
+        and not is_in_foreground_lease()
+        and getattr(_INPUT_STATE, "stolen_by_menu_prev_pid", None) is not None
+    ):
+        time.sleep(0.03)
+        if not any(
+            int(w.get("layer", 0)) >= 20
+            for w in list_all_wechat_cgwindows(pid, min_width=32.0, min_height=20.0)
+        ):
+            _restore_menu_borrowed_focus_if_needed(int(pid))
 
 
 def clear_routed_focused_text(pid: int) -> None:
@@ -734,6 +872,34 @@ def _wait_for_user_typing_pause(
         time.sleep(0.03)
 
 
+def _use_live_slps_frontmost() -> bool:
+    return (
+        AppKit is _ORIG_APPKIT
+        and not _FORCE_ROUTED_FOR_TESTS
+        and "PYTEST_CURRENT_TEST" not in os.environ
+    )
+
+
+def _get_live_frontmost_pid(ws: Any = None) -> int:
+    if _use_live_slps_frontmost():
+        slps_pid = _NativeBindings.get_frontmost_pid()
+        if slps_pid is not None:
+            return slps_pid
+    try:
+        eff_ws = ws if ws is not None else AppKit.NSWorkspace.sharedWorkspace()
+        front_app = eff_ws.frontmostApplication()
+        return int(front_app.processIdentifier()) if front_app is not None else -1
+    except Exception:  # noqa: BLE001
+        return -1
+
+
+def _activate_process(pid: int, app_obj: Any, *, window_id: int = 0) -> None:
+    if _use_live_slps_frontmost():
+        _NativeBindings.set_front_process(int(pid), window_id=window_id)
+    if app_obj is not None:
+        app_obj.activateWithOptions_(AppKit.NSApplicationActivateIgnoringOtherApps)
+
+
 @contextmanager
 def require_foreground_session(
     pid: int | None,
@@ -772,25 +938,56 @@ def require_foreground_session(
 
     try:
         ws = AppKit.NSWorkspace.sharedWorkspace()
-        prev_app = ws.frontmostApplication()
-        prev_pid = int(prev_app.processIdentifier()) if prev_app is not None else None
+        menu_prev: int | None = getattr(_INPUT_STATE, "stolen_by_menu_prev_pid", None)
+        menu_wx: int | None = getattr(_INPUT_STATE, "stolen_by_menu_wx_pid", None)
+        _INPUT_STATE.stolen_by_menu_prev_pid = None
+        _INPUT_STATE.stolen_by_menu_wx_pid = None
+        live_front = _get_live_frontmost_pid(ws)
+        prev_pid = live_front if live_front > 0 else None
+        prev_app = (
+            AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(
+                prev_pid
+            )
+            if prev_pid is not None
+            else ws.frontmostApplication()
+        )
+        if prev_pid is None and prev_app is not None:
+            prev_pid = int(prev_app.processIdentifier())
+        if (
+            prev_pid == int(pid)
+            and menu_wx == int(pid)
+            and menu_prev is not None
+            and menu_prev > 0
+            and menu_prev != int(pid)
+        ):
+            prev_pid = int(menu_prev)
+            prev_app = (
+                AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(
+                    prev_pid
+                )
+            )
+            switched_focus = True
         wx_app = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(
             int(pid)
         )
-        if wx_app is not None and prev_pid != int(pid):
+        if wx_app is not None and not switched_focus and prev_pid != int(pid):
             _wait_for_user_typing_pause()
-            prev_app = ws.frontmostApplication() or prev_app
-            prev_pid = (
-                int(prev_app.processIdentifier()) if prev_app is not None else None
-            )
-            if prev_pid != int(pid):
-                wx_app.activateWithOptions_(
-                    AppKit.NSApplicationActivateIgnoringOtherApps
+            rechecked_front = _get_live_frontmost_pid(ws)
+            if rechecked_front > 0:
+                prev_pid = rechecked_front
+                prev_app = (
+                    AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(
+                        prev_pid
+                    )
+                    or prev_app
                 )
+            if prev_pid != int(pid):
+                target_wid = int(getattr(_INPUT_STATE, "last_keyboard_wid", 0) or 0)
+                _activate_process(int(pid), wx_app, window_id=target_wid)
                 switched_focus = True
                 deadline = time.monotonic() + 0.28
                 while time.monotonic() < deadline:
-                    if bool(wx_app.isActive()):
+                    if _is_pid_active(int(pid), wx_app, ws):
                         break
                     time.sleep(0.02)
         yield
@@ -799,23 +996,20 @@ def require_foreground_session(
         _INPUT_STATE.lease_allow_hid = prev_allow_hid
         if switched_focus:
             _INPUT_STATE.last_slps_active = None
-        if switched_focus and prev_app is not None and prev_pid != int(pid):
+        if switched_focus and prev_pid is not None and prev_pid != int(pid):
             try:
-                is_term = getattr(prev_app, "isTerminated", None)
-                still_alive = not (callable(is_term) and bool(is_term()))
-                cur_front = ws.frontmostApplication()
-                cur_front_pid = (
-                    int(cur_front.processIdentifier())
-                    if cur_front is not None
+                is_term = (
+                    getattr(prev_app, "isTerminated", None)
+                    if prev_app is not None
                     else None
                 )
+                still_alive = not (callable(is_term) and bool(is_term()))
+                cur_front_pid = _get_live_frontmost_pid(ws)
                 if still_alive and cur_front_pid == int(pid):
-                    prev_app.activateWithOptions_(
-                        AppKit.NSApplicationActivateIgnoringOtherApps
-                    )
+                    _activate_process(prev_pid, prev_app, window_id=0)
                     restore_dl = time.monotonic() + 0.15
                     while time.monotonic() < restore_dl:
-                        if bool(prev_app.isActive()):
+                        if _is_pid_active(prev_pid, prev_app, ws):
                             break
                         time.sleep(0.015)
             except Exception as exc:  # noqa: BLE001

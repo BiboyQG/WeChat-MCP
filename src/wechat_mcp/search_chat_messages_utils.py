@@ -2532,13 +2532,33 @@ def search_chat_messages_workflow(
                     }
                 need_zero_click_chat_verify = True
             else:
-                search_win, s_snap, owned_by_us = _wait_for_search_msg_window(
-                    pid=pid,
-                    main_wid=main_wid,
-                    pre_wids=pre_wids,
-                    pre_search_state=pre_search_state,
-                    pre_main_z=pre_main_z,
-                )
+                try:
+                    search_win, s_snap, owned_by_us = _wait_for_search_msg_window(
+                        pid=pid,
+                        main_wid=main_wid,
+                        pre_wids=pre_wids,
+                        pre_search_state=pre_search_state,
+                        pre_main_z=pre_main_z,
+                    )
+                except SearchChatMessagesError:
+                    if (
+                        _wx_vis.find_search_popup_window(
+                            pid, main_bounds, min_height=60.0
+                        )
+                        is None
+                        or not _locate_and_click_chat_history_in_popup(
+                            pid, main_bounds, preferred_chat_name=cleaned_chat
+                        )
+                    ):
+                        raise
+                    search_win, s_snap, owned_by_us = _wait_for_search_msg_window(
+                        pid=pid,
+                        main_wid=main_wid,
+                        pre_wids=pre_wids,
+                        pre_search_state=pre_search_state,
+                        pre_main_z=pre_main_z,
+                        timeout=2.5,
+                    )
 
         if triggered and search_win is not None and s_snap is not None:
             search_wid = int(search_win["window_id"])

@@ -21,6 +21,7 @@ from .edit_chat_info_utils import (
     _GROUP_ALIAS_LABELS,
     _GROUP_REMARK_LABELS,
     _GROUP_REMARK_PLACEHOLDERS,
+    _NON_PROFILE_MODAL_PHRASES,
     _capture_open_drawer,
     _clean_label_text,
     _close_drawer_and_overlays,
@@ -1648,6 +1649,8 @@ def _open_contact_profile_card_readonly(
         best = max(wins, key=lambda w: w["bounds"].width * w["bounds"].height)
         s = capture_window(best)
         b = ocr_region(s)
+        if find_box_matching_phrases(b, _NON_PROFILE_MODAL_PHRASES) is not None:
+            return None
         if (
             find_box_matching_phrases(b, _CONTACT_PROFILE_KEYWORDS) is not None
             or len(b) >= 2
