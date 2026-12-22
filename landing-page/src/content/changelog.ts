@@ -24,6 +24,57 @@ export const changelogCopy = {
 
 export const releases: Release[] = [
   {
+    version: '2026.12.22',
+    date: '2026-12-22',
+    title: {
+      en: 'Background window-routed delivery, unclipped capture and sharing diagnostics',
+      zh: '后台窗口定向输入、无裁剪窗口截取与截屏屏蔽诊断',
+    },
+    summary: {
+      en: 'Runs WeChat in the background by default without stealing focus or moving your cursor, using window-routed `CGEventPostToPid` clicks, pixel scrolls and clipboard-free UTF-16 Unicode typing (`--delivery-mode auto | background | foreground`). Fixes off-edge `CGWindow` clipping with `CGRectNull`, diagnoses WeChat’s `kCGWindowSharingState = 0` black-screen privacy toggle (`window_sharing_disabled`) and minimized/hidden/off-Space states, and switches releases to UTC date-based CalVer (`YYYY.M.D`).',
+      zh: '默认在后台定向操作微信，不抢焦点、不挪动物理鼠标：通过 `CGEventPostToPid` 窗口定向点击、像素级滚轮与免剪贴板 UTF-16 Unicode 直输执行操作（`--delivery-mode auto | background | foreground`）。改用 `CGRectNull` 修复窗口贴边黑边裁切，精确识别微信 `kCGWindowSharingState = 0` 截屏隐私开关（`window_sharing_disabled`）及最小化/隐藏/跨桌面空间状态，并起用 UTC 日期版本号（CalVer `YYYY.M.D`）。',
+    },
+    install: 'pip install -U wechat-mcp-server',
+    groups: [
+      {
+        heading: {
+          en: 'Background window-routed input and delivery modes',
+          zh: '后台窗口定向输入与投递模式',
+        },
+        items: [
+          {
+            en: 'New `--delivery-mode {auto,background,foreground}` flag and `WECHAT_MCP_DELIVERY_MODE` environment variable (default `auto`). Left/right clicks, long-presses, pixel scroll-wheel events and Unicode text typing are routed straight to the target WeChat `CGWindowID` (`CGEventSetWindowLocation` + per-window `SLPS` key focus + `CGEventPostToPid` + `CGEventKeyboardSetUnicodeString`), leaving the physical pointer and `NSPasteboard` untouched.',
+            zh: '新增 `--delivery-mode {auto,background,foreground}` 参数与 `WECHAT_MCP_DELIVERY_MODE` 环境变量（默认 `auto`）。左键、右键、长按、像素级滚轮和 Unicode 文字直输直接定向发往目标微信 `CGWindowID`（`CGEventSetWindowLocation` + 单窗口 `SLPS` 焦点 + `CGEventPostToPid` + `CGEventKeyboardSetUnicodeString`），不移动物理光标，文字输入也不再占用剪贴板。',
+          },
+          {
+            en: 'Multi-page `list_recent_chats` scrolling and top rewind, `fetch_messages_by_chat` (including voice transcription and forwarded `Chat History` popups), `reply_to_messages_by_chat`, group `get_chat_info` / `edit_group_chat_info`, image `download_chat_media`, `forward_message_by_chat`, and text-only `publish_moment` run in the background without activating WeChat. `open_chat_for_contact` scrolls the background sidebar before falling back to global search.',
+            zh: '`list_recent_chats` 多页滚动与回顶、`fetch_messages_by_chat`（含语音转文字和合并转发弹窗）、`reply_to_messages_by_chat`、群聊 `get_chat_info` / `edit_group_chat_info`、图片 `download_chat_media`、`forward_message_by_chat` 以及纯文本 `publish_moment` 均在后台完成，不激活微信。`open_chat_for_contact` 会先在后台滚动侧栏查找会话，未命中再回退全局搜索。',
+          },
+          {
+            en: 'Operations that macOS `WindowServer` hides while WeChat is inactive (`Cmd+F` `hidesOnDeactivate` global search popovers, 1-on-1 contact profile cards, and sandboxed Powerbox `NSOpenPanel` / `NSSavePanel` file sheets) acquire a brief foreground lease in `auto` mode and restore your previous frontmost app immediately afterwards, or refuse without stealing focus (`error_code="foreground_required"`) in `background` mode.',
+            zh: '对于 macOS `WindowServer` 在非活跃时隐藏的浮层（`Cmd+F` 全局搜索下拉浮层、单聊联系人资料卡）和沙盒系统文件面板（`NSOpenPanel` / `NSSavePanel`），`auto` 模式会短暂借用焦点并在该步结束后立即切回原前台应用；`background` 模式绝不抢焦点，直接返回 `error_code="foreground_required"`。',
+          },
+        ],
+      },
+      {
+        heading: {
+          en: 'Unclipped `CGRectNull` capture and window-sharing diagnostics',
+          zh: '`CGRectNull` 无裁剪窗口截取与窗口状态诊断',
+        },
+        items: [
+          {
+            en: '`capture_window` now passes `Quartz.CGRectNull` to `CGWindowListCreateImage`, reading the full unclipped 2x Retina backing buffer even when WeChat sits partially off-display under Show Desktop, Stage Manager, AeroSpace or multi-monitor setups.',
+            zh: '`capture_window` 改为向 `CGWindowListCreateImage` 传入 `Quartz.CGRectNull`，即使微信在显示桌面、台前调度、AeroSpace 或多显示器边缘部分超出屏幕，也能读取完整的 2x Retina 窗口缓冲而不再出现黑边裁切。',
+          },
+          {
+            en: 'Detects `kCGWindowSharingState == 0` (`NSWindowSharingNone`) up front and on blacked-out frames, returning `error_code="window_sharing_disabled"` with instructions to uncheck WeChat’s *"Hide current window when taking screenshot"* (`截图时隐藏当前窗口`) setting, and distinguishes `app_hidden`, `window_minimized` and `window_on_other_space` across all 11 tools.',
+            zh: '显式检测 `kCGWindowSharingState == 0`（`NSWindowSharingNone`）及全黑屏蔽帧，直接返回 `error_code="window_sharing_disabled"` 并提示关闭微信「截图时隐藏当前窗口」设置；同时在全部 11 个工具中区分 `app_hidden`、`window_minimized` 与 `window_on_other_space`。',
+          },
+        ],
+      },
+    ],
+  },
+  {
     version: '0.4.0',
     date: '2026-12-14',
     title: {

@@ -21,7 +21,7 @@ type Tool = {
 const callLabel: L10n = { en: 'Call', zh: '调用' }
 const returnsLabel: L10n = { en: 'Returns', zh: '返回' }
 
-// Signatures, defaults and result shapes follow src/wechat_mcp/mcp_server.py at v0.4.0.
+// Signatures, defaults and result shapes follow src/wechat_mcp/mcp_server.py at v2026.12.22.
 export const tools: Tool[] = [
   {
     name: 'list_recent_chats',
@@ -985,6 +985,13 @@ export const server = {
       body: {
         en: '`stdio` by default. `streamable-http` and `sse` bind `127.0.0.1:8000` unless you pass `--host` and `--port`.',
         zh: '默认 `stdio`。`streamable-http` 和 `sse` 默认绑定 `127.0.0.1:8000`，可用 `--host`、`--port` 修改。',
+      },
+    },
+    {
+      term: { en: 'Delivery modes', zh: '后台投递模式' },
+      body: {
+        en: '`--delivery-mode auto` (default, or `WECHAT_MCP_DELIVERY_MODE`) keeps WeChat in the background with window-routed input and zero cursor movement, briefly handing focus over and restoring your app only for `WindowServer` foreground-only popovers and file panels. `background` forbids focus switches (`foreground_required`); `foreground` uses classic foreground activation.',
+        zh: '默认 `--delivery-mode auto`（或 `WECHAT_MCP_DELIVERY_MODE`）在后台定向投递输入且不挪动鼠标，仅在 `WindowServer` 要求前台可见的浮层或系统文件面板处短暂借用并自动恢复焦点；`background` 严格禁止切焦点（返回 `foreground_required`）；`foreground` 为传统前台激活。',
       },
     },
     {

@@ -1,6 +1,6 @@
 import type { L10n } from '../prefs'
 
-export const VERSION = '0.4.0'
+export const VERSION = '2026.12.22'
 
 export const links = {
   github: 'https://github.com/BiboyQG/WeChat-MCP',
@@ -45,8 +45,8 @@ export const hero = {
     zh: 'WeChat MCP 改为直接读窗口画面。',
   },
   summary: {
-    en: 'Earlier releases walked WeChat’s `AXUIElement` hierarchy and broke when 4.x stopped exposing it. WeChat MCP captures WeChat’s windows by `CGWindowID`, reads them with Apple `Vision` OCR, locates panes, bubbles and media cards from the pixels, and sends input through `CGEvent` and `NSPasteboard`.',
-    zh: '此前的版本靠遍历微信的 `AXUIElement` 控件层级工作，4.x 不再暴露这棵树之后就失效了。WeChat MCP 按 `CGWindowID` 截取微信窗口，用 Apple `Vision` 做 OCR，从像素里定位分栏、气泡和媒体卡片，再通过 `CGEvent` 和 `NSPasteboard` 完成点击、按键和粘贴。',
+    en: 'Earlier releases walked WeChat’s `AXUIElement` hierarchy and broke when 4.x stopped exposing it. WeChat MCP captures WeChat’s windows in the background by `CGWindowID`, reads them with Apple `Vision` OCR, locates panes, bubbles and media cards from the pixels, and dispatches window-routed `CGEvent` clicks, scrolls and Unicode typing without moving your mouse cursor.',
+    zh: '此前的版本靠遍历微信的 `AXUIElement` 控件层级工作，4.x 不再暴露这棵树之后就失效了。WeChat MCP 在后台按 `CGWindowID` 截取微信窗口，用 Apple `Vision` 做 OCR，从像素里定位分栏、气泡和媒体卡片，再通过窗口定向的 `CGEvent` 完成点击、滚动与文字直输，不挪动你的物理鼠标。',
   },
   scope: {
     en: 'Its 11 tools cover text, voice transcription, images and files in both directions, unread triage, local history search, contact and group info, forwarding with a dry run first, friend requests and Moments. The server runs locally on your Mac.',
@@ -365,8 +365,8 @@ export const faq = {
         zh: '工具运行时，我的鼠标、键盘和剪贴板会怎样？',
       },
       a: {
-        en: 'The server posts real `CGEvent` clicks, scrolls and key presses to a real window, so WeChat comes to the front and you should leave the mouse and keyboard alone until the call returns. Text is pasted through `NSPasteboard`; whatever was on the clipboard is snapshotted first and restored afterwards. Within one server process, calls run one at a time behind a lock. Two agents that each start their own server (the usual stdio setup) are not coordinated, so do not let two agents drive WeChat at the same time.',
-        zh: '服务器向真实窗口发送真实的 `CGEvent` 点击、滚轮和按键，所以微信会被切到前台；调用返回之前，最好不要动鼠标和键盘。文字通过 `NSPasteboard` 粘贴，粘贴前会快照剪贴板原有内容，粘贴后恢复。同一个服务器进程里的调用由一把锁串行执行。两个 agent 各自启动一个服务器进程时（stdio 的常见用法）互不协调，所以不要让两个 agent 同时操作微信。',
+        en: 'By default (`--delivery-mode auto` / `WECHAT_MCP_DELIVERY_MODE=auto`), clicks, scrolls and Unicode text typing are routed directly to WeChat’s background windows (`CGEventPostToPid` + `CGEventSetWindowLocation`), so WeChat stays behind your active app, your physical cursor does not move, and plain text never touches `NSPasteboard`. Only steps that macOS `WindowServer` hides while WeChat is inactive (`Cmd+F` global search popovers, 1-on-1 contact profile cards, and macOS `NSOpenPanel` / `NSSavePanel` file sheets) briefly bring WeChat forward and restore your previous app right after (or pass `--delivery-mode background` to refuse those steps without ever switching focus). File attachments and image downloads snapshot and restore `NSPasteboard`. Within one server process, calls run one at a time behind a lock; do not let two separate server processes drive WeChat at the same time.',
+        zh: '默认模式（`--delivery-mode auto` / `WECHAT_MCP_DELIVERY_MODE=auto`）下，点击、滚轮和 Unicode 文字输入直接定向发往后台的微信窗口（`CGEventPostToPid` + `CGEventSetWindowLocation`），微信保持在后台，物理鼠标不会移动，纯文字也不经过 `NSPasteboard`。只有 macOS `WindowServer` 在非活跃时隐藏的浮层（`Cmd+F` 全局搜索下拉框、单聊联系人资料卡）和系统文件面板（`NSOpenPanel` / `NSSavePanel`）会短暂借用焦点并在该步完成后立即切回你原本的前台应用（传 `--delivery-mode background` 则严格禁止切焦点，遇到这些步骤直接返回 `foreground_required`）。收发文件与复制图片前会快照并在结束后恢复剪贴板。同一服务器进程内由一把锁串行执行调用；不要让两个独立的服务器进程同时操作微信。',
       },
     },
     {
