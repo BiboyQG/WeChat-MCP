@@ -19,38 +19,77 @@ from wechat_mcp.wechat_vision import OCRTextBox, Rect, WindowSnapshot
 
 @pytest.fixture(autouse=True)
 def _reset_input_delivery_state(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(wx_in, "_CONFIGURED_DELIVERY_MODE", None)
     monkeypatch.setattr(wx_in, "_FORCE_ROUTED_FOR_TESTS", False)
-    monkeypatch.delenv("WECHAT_MCP_DELIVERY_MODE", raising=False)
     wx_in._INPUT_STATE.__dict__.clear()
     yield
     wx_in._INPUT_STATE.__dict__.clear()
 
 
-def test_delivery_mode_precedence_and_validation(
+def test_click_intent_slps_routing_and_native_bindings_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert wx_in.get_delivery_mode() == "auto"
-    assert wx_in.is_background_delivery_enabled() is True
+    monkeypatch.setattr(wx_in, "_FORCE_ROUTED_FOR_TESTS", True)
+    monkeypatch.setattr(wx_in.time, "sleep", lambda _s: None)
 
-    monkeypatch.setenv("WECHAT_MCP_DELIVERY_MODE", "BACKGROUND")
-    assert wx_in.get_delivery_mode() == "background"
+    windows = [
+        {
+            "window_id": 100,
+            "layer": 0,
+            "title": "Weixin",
+            "bounds": Rect(100.0, 100.0, 800.0, 600.0),
+        },
+        {
+            "window_id": 301,
+            "layer": 21,
+            "title": "",
+            "bounds": Rect(240.0, 240.0, 150.0, 120.0),
+        },
+    ]
+    monkeypatch.setattr(wx_in, "list_all_wechat_cgwindows", lambda _p, **_kw: list(windows))
+    monkeypatch.setattr(
+        wx_in,
+        "find_wechat_window_by_id",
+        lambda _p, wid: next((w for w in windows if w["window_id"] == wid), None),
+    )
+    monkeypatch.setattr(wx_in, "find_main_wechat_window", lambda _p: windows[0])
+    monkeypatch.setattr(wx_in, "_set_window_location", lambda *_a: None)
+    monkeypatch.setattr(wx_in, "_post_event_to_pid", lambda *_a: None)
 
-    wx_in.set_delivery_mode("foreground")
-    assert wx_in.get_delivery_mode() == "foreground"
-    assert wx_in.is_background_delivery_enabled() is False
+    slps_calls: list[tuple[int, int, bool]] = []
+    monkeypatch.setattr(
+        wx_in,
+        "_post_slps_focus",
+        lambda pid, wid, *, active: (slps_calls.append((pid, wid, active)) or 0),
+    )
 
-    with wx_in.delivery_mode_override("background") as active:
-        assert active == "background"
-        assert wx_in.get_delivery_mode() == "background"
-    assert wx_in.get_delivery_mode() == "foreground"
+    # 1. Passive navigation click updates last_keyboard_wid WITHOUT sending SLPS
+    with wx_in.passive_click_context():
+        assert wx_in.post_routed_click(555, 160.0, 180.0, button="left") is True
+    assert slps_calls == []
+    assert wx_in._INPUT_STATE.last_keyboard_wid == 100
 
-    wx_in.set_delivery_mode(None)
-    assert wx_in.get_delivery_mode() == "background"
+    # 2. Clicking a layer-21 menu item when SLPS was not yet active backfills SLPS onto host (100), never 301
+    assert wx_in.post_routed_click(555, 260.0, 260.0, button="left") is True
+    assert slps_calls == [(555, 100, True)]
 
-    with pytest.raises(WeChatOperationError) as exc_info:
-        wx_in.set_delivery_mode("stealth-invalid")
-    assert exc_info.value.error_code == "invalid_configuration"
+    # 3. Right-click inside passive_click_context STILL forces menu_open SLPS on host window
+    wx_in._INPUT_STATE.__dict__.clear()
+    slps_calls.clear()
+    with wx_in.passive_click_context():
+        assert wx_in.post_routed_click(555, 160.0, 180.0, button="right") is True
+    assert slps_calls == [(555, 100, True)]
+
+    # 4. Graceful HID fallback if private CoreGraphics/SkyLight symbols ever fail to load
+    monkeypatch.setattr(wx_in, "_FORCE_ROUTED_FOR_TESTS", False)
+    monkeypatch.setattr(wx_in._NativeBindings, "_loaded", False)
+    monkeypatch.setattr(wx_in._NativeBindings, "_available", False)
+    monkeypatch.setattr(
+        wx_in.ctypes,
+        "CDLL",
+        lambda _p: (_ for _ in ()).throw(OSError("missing symbol")),
+    )
+    assert wx_in.is_routed_backend_available() is False
+    assert wx_in.is_hid_input_allowed() is True
 
 
 def test_resolve_target_window_z_order_pinning_and_drift(
@@ -114,10 +153,10 @@ def test_resolve_target_window_z_order_pinning_and_drift(
     assert (hit_drifted.local_x, hit_drifted.local_y) == (10.0, 5.0)
     assert (hit_drifted.screen_x, hit_drifted.screen_y) == (110.0, 105.0)
 
-    # Point outside all WeChat windows raises foreground_required in background/auto outside HID lease
+    # Point outside all WeChat windows raises ui_target_out_of_bounds outside an external-dialog HID lease
     with pytest.raises(WeChatOperationError) as exc_out:
         wx_in.resolve_target_window_at_point(999, 2500.0, 2500.0)
-    assert exc_out.value.error_code == "foreground_required"
+    assert exc_out.value.error_code == "ui_target_out_of_bounds"
 
     # Inside allow_hid_input foreground lease, out-of-window point returns None for HID fallback
     with wx_in.require_foreground_session(
@@ -312,37 +351,32 @@ def test_activate_wechat_and_foreground_session_focus_restore(
     monkeypatch.setattr(wx_ax, "AppKit", fake_appkit)
     monkeypatch.setattr(wx_in, "AppKit", fake_appkit)
 
-    # 1. In 'background' mode: activate_wechat never activates or unhides; require_foreground_session refuses
-    with wx_in.delivery_mode_override("background"):
-        assert wx_ax.activate_wechat() == 555
-        assert state["activations"] == []
-        assert state["front_pid"] == 888
+    # 1. Unified activate_wechat unhides hidden WeChat without stealing focus
+    assert wx_ax.activate_wechat() == 555
+    assert state["activations"] == [("unhide", 555)]
+    assert state["front_pid"] == 888
 
-        with pytest.raises(WeChatOperationError) as exc_fg:
-            with wx_in.require_foreground_session(555, reason="global_search_popup"):
-                pass
-        assert exc_fg.value.error_code == "foreground_required"
-        assert state["front_pid"] == 888
+    # 2. require_foreground_session waits for active typing pause, borrows WeChat focus, and restores user_app (888)
+    idle_samples = iter([0.05, 0.12, 0.30])
+    idle_queries: list[int] = []
+    monkeypatch.setattr(
+        wx_in.Quartz,
+        "CGEventSourceSecondsSinceLastEventType",
+        lambda _state, ev_type: (idle_queries.append(int(ev_type)) or next(idle_samples, 0.5)),
+    )
+    state["activations"].clear()
+    with wx_in.require_foreground_session(555, reason="global_search_popup"):
+        assert state["front_pid"] == 555
+    assert len(idle_queries) == 3
+    assert state["front_pid"] == 888
+    assert state["activations"] == [("activate", 555), ("activate", 888)]
 
-    # 2. In 'auto' mode: activate_wechat unhides hidden WeChat without stealing focus
-    with wx_in.delivery_mode_override("auto"):
-        assert wx_ax.activate_wechat() == 555
-        assert state["activations"] == [("unhide", 555)]
-        assert state["front_pid"] == 888
-
-        # require_foreground_session activates WeChat and restores user_app (888) on exit
-        state["activations"].clear()
-        with wx_in.require_foreground_session(555, reason="global_search_popup"):
-            assert state["front_pid"] == 555
-        assert state["front_pid"] == 888
-        assert state["activations"] == [("activate", 555), ("activate", 888)]
-
-        # If user switched to another app mid-lease, require_foreground_session must NOT steal focus back
-        state["activations"].clear()
-        with wx_in.require_foreground_session(555, reason="global_search_popup"):
-            state["front_pid"] = 999  # User clicked another app
-        assert state["front_pid"] == 999
-        assert state["activations"] == [("activate", 555)]
+    # 3. If user switched to another app mid-lease, require_foreground_session must NOT steal focus back
+    state["activations"].clear()
+    with wx_in.require_foreground_session(555, reason="global_search_popup"):
+        state["front_pid"] = 999  # User clicked another app
+    assert state["front_pid"] == 999
+    assert state["activations"] == [("activate", 555)]
 
 
 def test_background_sidebar_scroll_open_and_rewind(
@@ -417,9 +451,8 @@ def test_background_sidebar_scroll_open_and_rewind(
         lambda _snap, _region=None: make_sidebar_frame(scroll_pos["step"])[1],
     )
 
-    # Strict background mode succeeds via sidebar scroll + rewinds back to top (step == 0)
-    with wx_in.delivery_mode_override("background"):
-        res = wx_ax.open_chat_for_contact("Target Team Alpha")
+    # Succeeds via background sidebar scroll + rewinds back to top (step == 0)
+    res = wx_ax.open_chat_for_contact("Target Team Alpha")
     assert res == {"chat_name": "Target Team Alpha"}
     assert len(clicked_points) == 1
     assert scroll_pos["step"] == 0
@@ -443,26 +476,25 @@ def test_auxiliary_window_raise_skipped_and_scroll_transport_reset(
         lambda _pid: (ax_calls.append("pm_ax") or object()),
     )
 
-    with wx_in.delivery_mode_override("auto"):
-        fhist_mod._raise_window_by_id(
-            555, {"window_id": 1, "title": "Weixin", "bounds": Rect(0, 0, 500, 500)}
+    fhist_mod._raise_window_by_id(
+        555, {"window_id": 1, "title": "Weixin", "bounds": Rect(0, 0, 500, 500)}
+    )
+    assert (
+        pm_mod._raise_wechat_window(
+            555,
+            {"window_id": 2, "title": "Moments", "bounds": Rect(0, 0, 400, 500)},
         )
-        assert (
-            pm_mod._raise_wechat_window(
-                555,
-                {"window_id": 2, "title": "Moments", "bounds": Rect(0, 0, 400, 500)},
-            )
-            is True
-        )
+        is True
+    )
     assert ax_calls == []
 
     # Auto-calibrated scroll polarity invalidates when transport flips routed <-> hid
     monkeypatch.setattr(wx_ax, "_get_running_wechat_pid", lambda required=False: 555)
     monkeypatch.setattr(wx_ax, "_CACHED_UPWARD_SCROLL_SIGN", -1)
     monkeypatch.setattr(wx_ax, "_CALIBRATED_SIGN_TRANSPORT", (-1, "routed"))
-    with wx_in.delivery_mode_override("foreground"):
-        wx_ax._sync_scroll_calibration_transport()
-        assert wx_ax._CACHED_UPWARD_SCROLL_SIGN is None
+    monkeypatch.setattr(wx_ax, "is_routed_backend_available", lambda: False)
+    wx_ax._sync_scroll_calibration_transport()
+    assert wx_ax._CACHED_UPWARD_SCROLL_SIGN is None
 
 
 def test_hid_lease_overlapping_panel_and_post_lease_slps_reacquire(
@@ -598,7 +630,7 @@ def test_collapsed_sidebar_moments_and_occluded_aux_window_routing(
     """
     Regression test:
     1. Collapsed narrow sidebar (`sb_w < 110pt`) in `_open_moments_timeline` must NOT call
-       `_trigger_window_moments_menu()` or raise `foreground_required` in strict `background` mode.
+       `_trigger_window_moments_menu()` during background execution.
     2. `focus_and_type_search` must anchor `Cmd+F` to `main_wid` even when `last_keyboard_wid`
        points to a still-open auxiliary `SearchMsgWindow`.
     3. `add_contact_by_wechat_id_utils._close_window_if_open` must route `Cmd+W` to the
@@ -659,10 +691,9 @@ def test_collapsed_sidebar_moments_and_occluded_aux_window_routing(
         lambda _w: WindowSnapshot(100, "Weixin", narrow_bounds, None, narrow_img),
     )
     monkeypatch.setattr(pm_mod, "ocr_region", lambda *_a, **_kw: [])
-    with wx_in.delivery_mode_override("background"):
-        tl_win, _, is_st, _ = pm_mod._open_moments_timeline(555)
-        assert tl_win["window_id"] == 100
-        assert is_st is False
+    tl_win, _, is_st, _ = pm_mod._open_moments_timeline(555)
+    assert tl_win["window_id"] == 100
+    assert is_st is False
 
     # 2. focus_and_type_search sends Cmd+F to main_wid (100) even if last_keyboard_wid == 250
     wx_in._INPUT_STATE.last_keyboard_wid = 250
@@ -800,7 +831,12 @@ def test_open_chat_first_screen_sidebar_turn_cache_and_fresh_thread(
         lambda _p, wid: next((w for w in wins if w["window_id"] == wid), None),
     )
     monkeypatch.setattr(wx_in, "_set_window_location", lambda *_a: None)
-    monkeypatch.setattr(wx_in, "_post_slps_focus", lambda *_a, **_kw: 0)
+    slps_count = {"n": 0}
+    monkeypatch.setattr(
+        wx_in,
+        "_post_slps_focus",
+        lambda *_a, **_kw: (slps_count.__setitem__("n", slps_count["n"] + 1) or 0),
+    )
 
     clicked_wids: list[int] = []
     monkeypatch.setattr(
@@ -819,11 +855,12 @@ def test_open_chat_first_screen_sidebar_turn_cache_and_fresh_thread(
     )
     monkeypatch.setattr(wx_ax, "ocr_region", lambda *_a, **_kw: [row_box])
 
-    # Case A: inside wechat_turn_cache() (_MainWindowCacheEntry dataclass)
+    # Case A: inside wechat_turn_cache() (_MainWindowCacheEntry dataclass) -> zero SLPS on sidebar click!
     with wx_ax.wechat_turn_cache():
         res_a = wx_ax.open_chat_for_contact("File Transfer")
     assert res_a == {"chat_name": "File Transfer"}
     assert set(clicked_wids) == {11}
+    assert slps_count["n"] == 0
 
     # Case B: fresh thread without wechat_turn_cache()
     clicked_wids.clear()

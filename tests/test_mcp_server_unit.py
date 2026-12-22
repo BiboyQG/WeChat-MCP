@@ -1111,10 +1111,9 @@ def test_mcp_server_surfaces_structured_wechat_operation_errors(
 
     def fail_files(_files, **_kw):
         raise WeChatOperationError(
-            "foreground_required",
-            "Foreground interaction required",
-            hint="Use --delivery-mode auto",
-            extra={"reason": "file_panel"},
+            "ui_target_out_of_bounds",
+            "Target outside WeChat window",
+            extra={"reason": "external_system_window"},
         )
 
     monkeypatch.setattr(server_mod, "send_files", fail_files)
@@ -1129,11 +1128,11 @@ def test_mcp_server_surfaces_structured_wechat_operation_errors(
         file_paths=["/tmp/a.txt"],
     )
     assert r_reply["ok"] is False
-    assert r_reply["error_code"] == "foreground_required"
+    assert r_reply["error_code"] == "ui_target_out_of_bounds"
     assert r_reply["sent"] is True
     assert r_reply["sent_messages"] == ["hello"]
     assert r_reply["sent_files"] == []
-    assert r_reply["reason"] == "file_panel"
+    assert r_reply["reason"] == "external_system_window"
 
     # Nested catch sites re-raise WeChatOperationError instead of downgrading to fallback errors
     import wechat_mcp.add_contact_by_wechat_id_utils as add_mod
@@ -1173,28 +1172,26 @@ def test_mcp_server_surfaces_structured_wechat_operation_errors(
     assert e_ver.value.error_code == "window_sharing_disabled"
 
 
-def test_mcp_server_cli_delivery_mode_flag(
+def test_mcp_server_cli_unified_mode_has_no_delivery_mode_flag(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import wechat_mcp.wechat_input as wx_in
-
-    monkeypatch.setattr(wx_in, "_CONFIGURED_DELIVERY_MODE", None)
-    configured: list[str] = []
+    started: list[dict[str, Any]] = []
     monkeypatch.setattr(
         server_mod.mcp,
         "run",
-        lambda **_kw: configured.append(server_mod.get_delivery_mode()),
+        lambda **kw: started.append(dict(kw)),
     )
+    monkeypatch.setattr(sys, "argv", ["wechat-mcp", "--transport", "stdio"])
+    server_mod.main()
+    assert started == [{}]
+
     monkeypatch.setattr(
         sys,
         "argv",
         ["wechat-mcp", "--transport", "stdio", "--delivery-mode", "background"],
     )
-    try:
+    with pytest.raises(SystemExit):
         server_mod.main()
-        assert configured == ["background"]
-    finally:
-        server_mod.set_delivery_mode(None)
 
 
 

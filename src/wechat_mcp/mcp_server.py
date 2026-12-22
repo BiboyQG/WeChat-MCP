@@ -49,15 +49,12 @@ from .search_chat_messages_utils import (
 )
 from .wechat_accessibility import (
     get_current_chat_name,
-    get_delivery_mode,
     inspect_recent_chats,
     is_same_chat_name,
     open_chat_for_contact,
-    set_delivery_mode,
     wechat_turn_cache,
 )
 from .wechat_errors import find_wechat_operation_error
-from .wechat_input import VALID_DELIVERY_MODES
 
 try:
     _PACKAGE_VERSION = version("wechat-mcp-server")
@@ -1321,20 +1318,8 @@ def main() -> None:
         default=8000,
         help="Bind port for streamable-http and sse transports (default: 8000)",
     )
-    parser.add_argument(
-        "--delivery-mode",
-        choices=list(VALID_DELIVERY_MODES),
-        default=None,
-        help=(
-            "GUI event delivery mode: 'auto' (default, background window-routed input "
-            "with brief focus handoff/restore only when macOS WindowServer requires it), "
-            "'background' (strict zero-focus-steal background mode), or 'foreground' "
-            "(classic foreground activation). Overrides WECHAT_MCP_DELIVERY_MODE."
-        ),
-    )
 
     args = parser.parse_args()
-    effective_delivery_mode = set_delivery_mode(args.delivery_mode)
 
     if args.mcp_debug:
         logging.getLogger().setLevel(logging.DEBUG)
@@ -1357,7 +1342,6 @@ def main() -> None:
 
     logger.info("Starting WeChat Helper MCP Server")
     logger.info("Transport: %s", args.transport)
-    logger.info("Delivery mode: %s", effective_delivery_mode)
     logger.info("MCP Debug mode: %s", args.mcp_debug)
 
     if args.transport == "stdio":

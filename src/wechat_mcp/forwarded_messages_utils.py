@@ -27,9 +27,10 @@ from . import wechat_accessibility as _wx_ax
 from .logging_config import logger
 from .wechat_errors import find_wechat_operation_error
 from .wechat_input import (
-    is_background_delivery_enabled,
     is_in_foreground_lease,
     is_live_wechat_pid,
+    is_routed_backend_available,
+    passive_click_context,
     target_window_context,
 )
 from .wechat_accessibility import (
@@ -1885,7 +1886,7 @@ def _find_matching_ax_window(
 
 def _raise_window_by_id(pid: int, target_win: dict[str, Any]) -> None:
     if (
-        is_background_delivery_enabled()
+        is_routed_backend_available()
         and not is_in_foreground_lease()
         and is_live_wechat_pid(pid)
     ):
@@ -1987,7 +1988,7 @@ def _close_owned_popup_window(
         return _get_live_popup() is None
 
     prefer_bg_close = (
-        is_background_delivery_enabled()
+        is_routed_backend_available()
         and not is_in_foreground_lease()
         and is_live_wechat_pid(pid)
     )
@@ -1998,7 +1999,8 @@ def _close_owned_popup_window(
         # Stage 1: click popup title bar safely (only if unoccluded) + press Escape when frontmost
         b1: Rect = live["bounds"]
         if _is_point_unoccluded_for_window(wins1, popup_wid, b1.center[0], b1.y + 14.0):
-            click_screen_point(b1.center[0], b1.y + 14.0)
+            with passive_click_context():
+                click_screen_point(b1.center[0], b1.y + 14.0)
             time.sleep(0.06)
         cur_wins = list_wechat_windows(pid)
         if prefer_bg_close or (cur_wins and cur_wins[0]["window_id"] == popup_wid):

@@ -87,9 +87,6 @@ wechat-mcp --transport sse --host 127.0.0.1 --port 8000
 
 # Protocol debugging
 wechat-mcp --mcp-debug --transport stdio
-
-# Strict zero-focus-steal background mode
-wechat-mcp --delivery-mode background --transport stdio
 ```
 
 Without an install, prefix the command with `uvx --from git+https://github.com/BiboyQG/WeChat-MCP`. From a clone, use `uv run wechat-mcp`.
@@ -99,7 +96,6 @@ Without an install, prefix the command with `uvx --from git+https://github.com/B
 | `--transport` | `stdio` | `stdio`, `streamable-http`, or `sse` |
 | `--host` | `127.0.0.1` | Bind host for `streamable-http` and `sse` |
 | `--port` | `8000` | Bind port for `streamable-http` and `sse` |
-| `--delivery-mode` | `auto` (or `WECHAT_MCP_DELIVERY_MODE`) | `auto` (background window-routed input with brief automatic focus handoff/restore only when macOS WindowServer requires it), `background` (strict zero-focus-steal mode), or `foreground` (classic foreground activation) |
 | `--mcp-debug` | off | DEBUG-level logs, with function names and line numbers, for the server and the `mcp`, `anyio`, `httpx`, and `httpcore` loggers |
 
 Tool calls run one at a time. A single lock guards all WeChat window and clipboard interaction, so concurrent calls from a client queue up instead of interleaving.
@@ -108,15 +104,12 @@ Tool calls run one at a time. A single lock guards all WeChat window and clipboa
 
 | Environment variable | Default | Effect |
 | --- | --- | --- |
-| `WECHAT_MCP_DELIVERY_MODE` | `auto` | GUI event delivery mode (`auto`, `background`, or `foreground`). Overridden by `--delivery-mode`. |
 | `WECHAT_MCP_LOG_DIR` | `logs` under the current working directory | Directory for `wechat_mcp.log`. When the working directory is read-only, the server falls back to `~/Library/Logs/wechat_mcp`. |
 | `WECHAT_MCP_DOWNLOAD_DIR` | `~/Library/Caches/wechat_mcp/downloads` | Default `output_dir` for [`download_chat_media`](#download_chat_media). |
 
-### Background delivery modes
+### Background window-routed execution
 
-- **`auto` (default):** Executes pointer clicks, pixel scrolling, right-click context menus (`layer=21`), auxiliary `layer=0` dialogs (`Chat History`, `SessionPickerWindow`, `Moments` text composer), and clipboard-free Unicode typing directly against WeChat's background windows without activating WeChat or moving your cursor. When opening a chat, it checks the visible sidebar and performs a bounded background sidebar scroll first. Only operations that macOS `WindowServer` hides while inactive (`Cmd+F` `hidesOnDeactivate` global search dropdowns, 1-on-1 Contact Profile Card popovers, and sandboxed Powerbox `NSOpenPanel` / `NSSavePanel` sheets) briefly activate WeChat and immediately restore your prior frontmost app on completion.
-- **`background`:** Never activates or unhides WeChat and never moves your cursor. Any step requiring a `WindowServer` foreground-only popover or system file sheet refuses cleanly with `error_code: "foreground_required"` and an actionable `hint`.
-- **`foreground`:** Classic desktop-global `kCGHIDEventTap` mode that brings WeChat to the foreground on each tool call.
+Tools execute pointer clicks, pixel scrolling, right-click context menus (`layer=21`), auxiliary `layer=0` dialogs (`Chat History`, `SessionPickerWindow`, `Moments` text composer), `nav_rail` tab switching, and clipboard-free Unicode typing directly against WeChat's background windows without activating WeChat or moving your cursor. Pure navigation and button clicks skip `SLPS` key-window promotion so WeChat's window controls stay visually inactive, while input-focus and context-menu clicks promote key-window routing on demand. Only the narrow steps that macOS `WindowServer` / Cocoa strictly block while inactive (`Cmd+F` `hidesOnDeactivate` global search dropdowns, 1-on-1 Contact Profile Card popovers, and sandboxed Powerbox `NSOpenPanel` / `NSSavePanel` sheets) wait for a brief keyboard-typing pause, borrow foreground focus for that micro-step, and immediately restore your prior frontmost app.
 
 Logging goes to two places:
 
@@ -140,7 +133,6 @@ The server exposes eleven tools: five that read and six that send or edit.
 | `screen_recording_denied` | macOS Screen & System Audio Recording permission has not been granted to the host app. |
 | `window_sharing_disabled` | WeChat set `kCGWindowSharingState = 0` (`NSWindowSharingNone`), causing macOS to return all-black window captures (commonly triggered by WeChat's *"Hide current window when taking screenshot"* / `截图时隐藏当前窗口` setting). |
 | `app_hidden` / `window_minimized` / `window_on_other_space` | WeChat is hidden (`Cmd+H`), minimized to the Dock (`Cmd+M`), or located on another macOS Desktop Space where `WindowServer` cannot render its live backing buffer. |
-| `foreground_required` | Returned in `--delivery-mode background` when an operation requires a `WindowServer` foreground-only popover (`Cmd+F` global search, Contact Profile Card) or macOS `NSOpenPanel` / `NSSavePanel` sheet. |
 | `unexpected_error` | Any other exception. `error` holds its message. |
 
 **Chat names.** `fetch_messages_by_chat`, `get_chat_info`, `download_chat_media`, `reply_to_messages_by_chat`, and `forward_message_by_chat` (for its source chat) resolve a chat name the same way. The open chat is reused when its title matches case-insensitively. Otherwise the tool looks in the sidebar, then in global search, where it prefers an **exact name match** in `"Contacts"`, then `"Group Chats"`, and ignores `"Chat History"`, `"Official Accounts"`, and `"More"`. On a miss it returns:
@@ -533,11 +525,10 @@ Provides the native macOS visual perception layer replacing broken internal AX w
 
 ### `wechat_input.py` & `wechat_errors.py`
 
-Implement background window-routed event delivery, foreground focus handoff leases, and structured diagnostic errors:
+Implement background window-routed event delivery, intent-driven `SLPS` key-window promotion, short foreground focus-borrow leases, and structured diagnostic errors:
 
-- `set_delivery_mode` / `get_delivery_mode` / `delivery_mode_override` - Resolve `auto`, `background`, and `foreground` delivery modes across CLI flags, `WECHAT_MCP_DELIVERY_MODE`, and thread-local overrides.
-- `resolve_target_window_at_point` / `target_window_context` / `post_routed_click` / `post_routed_scroll` / `post_routed_key` / `type_routed_unicode_text` / `cleanup_turn_input_state` - Hit-test WeChat `CGWindow`s by `(-layer, z_order)`, stamp window-local coordinates (`CGEventSetWindowLocation`) and window/group routing fields, manage per-window `SLPS` key focus, type UTF-16 surrogate-safe Unicode strings with `Shift+Return` soft newlines without touching `NSPasteboard`, and release background focus state at turn exit.
-- `require_foreground_session` / `WeChatOperationError` - Gate `WindowServer` foreground-only popovers and Powerbox file dialogs (briefly activating WeChat and restoring the user's prior frontmost app in `auto` mode, or refusing with `foreground_required` in `background` mode).
+- `resolve_target_window_at_point` / `target_window_context` / `passive_click_context` / `post_routed_click` / `post_routed_scroll` / `post_routed_key` / `type_routed_unicode_text` / `cleanup_turn_input_state` - Hit-test WeChat `CGWindow`s by `(-layer, z_order)`, stamp window-local coordinates (`CGEventSetWindowLocation`) and window/group routing fields, promote per-window `SLPS` key focus only on input-focus and context-menu intents (skipping `SLPS` on passive navigation clicks), type UTF-16 surrogate-safe Unicode strings with `Shift+Return` soft newlines without touching `NSPasteboard`, and release background focus state at turn exit.
+- `require_foreground_session` / `WeChatOperationError` - Gate `WindowServer` foreground-only popovers and Powerbox file dialogs by waiting for a brief user typing pause, borrowing frontmost status for the micro-step, and restoring the user's prior active app immediately afterward.
 
 ### `wechat_accessibility.py`
 
@@ -669,8 +660,7 @@ claude plugin validate --strict .
 | Mouse clicks, keyboard shortcuts, or `NSOpenPanel` interactions fail with accessibility permission errors | Enable **Accessibility** for your terminal or MCP host app, then restart it. See [Permissions](#permissions). |
 | `CGWindow` captures return blank frames, or `error_code` is `screen_recording_denied` | Enable **Screen & System Audio Recording** for the same app, then restart it so macOS applies the updated screen-capture entitlement. |
 | Tool returns `window_sharing_disabled` (pure black window capture with `kCGWindowSharingState = 0`) | In WeChat **Settings → General** / **Shortcuts** (`设置 → 通用 / 快捷键`), uncheck **"Hide current window when taking screenshot"** (`截图时隐藏当前窗口`), or disable enterprise DLP screenshot-blocking software. |
-| Tool returns `window_minimized`, `app_hidden`, or `window_on_other_space` | Unminimize WeChat from the Dock, unhide it (`Cmd+H` in `background` mode; `auto` mode unhides automatically), and keep the WeChat window on the active macOS Desktop Space (it can sit behind other windows or at the edge of a display). |
-| Tool returns `foreground_required` in `--delivery-mode background` | Switch to `--delivery-mode auto` (`WECHAT_MCP_DELIVERY_MODE=auto`) to allow sub-second focus handoff with automatic focus restore, or open the target chat in WeChat's visible sidebar beforehand. |
+| Tool returns `window_minimized`, `app_hidden`, or `window_on_other_space` | Unminimize WeChat from the Dock and keep the WeChat window on the active macOS Desktop Space (`Cmd+H` hidden state is unhidden automatically without stealing focus; WeChat can sit behind other windows or at the edge of a display). |
 | WeChat is not found (`wechat_not_running`) | Start WeChat and sign in before calling a tool, with its main window (`Weixin` / `微信`) open. The bundle identifier is `com.tencent.xinWeChat`. |
 | A chat or contact is not found | Name matching is exact (case-insensitive). The server returns similar `candidates`; pick the right one from the list and retry. |
 

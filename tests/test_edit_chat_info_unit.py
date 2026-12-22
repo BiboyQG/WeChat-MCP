@@ -1162,7 +1162,7 @@ def test_open_chat_for_contact_scrolls_sidebar_when_expected_kind_is_set(
     snap = make_snapshot(img, window_id=1)
     monkeypatch.setattr(wx_ax, "find_chat_element_by_name", wx_ax._ORIG_FIND_CHAT_ELEMENT_BY_NAME)
     monkeypatch.setattr(wx_ax, "collect_chat_elements", wx_ax._ORIG_COLLECT_CHAT_ELEMENTS)
-    monkeypatch.setattr(wx_ax, "is_background_delivery_enabled", lambda: True)
+    monkeypatch.setattr(wx_ax, "is_routed_backend_available", lambda: True)
     monkeypatch.setattr(wx_ax, "_resolve_routed_wechat_pid", lambda: 777)
     monkeypatch.setattr(wx_ax, "activate_wechat", lambda: 777)
     monkeypatch.setattr(wx_ax, "find_main_wechat_window", lambda _p: {"window_id": 1, "bounds": snap.bounds})
@@ -1182,6 +1182,81 @@ def test_open_chat_for_contact_scrolls_sidebar_when_expected_kind_is_set(
     res = wx_ax.open_chat_for_contact("iclr2027 开会", expected_kind="group")
     assert res == {"chat_name": "iclr2027 开会"}
     assert scrolled_calls == ["iclr2027 开会"]
+
+
+def test_modal_and_overlay_escape_pins_target_window_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from conftest import make_snapshot
+    import wechat_mcp.wechat_input as wx_in
+
+    escape_targets: list[tuple[int, int] | None] = []
+    monkeypatch.setattr(
+        eci,
+        "press_escape",
+        lambda: escape_targets.append(getattr(wx_in._INPUT_STATE, "pinned_target", None)),
+    )
+    monkeypatch.setattr(eci.time, "sleep", lambda _s: None)
+
+    modal_img = Image.new("RGB", (320, 200), (42, 42, 44))
+    modal_win = {
+        "window_id": 77,
+        "title": "",
+        "layer": 3,
+        "bounds": Rect(300, 200, 320, 200),
+    }
+    modal_snap = WindowSnapshot(77, "", modal_win["bounds"], None, modal_img)
+    monkeypatch.setattr(eci, "capture_window", lambda _w: modal_snap)
+    monkeypatch.setattr(
+        eci,
+        "ocr_region",
+        lambda _s, _r=None: [
+            OCRTextBox("修改群聊名称？", Rect(30.0, 24.0, 140.0, 18.0), 0.99)
+        ],
+    )
+
+    with pytest.raises(ChatInfoEditError) as exc_info:
+        eci._handle_new_modal_dialog(
+            555,
+            modal_win,
+            value="Nope",
+            forbid_group_name=True,
+        )
+    assert exc_info.value.error_code == "safety_abort_group_name"
+    assert escape_targets == [(555, 77)]
+
+    # _close_drawer_and_overlays: layer=21 menu keeps existing keyboard host (None override),
+    # layer=3 modal pins wid=88, and overlay drawer close pins wid=99.
+    escape_targets.clear()
+    overlay_rounds = [
+        [{"window_id": 66, "title": "", "layer": 21, "bounds": Rect(400, 200, 140, 120)}],
+        [{"window_id": 88, "title": "", "layer": 3, "bounds": Rect(320, 180, 300, 220)}],
+        [],
+    ]
+    monkeypatch.setattr(
+        eci,
+        "list_wechat_overlay_windows",
+        lambda *_a, **_kw: overlay_rounds.pop(0) if overlay_rounds else [],
+    )
+    ov_drawer_img = Image.new("RGB", (300, 600), (42, 42, 44))
+    ov_drawer_snap = make_snapshot(ov_drawer_img, window_id=99)
+    open_calls = {"n": 0}
+
+    def fake_capture_open_drawer(*_a, **_kw):
+        open_calls["n"] += 1
+        if open_calls["n"] == 1:
+            return (
+                ov_drawer_snap,
+                Rect(0.0, 0.0, 300.0, 600.0),
+                [OCRTextBox("聊天信息 (8)", Rect(90.0, 16.0, 96.0, 18.0), 0.99)],
+                True,
+            )
+        return None
+
+    monkeypatch.setattr(eci, "_capture_open_drawer", fake_capture_open_drawer)
+    eci._close_drawer_and_overlays(555, set(), (800.0, 26.0))
+    assert escape_targets == [None, (555, 88), (555, 99)]
+
 
 
 

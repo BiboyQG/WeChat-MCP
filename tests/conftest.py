@@ -13,10 +13,6 @@ if "WECHAT_MCP_LOG_DIR" not in os.environ:
     os.environ["WECHAT_MCP_LOG_DIR"] = _PYTEST_LOG_DIR
     atexit.register(shutil.rmtree, _PYTEST_LOG_DIR, ignore_errors=True)
 
-# Sanitize inherited shell WECHAT_MCP_DELIVERY_MODE so unit tests run deterministically
-# under the default 'auto' mode unless an individual test overrides it explicitly.
-os.environ.pop("WECHAT_MCP_DELIVERY_MODE", None)
-
 import mcp.client.stdio as _mcp_stdio
 
 # Forward WECHAT_MCP_LOG_DIR through MCP's stdio subprocess env allowlist so

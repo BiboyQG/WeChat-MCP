@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 import re
 import time
@@ -29,7 +30,11 @@ from .wechat_accessibility import (
     press_escape,
     press_return,
 )
-from .wechat_input import require_foreground_session
+from .wechat_input import (
+    passive_click_context,
+    require_foreground_session,
+    target_window_context,
+)
 from .wechat_vision import (
     EXCLUDED_MAIN_WINDOW_TITLES,
     OCRTextBox,
@@ -921,7 +926,8 @@ def _open_chat_info_drawer(
     more_screen = main_snap.to_screen_point(more_lx, more_ly)
 
     pre_overlays = _snapshot_overlay_ids(pid, min_width=120.0, min_height=80.0)
-    click_screen_point(more_screen[0], more_screen[1])
+    with passive_click_context():
+        click_screen_point(more_screen[0], more_screen[1])
     opened = poll_until(
         lambda: _capture_open_drawer(
             pid,
@@ -964,7 +970,16 @@ def _close_drawer_and_overlays(
         )
         if not extra:
             break
-        press_escape()
+        top_win = min(
+            enumerate(extra),
+            key=lambda pair: (-int(pair[1].get("layer", 0)), pair[0]),
+        )[1]
+        top_wid = int(top_win.get("window_id", 0))
+        if top_wid > 0 and int(top_win.get("layer", 0)) < 20:
+            with target_window_context(pid, top_wid):
+                press_escape()
+        else:
+            press_escape()
         dismissed_extra = True
         time.sleep(0.15)
 
@@ -986,38 +1001,46 @@ def _close_drawer_and_overlays(
         if opened is None:
             return probed_main[-1] if probed_main else None
         snap, drawer_rect, _, is_ov = opened
-        if is_ov:
-            press_escape()
-        elif attempt == 0:
-            pane_left: float | None
-            if chat_pane_x is not None:
-                pane_left = float(chat_pane_x)
-            else:
-                try:
-                    pane_left = float(
-                        detect_main_window_layout(snap.image_1x).chat_pane.x
-                    )
-                except (RuntimeError, ValueError):
-                    pane_left = None
-            if pane_left is None:
+        with (
+            target_window_context(pid, snap.window_id)
+            if snap.window_id > 0
+            else contextlib.nullcontext()
+        ):
+            if is_ov:
                 press_escape()
-            else:
-                uncovered_w = drawer_rect.x - pane_left
-                safe_ly = min(max(64.0, snap.bounds.height * 0.25), 110.0)
-                if uncovered_w >= 56.0:
-                    safe_lx = max(pane_left + 20.0, drawer_rect.x - 32.0)
-                    sx, sy = snap.to_screen_point(safe_lx, safe_ly)
-                    click_screen_point(sx, sy)
-                elif uncovered_w >= 24.0:
-                    safe_lx = (pane_left + drawer_rect.x) * 0.5
-                    sx, sy = snap.to_screen_point(safe_lx, safe_ly)
-                    click_screen_point(sx, sy)
+            elif attempt == 0:
+                pane_left: float | None
+                if chat_pane_x is not None:
+                    pane_left = float(chat_pane_x)
                 else:
+                    try:
+                        pane_left = float(
+                            detect_main_window_layout(snap.image_1x).chat_pane.x
+                        )
+                    except (RuntimeError, ValueError):
+                        pane_left = None
+                if pane_left is None:
                     press_escape()
-        elif more_screen[0] < snap.bounds.x + drawer_rect.x:
-            click_screen_point(more_screen[0], more_screen[1])
-        else:
-            press_escape()
+                else:
+                    uncovered_w = drawer_rect.x - pane_left
+                    safe_ly = min(max(64.0, snap.bounds.height * 0.25), 110.0)
+                    if uncovered_w >= 56.0:
+                        safe_lx = max(pane_left + 20.0, drawer_rect.x - 32.0)
+                        sx, sy = snap.to_screen_point(safe_lx, safe_ly)
+                        with passive_click_context():
+                            click_screen_point(sx, sy)
+                    elif uncovered_w >= 24.0:
+                        safe_lx = (pane_left + drawer_rect.x) * 0.5
+                        sx, sy = snap.to_screen_point(safe_lx, safe_ly)
+                        with passive_click_context():
+                            click_screen_point(sx, sy)
+                    else:
+                        press_escape()
+            elif more_screen[0] < snap.bounds.x + drawer_rect.x:
+                with passive_click_context():
+                    click_screen_point(more_screen[0], more_screen[1])
+            else:
+                press_escape()
         time.sleep(0.20)
     return None
 
@@ -1124,7 +1147,8 @@ def _handle_new_modal_dialog(
     d_snap = capture_window(dialog_win)
     d_boxes = ocr_region(d_snap)
     if forbid_group_name and contains_forbidden_group_name_prompt(d_boxes):
-        press_escape()
+        with target_window_context(pid, int(dialog_win["window_id"])):
+            press_escape()
         time.sleep(0.12)
         raise ChatInfoEditError(
             "safety_abort_group_name",
@@ -1180,26 +1204,31 @@ def _handle_new_modal_dialog(
                 )
                 in_lx = max(24.0, d_snap.bounds.width * 0.34)
         in_sx, in_sy = d_snap.to_screen_point(in_lx, in_ly)
-        click_screen_point(in_sx, in_sy)
-        time.sleep(0.08)
-        _write_or_clear_input(value)
-        time.sleep(0.08)
+        with target_window_context(pid, int(dialog_win["window_id"])):
+            click_screen_point(in_sx, in_sy)
+            time.sleep(0.08)
+            _write_or_clear_input(value)
+            time.sleep(0.08)
         d_snap = capture_window(dialog_win)
         d_boxes = ocr_region(d_snap)
 
-    err_txt = find_save_error_notice(d_boxes)
-    if err_txt is not None:
-        press_escape()
-        raise ChatInfoEditError("save_failed", f"WeChat reported save error: {err_txt}")
+    with target_window_context(pid, int(dialog_win["window_id"])):
+        err_txt = find_save_error_notice(d_boxes)
+        if err_txt is not None:
+            press_escape()
+            raise ChatInfoEditError(
+                "save_failed", f"WeChat reported save error: {err_txt}"
+            )
 
-    confirm_box = find_bottom_action_box(
-        d_boxes, _CONFIRM_LABELS, min_y=d_snap.bounds.height * 0.35
-    )
-    if confirm_box is not None:
-        csx, csy = d_snap.rect_to_screen_center(confirm_box.rect)
-        click_screen_point(csx, csy)
-    else:
-        press_return()
+        confirm_box = find_bottom_action_box(
+            d_boxes, _CONFIRM_LABELS, min_y=d_snap.bounds.height * 0.35
+        )
+        if confirm_box is not None:
+            csx, csy = d_snap.rect_to_screen_center(confirm_box.rect)
+            with passive_click_context():
+                click_screen_point(csx, csy)
+        else:
+            press_return()
     time.sleep(0.24)
 
 

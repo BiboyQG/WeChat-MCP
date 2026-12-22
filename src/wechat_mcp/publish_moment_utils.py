@@ -34,9 +34,10 @@ import Quartz
 from .logging_config import logger
 from .wechat_errors import find_wechat_operation_error
 from .wechat_input import (
-    is_background_delivery_enabled,
     is_in_foreground_lease,
     is_live_wechat_pid,
+    is_routed_backend_available,
+    passive_click_context,
     require_foreground_session,
     target_window_context,
 )
@@ -494,7 +495,7 @@ def _raise_wechat_window(pid: int, win_info: dict[str, Any]) -> bool:
     matching on title/bounds so clicks and pastes never hit an occluding main window.
     """
     if (
-        is_background_delivery_enabled()
+        is_routed_backend_available()
         and not is_in_foreground_lease()
         and is_live_wechat_pid(pid)
     ):
@@ -1017,7 +1018,7 @@ def _open_moments_timeline(
             _trigger_window_moments_menu()
             time.sleep(0.2)
         b: Rect = standalone["bounds"]
-        with target_window_context(pid, int(standalone["window_id"])):
+        with target_window_context(pid, int(standalone["window_id"])), passive_click_context():
             click_screen_point(b.center[0], b.y + 12.0)
         time.sleep(0.2)
         return standalone, None, True, False
@@ -1068,7 +1069,7 @@ def _open_moments_timeline(
             for idx in candidate_indices:
                 slot_x, slot_y, _ = nav_slots[idx]
                 attempted_switch = True
-                with target_window_context(pid, int(main_win["window_id"])):
+                with target_window_context(pid, int(main_win["window_id"])), passive_click_context():
                     click_screen_point(*main_snap.to_screen_point(slot_x, slot_y))
                 time.sleep(0.45)
 
@@ -1136,7 +1137,7 @@ def _open_moments_timeline(
     if not _is_discover_row_selected(
         main_snap.image_1x, target_row_rect, sidebar_span=(sb_x, sb_x + sb_w)
     ):
-        with target_window_context(pid, int(main_win["window_id"])):
+        with target_window_context(pid, int(main_win["window_id"])), passive_click_context():
             click_screen_point(*main_snap.rect_to_screen_center(target_row_rect))
         time.sleep(0.4)
         standalone = _find_standalone_moments_window(pid)
@@ -1180,7 +1181,8 @@ def _restore_chats_tab_if_switched(
             with target_window_context(pid, main_wid):
                 if restore_slot is not None and main_win is not None:
                     b: Rect = main_win["bounds"]
-                    click_screen_point(b.x + restore_slot[0], b.y + restore_slot[1])
+                    with passive_click_context():
+                        click_screen_point(b.x + restore_slot[0], b.y + restore_slot[1])
                 else:
                     send_key_with_modifiers(KEY_1, Quartz.kCGEventFlagMaskCommand)
         elif pid is None:
@@ -1286,7 +1288,7 @@ def _open_or_reuse_text_composer(
             sx,
             sy,
         )
-        with target_window_context(pid, tl_snap.window_id):
+        with target_window_context(pid, tl_snap.window_id), passive_click_context():
             long_press_screen_point(sx, sy, hold_seconds=1.4)
         time.sleep(0.35)
 
@@ -1307,7 +1309,7 @@ def _open_or_reuse_text_composer(
                 "Retrying Moments camera long-press at fallback local=(%.1f, 28.0)",
                 fallback_x,
             )
-            with target_window_context(pid, retry_snap.window_id):
+            with target_window_context(pid, retry_snap.window_id), passive_click_context():
                 long_press_screen_point(fsx, fsy, hold_seconds=1.4)
             time.sleep(0.35)
             found = _wait_for_composer_window(pid, before_wids, timeout=2.5)
@@ -1618,7 +1620,8 @@ def publish_moment(
             logger.info(
                 "Clicking 'Post' button in Moments composer at %s", post_box.rect
             )
-            click_screen_point(*refreshed_snap.rect_to_screen_center(post_box.rect))
+            with passive_click_context():
+                click_screen_point(*refreshed_snap.rect_to_screen_center(post_box.rect))
 
             closed = poll_until(
                 lambda: True

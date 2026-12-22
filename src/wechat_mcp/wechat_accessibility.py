@@ -42,20 +42,17 @@ from Quartz import (
 from .logging_config import logger
 from .wechat_errors import WeChatOperationError, find_wechat_operation_error
 from .wechat_input import (
-    DeliveryMode,
     cleanup_turn_input_state,
     clear_routed_focused_text,
-    delivery_mode_override,
-    get_delivery_mode,
-    is_background_delivery_enabled,
     is_hid_lease_active,
     is_in_foreground_lease,
     is_live_wechat_pid,
+    is_routed_backend_available,
+    passive_click_context,
     post_routed_click,
     post_routed_key,
     post_routed_scroll,
     require_foreground_session,
-    set_delivery_mode,
     target_window_context,
     type_routed_unicode_text,
 )
@@ -456,7 +453,7 @@ def _resolve_routed_wechat_pid() -> int | None:
     no `allow_hid_input=True` external system dialog lease is active, and `CGEventPost`
     has not been monkeypatched by unit tests.
     """
-    if not is_background_delivery_enabled():
+    if not is_routed_backend_available():
         return None
     if is_hid_lease_active():
         return None
@@ -470,9 +467,9 @@ def _resolve_routed_wechat_pid() -> int | None:
 
 def activate_wechat() -> int:
     """
-    Return WeChat's PID, keeping WeChat in the background when `auto` / `background`
-    delivery is active (outside an explicit foreground lease) and bringing WeChat
-    to the foreground only in `foreground` mode or inside `require_foreground_session`.
+    Return WeChat's PID without stealing frontmost focus (unhiding silently if WeChat was
+    hidden via `Cmd+H`), activating WeChat only inside an active `require_foreground_session`
+    lease or if background routing symbols are unavailable.
     """
     global _LAST_ACTIVATE_WAS_ALREADY_ACTIVE
     apps = AppKit.NSRunningApplication.runningApplicationsWithBundleIdentifier_(
@@ -488,23 +485,15 @@ def activate_wechat() -> int:
 
     app = apps[0]
     pid = int(app.processIdentifier())
-    if is_background_delivery_enabled() and not is_in_foreground_lease():
+    if is_routed_backend_available() and not is_in_foreground_lease():
         is_hidden_fn = getattr(app, "isHidden", None)
-        if (
-            get_delivery_mode() == "auto"
-            and callable(is_hidden_fn)
-            and bool(is_hidden_fn())
-        ):
+        if callable(is_hidden_fn) and bool(is_hidden_fn()):
             unhide_fn = getattr(app, "unhide", None)
             if callable(unhide_fn):
                 unhide_fn()
                 time.sleep(0.08)
         _LAST_ACTIVATE_WAS_ALREADY_ACTIVE = True
-        logger.debug(
-            "Resolved WeChat in background without activation (mode=%s, pid=%s)",
-            get_delivery_mode(),
-            pid,
-        )
+        logger.debug("Resolved WeChat in background without activation (pid=%s)", pid)
         return pid
 
     is_active_fn = getattr(app, "isActive", None)
@@ -1030,7 +1019,7 @@ def paste_text(text: str, select_all: bool = False) -> None:
     When background window-routed delivery is active, types Unicode directly via
     `CGEventKeyboardSetUnicodeString` + `CGEventPostToPid` without touching
     `NSPasteboard`; falls back to lossless `NSPasteboard` + `Cmd+V` for control
-    characters, external system file dialogs, or `foreground` mode.
+    characters or external system file dialogs.
     """
     invalidate_main_window_cache()
     routed_pid = _resolve_routed_wechat_pid()
@@ -2105,7 +2094,8 @@ def _open_chat_via_background_sidebar_scroll(
                         chat_name,
                         scrolled_steps,
                     )
-                    click_element_center(target_el)
+                    with passive_click_context():
+                        click_element_center(target_el)
                     time.sleep(0.32)
                     return {
                         "chat_name": _resolved_element_title(target_el, matched_title)
@@ -2158,11 +2148,10 @@ def open_chat_for_contact(
     """
     Open a chat for a given name (contact or group).
 
-    First checks the visible left session list sidebar via OCR (and bounded background
-    sidebar scrolling when background delivery is enabled and `expected_kind` is None);
-    if not found, gates global search (`Cmd+F` `layer=3` popover) through
-    `require_foreground_session` so `background` mode refuses without stealing focus
-    and `auto` mode restores the user's active app immediately after opening the chat.
+    First checks the visible left session list sidebar via OCR and bounded background
+    sidebar scrolling; if still not found, briefly borrows foreground focus via
+    `require_foreground_session` to query WeChat's `Cmd+F` global search popover and
+    immediately restores the user's active application.
     """
     logger.info(
         "Opening chat for name: %s (expected_kind=%s, force_search=%s)",
@@ -2188,17 +2177,17 @@ def open_chat_for_contact(
                     else None
                 )
             )
-            if target_ctx is not None and target_ctx[1] > 0:
-                with target_window_context(target_ctx[0], target_ctx[1]):
+            with passive_click_context():
+                if target_ctx is not None and target_ctx[1] > 0:
+                    with target_window_context(target_ctx[0], target_ctx[1]):
+                        click_element_center(element)
+                else:
                     click_element_center(element)
-            else:
-                click_element_center(element)
             time.sleep(0.35)
             return {"chat_name": _resolved_element_title(element, chat_name)}
 
         if (
-            is_background_delivery_enabled()
-            and find_chat_element_by_name is _ORIG_FIND_CHAT_ELEMENT_BY_NAME
+            find_chat_element_by_name is _ORIG_FIND_CHAT_ELEMENT_BY_NAME
             and collect_chat_elements is _ORIG_COLLECT_CHAT_ELEMENTS
             and _resolve_routed_wechat_pid() is not None
         ):
@@ -2304,7 +2293,7 @@ _PIXEL_SCROLL_UNIT_PX: int = 14
 
 def _active_scroll_transport_tag() -> str:
     if (
-        is_background_delivery_enabled()
+        is_routed_backend_available()
         and CGEventPost is _ORIG_CGEVENT_POST
         and is_live_wechat_pid(_get_running_wechat_pid(required=False))
     ):

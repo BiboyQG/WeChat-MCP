@@ -5,8 +5,8 @@ from typing import Any
 
 class WeChatOperationError(RuntimeError):
     """
-    Structured environment, window-state, or delivery-mode error raised across
-    WeChat-MCP vision and input layers while remaining a `RuntimeError` subclass.
+    Structured environment or window-state error raised across WeChat-MCP vision
+    and input layers while remaining a `RuntimeError` subclass.
     """
 
     def __init__(
