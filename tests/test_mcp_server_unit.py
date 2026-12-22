@@ -234,6 +234,7 @@ def test_mcp_v2_tools_annotations_schemas_and_ergonomics(
                 "search_chat_messages",
                 "get_chat_info",
                 "download_chat_media",
+                "read_chat_link",
                 "reply_to_messages_by_chat",
                 "forward_message_by_chat",
                 "edit_contact_info",
@@ -241,6 +242,11 @@ def test_mcp_v2_tools_annotations_schemas_and_ergonomics(
                 "add_contact_by_wechat_id",
                 "publish_moment",
             }
+            link_props = by_name["read_chat_link"].input_schema["properties"]
+            assert link_props["include_content"]["default"] is True
+            assert link_props["max_scrolls"]["default"] == 2
+            assert by_name["read_chat_link"].annotations.read_only_hint is True
+            assert by_name["read_chat_link"].annotations.open_world_hint is True
             fwd_props = by_name["forward_message_by_chat"].input_schema["properties"]
             assert "to_chat_name" in fwd_props
             assert fwd_props["confirm_forward"]["default"] is False

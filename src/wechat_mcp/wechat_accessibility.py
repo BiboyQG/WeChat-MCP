@@ -1132,8 +1132,16 @@ def click_screen_point(cx: float, cy: float) -> None:
     event_up = CGEventCreateMouseEvent(None, kCGEventLeftMouseUp, pt, 0)
     CGEventSetIntegerValueField(event_up, kCGMouseEventClickState, 1)
     try:
+        if saved_cursor is not None:
+            event_move = CGEventCreateMouseEvent(None, Quartz.kCGEventMouseMoved, pt, 0)
+            CGEventPost(kCGHIDEventTap, event_move)
+            time.sleep(0.015)
         CGEventPost(kCGHIDEventTap, event_down)
+        if saved_cursor is not None:
+            time.sleep(0.025)
         CGEventPost(kCGHIDEventTap, event_up)
+        if saved_cursor is not None:
+            time.sleep(0.035)
     finally:
         if saved_cursor is not None:
             try:

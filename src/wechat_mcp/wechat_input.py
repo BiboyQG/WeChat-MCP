@@ -999,7 +999,13 @@ def require_foreground_session(
                     or getattr(_INPUT_STATE, "lease_origin_app", None)
                 )
             if rechecked_front != int(pid):
-                target_wid = int(getattr(_INPUT_STATE, "last_keyboard_wid", 0) or 0)
+                pinned_pair: tuple[int, int] | None = getattr(
+                    _INPUT_STATE, "pinned_target", None
+                )
+                if pinned_pair is not None and pinned_pair[0] == int(pid):
+                    target_wid = int(pinned_pair[1])
+                else:
+                    target_wid = int(getattr(_INPUT_STATE, "last_keyboard_wid", 0) or 0)
                 _activate_process(int(pid), wx_app, window_id=target_wid)
                 switched_focus = True
                 deadline = time.monotonic() + 0.28

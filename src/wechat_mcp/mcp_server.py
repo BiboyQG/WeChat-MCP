@@ -33,6 +33,11 @@ from .forward_message_by_chat_utils import (
 from .get_chat_info_utils import get_chat_info_for_open_chat
 from .logging_config import logger
 from .publish_moment_utils import publish_moment as _publish_moment
+from .read_chat_link_utils import (
+    ChatLinkError,
+    read_chat_link_from_open_chat,
+    validate_read_chat_link_arguments,
+)
 from .reply_to_messages_by_chat_utils import (
     FileSendError,
     QuoteReplyError,
@@ -86,9 +91,12 @@ _SERVER_INSTRUCTIONS = (
     "list[str] to reply_to_messages_by_chat when sending multiple short bubbles in one turn, pass "
     "file_paths (1..9 local file/image paths) when sending images, PDFs, documents, or archives, and set "
     "quote_message (with optional quote_sender / quote_occurrence) when quoting a specific earlier message. "
-    "(6) Use download_chat_media(chat_name, query=..., media_type=..., occurrence=...) to save "
-    "an image bubble or file card from a chat to a local directory so multimodal agents or local "
-    "tools can inspect images, PDFs, or documents directly. "
+    "(6) Use download_chat_media(chat_name, query=..., media_type=..., occurrence=..., "
+    "forwarded_query=..., sub_index=...) to save an image bubble or file card from a chat or "
+    "inside a forwarded 'Chat History' bundle to a local directory so multimodal agents or local "
+    "tools can inspect images, PDFs, or documents directly, and use read_chat_link(chat_name, "
+    "query=..., forwarded_query=..., sub_index=..., include_content=True) to extract the full "
+    "http(s) URL and rendered article text from a rich link share card in a chat or forwarded bundle. "
     "(7) Use forward_message_by_chat(to_chat_name, from_chat_name=..., query=..., message_type=..., "
     "leave_message=..., confirm_forward=False) to forward a text bubble, image, video, file card, or "
     "share/forwarded-history card to 1..9 target chats natively without re-downloading; always run "
@@ -116,6 +124,12 @@ _READ_ONLY_ANNOTATIONS = ToolAnnotations(
     destructive_hint=False,
     idempotent_hint=True,
     open_world_hint=False,
+)
+_READ_LINK_ANNOTATIONS = ToolAnnotations(
+    read_only_hint=True,
+    destructive_hint=False,
+    idempotent_hint=True,
+    open_world_hint=True,
 )
 _ACTION_ANNOTATIONS = ToolAnnotations(
     read_only_hint=False,
@@ -792,6 +806,138 @@ def download_chat_media(
         except Exception as exc:
             logger.exception(
                 "Unexpected error in download_chat_media for chat=%r: %s",
+                effective_chat,
+                exc,
+            )
+            return _exception_error_payload(exc, chat_name=effective_chat)
+
+
+@mcp.tool(annotations=_READ_LINK_ANNOTATIONS)
+def read_chat_link(
+    chat_name: str | None = None,
+    query: str | None = None,
+    sender: Literal["ME", "OTHER", "UNKNOWN"] | None = None,
+    occurrence: int = 1,
+    forwarded_query: str | None = None,
+    forwarded_occurrence: int | None = None,
+    sub_index: int | list[int] | None = None,
+    include_content: bool = True,
+    max_scrolls: int = 2,
+) -> dict[str, Any]:
+    """
+    Resolve the full `http(s)` URL — and optionally read the rendered article text —
+    from a rich `[Link]` share card in a WeChat chat or inside a forwarded
+    `Chat History` / `Group Chat History` / `聊天记录` bundle (`depth <= 2`).
+
+    Opens WeChat's built-in browser window (`WeChat (Window)`), extracts the exact URL
+    via the top-bar `(...)` -> `Copy Link` menu while preserving the system clipboard,
+    optionally scrolls and OCRs up to `max_scrolls` additional viewports of rendered
+    article body in the background, and closes any newly opened browser/forwarded
+    windows while restoring the user's frontmost application.
+
+    Args:
+    - `chat_name`: Exact display name of the contact or group. Omit or pass `None`
+      to read from whichever chat is currently open in WeChat.
+    - `query`: Optional substring matching the link card's title, source attribution,
+      or summary text.
+    - `sender`: Optional sender role filter (`"ME"`, `"OTHER"`, or `"UNKNOWN"`) on the
+      top-level chat bubble (pass `"OTHER"` when targeting a card sent by another member).
+    - `occurrence`: `1`-based match index (`1` = newest matching link card in the main chat,
+      or `1` = first matching link sub-item top-to-bottom inside a forwarded popup).
+    - `forwarded_query`: Optional title, preview line substring, or sender nickname of a
+      forwarded `Chat History` / `Group Chat History` / `聊天记录` card in the main chat.
+      Setting any of `forwarded_query`, `forwarded_occurrence`, or `sub_index` activates
+      forwarded-bundle link extraction mode.
+    - `forwarded_occurrence`: Optional `1`-based match index scanning newest-to-oldest
+      among matching outer forwarded cards (defaults to `1` in forwarded mode).
+    - `sub_index`: Optional `1`-based sub-message `index` (`kind="link"`) from
+      `fetch_messages_by_chat`'s `forwarded_messages` (e.g. `sub_index=6`, or
+      `sub_index=[5, 3]` for a nested depth-2 forwarded bundle).
+    - `include_content`: When `True` (default), OCRs the rendered article body inside
+      WeChat's built-in browser window (helpful for WeChat Official Account `mp.weixin.qq.com`
+      articles that block headless external scrapers). Pass `False` to extract only the URL.
+    - `max_scrolls`: Number of downward scroll steps (`0..10`, default `2`) when
+      `include_content=True` (`0` reads only the initial viewport).
+
+    Returns a dict with `ok`, `chat_name`, `url`, `link_title`, `link_source`, `sender`,
+    `matched_text`, `content`, and `content_truncated` (plus sparse `sender_name` on
+    group `"OTHER"` messages, sparse `content_error` if URL extraction succeeded but
+    article body OCR failed, and sparse `forwarded_title`, `sub_index`, `sub_sender`,
+    `sub_time` when read from a forwarded bundle).
+    """
+    with _run_serialized():
+        logger.info(
+            "Tool read_chat_link called (chat=%r, query=%r, sender=%r, occurrence=%r, forwarded_query=%r, forwarded_occurrence=%r, sub_index=%r, include_content=%r, max_scrolls=%r)",
+            chat_name,
+            query,
+            sender,
+            occurrence,
+            forwarded_query,
+            forwarded_occurrence,
+            sub_index,
+            include_content,
+            max_scrolls,
+        )
+        effective_chat: Any = chat_name
+        try:
+            if chat_name is not None and (
+                not isinstance(chat_name, str) or not chat_name.strip()
+            ):
+                return _error_payload(
+                    "invalid_argument",
+                    "chat_name must be a non-empty string or None",
+                    chat_name=chat_name,
+                )
+            req = validate_read_chat_link_arguments(
+                query=query,
+                sender=sender,
+                occurrence=occurrence,
+                forwarded_query=forwarded_query,
+                forwarded_occurrence=forwarded_occurrence,
+                sub_index=sub_index,
+                include_content=include_content,
+                max_scrolls=max_scrolls,
+            )
+            if chat_name is None:
+                resolved_chat = get_current_chat_name()
+                if resolved_chat is None:
+                    return _error_payload(
+                        "no_active_chat",
+                        (
+                            "No chat is currently open in WeChat. Pass `chat_name` or "
+                            "call `list_recent_chats` to inspect available sessions."
+                        ),
+                        chat_name=None,
+                    )
+            else:
+                resolved_chat, err_payload = _resolve_or_open_chat(chat_name)
+                if err_payload is not None or resolved_chat is None:
+                    return err_payload or _error_payload(
+                        "chat_not_found",
+                        f"Could not open chat {chat_name!r}",
+                        chat_name=chat_name,
+                    )
+            effective_chat = resolved_chat
+            return read_chat_link_from_open_chat(resolved_chat, req)
+        except ChatLinkError as l_exc:
+            op_err = find_wechat_operation_error(l_exc)
+            if op_err is not None:
+                return _exception_error_payload(op_err, chat_name=effective_chat)
+            logger.warning(
+                "read_chat_link failed for chat=%r (%s): %s",
+                effective_chat,
+                l_exc.error_code,
+                l_exc.message,
+            )
+            return _error_payload(
+                l_exc.error_code,
+                l_exc.message,
+                chat_name=effective_chat,
+                **(l_exc.extra or {}),
+            )
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error in read_chat_link for chat=%r: %s",
                 effective_chat,
                 exc,
             )

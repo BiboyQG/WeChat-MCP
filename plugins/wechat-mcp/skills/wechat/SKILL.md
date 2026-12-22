@@ -3,13 +3,14 @@ name: wechat
 description: >-
   Automate WeChat 4.x on macOS via the wechat-mcp MCP tools: inspect active and
   recent chats, summarize or search chat history with non-overlapping offset
-  pagination, download chat images or file attachments locally for direct
-  inspection, draft or send natural multi-bubble, quoted, or file/image IM
-  replies, forward messages/media/cards to contacts or groups with dry-run
-  confirmation, triage unread or priority chats, inspect or edit contact and group
-  chat metadata, add contacts by WeChat ID, and publish or stage Moments posts
-  with photos or video. Use whenever the user mentions WeChat, Weixin, 微信,
-  文件传输助手, Moments, or 朋友圈.
+  pagination, download chat or forwarded-bundle images and file attachments
+  locally for direct inspection, extract full URLs and rendered article text
+  from rich link share cards, draft or send natural multi-bubble, quoted, or
+  file/image IM replies, forward messages/media/cards to contacts or groups
+  with dry-run confirmation, triage unread or priority chats, inspect or edit
+  contact and group chat metadata, add contacts by WeChat ID, and publish or
+  stage Moments posts with photos or video. Use whenever the user mentions
+  WeChat, Weixin, 微信, 文件传输助手, Moments, or 朋友圈.
 ---
 
 # WeChat Automation Workflows
@@ -28,10 +29,11 @@ Drive WeChat for Mac (`4.x+`, English or Simplified Chinese UI, Dark or Light Mo
 - **Never re-fetch newer messages**: Start with `fetch_messages_by_chat(chat_name=..., limit=50, offset=0)`. If `has_more` is `true` and older context is needed (for history search, action-item extraction, or relationship/topic summaries), call again with `offset=next_offset` (e.g., `limit=50, offset=50`, then `offset=100`) instead of increasing `limit`.
 - **Interpret visual records accurately**:
   - `sender` is `"ME"`, `"OTHER"`, or `"UNKNOWN"` (centered system cards or service-account notifications). In group chats where member nicknames are displayed above bubbles, `"OTHER"` messages also include sparse `"sender_name": str` (omitted in 1:1 chats, `"ME"` / `"UNKNOWN"` records, or when group nicknames are hidden).
-  - Forwarded multi-message bundles (`Chat History` / `聊天记录`) in the returned page are expanded automatically by default (`expand_forwarded=True`), adding `forwarded_title`, `forwarded_messages` (`[{"sender", "time", "text"}]`), and `forwarded_truncated` to that message while still counting as 1 top-level item for `limit`/`offset`/`next_offset`. Pass `expand_forwarded=False` during rapid multi-chat triage if forwarded bundle contents are not needed.
+  - Forwarded multi-message bundles (`Chat History` / `Group Chat History` / `聊天记录`) in the returned page are expanded automatically by default (`expand_forwarded=True`), adding `forwarded_title`, `forwarded_messages` (`[{"sender", "time", "text"}]`), and `forwarded_truncated` to that message while still counting as 1 top-level item for `limit`/`offset`/`next_offset`. Actionable sub-items inside `forwarded_messages` sparsely carry 1-based `"index"` and `"kind"` (`"file"`, `"link"`, `"image"`, or `"forwarded"`) plus `file_name` / `file_size` / `file_status` or `link_title` / `link_source` or `is_forwarded` / `forwarded_title`, which can be passed directly as `sub_index` to `download_chat_media` or `read_chat_link`. Pass `expand_forwarded=False` during rapid multi-chat triage if forwarded bundle contents are not needed.
   - Voice messages in the returned page are natively transcribed by default (`transcribe_voice=True`) via WeChat's right-click `Audio to Text` / `语音转文字` without playing audio out loud, returning pure spoken text in `"text"` alongside sparse `"is_voice": true`, `"voice_transcribed": bool`, `"voice_duration_sec": int`, and optional `"voice_error": str` (counting as 1 top-level item; quoting a voice message via `quote_message` works with either its transcribed `"text"` or `'[Voice 18"]'`). Note that WeChat clears the voice bubble's unread red dot when converting; pass `transcribe_voice=False` during fast triage or when unread voice red dots must stay untouched.
   - Messages come from 2D visual bubble segmentation + Apple Vision OCR; pure stickers or textless images without text inside a main-chat bubble may not appear as text lines (use `download_chat_media` to save and inspect images/files, and inside expanded forwarded bundles media-only entries appear as `"[Image / non-text media]"`).
-- **Download chat images & file attachments for direct inspection**: When a chat contains photos, screenshots, PDFs, spreadsheets, or document cards that need visual or file-level analysis, call `download_chat_media(chat_name=..., query=..., media_type="any" | "image" | "file", sender=..., occurrence=1, output_dir=...)` (pass `query=None` for textless photos, or `query=".pdf"` / filename / screenshot text to target a specific attachment) and then read the returned `saved_path` directly.
+- **Download chat & forwarded-bundle images/files for direct inspection**: When a chat or forwarded `Chat History` bundle contains photos, screenshots, PDFs, spreadsheets, or document cards that need visual or file-level analysis, call `download_chat_media(chat_name=..., query=..., media_type="any" | "image" | "file", sender=..., occurrence=1, output_dir=..., forwarded_query=..., forwarded_occurrence=..., sub_index=..., max_size_mb=100.0)` (pass `sub_index` / `forwarded_query` to extract items from inside a forwarded bundle, or omit them for top-level chat media) and then read the returned `saved_path` directly.
+- **Extract URLs & rendered article text from rich `[Link]` cards**: When a chat or forwarded `Chat History` bundle contains a rich `[Link]` share card (which displays title and source without exposing its URL in chat), call `read_chat_link(chat_name=..., query=..., sender=..., occurrence=1, forwarded_query=..., forwarded_occurrence=..., sub_index=..., include_content=True, max_scrolls=2)` to obtain `url` plus rendered `content` from WeChat's built-in browser (`include_content=False` when only `url` is needed).
 
 ## 3. Multi-Chat Triage
 

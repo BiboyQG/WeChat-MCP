@@ -9,7 +9,7 @@ Reference for the `wechat-mcp` server: setup, transports, configuration, the too
 - [Running the server](#running-the-server)
 - [Configuration](#configuration)
 - [Tools](#tools)
-  - Read: [`list_recent_chats`](#list_recent_chats), [`fetch_messages_by_chat`](#fetch_messages_by_chat), [`search_chat_messages`](#search_chat_messages), [`get_chat_info`](#get_chat_info), [`download_chat_media`](#download_chat_media)
+  - Read: [`list_recent_chats`](#list_recent_chats), [`fetch_messages_by_chat`](#fetch_messages_by_chat), [`search_chat_messages`](#search_chat_messages), [`get_chat_info`](#get_chat_info), [`download_chat_media`](#download_chat_media), [`read_chat_link`](#read_chat_link)
   - Write: [`reply_to_messages_by_chat`](#reply_to_messages_by_chat), [`forward_message_by_chat`](#forward_message_by_chat), [`edit_contact_info`](#edit_contact_info), [`edit_group_chat_info`](#edit_group_chat_info), [`add_contact_by_wechat_id`](#add_contact_by_wechat_id), [`publish_moment`](#publish_moment)
 - [Architecture](#architecture)
 - [Development](#development)
@@ -118,7 +118,7 @@ Logging goes to two places:
 
 ## Tools
 
-The server exposes eleven tools: five that read and six that send or edit.
+The server exposes twelve tools: six that read and six that send or edit.
 
 ### Conventions
 
@@ -135,7 +135,7 @@ The server exposes eleven tools: five that read and six that send or edit.
 | `app_hidden` / `window_minimized` / `window_on_other_space` | WeChat is hidden (`Cmd+H`), minimized to the Dock (`Cmd+M`), or located on another macOS Desktop Space where `WindowServer` cannot render its live backing buffer. |
 | `unexpected_error` | Any other exception. `error` holds its message. |
 
-**Chat names.** `fetch_messages_by_chat`, `get_chat_info`, `download_chat_media`, `reply_to_messages_by_chat`, and `forward_message_by_chat` (for its source chat) resolve a chat name the same way. The open chat is reused when its title matches case-insensitively. Otherwise the tool looks in the sidebar, then in global search, where it prefers an **exact name match** in `"Contacts"`, then `"Group Chats"`, and ignores `"Chat History"`, `"Official Accounts"`, and `"More"`. On a miss it returns:
+**Chat names.** `fetch_messages_by_chat`, `get_chat_info`, `download_chat_media`, `read_chat_link`, `reply_to_messages_by_chat`, and `forward_message_by_chat` (for its source chat) resolve a chat name the same way. The open chat is reused when its title matches case-insensitively. Otherwise the tool looks in the sidebar, then in global search, where it prefers an **exact name match** in `"Contacts"`, then `"Group Chats"`, and ignores `"Chat History"`, `"Official Accounts"`, and `"More"`. On a miss it returns:
 
 ```text
 {"ok": false, "error_code": "chat_not_found", "candidates": {"contacts": [...], "group_chats": [...]}}
@@ -150,6 +150,7 @@ with up to 15 candidates per category. Pick an exact display name from `candidat
 | Tools | `readOnlyHint` | `idempotentHint` | `openWorldHint` |
 | --- | --- | --- | --- |
 | `list_recent_chats`, `fetch_messages_by_chat`, `search_chat_messages`, `get_chat_info` | true | true | false |
+| `read_chat_link` | true | true | true |
 | `download_chat_media` | false | false | false |
 | `edit_contact_info` | false | true | false |
 | `edit_group_chat_info` | false | true | true |
@@ -231,7 +232,7 @@ Each ordinary message in `messages` is:
 
 `sender_name` is omitted in 1:1 chats, on `"ME"` / `"UNKNOWN"` bubbles, and when group nicknames are hidden.
 
-An expanded forwarded card also carries `forwarded_title`, `forwarded_messages` (`[{"sender", "time", "text"}]`, plus `"is_forwarded": true` on nested forwarded cards), and `forwarded_truncated`.
+An expanded forwarded card also carries `forwarded_title`, `forwarded_messages` (`[{"sender", "time", "text"}]`), and `forwarded_truncated`. Actionable sub-items inside `forwarded_messages` sparsely carry 1-based `"index"` and `"kind"` (`"file"`, `"link"`, `"image"`, or `"forwarded"`), plus `"file_name"`, `"file_size"`, `"file_status"` on files, `"link_title"`, `"link_source"` on rich link cards, and `"is_forwarded": true`, `"forwarded_title"` on nested forwarded bundles. Pass `"index"` as `sub_index` to [`download_chat_media`](#download_chat_media) or [`read_chat_link`](#read_chat_link).
 
 #### Voice messages
 
@@ -323,21 +324,29 @@ The payload depends on `chat_type`:
 download_chat_media(chat_name: str | null = null, query: str | null = null,
                     media_type: "any" | "image" | "file" = "any",
                     sender: "ME" | "OTHER" | "UNKNOWN" | null = null,
-                    occurrence: int = 1, output_dir: str | null = null) -> dict
+                    occurrence: int = 1, output_dir: str | null = null,
+                    forwarded_query: str | null = null,
+                    forwarded_occurrence: int | null = null,
+                    sub_index: int | list[int] | null = null,
+                    max_size_mb: float = 100.0) -> dict
 ```
 
-Saves an image bubble (photo, GIF, or screenshot) or file attachment card from `chat_name`, or from the currently open chat when `chat_name` is omitted, to a local directory, so multimodal agents and local tools can inspect it directly.
+Saves an image bubble (photo, GIF, or screenshot) or file attachment card from `chat_name` — or from inside a forwarded `Chat History` / `Group Chat History` / `聊天记录` bundle (`depth <= 2`) — to a local directory, so multimodal agents and local tools can inspect it directly.
 
 Parameters:
 
 - `chat_name`: exact display name of the contact or group. Omit it to use the open chat.
 - `query`: filename, file extension (for example `".pdf"`), or visible text inside a file card or text-bearing screenshot. Omit it to match any media bubble, including textless photos.
 - `media_type`: `"any"` (default, image bubbles or file cards), `"image"` (photos, GIFs, screenshots), or `"file"` (file attachment cards). Stickers, videos, and voice bars are excluded automatically.
-- `sender`: optional sender role filter.
-- `occurrence`: `1`-based match index scanning newest to oldest (`1` is the most recent match).
+- `sender`: optional sender role filter on the top-level bubble (pass `"OTHER"` when targeting a forwarded card sent by another member in a group chat).
+- `occurrence`: `1`-based match index (`1` is the newest match in the main chat, or the first matching sub-item top-to-bottom inside a forwarded `Chat History` popup).
 - `output_dir`: destination directory. Defaults to `WECHAT_MCP_DOWNLOAD_DIR` when set, else `~/Library/Caches/wechat_mcp/downloads`. Filenames are allocated collision-safe as `<stem>_1<ext>`, without overwriting existing files.
+- `forwarded_query`: optional title, preview line substring, or sender nickname of an outer forwarded `Chat History` card. Setting any of `forwarded_query`, `forwarded_occurrence`, or `sub_index` activates forwarded-bundle extraction mode.
+- `forwarded_occurrence`: optional `1`-based match index scanning newest to oldest among matching outer forwarded cards (defaults to `1` in forwarded mode).
+- `sub_index`: optional `1`-based sub-message `index` from `fetch_messages_by_chat`'s `forwarded_messages` (or a 2-element `[outer_idx, inner_idx]` list for a nested depth-2 bundle).
+- `max_size_mb` (`0.1..2048.0`, default `100.0`): zero-click safety limit in MiB for undownloaded file cards; oversized undownloaded files fail immediately with `error_code="file_too_large"` without triggering a download.
 
-The tool scans newest to oldest, scrolling upward if needed and restoring the viewport to the bottom in `finally`. It verifies the bubble type against WeChat's right-click context menu, then extracts the highest locally cached resolution via fast security-scoped `NSURL` / pasteboard bitmap copy. It falls back automatically to macOS `NSSavePanel` (`Save as…` / `Download to...` into an isolated staging directory) when App Sandbox container TCC restricts direct file reads or when cloud files have not yet been downloaded.
+The tool scans newest to oldest, scrolling upward if needed and restoring the viewport to the bottom in `finally`. It verifies the target against WeChat's right-click context menu (for undownloaded forwarded files, triggering WeChat's preview download while releasing focus during background progress polling), then extracts the highest locally cached resolution via security-scoped `NSURL` / pasteboard bitmap copy or macOS `NSSavePanel` (`Save as…` / `Download to...`).
 
 Returns:
 
@@ -355,7 +364,48 @@ Returns:
 }
 ```
 
-plus sparse `sender_name` (group `"OTHER"`), `width` / `height` (`"image"`), and `original_filename` (when sanitized or renamed).
+plus sparse `sender_name` (group `"OTHER"`), `width` / `height` (`"image"`), `original_filename` (when sanitized or renamed), and sparse `forwarded_title`, `sub_index`, `sub_sender`, `sub_time` when extracted from a forwarded bundle.
+
+### `read_chat_link`
+
+```text
+read_chat_link(chat_name: str | null = null, query: str | null = null,
+               sender: "ME" | "OTHER" | "UNKNOWN" | null = null,
+               occurrence: int = 1, forwarded_query: str | null = null,
+               forwarded_occurrence: int | null = null,
+               sub_index: int | list[int] | null = null,
+               include_content: bool = true, max_scrolls: int = 2) -> dict
+```
+
+Resolves the full `http(s)` URL — and optionally reads the rendered article body — from a rich `[Link]` share card in a WeChat chat or inside a forwarded `Chat History` / `Group Chat History` / `聊天记录` bundle (`depth <= 2`).
+
+Parameters:
+
+- `chat_name`: exact display name of the contact or group. Omit it to read from the open chat.
+- `query`: optional substring matching the link card's title, source attribution, or summary preview.
+- `sender`: optional sender role filter on the top-level chat bubble.
+- `occurrence`: `1`-based match index (`1` is the newest matching link card in the main chat, or the first matching link sub-item top-to-bottom inside a forwarded popup).
+- `forwarded_query`, `forwarded_occurrence`, `sub_index`: optional forwarded-bundle addressing parameters (`depth <= 2`), identical to [`download_chat_media`](#download_chat_media).
+- `include_content` (default `true`): OCRs rendered article text inside WeChat's built-in browser window (`WeChat (Window)`), useful for WeChat Official Account (`mp.weixin.qq.com`) posts that block headless external HTTP scrapers. Pass `false` when only `url` is needed.
+- `max_scrolls` (`0..10`, default `2`): number of downward background scroll steps when `include_content=true` (`0` reads only the initial viewport).
+
+Returns:
+
+```text
+{
+  "ok": true,
+  "chat_name": str,
+  "url": "https://...",
+  "link_title": str | null,
+  "link_source": str | null,
+  "sender": "ME" | "OTHER" | "UNKNOWN",
+  "matched_text": str | null,
+  "content": str | null,
+  "content_truncated": bool
+}
+```
+
+plus sparse `sender_name` (group `"OTHER"`), sparse `content_error` (non-fatal if URL extraction succeeded while article body OCR failed), and sparse `forwarded_title`, `sub_index`, `sub_sender`, `sub_time` in forwarded mode. All newly opened `WeChat (Window)` and `Chat History` popups are closed in LIFO order in `finally`.
 
 ### `reply_to_messages_by_chat`
 
@@ -509,7 +559,7 @@ The package lives in `src/wechat_mcp`. `mcp_server.py` defines the tools, `wecha
 The entry point, `wechat_mcp.mcp_server:main`, exposed as the `wechat-mcp` script. It:
 
 - Creates the `MCPServer` instance (`mcp 2.x`) with server-level workflow `instructions`
-- Registers the eleven `@mcp.tool()` functions with their `ToolAnnotations`
+- Registers the twelve `@mcp.tool()` functions with their `ToolAnnotations`
 - Serializes WeChat window and clipboard interaction behind a worker-thread GUI lock
 - Handles the three transports (stdio, streamable-http, sse)
 
@@ -580,12 +630,13 @@ Implements zero-unread-impact local full-text chat history search via WeChat's s
 - `detect_search_msg_window_layout(...)` / `parse_search_msg_left_rows(...)` / `parse_search_detail_entries(...)` - Dynamically detect the 4-zone `SearchMsgWindow` layout across Dark/Light Mode and font-scaled window sizes, preserve `#07C160` green-highlighted matched keywords in both session titles and single-column detail rows, and parse trilingual (`EN` / `简中` / `繁中`) match counts.
 - `search_chat_messages_workflow(...)` / `verify_chat_exists_zero_click(...)` / `close_owned_search_msg_window(...)` - Drive `Cmd+F` (`Chat History`) safely into `SearchMsgWindow` with left-pane coordinate fencing, anti-double-click spacing, fair-share multi-chat quota distribution, single-chat `offset` pagination, zero-click `chat_not_found` disambiguation, and 3-stage owned-window `finally` cleanup.
 
-### `download_chat_media_utils.py`
+### `download_chat_media_utils.py`, `forwarded_media_utils.py` & `read_chat_link_utils.py`
 
-Implements chat image and file attachment discovery and dual-channel local extraction:
+Implement main-chat and forwarded-bundle (`depth <= 2`) image/file downloading and rich `[Link]` URL + article extraction:
 
-- `locate_visible_media_candidates(...)` / `classify_media_context_menu(...)` - Retain textless photo bubbles, merge split screenshot fragments, recover low-contrast avatar-anchored screenshots, classify file cards vs image bubbles, and verify downloadable targets via WeChat's right-click context menu (excluding stickers, videos, and voice bars).
-- `download_chat_media_from_open_chat(...)` / `finalize_downloaded_media_file(...)` - Scan newest-to-oldest across upward scroll frames, extract via transient security-scoped `NSURL` / pasteboard bitmap copy or `NSSavePanel` (`Save as…` / `Download to...`) staging directory fallback, place files atomically without overwriting existing names, and restore viewport/UI state unconditionally in `finally`.
+- `locate_visible_media_candidates(...)` / `classify_media_context_menu(...)` / `locate_target_item_in_popup(...)` - Retain textless photo bubbles, merge split screenshot fragments, recover low-contrast avatar-anchored screenshots, classify file cards vs image bubbles in both main chats and `ChatHistoryWindow` popups, enforce zero-click `max_size_mb` limits on undownloaded files, and trigger preview-based background downloads for undownloaded forwarded files.
+- `download_chat_media_from_open_chat(...)` / `finalize_downloaded_media_file(...)` - Scan newest-to-oldest across upward scroll frames, extract via security-scoped `NSURL` / pasteboard bitmap copy (preserving original basenames) or `NSSavePanel` staging fallback, place files atomically without overwriting existing names, and restore viewport/UI state unconditionally in `finally`.
+- `detect_main_chat_link_card(...)` / `extract_link_from_webview(...)` / `read_chat_link_from_open_chat(...)` - Detect rich `[Link]` AppMsg cards in main chats and forwarded popups, open WeChat's built-in browser (`WeChat (Window)`), locate the top-bar `(...)` Carbon menu via `'Ask AI'` / toolbar-cluster dual anchoring to copy the exact `http(s)` URL while preserving `NSPasteboard`, optionally scroll and deduplicate rendered article body OCR in the background, and close all owned windows in LIFO order.
 
 ### `reply_to_messages_by_chat_utils.py`
 

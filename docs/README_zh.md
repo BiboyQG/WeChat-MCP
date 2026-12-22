@@ -74,7 +74,8 @@ mkdir -p ~/.gemini/config/skills/wechat && curl -fsSL https://raw.githubusercont
 | [`fetch_messages_by_chat`](detailed-guide.md#fetch_messages_by_chat) | 分页读取会话消息，带群成员昵称和语音转写文字。 |
 | [`search_chat_messages`](detailed-guide.md#search_chat_messages) | 检索本地聊天记录，可只搜一个会话，不打开任何会话。 |
 | [`get_chat_info`](detailed-guide.md#get_chat_info) | 读取群公告和群成员，或联系人的资料卡。 |
-| [`download_chat_media`](detailed-guide.md#download_chat_media) | 把会话里的图片或文件存到本地，返回路径、类型和大小。 |
+| [`download_chat_media`](detailed-guide.md#download_chat_media) | 把会话或合并转发记录里的图片或文件存到本地，返回路径、类型和大小。 |
+| [`read_chat_link`](detailed-guide.md#read_chat_link) | 提取会话或合并转发记录里链接卡片的完整 URL 与网页正文。 |
 | [`reply_to_messages_by_chat`](detailed-guide.md#reply_to_messages_by_chat) | 发送文字、最多 9 个本地文件或图片，或引用消息回复。 |
 | [`forward_message_by_chat`](detailed-guide.md#forward_message_by_chat) | 把消息转发给 1 到 9 个会话。不传 `confirm_forward=true` 只预演。 |
 | [`edit_contact_info`](detailed-guide.md#edit_contact_info) | 修改或清空联系人的备注和描述。 |
