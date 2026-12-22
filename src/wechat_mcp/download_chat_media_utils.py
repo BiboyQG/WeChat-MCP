@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 import errno
 import io
+import math
 import mimetypes
 import os
 from pathlib import Path
@@ -47,6 +48,9 @@ from .fetch_messages_by_chat_utils import (
 from .forwarded_messages_utils import (
     detect_forwarded_card,
     has_card_footer_hairline,
+    is_standalone_file_metadata_line,
+    parse_wechat_file_status,
+    parse_wechat_size_to_bytes,
 )
 from .logging_config import logger
 from .wechat_input import require_foreground_session, target_window_context
@@ -365,6 +369,148 @@ class _ExtractedRawFile:
     extraction_method: str
 
 
+def normalize_sub_index_path(
+    sub_index: int | list[int] | None,
+    *,
+    error_cls: type[Exception] = MediaDownloadError,
+) -> list[int] | None:
+    """Validate and normalize `sub_index` (`int` or `1..2`-element `list[int]`, 1-based)."""
+    if sub_index is None:
+        return None
+    if isinstance(sub_index, int) and not isinstance(sub_index, bool):
+        if sub_index < 1:
+            raise error_cls(
+                "invalid_argument",
+                "sub_index must be a positive integer >= 1 (or a 1..2-element list of positive integers)",
+            )
+        return [sub_index]
+    if isinstance(sub_index, list):
+        if not (1 <= len(sub_index) <= 2):
+            raise error_cls(
+                "invalid_argument",
+                "sub_index list must contain 1 or 2 positive integers (max nested forwarded depth is 2)",
+            )
+        normalized: list[int] = []
+        for elem in sub_index:
+            if not isinstance(elem, int) or isinstance(elem, bool) or elem < 1:
+                raise error_cls(
+                    "invalid_argument",
+                    "Every element in sub_index must be a positive integer >= 1",
+                )
+            normalized.append(elem)
+        return normalized
+    raise error_cls(
+        "invalid_argument",
+        "sub_index must be an integer >= 1, a 1..2-element list of integers, or None",
+    )
+
+
+def validate_forwarded_addressing_arguments(
+    *,
+    forwarded_query: str | None,
+    forwarded_occurrence: int | None,
+    sub_index: int | list[int] | None,
+    error_cls: type[Exception] = MediaDownloadError,
+) -> tuple[bool, str | None, int, list[int] | None]:
+    """
+    Validate optional forwarded-history addressing parameters and return
+    `(forwarded_mode, cleaned_forwarded_query, effective_forwarded_occurrence, sub_index_path)`.
+    """
+    if forwarded_query is not None and (
+        not isinstance(forwarded_query, str) or not forwarded_query.strip()
+    ):
+        raise error_cls(
+            "invalid_argument",
+            "forwarded_query must be a non-empty string or None",
+        )
+    if forwarded_occurrence is not None and (
+        not isinstance(forwarded_occurrence, int)
+        or isinstance(forwarded_occurrence, bool)
+        or forwarded_occurrence < 1
+    ):
+        raise error_cls(
+            "invalid_argument",
+            "forwarded_occurrence must be an integer >= 1 or None",
+        )
+    sub_path = normalize_sub_index_path(sub_index, error_cls=error_cls)
+    fwd_mode = (
+        forwarded_query is not None
+        or forwarded_occurrence is not None
+        or sub_path is not None
+    )
+    cleaned_fq = forwarded_query.strip() if isinstance(forwarded_query, str) else None
+    eff_focc = int(forwarded_occurrence) if forwarded_occurrence is not None else 1
+    return (fwd_mode, cleaned_fq, eff_focc, sub_path)
+
+
+def check_file_card_size_limit(
+    matched_text: str | None,
+    filename_hint: str | None,
+    max_size_mb: float,
+    *,
+    explicit_size: str | None = None,
+    explicit_status: str | None = None,
+) -> None:
+    """
+    Zero-click guard: raise `MediaDownloadError('file_too_large', ...)` if an
+    undownloaded / downloading file card's visible size exceeds `max_size_mb`.
+    """
+    size_label: str | None = explicit_size
+    est_bytes: int | None = None
+    status_candidates: list[str] = [explicit_status] if explicit_status else []
+
+    if size_label is not None:
+        _, est_bytes = parse_wechat_size_to_bytes(size_label)
+
+    if matched_text:
+        lines = [ln.strip() for ln in matched_text.splitlines() if ln.strip()]
+        norm_hint = (filename_hint or "").strip().casefold()
+        for idx_l, ln in enumerate(lines):
+            if len(lines) >= 2 and (
+                idx_l == 0 or (norm_hint and ln.casefold() == norm_hint)
+            ):
+                continue
+            if not is_standalone_file_metadata_line(ln):
+                continue
+            sz_l, sz_b = parse_wechat_size_to_bytes(ln)
+            st_l = parse_wechat_file_status(ln, has_size=(sz_b is not None))
+            if est_bytes is None and sz_b is not None:
+                size_label = sz_l
+                est_bytes = sz_b
+            if st_l is not None and explicit_status is None:
+                status_candidates.append(st_l)
+
+    status_prio = {"expired": 4, "not_downloaded": 3, "downloading": 2, "downloaded": 1}
+    status_val: str | None = (
+        max(status_candidates, key=lambda s: status_prio.get(s, 0))
+        if status_candidates
+        else None
+    )
+
+    if est_bytes is None or status_val not in ("not_downloaded", "downloading"):
+        return
+
+    limit_bytes = int(round(float(max_size_mb) * (1024 * 1024)))
+    if est_bytes > limit_bytes:
+        est_mb = round(est_bytes / (1024 * 1024), 2)
+        extra: dict[str, Any] = {
+            "file_size": size_label,
+            "estimated_size_mb": est_mb,
+            "max_size_mb": float(max_size_mb),
+        }
+        if filename_hint:
+            extra["file_name"] = filename_hint
+        raise MediaDownloadError(
+            "file_too_large",
+            (
+                f"Undownloaded file {filename_hint or ''!r} ({size_label}, ~{est_mb} MB) "
+                f"exceeds max_size_mb={float(max_size_mb):.1f} MB. Pass a larger `max_size_mb` "
+                "if you explicitly intend to download this large file."
+            ),
+            extra=extra,
+        )
+
+
 def validate_media_download_arguments(
     *,
     query: str | None,
@@ -372,6 +518,10 @@ def validate_media_download_arguments(
     sender: str | None,
     occurrence: int,
     output_dir: str | None,
+    forwarded_query: str | None = None,
+    forwarded_occurrence: int | None = None,
+    sub_index: int | list[int] | None = None,
+    max_size_mb: float = 100.0,
 ) -> Path:
     """Validate all `download_chat_media` parameters and probe `output_dir` writability before GUI use."""
     if query is not None and (not isinstance(query, str) or not query.strip()):
@@ -405,6 +555,22 @@ def validate_media_download_arguments(
             "invalid_argument",
             "output_dir must be a non-empty directory path string or None",
         )
+    if (
+        not isinstance(max_size_mb, (int, float))
+        or isinstance(max_size_mb, bool)
+        or not math.isfinite(float(max_size_mb))
+        or not (0.1 <= float(max_size_mb) <= 2048.0)
+    ):
+        raise MediaDownloadError(
+            "invalid_argument",
+            "max_size_mb must be a finite number between 0.1 and 2048.0",
+        )
+    validate_forwarded_addressing_arguments(
+        forwarded_query=forwarded_query,
+        forwarded_occurrence=forwarded_occurrence,
+        sub_index=sub_index,
+        error_cls=MediaDownloadError,
+    )
     return resolve_and_validate_output_dir(output_dir)
 
 
@@ -647,7 +813,17 @@ def finalize_downloaded_media_file(
                 if pil_format in ("PNG", "GIF", "WEBP", "BMP", "HEIC")
                 else (".jpg" if pil_format == "JPEG" else ".png")
             )
-            if not raw_src_name or src_ext in _WECHAT_RAW_IMAGE_EXTS:
+            if (
+                not raw_src_name
+                or src_ext in _WECHAT_RAW_IMAGE_EXTS
+                or (
+                    (
+                        extracted.from_raw_clipboard_bitmap
+                        or extracted.extraction_method.startswith("clipboard_bitmap:")
+                    )
+                    and src_ext != inferred_img_ext
+                )
+            ):
                 if raw_src_name and src_ext:
                     stem_only = raw_src_name[: len(raw_src_name) - len(src_ext)]
                     effective_raw_name = f"{stem_only}{inferred_img_ext}"
@@ -2068,6 +2244,21 @@ def classify_media_context_menu(
     )
 
 
+def _resolve_media_host_window(
+    pid: int, host_window_id: int | None = None
+) -> dict[str, Any]:
+    if host_window_id is None:
+        return find_main_wechat_window(pid)
+    for w in list_wechat_windows(pid):
+        if w["window_id"] == host_window_id:
+            return w
+    raise MediaDownloadError(
+        "media_extract_failed",
+        "Target WeChat Chat History window closed unexpectedly during media extraction.",
+        extra={"stage": "popup_closed"},
+    )
+
+
 def _capture_media_context_menu(
     pid: int,
     pre_overlay_ids: set[int],
@@ -2076,6 +2267,7 @@ def _capture_media_context_menu(
     stage1_type: ResolvedMediaType,
     *,
     timeout: float = 1.1,
+    host_window_id: int | None = None,
 ) -> ContextMenuVerdict:
     """Poll for WeChat's right-click context menu and classify its media actions."""
     deadline = time.monotonic() + timeout
@@ -2122,8 +2314,8 @@ def _capture_media_context_menu(
             time.sleep(0.08)
             continue
 
-        main_win = find_main_wechat_window(pid)
-        main_snap = capture_window(main_win)
+        host_win = _resolve_media_host_window(pid, host_window_id)
+        main_snap = capture_window(host_win)
         local_x = click_sx - main_snap.bounds.x
         local_y = click_sy - main_snap.bounds.y
         crop_region = Rect(
@@ -2156,6 +2348,8 @@ def _open_candidate_context_menu(
     message_area: Rect,
     cand: MediaCandidate,
     pre_overlay_ids: set[int],
+    *,
+    host_window_id: int | None = None,
 ) -> ContextMenuVerdict:
     """Right-click `cand` (with 1 secondary-point retry if no menu appears) and classify it."""
     for secondary in (False, True):
@@ -2166,7 +2360,13 @@ def _open_candidate_context_menu(
         right_click_screen_point(sx, sy)
         time.sleep(0.16)
         verdict = _capture_media_context_menu(
-            pid, pre_overlay_ids, sx, sy, cand.inferred_type, timeout=1.05
+            pid,
+            pre_overlay_ids,
+            sx,
+            sy,
+            cand.inferred_type,
+            timeout=1.05,
+            host_window_id=host_window_id,
         )
         if verdict.menu_detected:
             return verdict
@@ -2222,6 +2422,7 @@ def _try_extract_via_copy(
             return None
 
         url_ext = ""
+        fallback_url_name: str | None = None
         for url in _extract_pasteboard_file_urls(pb):
             path_fn = getattr(url, "path", None)
             raw_path = str(path_fn() if callable(path_fn) else url)
@@ -2242,6 +2443,8 @@ def _try_extract_via_copy(
                 if url_ext in _VIDEO_FILE_EXTS:
                     logger.debug("Skipping video NSURL %s for image request", src_path.name)
                     return None
+            if fallback_url_name is None and src_path.name:
+                fallback_url_name = src_path.name
 
             start_fn = getattr(url, "startAccessingSecurityScopedResource", None)
             stop_fn = getattr(url, "stopAccessingSecurityScopedResource", None)
@@ -2316,7 +2519,7 @@ def _try_extract_via_copy(
             tmp_dest.write_bytes(raw_bytes)
             return _ExtractedRawFile(
                 temp_path=tmp_dest,
-                source_filename=None,
+                source_filename=fallback_url_name,
                 from_raw_clipboard_bitmap=(fmt == "TIFF" or "tiff" in btype.lower()),
                 extraction_method=f"clipboard_bitmap:{btype}",
             )
@@ -2758,6 +2961,7 @@ def _wait_for_in_chat_file_download(
     pre_window_ids: set[int],
     *,
     timeout: float = 30.0,
+    host_window_id: int | None = None,
 ) -> None:
     """
     Wait up to `timeout` seconds after clicking in-menu `Download` / `Continue` for
@@ -2783,7 +2987,7 @@ def _wait_for_in_chat_file_download(
                 extra={"stage": "download"},
             )
 
-        snap = capture_window(find_main_wechat_window(pid))
+        snap = capture_window(_resolve_media_host_window(pid, host_window_id))
         cur_sig = compute_region_signature(
             snap.image_1x, cand_rect, grid_size=(32, 16), insets=(2, 2, 2, 2)
         )
@@ -2808,6 +3012,7 @@ def _extract_accepted_candidate(
     pre_window_ids: set[int],
     staging_root: Path | None = None,
     pasteboard: Any | None = None,
+    host_window_id: int | None = None,
 ) -> tuple[_ExtractedRawFile, Path | None]:
     """
     Extract bytes from an accepted candidate whose context menu is currently open,
@@ -2844,9 +3049,14 @@ def _extract_accepted_candidate(
             )
 
         # Re-open context menu for Channel B Save as / Download to fallback.
-        snap_now = capture_window(find_main_wechat_window(pid))
+        snap_now = capture_window(_resolve_media_host_window(pid, host_window_id))
         cur_verdict = _open_candidate_context_menu(
-            pid, snap_now, message_area, cand, pre_overlay_ids
+            pid,
+            snap_now,
+            message_area,
+            cand,
+            pre_overlay_ids,
+            host_window_id=host_window_id,
         )
         if not cur_verdict.menu_detected:
             raise MediaDownloadError(
@@ -2885,10 +3095,16 @@ def _extract_accepted_candidate(
                 cand.bubble_rect,
                 pre_window_ids,
                 timeout=min(3.2, max(0.65, remaining)),
+                host_window_id=host_window_id,
             )
-            snap_after = capture_window(find_main_wechat_window(pid))
+            snap_after = capture_window(_resolve_media_host_window(pid, host_window_id))
             cur_verdict = _open_candidate_context_menu(
-                pid, snap_after, message_area, cand, pre_overlay_ids
+                pid,
+                snap_after,
+                message_area,
+                cand,
+                pre_overlay_ids,
+                host_window_id=host_window_id,
             )
             if not cur_verdict.menu_detected:
                 raise MediaDownloadError(
@@ -2920,9 +3136,14 @@ def _extract_accepted_candidate(
                         extra={"stage": "download"},
                     )
 
-                snap_after = capture_window(find_main_wechat_window(pid))
+                snap_after = capture_window(_resolve_media_host_window(pid, host_window_id))
                 cur_verdict = _open_candidate_context_menu(
-                    pid, snap_after, message_area, cand, pre_overlay_ids
+                    pid,
+                    snap_after,
+                    message_area,
+                    cand,
+                    pre_overlay_ids,
+                    host_window_id=host_window_id,
                 )
                 if not cur_verdict.menu_detected:
                     raise MediaDownloadError(
@@ -3332,15 +3553,44 @@ def download_chat_media_from_open_chat(
     media_type: MediaTypeFilter = "any",
     sender: SenderLabel | None = None,
     occurrence: int = 1,
+    forwarded_query: str | None = None,
+    forwarded_occurrence: int | None = None,
+    sub_index: int | list[int] | None = None,
+    max_size_mb: float = 100.0,
     staging_root: Path | None = None,
     pasteboard: Any | None = None,
 ) -> dict[str, Any]:
     """
-    Scan upward from the bottom of the currently open WeChat chat to locate the
-    `occurrence`-th newest matching image bubble or file card, verify its type via
-    WeChat's right-click context menu, extract it to `output_dir`, and unconditionally
-    clean up dialogs/menus/staging and restore the chat viewport to the bottom.
+    Scan upward from the bottom of the currently open WeChat chat (or inside a matched
+    forwarded `Chat History` card when `forwarded_query` / `forwarded_occurrence` / `sub_index`
+    is provided) to locate the `occurrence`-th matching image bubble or file card, verify its
+    type via WeChat's right-click context menu, extract it to `output_dir`, and unconditionally
+    clean up dialogs/menus/popups/staging and restore the chat viewport to the bottom.
     """
+    fwd_mode, cleaned_fq, eff_focc, sub_path = validate_forwarded_addressing_arguments(
+        forwarded_query=forwarded_query,
+        forwarded_occurrence=forwarded_occurrence,
+        sub_index=sub_index,
+        error_cls=MediaDownloadError,
+    )
+    if fwd_mode:
+        from .forwarded_media_utils import download_forwarded_media_from_open_chat
+
+        return download_forwarded_media_from_open_chat(
+            resolved_chat=resolved_chat,
+            output_dir=output_dir,
+            query=query,
+            media_type=media_type,
+            sender=sender,
+            occurrence=occurrence,
+            forwarded_query=cleaned_fq,
+            forwarded_occurrence=eff_focc,
+            sub_index_path=sub_path,
+            max_size_mb=float(max_size_mb),
+            staging_root=staging_root,
+            pasteboard=pasteboard,
+        )
+
     pid = activate_wechat()
     pre_overlay_ids = {
         w["window_id"]
@@ -3420,6 +3670,17 @@ def download_chat_media_from_open_chat(
                 # file card while the caller explicitly requested `media_type == "image"`.
                 if media_type == "image" and cand.inferred_type == "file":
                     continue
+
+                if (
+                    cand.inferred_type == "file"
+                    and not cand.is_expired_card
+                    and matched_count + 1 == occurrence
+                ):
+                    check_file_card_size_limit(
+                        cand.matched_text,
+                        cand.filename_hint,
+                        float(max_size_mb),
+                    )
 
                 snapshot, message_area, nudged_cand, nudged, nudge_dy = (
                     _nudge_and_relocate_media_candidate(
@@ -3518,6 +3779,18 @@ def download_chat_media_from_open_chat(
                         )
                         idx_c = len(candidates) - 1
                     continue
+
+                if verdict.resolved_type == "file":
+                    try:
+                        check_file_card_size_limit(
+                            nudged_cand.matched_text,
+                            nudged_cand.filename_hint,
+                            float(max_size_mb),
+                        )
+                    except MediaDownloadError:
+                        press_escape()
+                        time.sleep(0.08)
+                        raise
 
                 extracted, stage_dir = _extract_accepted_candidate(
                     pid,

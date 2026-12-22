@@ -210,8 +210,8 @@ def is_routed_backend_available() -> bool:
 
 
 def is_in_foreground_lease() -> bool:
-    """Return True while executing inside an active `require_foreground_session` block."""
-    return int(getattr(_INPUT_STATE, "lease_depth", 0)) > 0
+    """Return True while executing inside an active `require_foreground_session(activate_on_enter=True)` block."""
+    return int(getattr(_INPUT_STATE, "active_lease_depth", 0)) > 0
 
 
 def is_hid_lease_active() -> bool:
@@ -906,34 +906,42 @@ def require_foreground_session(
     *,
     reason: str,
     allow_hid_input: bool = False,
+    activate_on_enter: bool = True,
     extra: dict[str, Any] | None = None,
 ) -> Iterator[None]:
     """
     Temporarily borrow frontmost application status ONLY for the narrow operations that
     macOS `WindowServer` / Cocoa strictly block when `NSApp.isActive` is False
-    (`GlobalSearchPopup` `layer=3`, 1-on-1 `ContactProfilePopover`, and Powerbox
-    `NSOpenPanel` / `NSSavePanel` sheets), then immediately restore the user's previous
-    frontmost application on exit if WeChat is still active.
+    (`GlobalSearchPopup` `layer=3`, 1-on-1 `ContactProfilePopover`, `layer=101` Carbon
+    menus, and Powerbox `NSOpenPanel` / `NSSavePanel` sheets), or guard against WeChat
+    self-activating auxiliary windows (`activate_on_enter=False`), then immediately
+    restore the user's previous frontmost application on exit whenever no active
+    foreground lease remains.
     """
     _ = (reason, extra)
     depth = int(getattr(_INPUT_STATE, "lease_depth", 0))
+    prev_active_depth = int(getattr(_INPUT_STATE, "active_lease_depth", 0))
     prev_allow_hid = bool(getattr(_INPUT_STATE, "lease_allow_hid", False))
     _INPUT_STATE.lease_depth = depth + 1
+    if activate_on_enter:
+        _INPUT_STATE.active_lease_depth = prev_active_depth + 1
     if allow_hid_input:
         _INPUT_STATE.lease_allow_hid = True
 
-    if not is_routed_backend_available() or depth > 0 or not is_live_wechat_pid(pid):
+    if not is_routed_backend_available() or not is_live_wechat_pid(pid):
         try:
             yield
         finally:
             _INPUT_STATE.lease_depth = depth
+            _INPUT_STATE.active_lease_depth = prev_active_depth
             _INPUT_STATE.lease_allow_hid = prev_allow_hid
+            if depth == 0:
+                _INPUT_STATE.lease_origin_pid = None
+                _INPUT_STATE.lease_origin_app = None
         return
 
     assert pid is not None
     ws: Any = None
-    prev_app: Any = None
-    prev_pid: int | None = None
     switched_focus = False
 
     try:
@@ -942,46 +950,55 @@ def require_foreground_session(
         menu_wx: int | None = getattr(_INPUT_STATE, "stolen_by_menu_wx_pid", None)
         _INPUT_STATE.stolen_by_menu_prev_pid = None
         _INPUT_STATE.stolen_by_menu_wx_pid = None
+
         live_front = _get_live_frontmost_pid(ws)
-        prev_pid = live_front if live_front > 0 else None
-        prev_app = (
+        cand_pid = live_front if live_front > 0 else None
+        cand_app = (
             AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(
-                prev_pid
+                cand_pid
             )
-            if prev_pid is not None
+            if cand_pid is not None
             else ws.frontmostApplication()
         )
-        if prev_pid is None and prev_app is not None:
-            prev_pid = int(prev_app.processIdentifier())
+        if cand_pid is None and cand_app is not None:
+            cand_pid = int(cand_app.processIdentifier())
+
         if (
-            prev_pid == int(pid)
+            cand_pid == int(pid)
             and menu_wx == int(pid)
             and menu_prev is not None
             and menu_prev > 0
             and menu_prev != int(pid)
         ):
-            prev_pid = int(menu_prev)
-            prev_app = (
+            cand_pid = int(menu_prev)
+            cand_app = (
                 AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(
-                    prev_pid
+                    cand_pid
                 )
             )
             switched_focus = True
+
+        # Snapshot or refresh the user's non-WeChat frontmost app whenever a non-WeChat
+        # app is currently frontmost (handling user app switches between nested leases).
+        if depth == 0 or (cand_pid is not None and cand_pid != int(pid)):
+            _INPUT_STATE.lease_origin_pid = cand_pid
+            _INPUT_STATE.lease_origin_app = cand_app
+
         wx_app = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(
             int(pid)
         )
-        if wx_app is not None and not switched_focus and prev_pid != int(pid):
+        if activate_on_enter and wx_app is not None and _get_live_frontmost_pid(ws) != int(pid):
             _wait_for_user_typing_pause()
             rechecked_front = _get_live_frontmost_pid(ws)
-            if rechecked_front > 0:
-                prev_pid = rechecked_front
-                prev_app = (
+            if rechecked_front > 0 and (rechecked_front != int(pid) or depth == 0):
+                _INPUT_STATE.lease_origin_pid = rechecked_front
+                _INPUT_STATE.lease_origin_app = (
                     AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(
-                        prev_pid
+                        rechecked_front
                     )
-                    or prev_app
+                    or getattr(_INPUT_STATE, "lease_origin_app", None)
                 )
-            if prev_pid != int(pid):
+            if rechecked_front != int(pid):
                 target_wid = int(getattr(_INPUT_STATE, "last_keyboard_wid", 0) or 0)
                 _activate_process(int(pid), wx_app, window_id=target_wid)
                 switched_focus = True
@@ -993,24 +1010,35 @@ def require_foreground_session(
         yield
     finally:
         _INPUT_STATE.lease_depth = depth
+        _INPUT_STATE.active_lease_depth = prev_active_depth
         _INPUT_STATE.lease_allow_hid = prev_allow_hid
-        if switched_focus:
-            _INPUT_STATE.last_slps_active = None
-        if switched_focus and prev_pid is not None and prev_pid != int(pid):
-            try:
-                is_term = (
-                    getattr(prev_app, "isTerminated", None)
-                    if prev_app is not None
-                    else None
-                )
-                still_alive = not (callable(is_term) and bool(is_term()))
-                cur_front_pid = _get_live_frontmost_pid(ws)
-                if still_alive and cur_front_pid == int(pid):
-                    _activate_process(prev_pid, prev_app, window_id=0)
-                    restore_dl = time.monotonic() + 0.15
-                    while time.monotonic() < restore_dl:
-                        if _is_pid_active(prev_pid, prev_app, ws):
-                            break
-                        time.sleep(0.015)
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("Failed to restore previous frontmost app focus: %s", exc)
+        origin_pid: int | None = getattr(_INPUT_STATE, "lease_origin_pid", None)
+        origin_app: Any = getattr(_INPUT_STATE, "lease_origin_app", None)
+        if depth == 0:
+            _INPUT_STATE.lease_origin_pid = None
+            _INPUT_STATE.lease_origin_app = None
+        if prev_active_depth == 0:
+            cur_front_pid = _get_live_frontmost_pid(ws)
+            if switched_focus or (
+                origin_pid is not None
+                and origin_pid != int(pid)
+                and cur_front_pid == int(pid)
+            ):
+                _INPUT_STATE.last_slps_active = None
+                if origin_pid is not None and origin_pid != int(pid):
+                    try:
+                        is_term = (
+                            getattr(origin_app, "isTerminated", None)
+                            if origin_app is not None
+                            else None
+                        )
+                        still_alive = not (callable(is_term) and bool(is_term()))
+                        if still_alive and cur_front_pid == int(pid):
+                            _activate_process(origin_pid, origin_app, window_id=0)
+                            restore_dl = time.monotonic() + 0.15
+                            while time.monotonic() < restore_dl:
+                                if _is_pid_active(origin_pid, origin_app, ws):
+                                    break
+                                time.sleep(0.015)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("Failed to restore previous frontmost app focus: %s", exc)

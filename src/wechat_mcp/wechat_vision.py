@@ -48,7 +48,11 @@ EXCLUDED_MAIN_WINDOW_TITLES = frozenset(
 )
 
 CHAT_HISTORY_WINDOW_TITLE_RE = re.compile(
-    r"^(?:Chat\s+History(?:\s+for\s+.+)?|(?:.+的)?聊天[记記][录錄])$",
+    r"^(?:(?:Group\s+)?Chat\s+History(?:\s+for\s+.+)?|(?:.+的)?聊天[记記][录錄])$",
+    re.IGNORECASE,
+)
+AUX_PREVIEW_WINDOW_TITLE_RE = re.compile(
+    r"^(?:WeChat|Weixin|微信)\s*\((?:Window|窗口|視窗)\)$",
     re.IGNORECASE,
 )
 SESSION_PICKER_WINDOW_TITLE_RE = re.compile(
@@ -58,9 +62,15 @@ SESSION_PICKER_WINDOW_TITLE_RE = re.compile(
 
 
 def is_chat_history_window_title(title: str) -> bool:
-    """Return True when `title` matches a WeChat forwarded `Chat History` / `聊天记录` viewer window."""
+    """Return True when `title` matches a WeChat forwarded `Chat History` / `Group Chat History` / `聊天记录` viewer window."""
     cleaned = title.strip()
     return bool(cleaned) and bool(CHAT_HISTORY_WINDOW_TITLE_RE.match(cleaned))
+
+
+def is_aux_preview_window_title(title: str) -> bool:
+    """Return True when `title` matches WeChat's built-in file/web viewer window (`'WeChat (Window)'`)."""
+    cleaned = title.strip()
+    return bool(cleaned) and bool(AUX_PREVIEW_WINDOW_TITLE_RE.match(cleaned))
 
 
 def is_session_picker_window_title(title: str) -> bool:
@@ -83,11 +93,12 @@ def is_search_msg_window_title(title: str, *, case_insensitive: bool = False) ->
 
 
 def is_excluded_main_window_title(title: str) -> bool:
-    """Return True when `title` belongs to a known auxiliary, search, picker, or forwarded-history WeChat window."""
+    """Return True when `title` belongs to a known auxiliary, search, picker, preview, or forwarded-history WeChat window."""
     cleaned = title.strip()
     return (
         cleaned in EXCLUDED_MAIN_WINDOW_TITLES
         or is_chat_history_window_title(cleaned)
+        or is_aux_preview_window_title(cleaned)
         or is_search_msg_window_title(cleaned)
         or is_session_picker_window_title(cleaned)
     )

@@ -634,42 +634,66 @@ def download_chat_media(
     sender: Literal["ME", "OTHER", "UNKNOWN"] | None = None,
     occurrence: int = 1,
     output_dir: str | None = None,
+    forwarded_query: str | None = None,
+    forwarded_occurrence: int | None = None,
+    sub_index: int | list[int] | None = None,
+    max_size_mb: float = 100.0,
 ) -> dict[str, Any]:
     """
-    Save an image bubble or file card from a WeChat chat to a local directory and
-    return its absolute file path and metadata so multimodal agents or local tools
-    can inspect images, screenshots, PDFs, spreadsheets, or documents directly.
+    Save an image bubble or file card from a WeChat chat — or from inside a forwarded
+    `Chat History` / `聊天记录` bundle — to a local directory and return its absolute
+    file path and metadata so multimodal agents or local tools can inspect images,
+    screenshots, PDFs, spreadsheets, or documents directly.
 
     Args:
     - `chat_name`: Exact display name of the contact or group. Omit or pass `None`
       to download from whichever chat is currently open in WeChat.
-    - `query`: Optional filename, file extension (e.g. `".pdf"`), or visible text
+    - `query`: Optional filename, file extension (e.g. `".pdf"`, `".md"`), or visible text
       inside a file card or text-bearing screenshot. Omit or pass `None` to match
-      any media bubble (including textless photos).
-    - `media_type`: `"any"` (default, matches either image bubbles or file cards),
+      any media item (including textless photos).
+    - `media_type`: `"any"` (default, matches either images or files),
       `"image"` (photos, GIFs, screenshots), or `"file"` (file attachment cards).
       Stickers, videos, and voice bars are excluded automatically.
-    - `sender`: Optional sender role filter (`"ME"`, `"OTHER"`, or `"UNKNOWN"`).
-    - `occurrence`: `1`-based match index scanning newest-to-oldest (`1` = most
-      recent matching media bubble, `2` = second most recent).
+    - `sender`: Optional sender role filter (`"ME"`, `"OTHER"`, or `"UNKNOWN"`) on the
+      top-level chat bubble (pass `"OTHER"` when targeting a forwarded card sent by
+      another member in a group chat).
+    - `occurrence`: `1`-based match index (`1` = newest matching bubble in the main chat,
+      or `1` = first matching sub-item top-to-bottom inside a forwarded `Chat History` popup).
     - `output_dir`: Optional destination directory path. Defaults to
       `WECHAT_MCP_DOWNLOAD_DIR` (when set) or `~/Library/Caches/wechat_mcp/downloads`,
       allocating collision-safe `<stem>_1<ext>` filenames without overwriting existing files.
+    - `forwarded_query`: Optional title, preview line substring, or sender nickname of a
+      forwarded `Chat History` / `Group Chat History` / `聊天记录` card in the main chat.
+      Setting any of `forwarded_query`, `forwarded_occurrence`, or `sub_index` activates
+      forwarded-bundle extraction mode.
+    - `forwarded_occurrence`: Optional `1`-based match index scanning newest-to-oldest
+      among matching outer forwarded cards (defaults to `1` in forwarded mode).
+    - `sub_index`: Optional `1`-based sub-message `index` from `fetch_messages_by_chat`'s
+      `forwarded_messages` (e.g. `sub_index=5`, or `sub_index=[5, 2]` for a nested depth-2
+      forwarded bundle).
+    - `max_size_mb`: Zero-click size safety limit in MiB (`0.1..2048.0`, default `100.0`)
+      for undownloaded file cards; oversized undownloaded files fail immediately with
+      `error_code="file_too_large"` without triggering a download.
 
     Returns a dict with `ok`, `chat_name`, `saved_path`, `filename`, `media_type`,
     `mime_type`, `size_bytes`, `sender`, and `matched_text` (plus sparse `sender_name`
-    on group `"OTHER"` messages, `width`/`height` on images, and `original_filename`
-    when sanitized or suffixed).
+    on group `"OTHER"` messages, `width`/`height` on images, `original_filename` when
+    sanitized or suffixed, and sparse `forwarded_title`, `sub_index`, `sub_sender`,
+    `sub_time` when extracted from a forwarded bundle).
     """
     with _run_serialized():
         logger.info(
-            "Tool download_chat_media called (chat=%r, query=%r, media_type=%r, sender=%r, occurrence=%r, output_dir=%r)",
+            "Tool download_chat_media called (chat=%r, query=%r, media_type=%r, sender=%r, occurrence=%r, output_dir=%r, forwarded_query=%r, forwarded_occurrence=%r, sub_index=%r, max_size_mb=%r)",
             chat_name,
             query,
             media_type,
             sender,
             occurrence,
             output_dir,
+            forwarded_query,
+            forwarded_occurrence,
+            sub_index,
+            max_size_mb,
         )
         effective_chat: Any = chat_name
         try:
@@ -682,13 +706,31 @@ def download_chat_media(
                     chat_name=chat_name,
                 )
 
-            resolved_out_dir = validate_media_download_arguments(
-                query=query,
-                media_type=media_type,
-                sender=sender,
-                occurrence=occurrence,
-                output_dir=output_dir,
+            val_kwargs: dict[str, Any] = {
+                "query": query,
+                "media_type": media_type,
+                "sender": sender,
+                "occurrence": occurrence,
+                "output_dir": output_dir,
+            }
+            has_fwd_args = (
+                forwarded_query is not None
+                or forwarded_occurrence is not None
+                or sub_index is not None
             )
+            has_custom_size = not (
+                isinstance(max_size_mb, (int, float))
+                and not isinstance(max_size_mb, bool)
+                and float(max_size_mb) == 100.0
+            )
+            if has_fwd_args or has_custom_size:
+                val_kwargs.update(
+                    forwarded_query=forwarded_query,
+                    forwarded_occurrence=forwarded_occurrence,
+                    sub_index=sub_index,
+                    max_size_mb=max_size_mb,
+                )
+            resolved_out_dir = validate_media_download_arguments(**val_kwargs)
 
             if chat_name is None:
                 resolved_chat = get_current_chat_name()
@@ -711,14 +753,26 @@ def download_chat_media(
                     )
             effective_chat = resolved_chat
 
-            return download_chat_media_from_open_chat(
-                resolved_chat=resolved_chat,
-                output_dir=resolved_out_dir,
-                query=query.strip() if isinstance(query, str) else None,
-                media_type=media_type,
-                sender=sender,
-                occurrence=occurrence,
-            )
+            dl_kwargs: dict[str, Any] = {
+                "resolved_chat": resolved_chat,
+                "output_dir": resolved_out_dir,
+                "query": query.strip() if isinstance(query, str) else None,
+                "media_type": media_type,
+                "sender": sender,
+                "occurrence": occurrence,
+            }
+            if has_fwd_args or has_custom_size:
+                dl_kwargs.update(
+                    forwarded_query=(
+                        forwarded_query.strip()
+                        if isinstance(forwarded_query, str)
+                        else None
+                    ),
+                    forwarded_occurrence=forwarded_occurrence,
+                    sub_index=sub_index,
+                    max_size_mb=float(max_size_mb),
+                )
+            return download_chat_media_from_open_chat(**dl_kwargs)
         except MediaDownloadError as m_exc:
             op_err = find_wechat_operation_error(m_exc)
             if op_err is not None:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import re
 import threading
@@ -9,6 +10,7 @@ import time
 from typing import Any, Callable, Iterator, Literal, Sequence, TypeVar
 
 import AppKit
+import Quartz
 from ApplicationServices import (
     AXUIElementCopyAttributeValue,
     AXUIElementCreateApplication,
@@ -1112,13 +1114,33 @@ def click_screen_point(cx: float, cy: float) -> None:
         routed_pid, float(cx), float(cy), button="left"
     ):
         return
+    saved_cursor = None
+    if (
+        is_hid_lease_active()
+        and CGEventPost is _ORIG_CGEVENT_POST
+        and "PYTEST_CURRENT_TEST" not in os.environ
+    ):
+        try:
+            probe_ev = Quartz.CGEventCreate(None)
+            if probe_ev is not None:
+                saved_cursor = Quartz.CGEventGetLocation(probe_ev)
+        except Exception:  # noqa: BLE001
+            saved_cursor = None
     pt = CGPoint(float(cx), float(cy))
     event_down = CGEventCreateMouseEvent(None, kCGEventLeftMouseDown, pt, 0)
     CGEventSetIntegerValueField(event_down, kCGMouseEventClickState, 1)
     event_up = CGEventCreateMouseEvent(None, kCGEventLeftMouseUp, pt, 0)
     CGEventSetIntegerValueField(event_up, kCGMouseEventClickState, 1)
-    CGEventPost(kCGHIDEventTap, event_down)
-    CGEventPost(kCGHIDEventTap, event_up)
+    try:
+        CGEventPost(kCGHIDEventTap, event_down)
+        CGEventPost(kCGHIDEventTap, event_up)
+    finally:
+        if saved_cursor is not None:
+            try:
+                Quartz.CGWarpMouseCursorPosition(saved_cursor)
+                Quartz.CGAssociateMouseAndMouseCursorPosition(True)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def right_click_screen_point(cx: float, cy: float) -> None:

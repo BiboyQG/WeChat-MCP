@@ -3,9 +3,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 import math
+import os
 import re
 import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable, Literal, Sequence
 
 from ApplicationServices import (
     AXUIElementCreateApplication,
@@ -31,6 +32,7 @@ from .wechat_input import (
     is_live_wechat_pid,
     is_routed_backend_available,
     passive_click_context,
+    require_foreground_session,
     target_window_context,
 )
 from .wechat_accessibility import (
@@ -86,18 +88,159 @@ _CARD_FOOTER_NARROW_PREFIXES = ("chat hist", "聊天记", "聊天記")
 
 _CARD_TITLE_RE = re.compile(
     r"^(?:"
-    r"Chat\s+History(?:\s+for\s+.+)?"
+    r"(?:Group\s+)?Chat\s+History(?:\s+for\s+.+)?(?:…|\.{2,3})?"
     r"|(?:.+的)?聊天[记記][录錄](?:…|\.{2,3})?"
     r")$",
     re.IGNORECASE,
 )
 _CARD_TITLE_NARROW_ELIDED_RE = re.compile(
     r"^(?:"
-    r"Chat\s+History(?:\s+for(?:\s+.*)?)?(?:…|\.{2,3})"
+    r"(?:Group\s+Chat(?:\s+H[A-Za-z]*)?|(?:Group\s+)?Chat\s+Hist(?:ory)?(?:\s+for(?:\s+.*)?)?)(?:…|\.{2,3})"
     r"|(?:.+的)(?:聊(?:天(?:[记記])?)?)?(?:…|\.{2,3})"
     r")$",
     re.IGNORECASE,
 )
+
+ForwardedItemKind = Literal["file", "link", "image", "forwarded"]
+
+_POPUP_FILE_SIZE_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_.\-])(?P<num>\d+(?:[.,]\d{1,2})?)\s*(?P<unit>TB|GB|MB|KB|B|[KMGT])(?=$|[\s·•|/)\]）-]|Not|Downloaded|Downloading|Paused|Expired|Cleared|未|已|下|文|电|手|WeChat|Weixin|微信)",
+)
+_POPUP_FILE_SIZE_ANYCASE_RE = re.compile(
+    r"(?:^|[\s·•|(\[（:])(?<![A-Za-z0-9_.\-])(?P<num>\d+(?:[.,]\d{1,2})?)\s*(?P<unit>TB|GB|MB|KB|B)(?=$|[\s·•|/)\]）-])",
+    re.IGNORECASE,
+)
+_POPUP_EXPIRED_STATUS_RE = re.compile(
+    r"(?:file\s+expired|expired|file\s+cleared|cleared|文件已过期|已过期|文件已被清理|已被清理|已清理)",
+    re.IGNORECASE,
+)
+_POPUP_NOT_DL_STATUS_RE = re.compile(
+    r"(?:not\s+downloaded|未下载|未下載)",
+    re.IGNORECASE,
+)
+_POPUP_DOWNLOADING_STATUS_RE = re.compile(
+    r"(?:downloading|paused|下载中|下載中|已暂停|已暫停|\b\d{1,3}\s*%|\d+(?:[.,]\d{1,2})?\s*(?:TB|GB|MB|KB|B|[KMGT])?\s*/\s*\d+(?:[.,]\d{1,2})?\s*(?:TB|GB|MB|KB|B|[KMGT]))",
+    re.IGNORECASE,
+)
+_POPUP_DOWNLOADED_STATUS_RE = re.compile(
+    r"(?:(?<!not\s)downloaded|saved\s+as|已下载|已下載|已另存|电脑端已接收|手机端已接收)",
+    re.IGNORECASE,
+)
+_POPUP_PROGRESS_TOTAL_SIZE_RE = re.compile(
+    r"(?<![A-Za-z0-9_.\-])\d+(?:[.,]\d{1,2})?\s*(?:TB|GB|MB|KB|B|[KMGT])?\s*/\s*(?P<num>\d+(?:[.,]\d{1,2})?)\s*(?P<unit>TB|GB|MB|KB|B|[KMGT])(?=$|[\s·•|/)\]）-])",
+    re.IGNORECASE,
+)
+_POPUP_META_STRIP_RE = re.compile(
+    r"(?:"
+    r"\d+(?:[.,]\d{1,2})?\s*(?:TB|GB|MB|KB|B|[KMGT])?\s*/\s*\d+(?:[.,]\d{1,2})?\s*(?:TB|GB|MB|KB|B|[KMGT])"
+    r"|\d+(?:[.,]\d{1,2})?\s*(?:TB|GB|MB|KB|B|[KMGT])"
+    r"|\b\d{1,3}\s*%"
+    r"|file\s+size|文件大小"
+    r"|not\s+downloaded|downloaded|downloading|paused|saved\s+as|file\s+expired|expired|file\s+cleared|cleared"
+    r"|未下载|未下載|已下载|已下載|下载中|下載中|已暂停|已暫停|已另存|文件已过期|已过期|文件已被清理|已被清理|已清理|电脑端已接收|手机端已接收"
+    r"|微信电脑版|电脑版|wechat|weixin"
+    r"|[\s·•|/:：()\[\]（）\-~]+"
+    r"|(?:^[0OQo©®•·eE9]+)"
+    r")",
+    re.IGNORECASE,
+)
+_POPUP_NON_LINK_FOOTER_RE = re.compile(
+    r"^(?:mini\s+program|official\s+account|contact\s+card|channels|moments|location"
+    r"|小程序|公众号|个人名片|名片|视频号|朋友圈|位置)$",
+    re.IGNORECASE,
+)
+_POPUP_RED_PACKET_RE = re.compile(
+    r"(?:red\s+packet|\btransfer\b|微信红包|红包|微信转账|转账)",
+    re.IGNORECASE,
+)
+_POPUP_FOOTER_ICON_NOISE_RE = re.compile(
+    r"^(?:[0OQo©®•·eE◎◈◇◆□■]+\s+)+"
+)
+_POPUP_WECHAT_FILE_FOOTER_RE = re.compile(
+    r"^(?:[0OQo©®•·eE9●]+\s*)?(?:微信电脑版|电脑版|WeChat|Weixin)$",
+    re.IGNORECASE,
+)
+_POPUP_FILENAME_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,8}$")
+
+
+def is_standalone_file_metadata_line(line: str | None) -> bool:
+    """
+    Return True ONLY when `line` consists purely of file-card size / progress / status /
+    footer tokens (rejecting conversational prose like `'显存还剩 16G'` or `'支持 128K 上下文'`).
+    """
+    if not line or not line.strip():
+        return False
+    cleaned = line.strip()
+    if _POPUP_WECHAT_FILE_FOOTER_RE.match(cleaned):
+        return False
+    sz_label, _ = parse_wechat_size_to_bytes(cleaned)
+    st_label = parse_wechat_file_status(cleaned, has_size=False)
+    if sz_label is None and st_label is None:
+        return False
+    residual = _POPUP_META_STRIP_RE.sub("", cleaned).strip()
+    return len(residual) == 0
+
+
+def parse_wechat_size_to_bytes(text: str | None) -> tuple[str | None, int | None]:
+    """
+    Extract a WeChat file-card size string (e.g. `'23.5K'`, `'583.8M'`, `'1.2 GB'`)
+    and convert it to approximate binary bytes (`1K = 1024`, `1M = 1024**2`).
+    """
+    if not text:
+        return (None, None)
+    cleaned = text.strip()
+    m = _POPUP_PROGRESS_TOTAL_SIZE_RE.search(cleaned)
+    if m is None:
+        m = _POPUP_FILE_SIZE_TOKEN_RE.search(cleaned)
+    if m is None:
+        m = _POPUP_FILE_SIZE_ANYCASE_RE.search(cleaned)
+    if m is None:
+        return (None, None)
+    num_raw = m.group("num").replace(",", ".")
+    unit_raw = m.group("unit").upper()
+    try:
+        val = float(num_raw)
+    except ValueError:
+        return (None, None)
+    if not math.isfinite(val) or val < 0.0:
+        return (None, None)
+    mult_map = {
+        "B": 1,
+        "K": 1024,
+        "KB": 1024,
+        "M": 1024**2,
+        "MB": 1024**2,
+        "G": 1024**3,
+        "GB": 1024**3,
+        "T": 1024**4,
+        "TB": 1024**4,
+    }
+    mult = mult_map.get(unit_raw)
+    if mult is None:
+        return (None, None)
+    size_label = f"{m.group('num')}{m.group('unit')}"
+    return (size_label, int(round(val * mult)))
+
+
+def parse_wechat_file_status(text: str | None, *, has_size: bool = False) -> str | None:
+    """Classify a file card metadata line into `'expired' | 'not_downloaded' | 'downloading' | 'downloaded'`."""
+    if not text:
+        return "downloaded" if has_size else None
+    if _POPUP_EXPIRED_STATUS_RE.search(text):
+        return "expired"
+    if _POPUP_NOT_DL_STATUS_RE.search(text):
+        return "not_downloaded"
+    if _POPUP_DOWNLOADING_STATUS_RE.search(text):
+        return "downloading"
+    if _POPUP_DOWNLOADED_STATUS_RE.search(text) or has_size:
+        return "downloaded"
+    return None
+
+
+def _clean_card_footer_source(raw: str) -> str | None:
+    cleaned = " ".join(raw.strip().split())
+    cleaned = _POPUP_FOOTER_ICON_NOISE_RE.sub("", cleaned).strip()
+    return cleaned or None
 
 _PREVIEW_COLON_LINE_RE = re.compile(r"^[^:：\n]{1,32}[:：]")
 
@@ -161,6 +304,14 @@ class ForwardedSubMessage:
     time: str | None
     text: str
     is_forwarded: bool = False
+    kind: ForwardedItemKind | None = None
+    index: int | None = None
+    file_name: str | None = None
+    file_size: str | None = None
+    file_status: str | None = None
+    link_title: str | None = None
+    link_source: str | None = None
+    forwarded_title: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -168,8 +319,29 @@ class ForwardedSubMessage:
             "time": self.time,
             "text": self.text,
         }
-        if self.is_forwarded:
+        eff_kind: ForwardedItemKind | None = self.kind or (
+            "forwarded" if self.is_forwarded else None
+        )
+        if self.index is not None and eff_kind is not None:
+            payload["index"] = self.index
+        if eff_kind is not None:
+            payload["kind"] = eff_kind
+        if self.is_forwarded or eff_kind == "forwarded":
             payload["is_forwarded"] = True
+            if self.forwarded_title:
+                payload["forwarded_title"] = self.forwarded_title
+        elif eff_kind == "file":
+            if self.file_name:
+                payload["file_name"] = self.file_name
+            if self.file_size:
+                payload["file_size"] = self.file_size
+            if self.file_status:
+                payload["file_status"] = self.file_status
+        elif eff_kind == "link":
+            if self.link_title:
+                payload["link_title"] = self.link_title
+            if self.link_source:
+                payload["link_source"] = self.link_source
         return payload
 
 
@@ -205,6 +377,29 @@ class _PopupRawEntry:
     has_media_pixels: bool = False
     is_forwarded: bool = False
     text: str = ""
+    kind: ForwardedItemKind | None = None
+    item_rect: Rect | None = None
+    file_name: str | None = None
+    file_size: str | None = None
+    file_status: str | None = None
+    link_title: str | None = None
+    link_source: str | None = None
+    forwarded_title: str | None = None
+
+    def to_sub_message(self) -> ForwardedSubMessage:
+        return ForwardedSubMessage(
+            sender=self.sender,
+            time=self.time,
+            text=self.text,
+            is_forwarded=self.is_forwarded,
+            kind=self.kind or ("forwarded" if self.is_forwarded else None),
+            file_name=self.file_name,
+            file_size=self.file_size,
+            file_status=self.file_status,
+            link_title=self.link_title,
+            link_source=self.link_source,
+            forwarded_title=self.forwarded_title,
+        )
 
 
 def _text_contrast_against_bg(
@@ -806,12 +1001,21 @@ def _detect_popup_avatars(
     return avatars
 
 
-def _has_visual_media_block(
+def _detect_popup_media_block_rect(
     image_1x: Image.Image,
     region: Rect,
     bg_rgb: tuple[int, int, int],
-) -> bool:
-    """Return True when an OCR-empty entry body contains a `>=20x20pt` visual image/sticker block."""
+    *,
+    text_boxes: Sequence[OCRTextBox] = (),
+) -> Rect | None:
+    """
+    Detect a visual photo/screenshot block inside a popup entry body and return its
+    window-local `Rect` (`None` for plain text).
+
+    When `text_boxes` is non-empty, masks out padded OCR line boxes and requires a
+    `>= 56x56pt` image frame with `>= 35%` non-background fill outside text boxes so
+    text-bearing screenshots are classified as images without matching plain text.
+    """
     w, h = image_1x.size
     clamped = region.clamp(float(w), float(h))
     x0 = max(0, int(clamped.x))
@@ -820,8 +1024,9 @@ def _has_visual_media_block(
     y1 = min(h, int(clamped.bottom) - 2)
     cw = x1 - x0
     ch = y1 - y0
-    if cw < 20 or ch < 20:
-        return False
+    min_dim = 56 if text_boxes else 20
+    if cw < min_dim or ch < min_dim:
+        return None
 
     rgb = image_1x if image_1x.mode == "RGB" else image_1x.convert("RGB")
     crop = rgb.crop((x0, y0, x1, y1))
@@ -830,13 +1035,151 @@ def _has_visual_media_block(
     bg_r, bg_g, bg_b = bg_rgb
     thresh = 8 if (bg_r + bg_g + bg_b) >= 540 else 13
 
-    active_rows = 0
-    total_hits = 0
+    if not text_boxes:
+        active_rows = 0
+        total_hits = 0
+        min_x = cw
+        max_x = -1
+        min_y = ch
+        max_y = -1
+        for ry in range(0, ch, 2):
+            roff = ry * stride
+            row_hits = 0
+            for rx in range(0, cw, 2):
+                off = roff + rx * 3
+                if (
+                    abs(raw[off] - bg_r) >= thresh
+                    or abs(raw[off + 1] - bg_g) >= thresh
+                    or abs(raw[off + 2] - bg_b) >= thresh
+                ):
+                    row_hits += 1
+                    if rx < min_x:
+                        min_x = rx
+                    if rx > max_x:
+                        max_x = rx
+            if row_hits >= 5:
+                active_rows += 2
+                total_hits += row_hits
+                if ry < min_y:
+                    min_y = ry
+                if ry > max_y:
+                    max_y = ry
+
+        span_w = (max_x - min_x + 2) if max_x >= min_x else 0
+        if active_rows < 20 or span_w < 20 or max_y < min_y:
+            return None
+        sampled_area = max(1, (cw // 2) * (ch // 2))
+        if (total_hits / sampled_area) < 0.04:
+            return None
+        return Rect(
+            float(x0 + min_x),
+            float(y0 + min_y),
+            float(span_w),
+            float(max(20, max_y - min_y + 2)),
+        )
+
+    masks = [
+        (
+            b.rect.x - x0 - 4.0,
+            b.rect.y - y0 - 4.0,
+            b.rect.right - x0 + 4.0,
+            b.rect.bottom - y0 + 4.0,
+        )
+        for b in text_boxes
+    ]
+
+    def _in_mask(rx: int, ry: int) -> bool:
+        fx, fy = float(rx), float(ry)
+        return any(mx0 <= fx <= mx1 and my0 <= fy <= my1 for mx0, my0, mx1, my1 in masks)
+
     min_x = cw
     max_x = -1
+    min_y = ch
+    max_y = -1
+    fg_pts: list[tuple[int, int]] = []
     for ry in range(0, ch, 2):
         roff = ry * stride
-        row_hits = 0
+        for rx in range(0, cw, 2):
+            if _in_mask(rx, ry):
+                continue
+            off = roff + rx * 3
+            if (
+                abs(raw[off] - bg_r) >= thresh
+                or abs(raw[off + 1] - bg_g) >= thresh
+                or abs(raw[off + 2] - bg_b) >= thresh
+            ):
+                fg_pts.append((rx, ry))
+                if rx < min_x:
+                    min_x = rx
+                if rx > max_x:
+                    max_x = rx
+                if ry < min_y:
+                    min_y = ry
+                if ry > max_y:
+                    max_y = ry
+
+    bw = (max_x - min_x + 2) if max_x >= min_x else 0
+    bh = (max_y - min_y + 2) if max_y >= min_y else 0
+    if bw < 56 or bh < 56:
+        return None
+
+    unmasked_total = 0
+    unmasked_hits = 0
+    fg_set = set(fg_pts)
+    for ry in range(min_y, min(ch, max_y + 1), 2):
+        for rx in range(min_x, min(cw, max_x + 1), 2):
+            if _in_mask(rx, ry):
+                continue
+            unmasked_total += 1
+            if (rx, ry) in fg_set:
+                unmasked_hits += 1
+    if unmasked_total < 24 or (unmasked_hits / unmasked_total) < 0.35:
+        return None
+    return Rect(float(x0 + min_x), float(y0 + min_y), float(bw), float(bh))
+
+
+def _has_visual_media_block(
+    image_1x: Image.Image,
+    region: Rect,
+    bg_rgb: tuple[int, int, int],
+) -> bool:
+    """Return True when an OCR-empty entry body contains a `>=20x20pt` visual image/sticker block."""
+    return _detect_popup_media_block_rect(image_1x, region, bg_rgb) is not None
+
+
+def _detect_popup_embedded_card_rect(
+    image_1x: Image.Image,
+    region: Rect,
+    content_x0: float,
+    bg_rgb: tuple[int, int, int],
+) -> Rect | None:
+    """
+    Detect a left-aligned embedded rounded card (`width ~ 170..340pt`, `height ~ 54..175pt`)
+    for file, rich-link, or nested-forwarded cards inside `ChatHistoryWindow`.
+    """
+    w, h = image_1x.size
+    x0 = max(0, int(content_x0) - 4)
+    x1 = min(w, int(content_x0) + 346)
+    y0 = max(0, int(region.y) + 1)
+    y1 = min(h, int(region.bottom) - 1)
+    cw = x1 - x0
+    ch = y1 - y0
+    if cw < 170 or ch < 52:
+        return None
+
+    rgb = image_1x if image_1x.mode == "RGB" else image_1x.convert("RGB")
+    crop = rgb.crop((x0, y0, x1, y1))
+    raw = crop.tobytes()
+    stride = cw * 3
+    bg_r, bg_g, bg_b = bg_rgb
+    is_light = (bg_r + bg_g + bg_b) >= 540
+    thresh = 5 if is_light else 10
+
+    row_spans: list[tuple[int, int, int] | None] = []
+    for ry in range(ch):
+        roff = ry * stride
+        lx = -1
+        rx_last = -1
         for rx in range(0, cw, 2):
             off = roff + rx * 3
             if (
@@ -844,20 +1187,348 @@ def _has_visual_media_block(
                 or abs(raw[off + 1] - bg_g) >= thresh
                 or abs(raw[off + 2] - bg_b) >= thresh
             ):
-                row_hits += 1
-                if rx < min_x:
-                    min_x = rx
-                if rx > max_x:
-                    max_x = rx
-        if row_hits >= 5:
-            active_rows += 2
-            total_hits += row_hits
+                if lx < 0:
+                    lx = rx
+                rx_last = rx
+        span_w = (rx_last - lx + 2) if (lx >= 0 and rx_last >= lx) else 0
+        if 0 <= lx <= 26 and 168 <= span_w <= 342:
+            in_l = min(cw - 1, lx + 8)
+            in_r = max(in_l + 2, rx_last - 6)
+            samples = 0
+            hits = 0
+            for sx in range(in_l, in_r, 4):
+                off = roff + sx * 3
+                samples += 1
+                if (
+                    abs(raw[off] - bg_r) >= thresh
+                    or abs(raw[off + 1] - bg_g) >= thresh
+                    or abs(raw[off + 2] - bg_b) >= thresh
+                ):
+                    hits += 1
+            if samples > 0 and (hits / samples) >= 0.56:
+                row_spans.append((ry, lx, rx_last + 2))
+                continue
+        row_spans.append(None)
 
-    span_w = (max_x - min_x + 2) if max_x >= min_x else 0
-    if active_rows < 20 or span_w < 20:
-        return False
-    sampled_area = max(1, (cw // 2) * (ch // 2))
-    return (total_hits / sampled_area) >= 0.04
+    best_rect: Rect | None = None
+    best_h = 0
+    i = 0
+    while i < ch:
+        if row_spans[i] is None:
+            i += 1
+            continue
+        band = [row_spans[i]]
+        j = i + 1
+        while j < ch:
+            if row_spans[j] is not None:
+                band.append(row_spans[j])
+                j += 1
+            elif j + 1 < ch and row_spans[j + 1] is not None:
+                j += 1
+            elif j + 2 < ch and row_spans[j + 2] is not None:
+                j += 2
+            else:
+                break
+        i = j
+        valid = [b for b in band if b is not None]
+        if not valid:
+            continue
+        by0 = valid[0][0]
+        by1 = valid[-1][0] + 1
+        bh = by1 - by0
+        if not (54 <= bh <= 180):
+            continue
+        lxs = sorted(b[1] for b in valid)
+        rxs = sorted(b[2] for b in valid)
+        med_lx = lxs[len(lxs) // 4]
+        med_rx = rxs[len(rxs) - 1 - (len(rxs) // 4)]
+        bw = med_rx - med_lx
+        if 168 <= bw <= 340 and bh > best_h:
+            best_h = bh
+            best_rect = Rect(float(x0 + med_lx), float(y0 + by0), float(bw), float(bh))
+    if best_rect is None:
+        return None
+    # Verify flat neutral card surface (or orange red-packet card) so colorful/textured
+    # 168..340pt chart/UI screenshots are never mistaken for embedded WeChat cards.
+    surf_r, surf_g, surf_b = _estimate_card_surface_rgb(image_1x, best_rect)
+    chroma = max(surf_r, surf_g, surf_b) - min(surf_r, surf_g, surf_b)
+    is_orange_card = (surf_r >= 150 and (surf_r - surf_b) >= 35 and surf_g >= 80)
+    if chroma > 22 and not is_orange_card:
+        return None
+
+    px = rgb.load()
+    if px is not None:
+        cx0 = max(0, int(best_rect.x) + 8)
+        cx1 = min(w, max(cx0 + 4, int(best_rect.right) - 62))
+        cy0 = max(0, int(best_rect.y) + 8)
+        cy1 = min(h, max(cy0 + 4, int(best_rect.bottom) - 8))
+        flat_hits = 0
+        flat_tot = 0
+        for sy in range(cy0, cy1, 3):
+            for sx in range(cx0, cx1, 4):
+                pr, pg, pb_v = px[sx, sy]
+                flat_tot += 1
+                if (
+                    abs(pr - surf_r) <= 18
+                    and abs(pg - surf_g) <= 18
+                    and abs(pb_v - surf_b) <= 18
+                ):
+                    flat_hits += 1
+        if flat_tot >= 12 and (flat_hits / flat_tot) < 0.45:
+            return None
+    return best_rect
+
+
+def _union_boxes_rect(boxes: Sequence[OCRTextBox]) -> Rect | None:
+    if not boxes:
+        return None
+    x0 = min(b.rect.x for b in boxes)
+    y0 = min(b.rect.y for b in boxes)
+    x1 = max(b.rect.right for b in boxes)
+    y1 = max(b.rect.bottom for b in boxes)
+    return Rect(x0, y0, max(1.0, x1 - x0), max(1.0, y1 - y0))
+
+
+def _card_right_icon_density(image_1x: Image.Image, card_rect: Rect) -> float:
+    w, h = image_1x.size
+    surf_r, surf_g, surf_b = _estimate_card_surface_rgb(image_1x, card_rect)
+    ix0 = max(0, int(card_rect.right) - 60)
+    ix1 = min(w, int(card_rect.right) - 6)
+    iy0 = max(0, int(card_rect.y) + 10)
+    iy1 = min(h, min(int(card_rect.bottom) - 10, int(card_rect.y) + 86))
+    if ix1 - ix0 < 12 or iy1 - iy0 < 12:
+        return 0.0
+    rgb = image_1x if image_1x.mode == "RGB" else image_1x.convert("RGB")
+    px = rgb.load()
+    if px is None:
+        return 0.0
+    hits = 0
+    tot = 0
+    for sy in range(iy0, iy1, 2):
+        for sx in range(ix0, ix1, 2):
+            r, g, b = px[sx, sy]
+            tot += 1
+            if (
+                abs(r - surf_r) >= 14
+                or abs(g - surf_g) >= 14
+                or abs(b - surf_b) >= 14
+            ):
+                hits += 1
+    return (hits / tot) if tot > 0 else 0.0
+
+
+def _classify_popup_entry(
+    image_1x: Image.Image,
+    content_x0: float,
+    bg_rgb: tuple[int, int, int],
+    synth_rect: Rect,
+    body_lines: list[OCRTextBox],
+    text: str,
+    *,
+    is_closed: bool,
+    is_forwarded: bool,
+) -> dict[str, Any]:
+    """
+    Zero-click structural classifier for a single `ChatHistoryWindow` entry, distinguishing
+    `forwarded`, `file`, `link`, `image`, and plain text (`kind=None`).
+    """
+    card_rect = _detect_popup_embedded_card_rect(
+        image_1x, synth_rect, content_x0, bg_rgb
+    )
+    if is_forwarded:
+        t0 = " ".join(body_lines[0].text.strip().split()) if body_lines else ""
+        fwd_title = t0
+        if body_lines and not _CARD_TITLE_RE.match(t0) and len(body_lines) >= 2:
+            cand_t01 = " ".join(
+                _join_wrapped_card_title_lines(t0, body_lines[1].text.strip()).split()
+            )
+            if _CARD_TITLE_RE.match(cand_t01):
+                fwd_title = cand_t01
+        return {
+            "kind": "forwarded",
+            "item_rect": card_rect or _union_boxes_rect(body_lines) or synth_rect,
+            "has_media": False,
+            "text": text,
+            "forwarded_title": fwd_title or None,
+        }
+
+    is_orange_card = False
+    if card_rect is not None:
+        sr, sg, sb = _estimate_card_surface_rgb(image_1x, card_rect)
+        is_orange_card = sr >= 150 and (sr - sb) >= 35 and sg >= 80
+    is_red_packet = bool(is_orange_card and _POPUP_RED_PACKET_RE.search(text))
+    has_non_link_footer = False
+
+    # File card classification
+    if body_lines and (
+        card_rect is not None
+        or max(b.rect.right for b in body_lines) <= content_x0 + 285.0
+    ):
+        icon_split_x = (
+            card_rect.right - 56.0 if card_rect is not None else content_x0 + 190.0
+        )
+        left_lines = [
+            b for b in body_lines if b.rect.x < icon_split_x and b.text.strip()
+        ] or list(body_lines)
+        last_clean = _clean_card_footer_source(left_lines[-1].text) or ""
+        has_non_link_footer = bool(
+            len(left_lines) >= 2 and _POPUP_NON_LINK_FOOTER_RE.match(last_clean)
+        )
+        has_wechat_footer = any(
+            _POPUP_WECHAT_FILE_FOOTER_RE.match(ln.text.strip())
+            for ln in left_lines[1:]
+        )
+        if not has_non_link_footer and not is_red_packet:
+            meta_idx: int | None = None
+            found_size: str | None = None
+            status_candidates: list[str] = []
+            for idx_l, ln in enumerate(left_lines):
+                if idx_l == 0:
+                    continue
+                lt = ln.text.strip()
+                if _POPUP_WECHAT_FILE_FOOTER_RE.match(lt):
+                    continue
+                if not is_standalone_file_metadata_line(lt):
+                    continue
+                sz_str, _ = parse_wechat_size_to_bytes(lt)
+                st_str = parse_wechat_file_status(lt, has_size=(sz_str is not None))
+                if meta_idx is None:
+                    meta_idx = idx_l
+                if found_size is None and sz_str is not None:
+                    found_size = sz_str
+                if st_str is not None:
+                    status_candidates.append(st_str)
+
+            status_prio = {"expired": 4, "not_downloaded": 3, "downloading": 2, "downloaded": 1}
+            found_status: str | None = (
+                max(status_candidates, key=lambda s: status_prio.get(s, 0))
+                if status_candidates
+                else None
+            )
+
+            title_src = (
+                left_lines[:meta_idx]
+                if (meta_idx is not None and meta_idx > 0)
+                else left_lines[:1]
+            )
+            title_src = [
+                ln
+                for ln in title_src
+                if not _POPUP_WECHAT_FILE_FOOTER_RE.match(ln.text.strip())
+            ]
+            fname = "".join(ln.text.strip() for ln in title_src).strip() or None
+            icon_dens = (
+                _card_right_icon_density(image_1x, card_rect)
+                if card_rect is not None
+                else 0.0
+            )
+            is_file = False
+            if meta_idx is not None and (
+                card_rect is not None
+                or (
+                    has_wechat_footer
+                    and fname is not None
+                    and bool(_POPUP_FILENAME_EXT_RE.search(fname))
+                )
+            ):
+                is_file = True
+                found_status = found_status or ("downloaded" if found_size else None)
+            elif (
+                card_rect is not None
+                and fname is not None
+                and _POPUP_FILENAME_EXT_RE.search(fname)
+                and icon_dens >= 0.08
+            ):
+                is_file = True
+                found_status = found_status or "downloaded"
+            if is_file:
+                return {
+                    "kind": "file",
+                    "item_rect": card_rect or _union_boxes_rect(body_lines) or synth_rect,
+                    "has_media": False,
+                    "text": text,
+                    "file_name": fname,
+                    "file_size": found_size,
+                    "file_status": found_status,
+                }
+
+    # Rich [Link] card classification
+    if card_rect is not None and body_lines and not is_red_packet:
+        icon_split_x = card_rect.right - 58.0
+        left_lines = [
+            b
+            for b in body_lines
+            if (b.rect.x < icon_split_x or len(b.text.strip()) >= 4) and b.text.strip()
+        ] or list(body_lines)
+        last_clean = _clean_card_footer_source(left_lines[-1].text) or ""
+        if _POPUP_NON_LINK_FOOTER_RE.match(last_clean):
+            has_non_link_footer = True
+        elif not _POPUP_WECHAT_FILE_FOOTER_RE.match(left_lines[-1].text.strip()):
+            icon_dens = _card_right_icon_density(image_1x, card_rect)
+            has_hairline = len(left_lines) >= 2 and has_card_footer_hairline(
+                image_1x,
+                card_rect,
+                left_lines[-2].rect.bottom,
+                left_lines[-1].rect.y,
+            )
+            if icon_dens >= 0.03 or has_hairline:
+                has_footer = (
+                    len(left_lines) >= 2
+                    and left_lines[-1].rect.y >= card_rect.bottom - 36.0
+                    and not is_primary_text_box(
+                        image_1x,
+                        left_lines[-1].rect,
+                        dark_min_bright=192,
+                        light_max_dark=98,
+                    )
+                )
+                title_boxes = left_lines[:-1] if has_footer else left_lines
+                l_title = (
+                    " ".join(b.text.strip() for b in title_boxes if b.text.strip()).strip()
+                    or None
+                )
+                l_source = (
+                    _clean_card_footer_source(left_lines[-1].text)
+                    if has_footer
+                    else None
+                )
+                return {
+                    "kind": "link",
+                    "item_rect": card_rect,
+                    "has_media": False,
+                    "text": text,
+                    "link_title": l_title,
+                    "link_source": l_source,
+                }
+
+    # Image (textless visual media block OR text-bearing screenshot)
+    if not text and is_closed and synth_rect.height >= 22.0:
+        m_rect = _detect_popup_media_block_rect(image_1x, synth_rect, bg_rgb)
+        if m_rect is not None:
+            return {
+                "kind": "image",
+                "item_rect": m_rect,
+                "has_media": True,
+                "text": NON_TEXT_MEDIA_PLACEHOLDER,
+            }
+    elif text and not has_non_link_footer and not is_red_packet and is_closed and synth_rect.height >= 56.0:
+        m_rect = _detect_popup_media_block_rect(
+            image_1x, synth_rect, bg_rgb, text_boxes=body_lines
+        )
+        if m_rect is not None:
+            return {
+                "kind": "image",
+                "item_rect": m_rect,
+                "has_media": True,
+                "text": text,
+            }
+
+    return {
+        "kind": None,
+        "item_rect": _union_boxes_rect(body_lines),
+        "has_media": False,
+        "text": text,
+    }
 
 
 def _looks_like_nested_forwarded_body(body_lines: list[OCRTextBox]) -> bool:
@@ -1414,11 +2085,16 @@ def parse_popup_frame_entries(
         )
         is_fwd = _looks_like_nested_forwarded_body(body_lines)
         text, _ = unwrap_bubble_lines(body_lines, synth_rect, content_area)
-        has_media = False
-        if not text and is_closed and (eff_y1 - body_y0) >= 22.0:
-            has_media = _has_visual_media_block(image_1x, synth_rect, bg_rgb)
-            if has_media:
-                text = NON_TEXT_MEDIA_PLACEHOLDER
+        classified = _classify_popup_entry(
+            image_1x,
+            content_x0,
+            bg_rgb,
+            synth_rect,
+            body_lines,
+            text,
+            is_closed=is_closed,
+            is_forwarded=is_fwd,
+        )
 
         entries.append(
             _PopupRawEntry(
@@ -1429,9 +2105,17 @@ def parse_popup_frame_entries(
                 body_y1=eff_y1,
                 body_lines=body_lines,
                 is_closed=is_closed,
-                has_media_pixels=has_media,
+                has_media_pixels=bool(classified["has_media"]),
                 is_forwarded=is_fwd,
-                text=text,
+                text=str(classified["text"]),
+                kind=classified["kind"],
+                item_rect=classified.get("item_rect"),
+                file_name=classified.get("file_name"),
+                file_size=classified.get("file_size"),
+                file_status=classified.get("file_status"),
+                link_title=classified.get("link_title"),
+                link_source=classified.get("link_source"),
+                forwarded_title=classified.get("forwarded_title"),
             )
         )
 
@@ -1685,44 +2369,67 @@ def _fuse_aligned_sub_message(
         else new_item.sender
     )
     ts = old_item.time or new_item.time
-    if not old_item.text.strip() or len(new_item.text.strip()) > len(
+    prefer_new = not old_item.text.strip() or len(new_item.text.strip()) > len(
         old_item.text.strip()
-    ):
-        text = new_item.text
-    else:
-        text = old_item.text
+    )
+    text = new_item.text if prefer_new else old_item.text
     is_fwd = old_item.is_forwarded or new_item.is_forwarded
+
+    def _pick(old_v: Any, new_v: Any) -> Any:
+        if prefer_new and new_v is not None:
+            return new_v
+        return old_v if old_v is not None else new_v
+
+    kind = _pick(old_item.kind, new_item.kind) or ("forwarded" if is_fwd else None)
+    file_name = _pick(old_item.file_name, new_item.file_name)
+    file_size = _pick(old_item.file_size, new_item.file_size)
+    file_status = _pick(old_item.file_status, new_item.file_status)
+    link_title = _pick(old_item.link_title, new_item.link_title)
+    link_source = _pick(old_item.link_source, new_item.link_source)
+    forwarded_title = _pick(old_item.forwarded_title, new_item.forwarded_title)
+
+    fused = ForwardedSubMessage(
+        sender=sender,
+        time=ts,
+        text=text,
+        is_forwarded=is_fwd,
+        kind=kind,
+        file_name=file_name,
+        file_size=file_size,
+        file_status=file_status,
+        link_title=link_title,
+        link_source=link_source,
+        forwarded_title=forwarded_title,
+    )
     upgraded = (
         sender != old_item.sender
         or ts != old_item.time
         or text != old_item.text
         or is_fwd != old_item.is_forwarded
+        or kind != old_item.kind
+        or file_name != old_item.file_name
+        or file_size != old_item.file_size
+        or file_status != old_item.file_status
+        or link_title != old_item.link_title
+        or link_source != old_item.link_source
+        or forwarded_title != old_item.forwarded_title
     )
-    return (
-        ForwardedSubMessage(
-            sender=sender,
-            time=ts,
-            text=text,
-            is_forwarded=is_fwd,
-        ),
-        upgraded,
-    )
+    return (fused, upgraded)
 
 
-def merge_newer_forwarded_messages(
+def merge_newer_forwarded_messages_with_map(
     accumulated: list[ForwardedSubMessage],
     newer_visible: list[ForwardedSubMessage],
-) -> tuple[list[ForwardedSubMessage], bool]:
+) -> tuple[list[ForwardedSubMessage], bool, dict[int, int]]:
     """
     Append newly revealed downward-scrolled `newer_visible` entries onto `accumulated`
     via semi-global suffix-to-prefix DP alignment (`accumulated[N-p:]` against
-    `newer_visible[:j1]`), tolerating 1x OCR whitespace/case/typo jitter, top-clipped
-    `"UNKNOWN"` headers, and bottom-clipped unclosed media/text stubs without duplication.
+    `newer_visible[:j1]`), returning `(merged_list, changed, visible_to_merged_idx)`.
     """
     if not newer_visible:
-        return accumulated, False
+        return accumulated, False, {}
     if not accumulated:
-        return list(newer_visible), True
+        return list(newer_visible), True, {j: j for j in range(len(newer_visible))}
 
     m = len(newer_visible)
     p = min(len(accumulated), m + 6, 18)
@@ -1807,12 +2514,14 @@ def merge_newer_forwarded_messages(
             ci, cj = pi, pj
 
         merged = list(accumulated[: base_offset + i0])
+        vis_to_merged: dict[int, int] = {}
         any_upgraded = False
         for ti in range(i0, p):
             old_item = tail[ti]
             nj = aligned_tail_to_new.get(ti)
             if nj is not None:
                 fused, up = _fuse_aligned_sub_message(old_item, newer_visible[nj])
+                vis_to_merged[nj] = len(merged)
                 merged.append(fused)
                 any_upgraded = any_upgraded or up
             elif old_item.text.strip():
@@ -1820,10 +2529,28 @@ def merge_newer_forwarded_messages(
                 merged.append(old_item)
 
         appended = newer_visible[best_j1:]
-        merged.extend(appended)
-        return merged, bool(appended) or any_upgraded
+        for off_j, app_item in enumerate(appended, start=best_j1):
+            vis_to_merged[off_j] = len(merged)
+            merged.append(app_item)
+        return merged, bool(appended) or any_upgraded, vis_to_merged
 
-    return accumulated + list(newer_visible), True
+    base_n = len(accumulated)
+    return (
+        accumulated + list(newer_visible),
+        True,
+        {j: base_n + j for j in range(m)},
+    )
+
+
+def merge_newer_forwarded_messages(
+    accumulated: list[ForwardedSubMessage],
+    newer_visible: list[ForwardedSubMessage],
+) -> tuple[list[ForwardedSubMessage], bool]:
+    """Append newly revealed downward-scrolled `newer_visible` entries onto `accumulated`."""
+    merged, changed, _ = merge_newer_forwarded_messages_with_map(
+        accumulated, newer_visible
+    )
+    return merged, changed
 
 
 def _compute_popup_step_px(content_area: Rect) -> float:
@@ -2076,30 +2803,28 @@ def _scroll_popup_to_top(
     return snap
 
 
-def expand_forwarded_card(
+def open_forwarded_card_popup(
     pid: int,
-    main_snapshot: WindowSnapshot,
-    message_area: Rect,
-    card: DetectedForwardedCard,
-    upward_sign: int,
+    main_wid: int,
+    host_snapshot: WindowSnapshot,
+    click_point: tuple[float, float],
+    expected_title: str,
     *,
-    max_messages: int = MAX_FORWARDED_MESSAGES,
-    max_scrolls: int = MAX_FORWARDED_SCROLLS,
-) -> ForwardedExpansionResult:
+    ensure_host_front: bool = True,
+) -> tuple[dict[str, Any], WindowSnapshot, bool] | None:
     """
-    Click a detected forwarded `Chat History` card in `main_snapshot`, extract up to
-    `max_messages` chronological entries from the popup viewer, and guarantee cleanup
-    in `finally` without closing any pre-existing user window.
+    Click a forwarded `Chat History` card at window-local `click_point` inside `host_snapshot`
+    and poll for the opened/refreshed `ChatHistoryWindow`, returning `(popup_win, snap, owned_by_us)`.
     """
-    _ = message_area
-    main_wid = main_snapshot.window_id
-    ensure_main_window_frontmost(
-        pid, main_wid, main_snapshot.bounds, main_snapshot.title
-    )
+    host_wid = host_snapshot.window_id
+    if ensure_host_front and host_wid == main_wid:
+        ensure_main_window_frontmost(
+            pid, main_wid, host_snapshot.bounds, host_snapshot.title
+        )
     pre_wins = list_wechat_windows(pid)
     pre_wids = {w["window_id"] for w in pre_wins}
-    pre_main_z = next(
-        (idx for idx, w in enumerate(pre_wins) if w["window_id"] == main_wid),
+    pre_host_z = next(
+        (idx for idx, w in enumerate(pre_wins) if w["window_id"] == host_wid),
         len(pre_wins),
     )
 
@@ -2118,8 +2843,8 @@ def expand_forwarded_card(
             sig = b""
         pre_hist_state[wid] = (w["title"], z_idx, sig)
 
-    sx, sy = main_snapshot.to_screen_point(*card.click_point)
-    with target_window_context(pid, main_wid):
+    sx, sy = host_snapshot.to_screen_point(*click_point)
+    with target_window_context(pid, host_wid):
         click_screen_point(sx, sy)
 
     start_t = time.monotonic()
@@ -2145,7 +2870,10 @@ def expand_forwarded_card(
             hdr_txt = " ".join(b.text.strip() for b in hdr_boxes if b.text.strip())
             if is_chat_history_window_title(hdr_txt) or (
                 hdr_txt
-                and SequenceMatcher(None, hdr_txt.casefold(), card.title.casefold()).ratio()
+                and expected_title
+                and SequenceMatcher(
+                    None, hdr_txt.casefold(), expected_title.casefold()
+                ).ratio()
                 >= 0.58
             ):
                 return (w, snap, True)
@@ -2153,13 +2881,15 @@ def expand_forwarded_card(
         # Priority 2: pre-existing Chat History window raised/refreshed (`owned_by_us = False`)
         elapsed = time.monotonic() - start_t
         if pre_hist_state and (elapsed >= 0.24 or poll_ticks["n"] >= 3):
-            cur_main_z = next(
-                (i for i, w in enumerate(wins) if w["window_id"] == main_wid),
+            cur_host_z = next(
+                (i for i, w in enumerate(wins) if w["window_id"] == host_wid),
                 len(wins),
             )
             for z_idx, w in enumerate(wins):
                 wid = w["window_id"]
-                if wid not in pre_hist_state or z_idx >= cur_main_z:
+                if wid not in pre_hist_state:
+                    continue
+                if wid != host_wid and z_idx >= cur_host_z:
                     continue
                 old_title, old_z, old_sig = pre_hist_state[wid]
                 snap = capture_window(w)
@@ -2169,24 +2899,94 @@ def expand_forwarded_card(
                 sig_changed = bool(old_sig) and not signatures_match(
                     new_sig, old_sig, max_mean_diff=0.25, max_channel_diff=24
                 )
-                was_behind_main = old_z > pre_main_z
+                was_behind_host = old_z > pre_host_z
                 did_not_occlude_click = not w["bounds"].contains_point(sx, sy)
-                title_matches_card = (
+                title_matches_card = bool(expected_title) and (
                     SequenceMatcher(
-                        None, w["title"].strip().casefold(), card.title.casefold()
+                        None, w["title"].strip().casefold(), expected_title.casefold()
                     ).ratio()
                     >= 0.65
                 )
                 if (
                     title_changed
                     or sig_changed
-                    or (title_matches_card and (was_behind_main or did_not_occlude_click))
+                    or (
+                        wid != host_wid
+                        and title_matches_card
+                        and (was_behind_host or did_not_occlude_click)
+                    )
                 ):
                     return (w, snap, False)
         return None
 
     found = poll_until(_probe_popup, timeout=1.8, interval=0.08, sleep_first=True)
+    if (
+        found is not None
+        and found[2]
+        and "PYTEST_CURRENT_TEST" not in os.environ
+        and is_live_wechat_pid(pid)
+    ):
+        # Allow macOS / Qt new-window open animation (~160ms) to finish painting before OCR.
+        p_win, p_snap, p_owned = found
+        full_r0 = Rect(0.0, 0.0, float(p_snap.image_1x.width), float(p_snap.image_1x.height))
+        sig0 = compute_region_signature(p_snap.image_1x, full_r0, grid_size=(48, 48))
+        for _ in range(3):
+            time.sleep(0.12)
+            live_w = next(
+                (w for w in list_wechat_windows(pid) if w["window_id"] == p_win["window_id"]),
+                None,
+            )
+            if live_w is None:
+                break
+            p_win = live_w
+            p_snap = capture_window(live_w)
+            full_r1 = Rect(0.0, 0.0, float(p_snap.image_1x.width), float(p_snap.image_1x.height))
+            sig1 = compute_region_signature(p_snap.image_1x, full_r1, grid_size=(48, 48))
+            if signatures_match(sig0, sig1, max_mean_diff=1.0, max_channel_diff=16):
+                break
+            sig0 = sig1
+        found = (p_win, p_snap, p_owned)
+    return found
+
+
+def expand_forwarded_card(
+    pid: int,
+    main_snapshot: WindowSnapshot,
+    message_area: Rect,
+    card: DetectedForwardedCard,
+    upward_sign: int,
+    *,
+    max_messages: int = MAX_FORWARDED_MESSAGES,
+    max_scrolls: int = MAX_FORWARDED_SCROLLS,
+) -> ForwardedExpansionResult:
+    """
+    Click a detected forwarded `Chat History` card in `main_snapshot`, extract up to
+    `max_messages` chronological entries from the popup viewer, and guarantee cleanup
+    in `finally` without closing any pre-existing user window.
+    """
+    _ = message_area
+    main_wid = main_snapshot.window_id
+    focus_guard = require_foreground_session(
+        pid,
+        reason="expand_forwarded_popup",
+        allow_hid_input=False,
+        activate_on_enter=False,
+    )
+    focus_guard.__enter__()
+    try:
+        found = open_forwarded_card_popup(
+            pid,
+            main_wid,
+            main_snapshot,
+            card.click_point,
+            card.title,
+            ensure_host_front=True,
+        )
+    except BaseException:
+        focus_guard.__exit__(None, None, None)
+        raise
     if found is None:
+        focus_guard.__exit__(None, None, None)
         invalidate_main_window_cache()
         return ForwardedExpansionResult(
             title=card.title,
@@ -2275,15 +3075,7 @@ def expand_forwarded_card(
                     at_bottom=at_bottom,
                 )
 
-                frame_subs = [
-                    ForwardedSubMessage(
-                        sender=e.sender,
-                        time=e.time,
-                        text=e.text,
-                        is_forwarded=e.is_forwarded,
-                    )
-                    for e in raw_entries
-                ]
+                frame_subs = [e.to_sub_message() for e in raw_entries]
 
                 if (
                     orphans
@@ -2345,15 +3137,7 @@ def expand_forwarded_card(
                     at_bottom=True,
                 )
                 if bottom_entries:
-                    bottom_subs = [
-                        ForwardedSubMessage(
-                            sender=e.sender,
-                            time=e.time,
-                            text=e.text,
-                            is_forwarded=e.is_forwarded,
-                        )
-                        for e in bottom_entries
-                    ]
+                    bottom_subs = [e.to_sub_message() for e in bottom_entries]
                     collected, _ = merge_newer_forwarded_messages(
                         collected, bottom_subs
                     )
@@ -2448,19 +3232,26 @@ def expand_forwarded_card(
         truncated = True
     finally:
         popup_ctx.__exit__(None, None, None)
-        if owned_by_us:
-            _close_owned_popup_window(pid, popup_wid, main_wid, popup_win)
-        else:
-            main_live = next(
-                (w for w in list_wechat_windows(pid) if w["window_id"] == main_wid),
-                None,
-            )
-            if main_live is not None:
-                _raise_window_by_id(pid, main_live)
+        try:
+            if owned_by_us:
+                _close_owned_popup_window(pid, popup_wid, main_wid, popup_win)
+            else:
+                main_live = next(
+                    (w for w in list_wechat_windows(pid) if w["window_id"] == main_wid),
+                    None,
+                )
+                if main_live is not None:
+                    _raise_window_by_id(pid, main_live)
+        finally:
+            focus_guard.__exit__(None, None, None)
         invalidate_main_window_cache()
 
-    # Drop any empty-text non-media stub entry if truncated mid-way.
+    # Drop any empty-text non-media stub entry if truncated mid-way, and assign 1-based `index`
+    # on actionable items (`file`, `link`, `image`, `forwarded`) while leaving plain text untouched.
     cleaned = [m for m in collected if m.text.strip()]
+    for idx_m, m in enumerate(cleaned, start=1):
+        if m.kind is not None or m.is_forwarded:
+            m.index = idx_m
     logger.info(
         "Expanded forwarded Chat History popup %r (owned_by_us=%s): %d sub-messages, truncated=%s, error=%r",
         resolved_title,
