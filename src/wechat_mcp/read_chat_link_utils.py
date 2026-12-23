@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import ExitStack, nullcontext
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 import math
@@ -1343,16 +1343,6 @@ def _read_forwarded_chat_link(
             extra={"sub_index": idx_1, "kind": eff_k},
         )
 
-    pid = activate_wechat()
-    focus_guard = ExitStack()
-    focus_guard.enter_context(
-        require_foreground_session(
-            pid,
-            reason="forwarded_session_guard",
-            allow_hid_input=False,
-            activate_on_enter=False,
-        )
-    )
     try:
         session, initial_psnap = locate_and_open_outer_forwarded_card(
             sender=req.sender,
@@ -1427,10 +1417,7 @@ def _read_forwarded_chat_link(
             payload["content_error"] = content_err
         return payload
     finally:
-        try:
-            cleanup_forwarded_session(session)
-        finally:
-            focus_guard.close()
+        cleanup_forwarded_session(session)
 
 
 def _read_main_chat_link(

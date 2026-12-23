@@ -128,6 +128,7 @@ class OpenedForwardedCardSession:
     outer_card_title: str
     # Stack of `(popup_win_dict, owned_by_us, resolved_title)` from depth 1 -> depth 2
     popup_stack: list[tuple[dict[str, Any], bool, str]]
+    focus_guard: ExitStack | None = None
 
 
 @dataclass
@@ -229,57 +230,63 @@ def cleanup_forwarded_session(session: OpenedForwardedCardSession | None) -> Non
         return
     pid = session.pid
     main_wid = session.main_wid
+    guard = session.focus_guard
+    session.focus_guard = None
 
-    with require_foreground_session(
-        pid,
-        reason="cleanup_forwarded_popups",
-        allow_hid_input=False,
-        activate_on_enter=False,
-    ):
-        for popup_win, owned_by_us, _title in reversed(session.popup_stack):
-            p_wid = int(popup_win["window_id"])
+    try:
+        with require_foreground_session(
+            pid,
+            reason="cleanup_forwarded_popups",
+            allow_hid_input=False,
+            activate_on_enter=False,
+        ):
+            for popup_win, owned_by_us, _title in reversed(session.popup_stack):
+                p_wid = int(popup_win["window_id"])
+                try:
+                    if owned_by_us:
+                        _close_owned_popup_window(pid, p_wid, main_wid, popup_win)
+                        time.sleep(0.08)
+                    else:
+                        main_live = next(
+                            (w for w in list_wechat_windows(pid) if w["window_id"] == main_wid),
+                            None,
+                        )
+                        if main_live is not None:
+                            _raise_window_by_id(pid, main_live)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Best-effort forwarded popup close failed (wid=%s): %s", p_wid, exc)
+
+        if session.viewport_moved or session.scrolls > 0:
             try:
-                if owned_by_us:
-                    _close_owned_popup_window(pid, p_wid, main_wid, popup_win)
-                    time.sleep(0.08)
-                else:
-                    main_live = next(
-                        (w for w in list_wechat_windows(pid) if w["window_id"] == main_wid),
-                        None,
+                cur_win = find_main_wechat_window(pid)
+                cur_snap = capture_window(cur_win)
+                cur_ma = session.message_area
+                if (
+                    int(cur_snap.bounds.width) != int(session.main_bounds.width)
+                    or int(cur_snap.bounds.height) != int(session.main_bounds.height)
+                ):
+                    refreshed = detect_main_window_layout(cur_snap.image_1x)
+                    if refreshed.message_area is not None:
+                        cur_ma = refreshed.message_area
+                with target_window_context(pid, int(cur_win["window_id"])):
+                    _scroll_down_until_bottom(
+                        pid,
+                        cur_snap,
+                        cur_ma,
+                        -session.upward_sign,
+                        max_rounds=max(18, session.scrolls + 4),
+                        min_confirm_rounds=2,
+                        target_bottom_sig=session.initial_bottom_sig,
                     )
-                    if main_live is not None:
-                        _raise_window_by_id(pid, main_live)
             except Exception as exc:  # noqa: BLE001
-                logger.debug("Best-effort forwarded popup close failed (wid=%s): %s", p_wid, exc)
-
-    if session.viewport_moved or session.scrolls > 0:
-        try:
-            cur_win = find_main_wechat_window(pid)
-            cur_snap = capture_window(cur_win)
-            cur_ma = session.message_area
-            if (
-                int(cur_snap.bounds.width) != int(session.main_bounds.width)
-                or int(cur_snap.bounds.height) != int(session.main_bounds.height)
-            ):
-                refreshed = detect_main_window_layout(cur_snap.image_1x)
-                if refreshed.message_area is not None:
-                    cur_ma = refreshed.message_area
-            with target_window_context(pid, int(cur_win["window_id"])):
-                _scroll_down_until_bottom(
-                    pid,
-                    cur_snap,
-                    cur_ma,
-                    -session.upward_sign,
-                    max_rounds=max(18, session.scrolls + 4),
-                    min_confirm_rounds=2,
-                    target_bottom_sig=session.initial_bottom_sig,
+                logger.warning(
+                    "Best-effort bottom viewport restore failed after forwarded lookup: %s",
+                    exc,
                 )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "Best-effort bottom viewport restore failed after forwarded lookup: %s",
-                exc,
-            )
-    _wx_ax.invalidate_main_window_cache()
+        _wx_ax.invalidate_main_window_cache()
+    finally:
+        if guard is not None:
+            guard.close()
 
 
 def locate_and_open_outer_forwarded_card(
@@ -309,6 +316,15 @@ def locate_and_open_outer_forwarded_card(
     matched_cards = 0
     seen_physical: list[_SeenMediaEntry] = []
 
+    focus_guard = ExitStack()
+    focus_guard.enter_context(
+        require_foreground_session(
+            pid,
+            reason="forwarded_session_guard",
+            allow_hid_input=False,
+            activate_on_enter=False,
+        )
+    )
     session = OpenedForwardedCardSession(
         pid=pid,
         main_wid=snapshot.window_id,
@@ -323,6 +339,7 @@ def locate_and_open_outer_forwarded_card(
         outer_sender_name=None,
         outer_card_title="",
         popup_stack=[],
+        focus_guard=focus_guard,
     )
 
     try:
@@ -1358,15 +1375,6 @@ def download_forwarded_media_from_open_chat(
             extra={"sub_index": idx_1, "kind": eff_k},
         )
 
-    focus_guard = ExitStack()
-    focus_guard.enter_context(
-        require_foreground_session(
-            pid,
-            reason="forwarded_session_guard",
-            allow_hid_input=False,
-            activate_on_enter=False,
-        )
-    )
     try:
         session, initial_psnap = locate_and_open_outer_forwarded_card(
             sender=sender,
@@ -1589,7 +1597,4 @@ def download_forwarded_media_from_open_chat(
             pass
         if stage_dir is not None:
             shutil.rmtree(stage_dir, ignore_errors=True)
-        try:
-            cleanup_forwarded_session(session)
-        finally:
-            focus_guard.close()
+        cleanup_forwarded_session(session)
