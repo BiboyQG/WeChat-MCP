@@ -1,7 +1,7 @@
 {
   "name": "wechat-mcp",
   "displayName": "WeChat MCP",
-  "version": "2026.12.22",
+  "version": "2026.12.23",
   "description": "Automate WeChat 4.x on macOS via Apple Vision OCR: inspect recent chats and read-only contact/group profiles, search local chat history without clearing unread badges, read paginated history with voice transcription and forwarded-bundle expansion, download main-chat and forwarded images/files locally, extract URLs and rendered articles from rich link cards, send multi-bubble, quoted, or file/image replies, forward messages/media/cards to 1..9 chats with dry-run confirmation, edit 1-on-1 contact remarks/descriptions and group local remarks/aliases, send friend requests by WeChat ID, and publish text/photo/video Moments.",
   "logo": "assets/logo.svg",
   "author": {

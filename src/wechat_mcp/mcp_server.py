@@ -65,7 +65,7 @@ from .wechat_errors import find_wechat_operation_error
 try:
     _PACKAGE_VERSION = version("wechat-mcp-server")
 except PackageNotFoundError:
-    _PACKAGE_VERSION = "2026.12.22"
+    _PACKAGE_VERSION = "2026.12.23"
 
 _SERVER_INSTRUCTIONS = (
     "Automate WeChat for Mac via native Vision OCR and synthetic input. "
