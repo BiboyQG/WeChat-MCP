@@ -21,7 +21,7 @@ type Tool = {
 const callLabel: L10n = { en: 'Call', zh: '调用' }
 const returnsLabel: L10n = { en: 'Returns', zh: '返回' }
 
-// Signatures, defaults and result shapes follow src/wechat_mcp/mcp_server.py at v2026.12.22.
+// Signatures, defaults and result shapes follow src/wechat_mcp/mcp_server.py at v2026.12.23.
 export const tools: Tool[] = [
   {
     name: 'list_recent_chats',
@@ -136,8 +136,8 @@ export const tools: Tool[] = [
         type: 'bool',
         fallback: 'True',
         note: {
-          en: 'Opens forwarded `Chat History` / `聊天记录` cards inside the returned `[offset, offset + limit)` slice and attaches `forwarded_title`, `forwarded_messages` and `forwarded_truncated`. Pass `False` during fast multi-chat triage.',
-          zh: '打开当前 `[offset, offset + limit)` 分页内的合并转发「聊天记录」卡片，附上 `forwarded_title`、`forwarded_messages` 与 `forwarded_truncated`。快速批量扫多会话时可传 `False`。',
+          en: 'Opens forwarded `Chat History` / `Group Chat History` / `聊天记录` cards inside the returned `[offset, offset + limit)` slice and attaches `forwarded_title`, `forwarded_messages` and `forwarded_truncated`. Actionable sub-items carry `1`-based `index` and `kind` (`"file" | "link" | "image" | "forwarded"` plus metadata), while plain-text sub-messages stay `{"sender", "time", "text"}`. Pass `False` during fast multi-chat triage.',
+          zh: '打开当前 `[offset, offset + limit)` 分页内的合并转发「聊天记录」或「群聊的聊天记录」卡片，附上 `forwarded_title`、`forwarded_messages` 与 `forwarded_truncated`。可操作子项会稀疏附带 1 起始 `index` 与 `kind`（`"file" | "link" | "image" | "forwarded"` 及对应元数据），纯文本子项保持 `{"sender", "time", "text"}`。快速批量扫多会话时可传 `False`。',
         },
       },
       {
@@ -170,9 +170,18 @@ export const tools: Tool[] = [
       "sender": "OTHER",
       "sender_name": "Lin Wei",
       "text": "Chat History\\n客户端组与后端组的聊天记录",
-      "forwarded_title": "Chat History",
+      "forwarded_title": "Group Chat History",
       "forwarded_messages": [
-        { "sender": "Zhang Hao", "time": "14:10", "text": "接口压测报告已出" },
+        {
+          "sender": "Zhang Hao",
+          "time": "14:10",
+          "text": "press_report.md\\n23.5K",
+          "index": 1,
+          "kind": "file",
+          "file_name": "press_report.md",
+          "file_size": "23.5K",
+          "file_status": "downloaded"
+        },
         { "sender": "Lin Wei", "time": "14:12", "text": "好，我转给产品周会群" }
       ],
       "forwarded_truncated": false
@@ -344,6 +353,132 @@ export const tools: Tool[] = [
     ],
   },
   {
+    name: 'read_chat_link',
+    kind: 'read',
+    signature: `read_chat_link(
+    chat_name: str | None = None,
+    query: str | None = None,
+    sender: Literal["ME", "OTHER", "UNKNOWN"] | None = None,
+    occurrence: int = 1,
+    forwarded_query: str | None = None,
+    forwarded_occurrence: int | None = None,
+    sub_index: int | list[int] | None = None,
+    include_content: bool = True,
+    max_scrolls: int = 2,
+) -> dict`,
+    summary: {
+      en: 'Opens a rich `[Link]` share card (Official Account article or external web link) in a chat or inside a forwarded `Chat History` / `Group Chat History` bundle (`depth <= 2`) using WeChat’s built-in browser (`WeChat (Window)`), copies the exact `http(s)` URL from the top-bar `(...)` → `Copy Link` menu while preserving `NSPasteboard`, optionally rewinds and scrolls up to `max_scrolls` additional viewports of rendered article text, and closes every window it opened in LIFO order.',
+      zh: '在主会话或合并转发「聊天记录 / 群聊的聊天记录」（最多 2 层）中定位图文 `[Link]` 分享卡片（公众号文章或外部网页分享），用微信内置浏览器（`WeChat (Window)`）打开并通过顶栏 `(...)` →「复制链接」提取精确 `http(s)` URL（无损恢复剪贴板），可选自动回顶并向下滚动提取最多 `max_scrolls` 屏渲染正文，结束后按 LIFO 顺序关闭本次打开的所有弹窗与浏览器窗口。',
+    },
+    params: [
+      {
+        name: 'chat_name',
+        type: 'str | None',
+        fallback: 'None',
+        note: {
+          en: 'Exact contact or group display name, or `None` to read from the currently open chat.',
+          zh: '联系人或群聊的完整显示名；传 `None` 从当前已打开的会话读取。',
+        },
+      },
+      {
+        name: 'query',
+        type: 'str | None',
+        fallback: 'None',
+        note: {
+          en: 'Optional title, summary or source-account substring to match on the link card (or inside the opened forwarded popup when `sub_index` is omitted).',
+          zh: '可选的链接卡片标题、摘要或来源公众号子串（省略 `sub_index` 时用于在转发弹窗内部筛选链接）。',
+        },
+      },
+      {
+        name: 'sender',
+        type: '"ME" | "OTHER" | "UNKNOWN" | None',
+        fallback: 'None',
+        note: {
+          en: 'Optional sender side filter on the main-chat link card or outer forwarded bundle card.',
+          zh: '主会话链接卡片或外层合并转发卡片的发送侧过滤。',
+        },
+      },
+      {
+        name: 'occurrence',
+        type: 'int',
+        fallback: '1',
+        note: {
+          en: '1-based match index (`1` newest-to-oldest in main chat, or `1` top-to-bottom inside a forwarded popup when `sub_index` is omitted).',
+          zh: '1 起始匹配序号（主会话按从新到旧计数；转发弹窗内未指定 `sub_index` 时按从上到下计数）。',
+        },
+      },
+      {
+        name: 'forwarded_query',
+        type: 'str | None',
+        fallback: 'None',
+        note: {
+          en: 'Title or preview substring identifying the outer forwarded `Chat History` / `Group Chat History` card.',
+          zh: '用于定位外层合并转发卡片的标题或预览行子串。',
+        },
+      },
+      {
+        name: 'forwarded_occurrence',
+        type: 'int | None',
+        fallback: 'None',
+        note: {
+          en: '1-based newest-to-oldest index of the outer forwarded card (defaults to `1` whenever forwarded addressing is active).',
+          zh: '外层合并转发卡片从新往旧的 1 起始序号（启用转发定位时默认为 `1`）。',
+        },
+      },
+      {
+        name: 'sub_index',
+        type: 'int | list[int] | None',
+        fallback: 'None',
+        note: {
+          en: '1-based `index` from `forwarded_messages` (e.g. `sub_index=2`, or `[3, 1]` for a nested `depth=2` forwarded bundle).',
+          zh: '来自 `forwarded_messages` 的 1 起始 `index`（如 `sub_index=2`，或嵌套 2 层转发传 `[3, 1]`）。',
+        },
+      },
+      {
+        name: 'include_content',
+        type: 'bool',
+        fallback: 'True',
+        note: {
+          en: 'Extract rendered article body text via background OCR (`False` returns `url` and card metadata only).',
+          zh: '是否在后台对内置浏览器页面做滚动 OCR 提取正文（传 `False` 仅返回 `url` 与卡片元数据）。',
+        },
+      },
+      {
+        name: 'max_scrolls',
+        type: 'int',
+        fallback: '2',
+        note: {
+          en: 'Additional downward page scrolls (`0..10`) after the initial top viewport when `include_content=True`.',
+          zh: '`include_content=True` 时在首屏之外继续向下滚动提取的屏数（`0..10`）。',
+        },
+      },
+    ],
+    examples: [
+      {
+        label: callLabel,
+        code: 'read_chat_link("产品周会", forwarded_query="Group Chat History", sub_index=2, max_scrolls=2)',
+      },
+      {
+        label: returnsLabel,
+        code: `{
+  "ok": true,
+  "chat_name": "产品周会",
+  "url": "https://mp.weixin.qq.com/s/6CIz7rfY9UgyerBEmRXDNg",
+  "link_title": "Claude Opus 5.6发布",
+  "link_source": "机器之心",
+  "sender": "OTHER",
+  "sender_name": "Lin Wei",
+  "content": "Claude Opus 5.6发布\\n机器之心 2026-12-22\\n...",
+  "content_truncated": true,
+  "forwarded_title": "Group Chat History",
+  "sub_index": 2,
+  "sub_sender": "Zhang Hao",
+  "sub_time": "2026-12-22 14:08"
+}`,
+      },
+    ],
+  },
+  {
     name: 'download_chat_media',
     kind: 'action',
     signature: `download_chat_media(
@@ -353,10 +488,14 @@ export const tools: Tool[] = [
     sender: Literal["ME", "OTHER", "UNKNOWN"] | None = None,
     occurrence: int = 1,
     output_dir: str | None = None,
+    forwarded_query: str | None = None,
+    forwarded_occurrence: int | None = None,
+    sub_index: int | list[int] | None = None,
+    max_size_mb: float = 100.0,
 ) -> dict`,
     summary: {
-      en: 'Saves one image bubble (a photo, GIF or screenshot, with or without text in it) or one file card from a chat to local disk and returns `saved_path` with the file’s metadata, so a multimodal model or a local tool can open the saved file directly. The original file is copied through the clipboard, with `NSSavePanel` as the fallback, and an existing file of the same name is never overwritten.',
-      zh: '把会话里的一个图片气泡（照片、GIF 或截图，有没有文字都可以）或一张文件卡片保存到本地，返回 `saved_path` 和文件元数据，多模态模型或本地工具可以直接打开这个文件。原文件通过剪贴板复制取出，失败时改用 `NSSavePanel`；本地已有同名文件时不覆盖。',
+      en: 'Saves one image bubble (a photo, GIF or screenshot, with or without text in it) or one file card — from a chat or from inside a forwarded `Chat History` / `Group Chat History` bundle (`depth <= 2`) — to local disk and returns `saved_path` with the file’s metadata. Undownloaded forwarded files larger than `max_size_mb` stop before clicking download (`file_too_large`). The original file is copied through the clipboard or saved via `NSSavePanel`, and an existing file of the same name is never overwritten.',
+      zh: '把主会话或合并转发「聊天记录 / 群聊的聊天记录」（最多 2 层）中的一个图片气泡（照片、GIF 或截图，有无文字皆可）或一张文件卡片保存到本地，返回 `saved_path` 和文件元数据。未下载文件体积超过 `max_size_mb` 时在触发下载前直接拦截（`file_too_large`）。原文件经安全作用域剪贴板或 `NSSavePanel` 取出，本地已有同名文件时不覆盖。',
     },
     params: [
       {
@@ -373,8 +512,8 @@ export const tools: Tool[] = [
         type: 'str | None',
         fallback: 'None',
         note: {
-          en: 'Filename, extension (such as `".pdf"` or `".xlsx"`), or OCR text inside a file card or screenshot. Omit it to match textless photos as well.',
-          zh: '文件名、扩展名（如 `".pdf"`、`".xlsx"`）或截图、文件卡片上的可见文字。不传时也能匹配无文字照片。',
+          en: 'Filename, extension (such as `".pdf"` or `".md"`), or OCR text inside a file card or screenshot. Omit it to match textless photos or when addressing by `sub_index`.',
+          zh: '文件名、扩展名（如 `".pdf"`、`".md"`）或截图、文件卡片上的可见文字。匹配无文字照片或按 `sub_index` 精确定位时可省略。',
         },
       },
       {
@@ -391,8 +530,8 @@ export const tools: Tool[] = [
         type: '"ME" | "OTHER" | "UNKNOWN" | None',
         fallback: 'None',
         note: {
-          en: 'Optional sender side filter when scanning newest to oldest.',
-          zh: '从新往旧扫描时可选的发送侧过滤。',
+          en: 'Optional sender side filter on the main-chat bubble or outer forwarded bundle card.',
+          zh: '主会话气泡或外层合并转发卡片的可选发送侧过滤。',
         },
       },
       {
@@ -400,8 +539,8 @@ export const tools: Tool[] = [
         type: 'int',
         fallback: '1',
         note: {
-          en: '1-based match index counting from newest to oldest (`1` saves the newest match).',
-          zh: '从新往旧数的 1 起始序号（`1` 保存最新一条匹配）。',
+          en: '1-based match index (`1` newest-to-oldest in main chat, or `1` top-to-bottom inside a forwarded popup when `sub_index` is omitted).',
+          zh: '1 起始序号（主会话从新往旧计数；转发弹窗内未指定 `sub_index` 时从上往下计数）。',
         },
       },
       {
@@ -411,6 +550,42 @@ export const tools: Tool[] = [
         note: {
           en: 'Destination folder. Defaults to `WECHAT_MCP_DOWNLOAD_DIR` or `~/Library/Caches/wechat_mcp/downloads`.',
           zh: '保存目录。默认使用 `WECHAT_MCP_DOWNLOAD_DIR` 或 `~/Library/Caches/wechat_mcp/downloads`。',
+        },
+      },
+      {
+        name: 'forwarded_query',
+        type: 'str | None',
+        fallback: 'None',
+        note: {
+          en: 'Optional title or preview substring matching the outer forwarded `Chat History` / `Group Chat History` card.',
+          zh: '匹配外层合并转发卡片标题或预览文字的可选子串。',
+        },
+      },
+      {
+        name: 'forwarded_occurrence',
+        type: 'int | None',
+        fallback: 'None',
+        note: {
+          en: '1-based newest-to-oldest index of the outer forwarded card (defaults to `1` when forwarded addressing is active).',
+          zh: '外层合并转发卡片从新往旧的 1 起始序号（启用转发定位时默认为 `1`）。',
+        },
+      },
+      {
+        name: 'sub_index',
+        type: 'int | list[int] | None',
+        fallback: 'None',
+        note: {
+          en: '1-based `index` from `forwarded_messages` (e.g. `sub_index=5`, or `[2, 1]` for a nested `depth=2` forwarded bundle).',
+          zh: '来自 `forwarded_messages` 的 1 起始 `index`（例如 `sub_index=5`，或嵌套 2 层转发传 `[2, 1]`）。',
+        },
+      },
+      {
+        name: 'max_size_mb',
+        type: 'float',
+        fallback: '100.0',
+        note: {
+          en: 'Maximum allowed size in MB (`> 0`) before triggering download on an undownloaded file card (`error_code="file_too_large"`).',
+          zh: '未下载文件允许触发下载的体积上限（MB，`> 0`，超限返回 `error_code="file_too_large"`）。',
         },
       },
     ],
@@ -961,10 +1136,10 @@ export const tools: Tool[] = [
 ]
 
 export const toolsCopy = {
-  title: { en: 'Eleven tools', zh: '十一个工具' },
+  title: { en: 'Twelve tools', zh: '十二个工具' },
   lede: {
-    en: 'Four read and seven act. Together they cover unread triage, local history search, voice transcription, forwarded chat history, images and files in both directions, forwarding with a dry run, contact and group info, remarks, friend requests and Moments. Every result is a dict with `ok`; a failure adds an `error_code` an agent can branch on.',
-    zh: '四个只读，七个执行操作。合起来覆盖未读分拣、本地聊天记录搜索、语音转文字、合并转发的聊天记录、图片和文件的收发、先预检的转发、联系人与群聊资料、备注、加好友和朋友圈。每个返回值都是带 `ok` 的 dict，失败时附带 `error_code`，agent 可以据此分支。',
+    en: 'Five read and seven act. Together they cover unread triage, local history search, voice transcription, forwarded chat history, rich link URL and article reading, images and files in both directions (including inside forwarded bundles), forwarding with a dry run, contact and group info, remarks, friend requests and Moments. Every result is a dict with `ok`; a failure adds an `error_code` an agent can branch on.',
+    zh: '五个只读，七个执行操作。合起来覆盖未读分拣、本地聊天记录搜索、语音转文字、合并转发的聊天记录、图文链接 URL 与正文读取、图片和文件的收发（含合并转发内部附件）、先预检的转发、联系人与群聊资料、备注、加好友和朋友圈。每个返回值都是带 `ok` 的 dict，失败时附带 `error_code`，agent 可以据此分支。',
   },
   tablist: { en: 'Tool', zh: '工具' },
   kind: {
@@ -988,10 +1163,10 @@ export const server = {
       },
     },
     {
-      term: { en: 'Delivery modes', zh: '后台投递模式' },
+      term: { en: 'Background delivery', zh: '后台窗口定向输入' },
       body: {
-        en: '`--delivery-mode auto` (default, or `WECHAT_MCP_DELIVERY_MODE`) keeps WeChat in the background with window-routed input and zero cursor movement, briefly handing focus over and restoring your app only for `WindowServer` foreground-only popovers and file panels. `background` forbids focus switches (`foreground_required`); `foreground` uses classic foreground activation.',
-        zh: '默认 `--delivery-mode auto`（或 `WECHAT_MCP_DELIVERY_MODE`）在后台定向投递输入且不挪动鼠标，仅在 `WindowServer` 要求前台可见的浮层或系统文件面板处短暂借用并自动恢复焦点；`background` 严格禁止切焦点（返回 `foreground_required`）；`foreground` 为传统前台激活。',
+        en: 'Routes clicks, scrolls and Unicode text typing directly to background WeChat `CGWindowID`s (`CGEventPostToPid` + `CGEventSetWindowLocation` + intent-driven per-window `SLPS` key focus) without moving your cursor, using typing-pause-aware focus handoff and immediate frontmost restoration only for OS-mandated active sheets (`Cmd+F` global search, file panels and the browser `Copy Link` menu).',
+        zh: '点击、滚轮和 Unicode 文字直输直接定向发往后台微信 `CGWindowID`（`CGEventPostToPid` + `CGEventSetWindowLocation` + 按意图切换的单窗口 `SLPS` 键盘焦点），不移动物理光标；仅在系统强制前台可见的操作（`Cmd+F` 全局搜索、系统文件面板与内置浏览器「复制链接」菜单）处等待打字停顿后短暂借用并立即恢复原前台应用焦点。',
       },
     },
     {

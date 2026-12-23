@@ -1,6 +1,6 @@
 import type { L10n } from '../prefs'
 
-export const VERSION = '2026.12.22'
+export const VERSION = '2026.12.23'
 
 export const links = {
   github: 'https://github.com/BiboyQG/WeChat-MCP',
@@ -49,8 +49,8 @@ export const hero = {
     zh: '此前的版本靠遍历微信的 `AXUIElement` 控件层级工作，4.x 不再暴露这棵树之后就失效了。WeChat MCP 在后台按 `CGWindowID` 截取微信窗口，用 Apple `Vision` 做 OCR，从像素里定位分栏、气泡和媒体卡片，再通过窗口定向的 `CGEvent` 完成点击、滚动与文字直输，不挪动你的物理鼠标。',
   },
   scope: {
-    en: 'Its 11 tools cover text, voice transcription, images and files in both directions, unread triage, local history search, contact and group info, forwarding with a dry run first, friend requests and Moments. The server runs locally on your Mac.',
-    zh: '11 个工具覆盖文字、语音转文字、图片和文件的收发、未读分拣、本地聊天记录搜索、联系人与群聊资料、先预检再发出的转发、加好友和朋友圈。服务器只在你的 Mac 本地运行。',
+    en: 'Its 12 tools cover text, voice transcription, images and files in both directions (including inside forwarded bundles), rich link URL and article reading, unread triage, local history search, contact and group info, forwarding with a dry run first, friend requests and Moments. The server runs locally on your Mac.',
+    zh: '12 个工具覆盖文字、语音转文字、图片和文件的收发（含合并转发内部附件）、图文链接 URL 与正文读取、未读分拣、本地聊天记录搜索、联系人与群聊资料、先预检再发出的转发、加好友和朋友圈。服务器只在你的 Mac 本地运行。',
   },
 } satisfies Record<string, L10n>
 
@@ -131,7 +131,7 @@ export const walkthrough = {
     en: 'A teammate leaves a voice note, a PDF and a question in a group chat. These are the five calls an agent makes to handle it, with what each one touches in the WeChat window and what it returns. Pick a step, or click a number in the window, and the view stays on it.',
     zh: '同事在群里留了一条语音、一个 PDF 和一句提问。下面是 Agent 处理这件事的五次调用：每一次动了微信窗口里的哪一块，返回了什么。选一个步骤，或者直接点窗口里的编号，画面就停在那一步。',
   },
-  allTools: { en: 'See all 11 tools', zh: '查看全部 11 个工具' },
+  allTools: { en: 'See all 12 tools', zh: '查看全部 12 个工具' },
   stepGroup: { en: 'Step', zh: '步骤' },
   call: { en: 'Call', zh: '调用' },
   returns: { en: 'Returns (abridged)', zh: '返回（节选）' },
@@ -365,8 +365,8 @@ export const faq = {
         zh: '工具运行时，我的鼠标、键盘和剪贴板会怎样？',
       },
       a: {
-        en: 'By default (`--delivery-mode auto` / `WECHAT_MCP_DELIVERY_MODE=auto`), clicks, scrolls and Unicode text typing are routed directly to WeChat’s background windows (`CGEventPostToPid` + `CGEventSetWindowLocation`), so WeChat stays behind your active app, your physical cursor does not move, and plain text never touches `NSPasteboard`. Only steps that macOS `WindowServer` hides while WeChat is inactive (`Cmd+F` global search popovers, 1-on-1 contact profile cards, and macOS `NSOpenPanel` / `NSSavePanel` file sheets) briefly bring WeChat forward and restore your previous app right after (or pass `--delivery-mode background` to refuse those steps without ever switching focus). File attachments and image downloads snapshot and restore `NSPasteboard`. Within one server process, calls run one at a time behind a lock; do not let two separate server processes drive WeChat at the same time.',
-        zh: '默认模式（`--delivery-mode auto` / `WECHAT_MCP_DELIVERY_MODE=auto`）下，点击、滚轮和 Unicode 文字输入直接定向发往后台的微信窗口（`CGEventPostToPid` + `CGEventSetWindowLocation`），微信保持在后台，物理鼠标不会移动，纯文字也不经过 `NSPasteboard`。只有 macOS `WindowServer` 在非活跃时隐藏的浮层（`Cmd+F` 全局搜索下拉框、单聊联系人资料卡）和系统文件面板（`NSOpenPanel` / `NSSavePanel`）会短暂借用焦点并在该步完成后立即切回你原本的前台应用（传 `--delivery-mode background` 则严格禁止切焦点，遇到这些步骤直接返回 `foreground_required`）。收发文件与复制图片前会快照并在结束后恢复剪贴板。同一服务器进程内由一把锁串行执行调用；不要让两个独立的服务器进程同时操作微信。',
+        en: 'Clicks, scrolls and Unicode text typing are routed directly to WeChat’s background windows (`CGEventPostToPid` + `CGEventSetWindowLocation` + intent-driven per-window `SLPS` key focus), so WeChat stays behind your active app, your physical cursor does not move, and plain text never touches `NSPasteboard`. Only steps that macOS `WindowServer` restricts to the active app (`Cmd+F` `hidesOnDeactivate` global search popovers, macOS `NSOpenPanel` / `NSSavePanel` file sheets, and the browser `Copy Link` menu) wait for a brief typing pause, hand focus over for that step, and restore your previous frontmost app immediately afterwards. File attachments, image downloads and `Copy Link` snapshot and restore `NSPasteboard`. Within one server process, calls run one at a time behind a lock; do not let two separate server processes drive WeChat at the same time.',
+        zh: '点击、滚轮和 Unicode 文字输入直接定向发往后台的微信窗口（`CGEventPostToPid` + `CGEventSetWindowLocation` + 按意图切换的单窗口 `SLPS` 键盘焦点），微信保持在后台，物理鼠标不会移动，纯文字也不经过 `NSPasteboard`。只有 macOS `WindowServer` 要求前台可见的操作（`Cmd+F` 全局搜索下拉框、系统 `NSOpenPanel` / `NSSavePanel` 文件面板以及内置浏览器「复制链接」菜单）会在检测到键盘停顿后短暂借用焦点，并在该步结束后立即切回你原本的前台应用。收发文件、复制图片与复制链接前都会快照并在结束后无损恢复剪贴板。同一服务器进程内由一把锁串行执行调用；不要让两个独立的服务器进程同时操作微信。',
       },
     },
     {
@@ -375,8 +375,8 @@ export const faq = {
         zh: '除了文字还能读什么，哪些读不到？',
       },
       a: {
-        en: '`fetch_messages_by_chat` has WeChat transcribe `1"` to `60"` voice bars with its own `Audio to Text` and returns the transcript, without playing audio. A forwarded `Chat History` card is opened and its messages come back as `forwarded_messages`. Photos, screenshots and file cards are saved to disk by `download_chat_media`, so a multimodal model or a local tool can open the saved file directly. In a group, an `"OTHER"` bubble carries `sender_name` when WeChat shows member names above bubbles. Out of reach: a sticker or a photo with no text may not appear in `messages`, and `download_chat_media` skips stickers, videos and voice bars. WeChat cannot forward a voice bar (`voice_not_forwardable`), and the MCP tools cannot recall a message after it is sent.',
-        zh: '`fetch_messages_by_chat` 让微信用自带的「语音转文字」转写 `1"` 到 `60"` 的语音条并返回文字，不播放声音。合并转发的「聊天记录」卡片会被打开，里面的消息放在 `forwarded_messages` 里返回。照片、截图和文件卡片由 `download_chat_media` 存到本地，多模态模型或本地工具可以直接打开文件。群聊里微信在气泡上方显示成员昵称时，对方的气泡带 `sender_name`。读不到的：没有文字的表情和图片可能不出现在 `messages` 里，`download_chat_media` 会跳过表情、视频和语音条。微信不支持转发语音条（`voice_not_forwardable`），MCP 工具也无法撤回已发出的消息。',
+        en: '`fetch_messages_by_chat` has WeChat transcribe `1"` to `60"` voice bars with its own `Audio to Text` and returns the transcript, without playing audio. A forwarded `Chat History` or `Group Chat History` card is opened and its messages come back as `forwarded_messages`, with actionable sub-items sparsely tagged by `index` and `kind` (`"file" | "link" | "image" | "forwarded"`). Photos, screenshots and file cards — in a chat or inside a forwarded bundle (`depth <= 2`) — are saved to disk by `download_chat_media`, while rich `[Link]` share cards are opened in WeChat’s built-in browser by `read_chat_link` to return the exact `http(s)` URL and rendered article body. In a group, an `"OTHER"` bubble carries `sender_name` when WeChat shows member names above bubbles. Out of reach: a sticker or a photo with no text in the main chat may not appear in `messages`, and `download_chat_media` skips stickers, videos and voice bars. WeChat cannot forward a voice bar (`voice_not_forwardable`), and the MCP tools cannot recall a message after it is sent.',
+        zh: '`fetch_messages_by_chat` 让微信用自带的「语音转文字」转写 `1"` 到 `60"` 的语音条并返回文字，不播放声音。合并转发的「聊天记录」或「群聊的聊天记录」卡片会被打开，里面的消息放在 `forwarded_messages` 里返回，其中的文件、链接、图片和嵌套转发子项会稀疏标注 `index` 与 `kind`（`"file" | "link" | "image" | "forwarded"`）。主会话或合并转发（最多 2 层）里的照片、截图和文件卡片可由 `download_chat_media` 存到本地；图文 `[Link]` 分享卡片可由 `read_chat_link` 在微信内置浏览器中提取精确 `http(s)` URL 与渲染正文。群聊里微信在气泡上方显示成员昵称时，对方的气泡带 `sender_name`。读不到的：主会话中没有文字的表情和纯图片可能不出现在 `messages` 里，`download_chat_media` 会跳过表情、视频和语音条。微信不支持转发语音条（`voice_not_forwardable`），MCP 工具也无法撤回已发出的消息。',
       },
     },
     {

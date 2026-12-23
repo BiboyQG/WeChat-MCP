@@ -24,6 +24,57 @@ export const changelogCopy = {
 
 export const releases: Release[] = [
   {
+    version: '2026.12.23',
+    date: '2026-12-23',
+    title: {
+      en: 'Rich link reading, forwarded media downloading and unified background delivery',
+      zh: '图文链接提取、合并转发图片/文件另存与统一后台定向投递',
+    },
+    summary: {
+      en: 'Adds a twelfth tool, `read_chat_link`, to extract full `http(s)` URLs and rendered article text from rich `[Link]` cards in chats and forwarded bundles. Classifies actionable sub-items inside `fetch_messages_by_chat(expand_forwarded=True)`, extends `download_chat_media` to save photos and files from forwarded `Chat History` / `Group Chat History` bundles (`depth <= 2`), unifies intent-driven background window-routed delivery without mode flags, and matches Vision OCR lookalikes on color-emoji chat titles.',
+      zh: '新增第十二个工具 `read_chat_link`，提取主会话与合并转发中图文 `[Link]` 卡片的完整 `http(s)` URL 与渲染正文；在 `fetch_messages_by_chat(expand_forwarded=True)` 中为可操作转发子项稀疏标注类型与序号，扩展 `download_chat_media` 支持另存合并转发（最多 2 层）中的图片与文件；将按意图驱动的后台窗口定向输入统一为唯一默认架构，并支持含彩色 Emoji 会话标题的 Vision OCR 近似匹配。',
+    },
+    install: 'pip install -U wechat-mcp-server',
+    groups: [
+      {
+        heading: {
+          en: 'Rich link extraction and forwarded bundle media downloading',
+          zh: '图文链接提取与合并转发媒体/文件另存',
+        },
+        items: [
+          {
+            en: 'New `read_chat_link(chat_name=None, query=None, sender=None, occurrence=1, forwarded_query=None, forwarded_occurrence=None, sub_index=None, include_content=True, max_scrolls=2)`: opens a rich `[Link]` share card in WeChat’s built-in browser (`WeChat (Window)`), copies the exact `http(s)` URL via the top-bar `(...)` → `Copy Link` menu while fencing off the right split-view dock controls and restoring `NSPasteboard`, optionally rewinds and scrolls up to `max_scrolls` (`0..10`) additional viewports of rendered article body (cropping Official Account sticky footers and deduplicating overlap), and closes all owned browser/popup windows in LIFO order.',
+            zh: '新增 `read_chat_link(chat_name=None, query=None, sender=None, occurrence=1, forwarded_query=None, forwarded_occurrence=None, sub_index=None, include_content=True, max_scrolls=2)`：在微信内置浏览器（`WeChat (Window)`）中打开图文 `[Link]` 分享卡片，避开右侧分屏停靠按钮区通过顶栏 `(...)` →「复制链接」提取精确 `http(s)` URL 并无损恢复剪贴板，可选回顶并滚动提取最多 `max_scrolls`（`0..10`）屏渲染正文（裁剪公众号底栏并自动去重拼接），结束后按 LIFO 顺序关闭所有新建窗口。',
+          },
+          {
+            en: '`fetch_messages_by_chat(expand_forwarded=True)` now detects `"Group Chat History"` popups as well as `"Chat History"` and sparsely annotates actionable sub-items inside `forwarded_messages` with `1`-based `index` and `kind` (`"file" | "link" | "image" | "forwarded"`, plus `file_name` / `file_size` / `file_status`, `link_title` / `link_source`, or `forwarded_title`), while plain-text sub-messages keep `{"sender", "time", "text"}`.',
+            zh: '`fetch_messages_by_chat(expand_forwarded=True)` 新增支持 `"Group Chat History"` 弹窗识别，并为 `forwarded_messages` 中的可操作子项稀疏标注 1 起始 `index` 与 `kind`（`"file" | "link" | "image" | "forwarded"`，附带 `file_name` / `file_size` / `file_status`、`link_title` / `link_source` 或 `forwarded_title`），纯文本子项保持 `{"sender", "time", "text"}` 不变。',
+          },
+          {
+            en: '`download_chat_media(..., forwarded_query=None, forwarded_occurrence=None, sub_index=None, max_size_mb=100.0)` saves photos, screenshots and file cards from inside forwarded `Chat History` / `Group Chat History` bundles (`depth <= 2`), triggers preview download and background progress polling for `Not Downloaded` files, blocks oversized undownloaded files zero-click with `file_too_large`, and drives `NSSavePanel` `GoToWindow` directly through Accessibility `PathTextField`.',
+            zh: '`download_chat_media(..., forwarded_query=None, forwarded_occurrence=None, sub_index=None, max_size_mb=100.0)` 支持从合并转发（最多 2 层）中另存照片、截图与文件卡片，对 `Not Downloaded` 文件自动触发预览下载与后台进度轮询，对超限未下载文件零点击返回 `file_too_large`，并通过无障碍 `PathTextField` 直接驱动 `NSSavePanel` 路径跳转。',
+          },
+        ],
+      },
+      {
+        heading: {
+          en: 'Unified background window-routed delivery and emoji chat matching',
+          zh: '统一后台窗口定向输入与 Emoji 会话名匹配',
+        },
+        items: [
+          {
+            en: 'Unifies background window-routed delivery (`CGEventPostToPid` + `CGEventSetWindowLocation` + intent-driven per-window `SLPS` key focus + SkyLight focus restoration after Carbon context menus and pinned layer-3 edit popovers) as the single default architecture across all 12 tools, removing the legacy `--delivery-mode` / `WECHAT_MCP_DELIVERY_MODE` toggle and running `SearchMsgWindow` history search, 1-on-1 contact profile cards, `add_contact_by_wechat_id` and Moments navigation in the background.',
+            zh: '将后台窗口定向投递（`CGEventPostToPid` + `CGEventSetWindowLocation` + 按意图切换的单窗口 `SLPS` 焦点 + Carbon 右键菜单后 SkyLight 焦点恢复与 layer-3 编辑浮层锚定）统一为全部 12 个工具的默认架构，移除 `--delivery-mode` / `WECHAT_MCP_DELIVERY_MODE` 开关，并将 `SearchMsgWindow` 历史搜索、单聊资料卡、`add_contact_by_wechat_id` 与朋友圈导航纳入后台定向执行。',
+          },
+          {
+            en: 'Adds `O(N)` memoized Vision-OCR lookalike matching for color-emoji chat names (such as `♿FinNLP@ACL♿`) across active-header reuse, sidebar lookup and `Cmd+F` search while rejecting unrequested ellipsis truncations, bracketed/hyphenated group suffixes and multi-character word or number substitutions.',
+            zh: '新增面向含彩色 Emoji 会话名（如 `♿FinNLP@ACL♿`）的 `O(N)` 记忆化 Vision OCR 字形近似匹配，覆盖顶栏复用、侧栏查找与 `Cmd+F` 搜索，同时严格拦截省略号截断、括号/连字符群序号与多字符词或数字替换。',
+          },
+        ],
+      },
+    ],
+  },
+  {
     version: '2026.12.22',
     date: '2026-12-22',
     title: {
