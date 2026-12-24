@@ -24,6 +24,65 @@ export const changelogCopy = {
 
 export const releases: Release[] = [
   {
+    version: '2026.12.24.2',
+    date: '2026-12-24',
+    title: {
+      en: 'Vision sub-crop SIGBUS fix, long-group search hardening, and chat message timestamps with cached pagination',
+      zh: 'Vision 子图裁剪 SIGBUS 崩溃修复、长群名搜索加固与会话消息时间戳及分页缓存加速',
+    },
+    summary: {
+      en: 'Materializes strided `CGImageCreateWithImageInRect` sub-crops into contiguous `sub_w * 4` bitmap buffers so `VNImageRequestHandler` / `CIImage` never crashes with `SIGBUS` on page-aligned `screencapture -l` windows. Hardens `search_chat_messages` and chat navigation for WeChat 4.2 `Internet search results` ordering, single-character queries, and `240pt`-elided long group names, while adding sparse canvas `time` attribution and header/bottom-verified `_PAGINATION_CACHE` fast-resume to `fetch_messages_by_chat`.',
+      zh: '将带父图跨距的 `CGImageCreateWithImageInRect` 子图紧致物化为独立 `sub_w * 4` 位图缓冲，彻底消除页对齐 `screencapture -l` 窗口在 `VNImageRequestHandler` / `CIImage` 中触发的 `SIGBUS` 越界崩溃；加固 `search_chat_messages` 与会话切换对 WeChat 4.2 `Internet search results` 分区顺序、高频单字查询及 `240pt` 省略截断长群名的解析与复用，并为 `fetch_messages_by_chat` 新增画布时间戳稀疏 `time` 字段与标题/底部双重签名校验的分页续扫缓存。',
+    },
+    install: 'pip install -U wechat-mcp-server',
+    groups: [
+      {
+        heading: {
+          en: 'Tightly-packed Vision OCR sub-crop materialization',
+          zh: 'Vision OCR 子图紧致物化防页边界越界崩溃',
+        },
+        items: [
+          {
+            en: 'Adds `materialize_cgimage` (with `ExtendedSRGB` HDR fallback to `DeviceRGB`) and `crop_cgimage` across `wechat_vision.py`, `list_recent_chats_utils.py`, and `forwarded_messages_utils.py`, preventing `-[CIImage initWithCGImage:options:]` from reading `x * 4` bytes past the final scanline into unmapped VM pages when cropping `x > 0` regions such as `SearchMsgWindow`’s right detail pane.',
+            zh: '在 `wechat_vision.py`、`list_recent_chats_utils.py` 与 `forwarded_messages_utils.py` 中新增 `materialize_cgimage`（支持 `ExtendedSRGB` 扩展色域回退 `DeviceRGB`）与 `crop_cgimage`，消除 `x > 0` 右侧子图（如 `SearchMsgWindow` 详情栏）在 `-[CIImage initWithCGImage:options:]` 中按父图 `bytesPerRow` 越过末行读取未映射内存页导致的 `SIGBUS` 崩溃。',
+          },
+        ],
+      },
+      {
+        heading: {
+          en: 'High-frequency search queries and narrow-column elided group names',
+          zh: '高频单字搜索与窄栏省略截断长群名识别复用',
+        },
+        items: [
+          {
+            en: 'Scrolls past WeChat 4.2’s `Internet search results` section in `Cmd+F` instead of stopping early, prioritizes `View All(...)` and `>=2`-hit rows so 1-hit snippets never jump the main window instead of opening `SearchMsgWindow`, cleans fused ellipsis + timestamp + scrollbar artifacts (`<group>...13:24`, `8188 related message(s) in ...`) in `SearchMsgWindow`’s `240pt` left pane, and matches full group names against unique elided rows (raising `ambiguous_chat_match` when sibling groups collide).',
+            zh: '在 `Cmd+F` 中正常越过位于聊天记录上方的 `Internet search results` 分区，优先点击 `View All(...)` 与多命中行以避免单命中摘要行误跳主窗口而不弹 `SearchMsgWindow`；清洗 `SearchMsgWindow` 左侧 `240pt` 窄栏省略标题粘连时间戳/滚动条噪声与空格截断计数行，支持完整长群名与唯一左栏省略行匹配（多条同前缀兄弟群碰撞时显式报 `ambiguous_chat_match`）。',
+          },
+          {
+            en: 'Reuses the active chat without re-clicking the sidebar when `list_recent_chats` returns an elided sidebar title (`"<prefix>…"`) while the wide `chat_header` displays the full group name, strips trailing `…` automatically before typing into `Cmd+F`, and avoids speculative clicks on unread elided rows.',
+            zh: '当 `list_recent_chats` 返回窄侧栏省略群名（`"<前缀>…"`）而宽标题栏显示完整群名时，`is_same_chat_name` 直接判定为同一活动会话不再重复重点击；转入 `Cmd+F` 搜索前自动剥离末尾省略号，并对未读省略行跳过推测点击以保护未读红点。',
+          },
+        ],
+      },
+      {
+        heading: {
+          en: 'Chat canvas timestamps and cached sequential `offset` pagination',
+          zh: '会话画布时间戳提取与顺序 `offset` 分页续扫加速',
+        },
+        items: [
+          {
+            en: '`fetch_messages_by_chat` now extracts centered WeChat canvas timestamp dividers (such as `"Yesterday 19:42"`, `"昨天 23:54"`, `"12/10 21:45"`, `"14:20"`) and propagates them chronologically as a sparse `"time": str` field on returned messages.',
+            zh: '`fetch_messages_by_chat` 现可提取聊天画布居中的时间戳分隔条（如 `"Yesterday 19:42"`、`"昨天 23:54"`、`"12/10 21:45"`、`"14:20"`）并按时间顺序前向填充为消息的稀疏 `"time": str` 字段。',
+          },
+          {
+            en: 'Adds a header-and-bottom-verified `_PAGINATION_CACHE` fast-seek checkpoint (tracking `english_refined_rev`, `forwarded_done_rev`, and `voice_done_rev`) plus single-pass OCR on skipped frames, accelerating sequential `offset` pagination across 60–120+ messages by ~3–8× while auto-invalidating on incoming messages or sent replies/forwards.',
+            zh: '新增标题栏与底部画面双重签名校验的 `_PAGINATION_CACHE` 快速定位续扫缓存（精确追踪 `english_refined_rev`、`forwarded_done_rev` 与 `voice_done_rev`）及已跳过帧单遍 OCR，使 60–120+ 条历史消息的顺序 `offset` 分页提速约 3–8 倍，并在新消息到达或发送/转发后自动失效。',
+          },
+        ],
+      },
+    ],
+  },
+  {
     version: '2026.12.24.1',
     date: '2026-12-24',
     title: {

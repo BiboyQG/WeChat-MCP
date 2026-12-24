@@ -21,7 +21,7 @@ type Tool = {
 const callLabel: L10n = { en: 'Call', zh: '调用' }
 const returnsLabel: L10n = { en: 'Returns', zh: '返回' }
 
-// Signatures, defaults and result shapes follow src/wechat_mcp/mcp_server.py at v2026.12.24.1.
+// Signatures, defaults and result shapes follow src/wechat_mcp/mcp_server.py at v2026.12.24.2.
 export const tools: Tool[] = [
   {
     name: 'list_recent_chats',
@@ -103,8 +103,8 @@ export const tools: Tool[] = [
     transcribe_voice: bool = True,
 ) -> dict`,
     summary: {
-      en: 'Opens the chat from the sidebar, or through global search if it is not there, with exact-name matching in Contacts and then Group Chats, and returns one page of messages ordered oldest to newest. By default a forwarded `Chat History` card is opened and its messages come back as `forwarded_messages`, and a voice bar is transcribed by WeChat’s own `Audio to Text` without playing audio. In a group, `"OTHER"` bubbles carry `sender_name` when WeChat shows member names.',
-      zh: '先在侧栏里找会话，找不到再走全局搜索，按「联系人」「群聊」的顺序做名称精确匹配；返回一页消息，按从旧到新排列。默认会打开合并转发的「聊天记录」卡片，里面的消息放在 `forwarded_messages` 里返回；语音条交给微信自带的「语音转文字」转写，不播放声音。群聊里微信显示成员昵称时，对方的气泡带 `sender_name`。',
+      en: 'Opens the chat from the sidebar, or through global search if it is not there, with exact-name matching in Contacts and then Group Chats, and returns one page of messages ordered oldest to newest. Messages preceded by a WeChat canvas timestamp divider carry `time`, and in a group `"OTHER"` bubbles carry `sender_name` when WeChat shows member names. By default a forwarded `Chat History` card is opened and its messages come back as `forwarded_messages`, and a voice bar is transcribed by WeChat’s own `Audio to Text` without playing audio.',
+      zh: '先在侧栏里找会话，找不到再走全局搜索，按「联系人」「群聊」的顺序做名称精确匹配；返回一页消息，按从旧到新排列。有微信画布时间戳分隔条覆盖的消息带 `time`，群聊里微信显示成员昵称时对方气泡带 `sender_name`。默认会打开合并转发的「聊天记录」卡片，里面的消息放在 `forwarded_messages` 里返回；语音条交给微信自带的「语音转文字」转写，不播放声音。',
     },
     params: [
       {
@@ -161,6 +161,7 @@ export const tools: Tool[] = [
     {
       "sender": "OTHER",
       "sender_name": "Lin Wei",
+      "time": "14:15",
       "text": "我先把预算表的修订点语音说一下，下午三点评审前对齐",
       "is_voice": true,
       "voice_transcribed": true,
@@ -169,6 +170,7 @@ export const tools: Tool[] = [
     {
       "sender": "OTHER",
       "sender_name": "Lin Wei",
+      "time": "14:15",
       "text": "Chat History\\n客户端组与后端组的聊天记录",
       "forwarded_title": "Group Chat History",
       "forwarded_messages": [
@@ -186,7 +188,7 @@ export const tools: Tool[] = [
       ],
       "forwarded_truncated": false
     },
-    { "sender": "ME", "text": "收到，我先把附件拉下来看一眼" }
+    { "sender": "ME", "time": "14:18", "text": "收到，我先把附件拉下来看一眼" }
   ],
   "returned_count": 3,
   "offset": 0,

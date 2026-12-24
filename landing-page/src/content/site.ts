@@ -1,6 +1,6 @@
 import type { L10n } from '../prefs'
 
-export const VERSION = '2026.12.24.1'
+export const VERSION = '2026.12.24.2'
 
 export const links = {
   github: 'https://github.com/BiboyQG/WeChat-MCP',
