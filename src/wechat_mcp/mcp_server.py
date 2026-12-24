@@ -23,7 +23,10 @@ from .edit_chat_info_utils import (
     edit_contact_info as _edit_contact_info,
     edit_group_chat_info as _edit_group_chat_info,
 )
-from .fetch_messages_by_chat_utils import fetch_messages_page
+from .fetch_messages_by_chat_utils import (
+    fetch_messages_page,
+    invalidate_pagination_cache,
+)
 from .forward_message_by_chat_utils import (
     ForwardMessageError,
     dismiss_stale_session_pickers,
@@ -415,6 +418,8 @@ def fetch_messages_by_chat(
     - `chat_name`: resolved chat title
     - `messages`: list of `{"sender": "ME" | "OTHER" | "UNKNOWN", "text": str}` ordered oldest -> newest,
       with sparse `"sender_name": str` included on group `"OTHER"` messages when visible above the bubble,
+      sparse `"time": str` included when a WeChat canvas timestamp divider (e.g. `"Yesterday 19:42"`,
+      `"昨天 23:54"`, `"14:20"`) precedes the message in the scanned history,
       sparse `"is_voice": True`, `"voice_transcribed": bool` (plus `"voice_duration_sec": int` when legible
       and `"voice_error": str` on conversion failure) on voice messages (`"text"` holds the pure transcript
       when `voice_transcribed=True`, or `"[Voice 18\\"]"` / `"[Voice]"` otherwise), and
@@ -1134,6 +1139,9 @@ def reply_to_messages_by_chat(
                     resolved_files, after_text_send=bool(sent_messages)
                 )
 
+            if sent_messages or sent_files:
+                invalidate_pagination_cache()
+
             result: dict[str, Any] = {
                 "ok": True,
                 "chat_name": resolved_chat,
@@ -1316,11 +1324,14 @@ def forward_message_by_chat(
                         ),
                     )
             effective_from = resolved_from
-            return forward_message_from_open_chat(
+            fwd_res = forward_message_from_open_chat(
                 resolved_from_chat=resolved_from,
                 req=req,
                 pre_cleaned=True,
             )
+            if fwd_res.get("forwarded"):
+                invalidate_pagination_cache()
+            return fwd_res
         except ForwardMessageError as f_exc:
             op_err = find_wechat_operation_error(f_exc)
             if op_err is not None:

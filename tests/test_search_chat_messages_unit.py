@@ -380,7 +380,25 @@ def test_anti_starvation_quotas_and_coordinate_safety(
     )
     assert target is None
     assert saw_hist is False
-    assert saw_post is True
+    # WeChat 4.2 renders "Internet search results" ABOVE "Chat History", so it must NOT
+    # prematurely set `saw_post=True` and abort scrolling before reaching "Chat History".
+    assert saw_post is False
+
+    entries_with_post = [
+        *entries,
+        wx_ax.SearchEntry(
+            wx_ax.ScreenTarget(80, 350, Rect(20, 340, 100, 18), "Official Accounts"),
+            "Official Accounts",
+            340.0,
+            is_header=True,
+        ),
+    ]
+    target_post, saw_hist_post, saw_post_after = _find_chat_history_trigger_in_entries(
+        entries_with_post, default_section=None, preferred_chat_name="Unread Friend"
+    )
+    assert target_post is None
+    assert saw_hist_post is False
+    assert saw_post_after is True
 
     # LeftPaneSingleClicker coordinate fencing + monotonic >=0.55s anti-double-click guard
     img = _make_search_msg_window_image(904, 600)
@@ -1087,3 +1105,238 @@ def test_selected_top_clip_full_offset_sweep_and_cold_scroll_no_desync(
     assert live_state["page"] == 1
     assert all(d < 0 for d in live_state["deltas"])
     assert s2.image_1x.tobytes() == page1.tobytes()
+
+
+def test_cmd_f_scrolls_past_internet_search_results_and_matches_elided_fused_left_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(search_mod.time, "sleep", lambda _dt: None)
+
+    # 1. Single-char / high-frequency query where WeChat 4.2 renders Contacts + Group Chats +
+    #    Internet search results on page 0 and Chat History below the fold on page 1:
+    #    _locate_and_click_chat_history_in_popup must scroll down and click Chat History!
+    popup_bounds = Rect(120.0, 88.0, 368.0, 480.0)
+    popup_meta = {"window_id": 55, "title": "", "bounds": popup_bounds}
+    p0_img = Image.new("RGB", (368, 480), (42, 42, 44))
+    p1_img = Image.new("RGB", (368, 480), (42, 42, 44))
+    for r_h in (Rect(24, 20, 70, 14), Rect(24, 150, 90, 14), Rect(24, 300, 160, 14)):
+        _paint_box(p0_img, r_h, (118, 118, 122))
+    for r_t in (Rect(72, 56, 110, 16), Rect(72, 186, 120, 16), Rect(72, 338, 150, 16)):
+        _paint_box(p0_img, r_t, (228, 228, 232))
+
+    _paint_box(p1_img, Rect(24, 36, 96, 14), (118, 118, 122))
+    _paint_box(p1_img, Rect(72, 76, 130, 16), (228, 228, 232))
+
+    p_state = {"step": 0}
+    clicked_popup: list[str] = []
+    monkeypatch.setattr(
+        search_mod._wx_vis, "find_search_popup_window", lambda *_a, **_kw: popup_meta
+    )
+    monkeypatch.setattr(
+        search_mod._wx_vis,
+        "capture_window",
+        lambda _w: make_snapshot(
+            p0_img if p_state["step"] == 0 else p1_img,
+            window_id=55,
+            bounds=popup_bounds,
+        ),
+    )
+
+    def _popup_ocr(_snap: WindowSnapshot, _reg: Rect | None = None) -> list[OCRTextBox]:
+        if p_state["step"] == 0:
+            return [
+                OCRTextBox("Contacts", Rect(24, 20, 70, 14), 0.99),
+                OCRTextBox("Alice在路上", Rect(72, 56, 110, 16), 0.98),
+                OCRTextBox("Group Chats", Rect(24, 150, 90, 14), 0.99),
+                OCRTextBox("今天讨论组", Rect(72, 186, 120, 16), 0.98),
+                OCRTextBox("Internet search results", Rect(24, 300, 160, 14), 0.99),
+                OCRTextBox("Search 在", Rect(72, 338, 150, 16), 0.97),
+            ]
+        return [
+            OCRTextBox("Chat History", Rect(24, 36, 96, 14), 0.99),
+            OCRTextBox("2026春季大模型…", Rect(72, 76, 130, 16), 0.99),
+        ]
+
+    monkeypatch.setattr(search_mod._wx_vis, "ocr_region", _popup_ocr)
+    monkeypatch.setattr(wx_ax, "ocr_region", _popup_ocr)
+    monkeypatch.setattr(
+        wx_ax,
+        "scroll_popup_down",
+        lambda *_a, **_kw: p_state.__setitem__("step", 1),
+    )
+    monkeypatch.setattr(
+        wx_ax,
+        "click_element_center",
+        lambda target: clicked_popup.append(target.text),
+    )
+
+    assert (
+        search_mod._locate_and_click_chat_history_in_popup(
+            pid=999,
+            main_bounds=Rect(0, 0, 960, 680),
+            preferred_chat_name="2026春季大模型系统研讨群-正式群",
+        )
+        is True
+    )
+    assert p_state["step"] == 1
+    assert clicked_popup == ["2026春季大模型…"]
+
+    # 2. Left pane of SearchMsgWindow: narrow 240pt column fuses elided title + timestamp
+    #    ('2026春季大模型...13:24', '分布式推理研讨.•• 昨天 09:15') -> clean elided title & time!
+    s_img = _make_search_msg_window_image(904, 600, split_x=240)
+    layout = detect_search_msg_window_layout(s_img)
+    ll = layout.left_list
+    rl = layout.right_list
+    for ay in (140, 212):
+        _paint_box(s_img, Rect(14, ay, 36, 36), (90, 135, 210))
+        _paint_box(s_img, Rect(56, ay + 2, 174, 16), (232, 232, 235))
+        _paint_box(s_img, Rect(56, ay + 24, 150, 14), (118, 118, 122))
+
+    left_rows = parse_search_msg_left_rows(
+        s_img,
+        ll,
+        [
+            OCRTextBox("2026春季大模型...13:24", Rect(56, 142, 174, 16), 0.98),
+            OCRTextBox("8188 related message(s) in ...", Rect(56, 164, 166, 14), 0.97),
+            OCRTextBox("分布式推理研讨.•• Yesterday 22.：371", Rect(56, 214, 176, 16), 0.98),
+            OCRTextBox("7条相关聊天...", Rect(56, 236, 150, 14), 0.97),
+        ],
+    )
+    assert [(r.chat_name, r.time, r.match_count) for r in left_rows] == [
+        ("2026春季大模型…", "13:24", 8188),
+        ("分布式推理研讨…", "Yesterday 22:37", 7),
+    ]
+
+    # 3. Single-chat search with full group name matches unique elided left-pane row and
+    #    reports the caller's full clean group name in returned matches & matched_chats.
+    _paint_box(s_img, Rect(rl.x + 18, int(rl.y + 18), 34, 34), (90, 130, 210))
+    _paint_box(s_img, Rect(rl.x + 64, int(rl.y + 18), 56, 15), (118, 118, 122))
+    _paint_box(s_img, Rect(rl.right - 74, int(rl.y + 18), 54, 14), (118, 118, 122))
+    _paint_box(s_img, Rect(rl.x + 64, int(rl.y + 42), 160, 18), (232, 232, 235))
+
+    win_meta = {
+        "window_id": 22,
+        "title": "Search chat history",
+        "bounds": Rect(0, 0, 904, 600),
+    }
+    monkeypatch.setattr(search_mod._wx_vis, "list_wechat_windows", lambda _pid: [win_meta])
+    monkeypatch.setattr(
+        search_mod._wx_vis,
+        "capture_window",
+        lambda _w: make_snapshot(s_img, window_id=22, bounds=win_meta["bounds"]),
+    )
+    monkeypatch.setattr(wx_ax, "post_scroll", lambda *_a, **_kw: None)
+
+    def _single_chat_ocr(_snap: WindowSnapshot, region: Rect | None = None) -> list[OCRTextBox]:
+        if region == ll:
+            return [
+                OCRTextBox("2026春季大模型...13:24", Rect(56, 142, 174, 16), 0.98),
+                OCRTextBox("1条相关聊天记录", Rect(56, 164, 150, 14), 0.97),
+            ]
+        if region is not None and abs(region.y - layout.right_header.y) <= 4.0:
+            return [
+                OCRTextBox(
+                    '1条与"今天"相关的聊天记录',
+                    Rect(layout.split_x + 20, layout.top_divider_y + 14, 240, 18),
+                    0.99,
+                )
+            ]
+        return [
+            OCRTextBox("张老师", Rect(rl.x + 64, int(rl.y + 18), 56, 15), 0.99),
+            OCRTextBox("13:24", Rect(rl.right - 74, int(rl.y + 18), 54, 14), 0.98),
+            OCRTextBox("今天下午讨论系统方案", Rect(rl.x + 64, int(rl.y + 42), 160, 18), 0.99),
+        ]
+
+    monkeypatch.setattr(search_mod._wx_vis, "ocr_region", _single_chat_ocr)
+    full_target = "2026春季大模型系统研讨群-正式群"
+    res = search_mod._execute_single_chat_search(
+        pid=999,
+        search_wid=22,
+        initial_snap=make_snapshot(s_img, window_id=22, bounds=win_meta["bounds"]),
+        initial_layout=layout,
+        cleaned_query="今天",
+        cleaned_chat=full_target,
+        limit=5,
+        offset=0,
+        clicker=_LeftPaneSingleClicker(click_fn=lambda *_a: None),
+    )
+    assert res is not None
+    assert res["chat_name"] == full_target
+    assert res["matched_chats"][0]["chat_name"] == full_target
+    assert res["matches"] == [
+        {
+            "chat_name": full_target,
+            "sender": "张老师",
+            "time": "13:24",
+            "text": "今天下午讨论系统方案",
+        }
+    ]
+
+    # 4. Cmd+F popup subtitle "15 related message(s)" at +22pt marks card `is_multi_hit=True`
+    #    so multi-hit row is preferred over an unread 1-hit row when View All is absent!
+    sub_popup_img = Image.new("RGB", (368, 320), (42, 42, 44))
+    _paint_box(sub_popup_img, Rect(24, 20, 96, 14), (118, 118, 122))
+    for rt in (Rect(72, 58, 120, 16), Rect(72, 124, 140, 16)):
+        _paint_box(sub_popup_img, rt, (228, 228, 232))
+    for rs in (Rect(72, 80, 150, 13), Rect(72, 146, 170, 13)):
+        _paint_box(sub_popup_img, rs, (118, 118, 122))
+    sub_snap = make_snapshot(sub_popup_img, window_id=56, bounds=Rect(0, 0, 368, 320))
+    parsed_popup = wx_ax.extract_search_entries_from_popup(
+        sub_snap,
+        ocr_boxes=[
+            OCRTextBox("Chat History", Rect(24, 20, 96, 14), 0.99),
+            OCRTextBox("Unread OneHit Boss", Rect(72, 58, 120, 16), 0.99),
+            OCRTextBox("今天开会讨论", Rect(72, 80, 150, 13), 0.97),
+            OCRTextBox("MultiHit Project Group", Rect(72, 124, 140, 16), 0.99),
+            OCRTextBox("15 related message(s) in ...", Rect(72, 146, 170, 13), 0.98),
+        ],
+    )
+    trig, _, _ = _find_chat_history_trigger_in_entries(
+        parsed_popup, default_section=None, preferred_chat_name=None
+    )
+    assert trig is not None and trig.text == "MultiHit Project Group"
+
+    # 5. Two elided sibling groups in SearchMsgWindow left pane MUST raise ambiguous_chat_match
+    #    rather than returning another group's messages relabeled as full_target!
+    def _ambig_left_ocr(_snap: WindowSnapshot, region: Rect | None = None) -> list[OCRTextBox]:
+        if region == ll:
+            return [
+                OCRTextBox("2026春季大模型...13:24", Rect(56, 142, 174, 16), 0.98),
+                OCRTextBox("3条相关聊天记录", Rect(56, 164, 150, 14), 0.97),
+                OCRTextBox("2026春季大模型...09:10", Rect(56, 214, 174, 16), 0.98),
+                OCRTextBox("9条相关聊天记录", Rect(56, 236, 150, 14), 0.97),
+            ]
+        return []
+
+    monkeypatch.setattr(search_mod._wx_vis, "ocr_region", _ambig_left_ocr)
+    with pytest.raises(SearchChatMessagesError) as exc_ambig:
+        search_mod._execute_single_chat_search(
+            pid=999,
+            search_wid=22,
+            initial_snap=make_snapshot(s_img, window_id=22, bounds=win_meta["bounds"]),
+            initial_layout=layout,
+            cleaned_query="今天",
+            cleaned_chat=full_target,
+            limit=5,
+            offset=0,
+            clicker=_LeftPaneSingleClicker(click_fn=lambda *_a: None),
+        )
+    assert exc_ambig.value.error_code == "ambiguous_chat_match"
+
+    # 6. Global search MUST expand elided left-pane rows ("2026春季大模型…") instead of returning 0!
+    monkeypatch.setattr(search_mod._wx_vis, "ocr_region", _single_chat_ocr)
+    res_global_elided = search_mod._execute_global_search(
+        pid=999,
+        search_wid=22,
+        initial_snap=make_snapshot(s_img, window_id=22, bounds=win_meta["bounds"]),
+        initial_layout=layout,
+        cleaned_query="今天",
+        limit=5,
+        max_chats=2,
+        clicker=_LeftPaneSingleClicker(click_fn=lambda *_a: None),
+    )
+    assert res_global_elided["returned_count"] == 1
+    assert res_global_elided["matches"][0]["chat_name"] == "2026春季大模型…"
+
+
+

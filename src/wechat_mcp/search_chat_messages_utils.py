@@ -82,8 +82,8 @@ _NO_RESULTS_RE = re.compile(
 )
 _RELATED_MSG_COUNT_RE = re.compile(
     r"^(?:"
-    r"(\d+)\s+related\s+message(?:\(s\)|s)?(?:\s+in(?:\s+t[a-z]*)?)?(?:\.{2,3}|…)?"
-    r"|(?:共\s*)?(\d+)\s*[条條则則]\s*相[关關]聊天[记記][录錄](?:\.{2,3}|…)?"
+    r"(\d+)\s+related\s+mess[a-z()]*(?:\s+i[a-z]*)?(?:\s+t[a-z]*)?\s*(?:[.•·]{2,4}|…)?"
+    r"|(?:共\s*)?(\d+)\s*[条條则則]\s*相[关關](?:聊天[记記]?[录錄]?)?\s*(?:[.•·]{2,4}|…)?"
     r")$",
     re.IGNORECASE,
 )
@@ -126,6 +126,14 @@ _DETAIL_FUSED_HEADER_RE = re.compile(
 _LEFT_TIME_TAIL_RE = re.compile(
     rf"^(?P<title>.+?)\s+(?P<time>{_SEARCH_DATE_OR_TIME_CORE_PATTERN})$",
     re.IGNORECASE,
+)
+_LEFT_ELLIPSIS_TIME_TAIL_RE = re.compile(
+    rf"^(?P<title_stem>.+?)(?P<ell>[…⋯]+|(?:[.…•·⋯]\s*){{2,}})\s*(?P<time>{_SEARCH_DATE_OR_TIME_CORE_PATTERN})$",
+    re.IGNORECASE,
+)
+_LEADING_ELLIPSIS_NOISE_RE = re.compile(r"^(?:[…⋯]+|(?:[.…•·⋯]\s*){2,})\s*")
+_LEFT_SCROLLBAR_CLOCK_NOISE_RE = re.compile(
+    r"((?:^|\s|[^\d])(?:[01]?\d|2[0-3]))[.,·]?\s*[:：]\s*([0-5]\d)[1Il|]?$"
 )
 
 
@@ -255,18 +263,32 @@ def validate_search_chat_messages_arguments(
     return cleaned_query, cleaned_chat, limit, offset, max_chats
 
 
-def is_matching_search_chat_name(row_title: str | None, target_name: str) -> bool:
+def is_matching_search_chat_name(
+    row_title: str | None,
+    target_name: str,
+    *,
+    allow_elided_prefix: bool = False,
+) -> bool:
     """
     Compare a left-pane or `Cmd+F` chat title against `target_name` case-insensitively,
-    stripping optional trailing group member counts (`(12)`) and aliasing `File Transfer`.
+    stripping optional trailing group member counts (`(12)`) and aliasing `File Transfer`
+    (plus optional narrow-pane elided-prefix matching when `allow_elided_prefix=True`).
     """
     if not row_title:
         return False
-    if _wx_ax.is_same_chat_name(row_title, target_name):
+    norm_row = _wx_ax._normalize_chat_title(row_title) or row_title.strip()
+    norm_tgt = _wx_ax._normalize_chat_title(target_name) or target_name.strip()
+    if not norm_row or not norm_tgt:
+        return False
+    _, row_elided = _wx_ax.split_elided_chat_prefix(norm_row)
+    _, tgt_elided = _wx_ax.split_elided_chat_prefix(norm_tgt)
+    if not row_elided and not tgt_elided:
+        return _wx_ax.is_same_chat_name(norm_row, norm_tgt)
+    if not allow_elided_prefix:
+        return False
+    if row_elided and tgt_elided and _wx_ax._same_elided_literal(norm_row, norm_tgt):
         return True
-    norm_row = _wx_ax._normalize_chat_title(row_title)
-    norm_tgt = _wx_ax._normalize_chat_title(target_name)
-    return bool(norm_row and norm_tgt and _wx_ax.is_same_chat_name(norm_row, norm_tgt))
+    return _wx_ax._row_matches_elided_request(norm_row, norm_tgt)
 
 
 def has_wechat_green_pixels(image_1x: Image.Image, rect: Rect) -> bool:
@@ -805,23 +827,30 @@ def parse_search_msg_left_rows(
                 continue
 
         ts_text: str | None = None
+        tail_had_ellipsis = False
         content_boxes = list(line_boxes)
         if len(content_boxes) >= 2:
             tail = content_boxes[-1]
             tail_txt = " ".join(tail.text.strip().split())
+            if tail.rect.right >= ts_min_right:
+                tail_txt = _LEFT_SCROLLBAR_CLOCK_NOISE_RE.sub(r"\1:\2", tail_txt)
+            tail_core = _LEADING_ELLIPSIS_NOISE_RE.sub("", tail_txt).strip()
+            had_lead_ell = tail_core != tail_txt and bool(tail_core)
+            cand_ts = tail_core if had_lead_ell else tail_txt
             if (
                 tail.rect.x >= ts_min_x
                 and tail.rect.right >= ts_min_right
                 and (
-                    _wx_ax._TIME_LIKE_RE.match(tail_txt)
-                    or _DETAIL_TIMESTAMP_RE.match(tail_txt)
-                    or _wx_ax._ELIDED_NARROW_TIME_RE.match(tail_txt)
+                    _wx_ax._TIME_LIKE_RE.match(cand_ts)
+                    or _DETAIL_TIMESTAMP_RE.match(cand_ts)
+                    or _wx_ax._ELIDED_NARROW_TIME_RE.match(cand_ts)
                 )
                 and not is_primary_or_highlight_text_box(
                     image_1x, tail.rect, dark_min_bright=190, light_max_dark=95
                 )
             ):
-                ts_text = _normalize_search_timestamp(tail_txt)
+                ts_text = _normalize_search_timestamp(cand_ts)
+                tail_had_ellipsis = had_lead_ell
                 content_boxes = content_boxes[:-1]
 
         if not content_boxes:
@@ -830,6 +859,8 @@ def parse_search_msg_left_rows(
         line_text, line_rect = _join_row_fragments(content_boxes)
         if not line_text:
             continue
+        if tail_had_ellipsis and not _wx_ax.split_elided_chat_prefix(line_text)[1]:
+            line_text = f"{line_text.rstrip()}…"
 
         m_rel = _RELATED_MSG_COUNT_RE.match(line_text)
         if m_rel is not None:
@@ -838,10 +869,24 @@ def parse_search_msg_left_rows(
             continue
 
         if ts_text is None and line_rect.right >= ts_min_right:
-            m_ft = _LEFT_TIME_TAIL_RE.match(line_text)
-            if m_ft is not None and m_ft.group("title").strip():
-                line_text = m_ft.group("title").strip()
-                ts_text = _normalize_search_timestamp(m_ft.group("time"))
+            norm_line_for_ts = _LEFT_SCROLLBAR_CLOCK_NOISE_RE.sub(
+                r"\1:\2", line_text
+            )
+            m_ell_ft = _LEFT_ELLIPSIS_TIME_TAIL_RE.match(norm_line_for_ts)
+            if m_ell_ft is not None and m_ell_ft.group("title_stem").strip():
+                line_text = f"{m_ell_ft.group('title_stem').rstrip()}…"
+                ts_text = _normalize_search_timestamp(m_ell_ft.group("time"))
+            else:
+                m_ft = _LEFT_TIME_TAIL_RE.match(norm_line_for_ts)
+                if m_ft is not None and m_ft.group("title").strip():
+                    raw_t = m_ft.group("title").strip()
+                    t_pref, t_el = _wx_ax.split_elided_chat_prefix(raw_t)
+                    line_text = f"{t_pref}…" if t_el else raw_t
+                    ts_text = _normalize_search_timestamp(m_ft.group("time"))
+        else:
+            t_pref, t_el = _wx_ax.split_elided_chat_prefix(line_text)
+            if t_el and t_pref:
+                line_text = f"{t_pref}…"
 
         has_primary_or_green = any(
             is_primary_or_highlight_text_box(
@@ -1596,16 +1641,19 @@ def _find_chat_history_trigger_in_entries(
             "Moments",
             "Articles",
             "Mini Programs",
-            "Internet search results",
             "More",
         }
     )
     saw_post = any(sec in headers for sec in post_sections)
 
+    preferred_multi_hit_target: _wx_ax.ScreenTarget | None = None
+    first_multi_hit_target: _wx_ax.ScreenTarget | None = None
     preferred_target: _wx_ax.ScreenTarget | None = None
     first_row_target: _wx_ax.ScreenTarget | None = None
     view_all_target: _wx_ax.ScreenTarget | None = None
 
+    hist_entries: list[_wx_ax.SearchEntry] = []
+    count_rows: list[tuple[float, int]] = []
     for entry in entries:
         if entry.is_header:
             continue
@@ -1613,23 +1661,52 @@ def _find_chat_history_trigger_in_entries(
         if sec != "Chat History":
             continue
         saw_chat_history = True
+        hist_entries.append(entry)
+        m_cnt = _RELATED_MSG_COUNT_RE.match(entry.text.strip())
+        if m_cnt is not None:
+            count_rows.append((entry.y, int(m_cnt.group(1) or m_cnt.group(2))))
+
+    for entry in hist_entries:
         txt = entry.text.strip()
         if entry.is_view_all or _wx_ax.is_view_all_text(txt):
             if view_all_target is None:
                 view_all_target = entry.element
             continue
-        if _RELATED_MSG_COUNT_RE.match(txt) or _NO_RESULTS_RE.match(txt):
+        if (
+            _RELATED_MSG_COUNT_RE.match(txt)
+            or _NO_RESULTS_RE.match(txt)
+            or _DETAIL_TIMESTAMP_RE.match(txt)
+        ):
             continue
+        is_multi_hit = entry.is_multi_hit or any(
+            cnt_val >= 2 and 12.0 <= (cy - entry.y) <= 68.0
+            for cy, cnt_val in count_rows
+        )
+        if is_multi_hit and first_multi_hit_target is None:
+            first_multi_hit_target = entry.element
         if first_row_target is None:
             first_row_target = entry.element
         if (
             preferred_chat_name is not None
-            and preferred_target is None
-            and is_matching_search_chat_name(txt, preferred_chat_name)
+            and is_matching_search_chat_name(
+                txt, preferred_chat_name, allow_elided_prefix=True
+            )
         ):
-            preferred_target = entry.element
+            if is_multi_hit and preferred_multi_hit_target is None:
+                preferred_multi_hit_target = entry.element
+            if preferred_target is None:
+                preferred_target = entry.element
 
-    chosen = preferred_target or first_row_target or view_all_target
+    # Prefer `View All(...)` (and `>=2`-hit rows with an `N related messages` subtitle)
+    # over 1-hit snippet rows, because clicking a 1-hit row in WeChat 4.2's Cmd+F popover
+    # jumps the main chat window directly instead of opening `SearchMsgWindow`.
+    chosen = (
+        view_all_target
+        or preferred_multi_hit_target
+        or first_multi_hit_target
+        or preferred_target
+        or first_row_target
+    )
     return (chosen, saw_chat_history, saw_post)
 
 
@@ -1670,6 +1747,7 @@ def _locate_and_click_chat_history_in_popup(
     last_sig: tuple[tuple[str, float], ...] | None = None
     stable = 0
     fts_rechecked = False
+    deferred_bottom_target = False
     center = _wx_ax.get_list_center(popup)
 
     for step in range(12):
@@ -1686,7 +1764,9 @@ def _locate_and_click_chat_history_in_popup(
         ):
             return False
 
-        entries = _wx_ax.extract_search_entries_from_popup(psnap)
+        entries = _wx_ax.extract_search_entries_from_popup(
+            psnap, ocr_boxes=raw_boxes
+        )
         top_sec, bottom_sec = _wx_ax._resolve_frame_sections(
             entries, seen_sections, prev_bottom_sec
         )
@@ -1702,9 +1782,63 @@ def _locate_and_click_chat_history_in_popup(
             preferred_chat_name=preferred_chat_name,
         )
         if target is not None:
-            logger.info("Clicking Cmd+F Chat History trigger %r at (%.1f, %.1f)", target.text, target.screen_x, target.screen_y)
-            _wx_ax.click_element_center(target)
-            return True
+            is_guaranteed_window_opener = (
+                _wx_ax.is_view_all_text(target.text)
+                or any(
+                    e.element is target and e.is_multi_hit
+                    for e in entries
+                )
+                or any(
+                    not e.is_header
+                    and (m_c := _RELATED_MSG_COUNT_RE.match(e.text.strip())) is not None
+                    and int(m_c.group(1) or m_c.group(2)) >= 2
+                    and 12.0 <= (e.y - target.local_rect.y) <= 68.0
+                    for e in entries
+                )
+            )
+            bottom_may_be_clipped = bool(entries) and (
+                entries[-1].y >= (popup["bounds"].height - 95.0)
+            )
+            if (
+                is_guaranteed_window_opener
+                or saw_post
+                or not bottom_may_be_clipped
+                or stable >= 1
+                or deferred_bottom_target
+            ):
+                logger.info(
+                    "Clicking Cmd+F Chat History trigger %r at (%.1f, %.1f)",
+                    target.text,
+                    target.screen_x,
+                    target.screen_y,
+                )
+                _wx_ax.click_element_center(target)
+                return True
+            deferred_bottom_target = True
+
+        if deferred_bottom_target and target is None:
+            _wx_ax.scroll_popup_up(popup, center=center)
+            psnap_up = _wx_vis.capture_window(popup)
+            up_boxes = _wx_vis.ocr_region(psnap_up)
+            up_entries = _wx_ax.extract_search_entries_from_popup(
+                psnap_up, ocr_boxes=up_boxes
+            )
+            up_target, _, _ = _find_chat_history_trigger_in_entries(
+                up_entries,
+                default_section="Chat History"
+                if "Chat History" not in _wx_ax._build_section_headers(up_entries)
+                else None,
+                preferred_chat_name=preferred_chat_name,
+            )
+            if up_target is not None:
+                logger.info(
+                    "Clicking Cmd+F Chat History trigger %r after upward recovery at (%.1f, %.1f)",
+                    up_target.text,
+                    up_target.screen_x,
+                    up_target.screen_y,
+                )
+                _wx_ax.click_element_center(up_target)
+                return True
 
         # Give async SQLite FTS5 (`message_fts.db`) one extra settle beat before concluding 0 hits.
         if (not entries or (saw_post and not saw_hist)) and not fts_rechecked:
@@ -1755,10 +1889,24 @@ def verify_chat_exists_zero_click(
 
     try:
         recent = _wx_ax.inspect_recent_chats(limit=None, unread_only=False)
-        for row in recent.get("recent_chats", []):
-            r_name = str(row.get("chat_name") or "").strip()
-            if r_name and is_matching_search_chat_name(r_name, cleaned):
+        recent_names = [
+            str(row.get("chat_name") or "").strip()
+            for row in recent.get("recent_chats", [])
+            if str(row.get("chat_name") or "").strip()
+        ]
+        for r_name in recent_names:
+            if is_matching_search_chat_name(r_name, cleaned, allow_elided_prefix=False):
                 return r_name, empty_candidates
+        if _wx_ax.split_elided_chat_prefix(cleaned)[1]:
+            elided_recent = [
+                r_name
+                for r_name in recent_names
+                if is_matching_search_chat_name(
+                    r_name, cleaned, allow_elided_prefix=True
+                )
+            ]
+            if len(elided_recent) == 1:
+                return elided_recent[0], empty_candidates
     except Exception as exc:
         if find_wechat_operation_error(exc) is not None:
             raise
@@ -1800,7 +1948,9 @@ def verify_chat_exists_zero_click(
                 except Exception as exc:
                     if find_wechat_operation_error(exc) is not None:
                         raise
-            _wx_ax.focus_and_type_search(cleaned)
+            _wx_ax.focus_and_type_search(
+                _wx_ax.search_query_for_chat_name(cleaned)
+            )
             search_list = _wx_ax.get_search_list(timeout=2.0)
             seen_sections: list[str] = []
             prev_bottom_sec: str | None = None
@@ -2685,8 +2835,14 @@ def _execute_single_chat_search(
     layout = initial_layout
     matched_row: SearchLeftChatRow | None = None
     scrolled_left = False
+    scroll_steps_taken = 0
+    current_page_idx = 0
+    seen_elided_cand: tuple[
+        int, SearchLeftChatRow, tuple[str, int | None, str | None, str | None], float
+    ] | None = None
 
-    for _ in range(MAX_SEARCH_LEFT_SCROLLS + 1):
+    for page_idx in range(MAX_SEARCH_LEFT_SCROLLS + 1):
+        current_page_idx = page_idx
         left_boxes = _wx_vis.ocr_region(snap, layout.left_list)
         left_rows = parse_search_msg_left_rows(snap.image_1x, layout.left_list, left_boxes)
         logger.debug(
@@ -2698,11 +2854,67 @@ def _execute_single_chat_search(
             (
                 r
                 for r in left_rows
-                if is_matching_search_chat_name(r.chat_name, cleaned_chat)
+                if is_matching_search_chat_name(
+                    r.chat_name, cleaned_chat, allow_elided_prefix=False
+                )
             ),
             None,
         )
         if matched_row is not None:
+            break
+
+        elided_cands = [
+            r
+            for r in left_rows
+            if is_matching_search_chat_name(
+                r.chat_name, cleaned_chat, allow_elided_prefix=True
+            )
+        ]
+        if len(elided_cands) >= 2:
+            raise SearchChatMessagesError(
+                "ambiguous_chat_match",
+                (
+                    f"Multiple chats match truncated search list rows for {cleaned_chat!r}; "
+                    "pass a more distinctive remark or inspect global `matched_chats`."
+                ),
+                {"chat_name": cleaned_chat},
+            )
+        if len(elided_cands) == 1:
+            cand = elided_cands[0]
+            cand_sig = (
+                _wx_ax._normalize_chat_title(cand.chat_name) or cand.chat_name,
+                cand.match_count,
+                cand.time,
+                cand.preview,
+            )
+            if seen_elided_cand is None:
+                seen_elided_cand = (page_idx, cand, cand_sig, cand.title_rect.y)
+            else:
+                prev_page, _prev_cand, prev_sig, prev_y = seen_elided_cand
+                bottom_revealed_meta = (
+                    prev_y >= layout.left_list.bottom - 48.0
+                    and prev_sig[0] == cand_sig[0]
+                    and (prev_sig[1] is None or prev_sig[1] == cand_sig[1])
+                    and (prev_sig[2] is None or prev_sig[2] == cand_sig[2])
+                    and (prev_sig[3] is None or prev_sig[3] == cand_sig[3])
+                )
+                is_same_shifted_row = (
+                    (cand_sig == prev_sig or bottom_revealed_meta)
+                    and page_idx == prev_page + 1
+                    and cand.title_rect.y < prev_y - 8.0
+                )
+                if not is_same_shifted_row:
+                    raise SearchChatMessagesError(
+                        "ambiguous_chat_match",
+                        (
+                            f"Multiple chats match truncated search list rows for {cleaned_chat!r}; "
+                            "pass a more distinctive remark or inspect global `matched_chats`."
+                        ),
+                        {"chat_name": cleaned_chat},
+                    )
+                seen_elided_cand = (page_idx, cand, cand_sig, cand.title_rect.y)
+
+        if page_idx >= MAX_SEARCH_LEFT_SCROLLS:
             break
         snap, layout, moved = _scroll_left_pane(
             pid,
@@ -2715,11 +2927,52 @@ def _execute_single_chat_search(
         if not moved:
             break
         scrolled_left = True
+        scroll_steps_taken += 1
+
+    if matched_row is None and seen_elided_cand is not None:
+        cand_page, cand_row, _cand_sig, _cand_y = seen_elided_cand
+        if not scrolled_left or cand_page == current_page_idx:
+            matched_row = cand_row
+        else:
+            for _ in range(scroll_steps_taken + 3):
+                snap, layout, moved_up = _scroll_left_pane(
+                    pid,
+                    search_wid,
+                    snap,
+                    layout,
+                    direction="up",
+                    allow_polarity_probe=False,
+                )
+                left_boxes = _wx_vis.ocr_region(snap, layout.left_list)
+                left_rows = parse_search_msg_left_rows(
+                    snap.image_1x, layout.left_list, left_boxes
+                )
+                elided_now = [
+                    r
+                    for r in left_rows
+                    if is_matching_search_chat_name(
+                        r.chat_name, cleaned_chat, allow_elided_prefix=True
+                    )
+                ]
+                if len(elided_now) == 1:
+                    matched_row = elided_now[0]
+                    break
+                if not moved_up:
+                    break
 
     if matched_row is None:
         return None
 
-    resolved_name = _wx_ax._normalize_chat_title(matched_row.chat_name) or matched_row.chat_name
+    row_norm = _wx_ax._normalize_chat_title(matched_row.chat_name) or matched_row.chat_name
+    req_norm = _wx_ax._normalize_chat_title(cleaned_chat) or cleaned_chat
+    resolved_name = (
+        req_norm
+        if (
+            _wx_ax.split_elided_chat_prefix(row_norm)[1]
+            and not _wx_ax.split_elided_chat_prefix(req_norm)[1]
+        )
+        else row_norm
+    )
     snap, layout = _select_left_row_and_wait_detail(
         pid,
         search_wid,
@@ -2877,16 +3130,25 @@ def _execute_global_search(
                 cur_rows = parse_search_msg_left_rows(
                     snap.image_1x, layout.left_list, cur_boxes
                 )
-                live_row = next(
-                    (
-                        r
-                        for r in cur_rows
-                        if is_matching_search_chat_name(
-                            r.chat_name, target_summary.chat_name
-                        )
-                    ),
-                    None,
-                )
+                cur_cands = [
+                    r
+                    for r in cur_rows
+                    if is_matching_search_chat_name(
+                        r.chat_name, target_summary.chat_name
+                    )
+                    or _wx_ax._same_elided_literal(
+                        r.chat_name, target_summary.chat_name
+                    )
+                ]
+                if cur_cands:
+                    cur_cands.sort(
+                        key=lambda r: (
+                            r.match_count == target_summary.match_count,
+                            r.time == target_summary.time,
+                        ),
+                        reverse=True,
+                    )
+                    live_row = cur_cands[0]
                 if live_row is not None:
                     break
                 snap, layout, moved = _scroll_left_pane(

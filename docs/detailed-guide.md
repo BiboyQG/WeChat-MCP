@@ -227,11 +227,12 @@ Each ordinary message in `messages` is:
 {
   "sender": "ME" | "OTHER" | "UNKNOWN",
   "sender_name": "Group member nickname (sparse: included only on group OTHER bubbles when visible)",
+  "time": "WeChat canvas timestamp banner (sparse: included when a timestamp divider precedes the message)",
   "text": "message text"
 }
 ```
 
-`sender_name` is omitted in 1:1 chats, on `"ME"` / `"UNKNOWN"` bubbles, and when group nicknames are hidden.
+`sender_name` is omitted in 1:1 chats, on `"ME"` / `"UNKNOWN"` bubbles, and when group nicknames are hidden. `time` carries the nearest preceding WeChat canvas timestamp divider (for example `"Yesterday 19:42"`, `"昨天 23:54"`, or `"14:20"`) and is omitted only when no divider is visible above the oldest scanned messages.
 
 An expanded forwarded card also carries `forwarded_title`, `forwarded_messages` (`[{"sender", "time", "text"}]`), and `forwarded_truncated`. Actionable sub-items inside `forwarded_messages` sparsely carry 1-based `"index"` and `"kind"` (`"file"`, `"link"`, `"image"`, or `"forwarded"`), plus `"file_name"`, `"file_size"`, `"file_status"` on files, `"link_title"`, `"link_source"` on rich link cards, and `"is_forwarded": true`, `"forwarded_title"` on nested forwarded bundles. Pass `"index"` as `sub_index` to [`download_chat_media`](#download_chat_media) or [`read_chat_link`](#read_chat_link).
 

@@ -1041,4 +1041,129 @@ def test_select_contact_rejects_most_used_emoji_group_when_contact_expected(
     assert clicked == []
 
 
+def test_elided_group_name_resolution_active_header_reuse_and_sibling_disambiguation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    full_group = "2026春季大模型系统研讨群-正式群"
+    sibling_group = "2026春季大模型系统研讨群-志愿者组"
+    elided_sidebar = "2026春季大模型系统研讨群…"
+    stripped_prefix = "2026春季大模型系统研讨群"
+
+    # 1. Active wide chat_header has the full untruncated title while caller passes the
+    #    elided title from list_recent_chats -> must reuse active chat without re-clicking!
+    assert wx_ax.is_same_chat_name(full_group, elided_sidebar) is True
+    assert wx_ax.is_same_chat_name(f"{full_group} (128)", elided_sidebar) is True
+    assert wx_ax.is_same_chat_name(full_group, sibling_group) is False
+    # Overly short prefixes (<4 CJK / <6 ASCII alnum) must never wildcard-match
+    assert wx_ax.is_same_chat_name("AI研讨群", "AI…") is False
+    assert wx_ax.is_same_chat_name("群聊测试组", "群聊…") is False
+
+    # 2. Unique elided sidebar row matches full name, elided name, and ellipsis-stripped prefix
+    el_unique = wx_ax.ScreenTarget(
+        140.0, 96.0, Rect(96.0, 84.0, 170.0, 22.0), text=elided_sidebar
+    )
+    el_other = wx_ax.ScreenTarget(
+        140.0, 160.0, Rect(96.0, 148.0, 120.0, 22.0), text="Alice"
+    )
+    monkeypatch.setattr(
+        wx_ax,
+        "collect_chat_elements",
+        lambda: {elided_sidebar: el_unique, "Alice": el_other},
+    )
+    assert wx_ax.find_chat_element_by_name(full_group) is el_unique
+    assert wx_ax.find_chat_element_by_name(elided_sidebar) is el_unique
+    assert wx_ax.find_chat_element_by_name(stripped_prefix) is el_unique
+    assert wx_ax._resolved_element_title(el_unique, full_group) == full_group
+
+    # 3. Two elided sibling groups sharing the same prefix are ambiguous -> must return None
+    el_sib = wx_ax.ScreenTarget(
+        140.0, 220.0, Rect(96.0, 208.0, 170.0, 22.0), text="2026春季大模型系统研讨群..."
+    )
+    monkeypatch.setattr(
+        wx_ax,
+        "collect_chat_elements",
+        lambda: {
+            elided_sidebar: el_unique,
+            "2026春季大模型系统研讨群...": el_sib,
+        },
+    )
+    assert wx_ax.find_chat_element_by_name(full_group) is None
+
+    # 4. Cmd+F Group Chats unique elided row matches full name, while duplicate elided rows reject
+    entries_unique = [
+        wx_ax.SearchEntry(None, "Group Chats", 40.0, is_header=True),
+        wx_ax.SearchEntry(el_unique, elided_sidebar, 78.0),
+    ]
+    assert wx_ax._find_exact_match_in_entries(entries_unique, full_group) is el_unique
+
+    entries_ambig = [
+        wx_ax.SearchEntry(None, "Group Chats", 40.0, is_header=True),
+        wx_ax.SearchEntry(el_unique, elided_sidebar, 78.0),
+        wx_ax.SearchEntry(el_sib, "2026春季大模型系统研讨群...", 136.0),
+    ]
+    assert wx_ax._find_exact_match_in_entries(entries_ambig, full_group) is None
+
+    # 5. Most used elided sibling must NOT preempt exact Group Chats match, bypass ambiguous
+    #    Group Chats siblings, or cross expected_kind="contact" when Group Chats also matches!
+    el_exact_short = wx_ax.ScreenTarget(
+        140.0, 260.0, Rect(96.0, 248.0, 165.0, 22.0), text=stripped_prefix
+    )
+    entries_exact_vs_most_elided = [
+        wx_ax.SearchEntry(None, "Most used", 20.0, is_header=True),
+        wx_ax.SearchEntry(el_unique, elided_sidebar, 56.0),
+        wx_ax.SearchEntry(None, "Group Chats", 120.0, is_header=True),
+        wx_ax.SearchEntry(el_exact_short, stripped_prefix, 156.0),
+    ]
+    assert (
+        wx_ax._find_exact_match_in_entries(entries_exact_vs_most_elided, stripped_prefix)
+        is el_exact_short
+    )
+    assert (
+        wx_ax._find_exact_match_in_entries(
+            [
+                wx_ax.SearchEntry(None, "Most used", 20.0, is_header=True),
+                wx_ax.SearchEntry(el_unique, elided_sidebar, 56.0),
+                *entries_ambig,
+            ],
+            full_group,
+        )
+        is None
+    )
+    assert (
+        wx_ax._find_exact_match_in_entries(
+            [
+                wx_ax.SearchEntry(None, "Most used", 20.0, is_header=True),
+                wx_ax.SearchEntry(el_unique, elided_sidebar, 56.0),
+                wx_ax.SearchEntry(None, "Group Chats", 120.0, is_header=True),
+                wx_ax.SearchEntry(el_sib, elided_sidebar, 156.0),
+            ],
+            full_group,
+            expected_kind="contact",
+        )
+        is None
+    )
+
+    # 6. Two identical elided strings on the SAME sidebar frame must NOT collapse to 1 dict entry,
+    #    and Cmd+F query helper strips trailing ellipsis cleanly.
+    from types import SimpleNamespace
+
+    dup_rows = [
+        SimpleNamespace(chat_name=elided_sidebar, screen_target=el_unique),
+        SimpleNamespace(chat_name=elided_sidebar, screen_target=el_sib),
+        SimpleNamespace(chat_name="Alice", screen_target=el_other),
+    ]
+    dedup_targets = wx_ax._targets_from_sidebar_rows(dup_rows)
+    assert list(dedup_targets.keys()) == ["Alice"]
+    assert wx_ax.search_query_for_chat_name(elided_sidebar) == stripped_prefix
+    # Passing an elided target when allow_elided=False or when Group Chats has 2 elided siblings rejects
+    monkeypatch.setattr(
+        wx_ax, "collect_chat_elements", lambda: {elided_sidebar: el_unique}
+    )
+    assert wx_ax.find_chat_element_by_name(elided_sidebar, allow_elided=False) is None
+    assert wx_ax._find_exact_match_in_entries(entries_ambig, elided_sidebar) is None
+
+
+
+
+
 

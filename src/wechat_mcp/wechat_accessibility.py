@@ -15,6 +15,7 @@ import Quartz
 from ApplicationServices import (
     AXUIElementCopyAttributeValue,
     AXUIElementCreateApplication,
+    AXUIElementPerformAction,
     AXValueGetType,
     AXValueGetValue,
     kAXValueCGPointType,
@@ -60,6 +61,7 @@ from .wechat_input import (
     type_routed_unicode_text,
 )
 from .wechat_vision import (
+    MAIN_WINDOW_TITLES,
     MainWindowLayout,
     OCRTextBox,
     Rect,
@@ -379,6 +381,56 @@ _EMOJI_GROUP_RE = re.compile(rf"{_EMOJI_ATOM_PATTERN}(?:\s*{_EMOJI_ATOM_PATTERN}
 _EMOJI_SUFFIX_SUB_RE = re.compile(
     r"(?:\.{2,}|…|[(\[（［]\s*\d+\s*[)\]）］]|[-_－]\s*\d)"
 )
+_TRAILING_OCR_ELLIPSIS_RE = re.compile(
+    r"(?:[…⋯]+|(?:[.…•·⋯]\s*){2,})\s*$"
+)
+
+
+def split_elided_chat_prefix(title: str) -> tuple[str, bool]:
+    """
+    Split a WeChat sidebar / search row title into `(prefix_without_ellipsis, was_elided)`,
+    recognizing Unicode ellipses (`…`, `⋯`) and Vision OCR dot/bullet clusters (`...`, `.••`).
+    """
+    cleaned = title.strip()
+    if not cleaned:
+        return ("", False)
+    m = _TRAILING_OCR_ELLIPSIS_RE.search(cleaned)
+    if m is None or m.start() == 0:
+        return (cleaned, False)
+    return (cleaned[: m.start()].rstrip(), True)
+
+
+def has_meaningful_elided_prefix(prefix: str) -> bool:
+    """Require >=4 non-ASCII/CJK characters or >=6 non-space characters for safe prefix matching."""
+    compact = re.sub(r"\s+", "", prefix.strip())
+    if len(compact) >= 6:
+        return True
+    non_ascii_alnum = sum(1 for ch in compact if ord(ch) > 127 and ch.isalnum())
+    return non_ascii_alnum >= 4
+
+
+def matches_elided_chat_prefix(full_title: str, elided_prefix: str) -> bool:
+    """
+    Return True when `full_title` starts with `elided_prefix` (case- and space-insensitively,
+    or via emoji-OCR lookalike alignment on the leading prefix).
+    """
+    if not has_meaningful_elided_prefix(elided_prefix):
+        return False
+    norm_full = _normalize_chat_title(full_title)
+    norm_pref = _normalize_chat_title(elided_prefix)
+    full_compact = re.sub(r"\s+", "", norm_full).casefold()
+    pref_compact = re.sub(r"\s+", "", norm_pref).casefold()
+    if not full_compact or not pref_compact:
+        return False
+    if full_compact.startswith(pref_compact):
+        return True
+    if _EMOJI_CLUSTER_RE.search(norm_full):
+        max_len = min(len(norm_full), len(norm_pref) + 8)
+        min_len = max(3, len(norm_pref) - 4)
+        for cut in range(min_len, max_len + 1):
+            if matches_emoji_ocr_chat_title(norm_pref, norm_full[:cut]):
+                return True
+    return False
 
 
 def _is_emoji_word_char(ch: str) -> bool:
@@ -512,8 +564,10 @@ def is_same_chat_name(
 ) -> bool:
     """
     Return True when `current_title` matches `target_name` case-insensitively
-    (optionally treating `'File Transfer'` and `'文件传输助手'` as equivalent, and
-    tolerating Vision OCR approximations of color emoji runs in `target_name`).
+    (optionally treating `'File Transfer'` and `'文件传输助手'` as equivalent,
+    tolerating Vision OCR approximations of color emoji runs in `target_name`, and
+    matching a full open header `current_title` when `target_name` is an ellipsis-truncated
+    sidebar title `'prefix…'` of >=4 CJK / >=6 compact chars).
     """
     if current_title is None:
         return False
@@ -526,6 +580,9 @@ def is_same_chat_name(
     if cur_fold == tgt_fold:
         return True
     if matches_emoji_ocr_chat_title(cur_clean, tgt_clean):
+        return True
+    tgt_pref, tgt_elided = split_elided_chat_prefix(tgt_clean)
+    if tgt_elided and matches_elided_chat_prefix(cur_clean, tgt_pref):
         return True
     return (
         allow_file_transfer_alias
@@ -1005,6 +1062,45 @@ def _cluster_and_merge_lines(
     return merged_lines
 
 
+def _elided_stem_key(title: str) -> str | None:
+    """Return normalized compact prefix key when `title` ends with an ellipsis, else None."""
+    pref, is_el = split_elided_chat_prefix(_normalize_chat_title(title))
+    if not is_el or not pref:
+        return None
+    return re.sub(r"\s+", "", pref).casefold()
+
+
+def search_query_for_chat_name(chat_name: str) -> str:
+    """Strip trailing narrow-column ellipsis before pasting `chat_name` into WeChat `Cmd+F`."""
+    cleaned = chat_name.strip()
+    pref, is_el = split_elided_chat_prefix(cleaned)
+    if is_el and has_meaningful_elided_prefix(pref):
+        return pref
+    return cleaned
+
+
+def _targets_from_sidebar_rows(rows: Sequence[Any]) -> dict[str, ScreenTarget]:
+    """
+    Build a `chat_name -> ScreenTarget` map from `extract_sidebar_chat_rows` while
+    excluding duplicate elided stems (`'<prefix>…'`) that appear >=2 times on the
+    same sidebar frame so sibling groups sharing a truncated prefix never collide.
+    """
+    elided_counts: dict[str, int] = {}
+    for row in rows:
+        ekey = _elided_stem_key(row.chat_name)
+        if ekey is not None:
+            elided_counts[ekey] = elided_counts.get(ekey, 0) + 1
+
+    results: dict[str, ScreenTarget] = {}
+    for row in rows:
+        ekey = _elided_stem_key(row.chat_name)
+        if ekey is not None and elided_counts.get(ekey, 0) > 1:
+            continue
+        if row.chat_name not in results:
+            results[row.chat_name] = row.screen_target
+    return results
+
+
 def extract_sidebar_chat_targets(
     snapshot: WindowSnapshot, sidebar_list: Rect
 ) -> dict[str, ScreenTarget]:
@@ -1025,10 +1121,7 @@ def extract_sidebar_chat_targets(
         ocr_fn=ocr_region,
         detect_badges=False,
     )
-    results: dict[str, ScreenTarget] = {}
-    for row in rows:
-        if row.chat_name not in results:
-            results[row.chat_name] = row.screen_target
+    results = _targets_from_sidebar_rows(rows)
 
     logger.info("Collected %d chat targets from sidebar via OCR", len(results))
     return results
@@ -1062,14 +1155,77 @@ def inspect_recent_chats(
     )
 
 
-def find_chat_element_by_name(chat_name: str) -> ScreenTarget | None:
-    """Find a visible sidebar chat target matching chat_name (exact, case-insensitive, or File Transfer alias)."""
+def _row_matches_elided_request(row_title: str, requested_name: str) -> bool:
+    """
+    Match a narrow-column elided WeChat row (`'<prefix>…'`) against `requested_name`
+    (full untruncated title, ellipsis-stripped prefix, or differently elided title).
+    """
+    norm_row = _normalize_chat_title(row_title)
+    norm_req = _normalize_chat_title(requested_name)
+    row_pref, row_elided = split_elided_chat_prefix(norm_row)
+    req_pref, req_elided = split_elided_chat_prefix(norm_req)
+    if row_elided and has_meaningful_elided_prefix(row_pref):
+        if not req_elided:
+            if matches_elided_chat_prefix(norm_req, row_pref):
+                return True
+            if (
+                re.sub(r"\s+", "", row_pref).casefold()
+                == re.sub(r"\s+", "", norm_req).casefold()
+            ):
+                return True
+        elif has_meaningful_elided_prefix(req_pref):
+            return matches_elided_chat_prefix(
+                row_pref, req_pref
+            ) or matches_elided_chat_prefix(req_pref, row_pref)
+    elif req_elided and has_meaningful_elided_prefix(req_pref):
+        return matches_elided_chat_prefix(norm_row, req_pref)
+    return False
+
+
+def _same_elided_literal(title_a: str, title_b: str) -> bool:
+    """Return True when both titles carry trailing ellipsis with the same prefix."""
+    pref_a, el_a = split_elided_chat_prefix(_normalize_chat_title(title_a))
+    pref_b, el_b = split_elided_chat_prefix(_normalize_chat_title(title_b))
+    return (
+        el_a
+        and el_b
+        and bool(pref_a)
+        and re.sub(r"\s+", "", pref_a).casefold()
+        == re.sub(r"\s+", "", pref_b).casefold()
+    )
+
+
+def find_chat_element_by_name(
+    chat_name: str,
+    *,
+    allow_elided: bool = True,
+) -> ScreenTarget | None:
+    """Find a visible sidebar chat target matching chat_name (exact, case-insensitive, File Transfer alias, or unique elided prefix)."""
     chat_elements = collect_chat_elements()
-    if chat_name in chat_elements:
+    cleaned = chat_name.strip()
+    if not cleaned:
+        return None
+    req_pref, req_elided = split_elided_chat_prefix(cleaned)
+    if req_elided:
+        if not allow_elided and has_meaningful_elided_prefix(req_pref):
+            return None
+        elided_matches = [
+            el
+            for name, el in chat_elements.items()
+            if _same_elided_literal(name, cleaned)
+            or _row_matches_elided_request(name, cleaned)
+        ]
+        return elided_matches[0] if len(elided_matches) == 1 else None
+
+    if chat_name in chat_elements and not split_elided_chat_prefix(chat_name)[1]:
         return chat_elements[chat_name]
 
-    lowered = {name.lower(): el for name, el in chat_elements.items()}
-    target_low = chat_name.strip().lower()
+    lowered = {
+        name.lower(): el
+        for name, el in chat_elements.items()
+        if not split_elided_chat_prefix(name)[1]
+    }
+    target_low = cleaned.lower()
     if target_low in lowered:
         return lowered[target_low]
     if target_low in FILE_TRANSFER_NAMES:
@@ -1081,11 +1237,22 @@ def find_chat_element_by_name(chat_name: str) -> ScreenTarget | None:
         ws_hits = [
             el
             for name, el in chat_elements.items()
-            if re.sub(r"\s+", "", name.strip().lower()) == target_compact
-            or matches_emoji_ocr_chat_title(name, chat_name)
+            if not split_elided_chat_prefix(name)[1]
+            and (
+                re.sub(r"\s+", "", name.strip().lower()) == target_compact
+                or matches_emoji_ocr_chat_title(name, cleaned)
+            )
         ]
         if len(ws_hits) == 1:
             return ws_hits[0]
+        if allow_elided:
+            elided_hits = [
+                el
+                for name, el in chat_elements.items()
+                if _row_matches_elided_request(name, cleaned)
+            ]
+            if len(elided_hits) == 1:
+                return elided_hits[0]
     return None
 
 
@@ -1417,6 +1584,16 @@ def focus_and_type_search(text: str) -> None:
 
     main_win = find_main_wechat_window(pid)
     main_wid = int(main_win.get("window_id", 0))
+    if is_in_foreground_lease() and main_wid > 0 and is_live_wechat_pid(pid):
+        try:
+            ax_app = AXUIElementCreateApplication(pid)
+            for ax_w in ax_get(ax_app, "AXWindows") or []:
+                title = str(ax_get(ax_w, "AXTitle") or "").strip()
+                if title in MAIN_WINDOW_TITLES:
+                    AXUIElementPerformAction(ax_w, "AXRaise")
+                    break
+        except Exception:  # noqa: BLE001
+            pass
 
     # Command+F focuses the global search field across all WeChat window sizes
     # (in collapsed <550pt mode it animates open a floating top search bar).
@@ -1464,6 +1641,16 @@ class SearchEntry:
     y: float
     is_header: bool = False
     is_view_all: bool = False
+    is_multi_hit: bool = False
+
+
+_POPUP_RELATED_COUNT_RE = re.compile(
+    r"^(?:"
+    r"(\d+)\s+related\s+mess[a-z()]*(?:\s+i[a-z]*)?(?:\s+t[a-z]*)?\s*(?:[.•·]{2,4}|…)?"
+    r"|(?:共\s*)?(\d+)\s*[条條则則]\s*相[关關](?:聊天[记記]?[录錄]?)?\s*(?:[.•·]{2,4}|…)?"
+    r")$",
+    re.IGNORECASE,
+)
 
 
 def is_view_all_text(text: str) -> bool:
@@ -1489,13 +1676,17 @@ def _is_section_or_view_all_prefix(candidate: str) -> bool:
     )
 
 
-def extract_search_entries_from_popup(popup_snap: WindowSnapshot) -> list[SearchEntry]:
+def extract_search_entries_from_popup(
+    popup_snap: WindowSnapshot,
+    *,
+    ocr_boxes: list[OCRTextBox] | None = None,
+) -> list[SearchEntry]:
     """
     Parse OCR observations inside WeChat 4.x's floating search popover into
     section headers, 'View All' controls, and primary result cards while
     filtering avatar logos, timestamps, and secondary subtitles ('Include:...').
     """
-    boxes = ocr_region(popup_snap)
+    boxes = ocr_region(popup_snap) if ocr_boxes is None else ocr_boxes
     if not boxes:
         return []
 
@@ -1563,6 +1754,19 @@ def extract_search_entries_from_popup(popup_snap: WindowSnapshot) -> list[Search
 
         # Explicit secondary subtitle line ("Include:...", "[Chat History]...", etc.).
         if txt.startswith(SEARCH_SUBTITLE_PREFIXES):
+            continue
+
+        m_rel_cnt = _POPUP_RELATED_COUNT_RE.match(txt)
+        if m_rel_cnt is not None:
+            cnt_val = int(m_rel_cnt.group(1) or m_rel_cnt.group(2))
+            if (
+                entries
+                and not entries[-1].is_header
+                and not entries[-1].is_view_all
+                and last_card_y is not None
+                and 8.0 <= (box.rect.y - last_card_y) <= 68.0
+            ):
+                entries[-1].is_multi_hit = cnt_val >= 2
             continue
 
         # Geometric secondary subtitle check: card stride is ~58-65pt, whereas a
@@ -1693,27 +1897,47 @@ def _find_exact_match_in_entries(
     contact_exact = None
     contact_ci = None
     contact_ws: list[ScreenTarget] = []
+    contact_elided: list[ScreenTarget] = []
     most_used_exact = None
     most_used_ci = None
     most_used_ws: list[ScreenTarget] = []
+    most_used_elided: list[ScreenTarget] = []
     group_exact = None
     group_ci = None
     group_ws: list[ScreenTarget] = []
+    group_elided: list[ScreenTarget] = []
     feature_match = None
+
+    target_pref, target_is_elided = split_elided_chat_prefix(target)
+    target_meaningful_elided = target_is_elided and has_meaningful_elided_prefix(
+        target_pref
+    )
 
     for entry in entries:
         if entry.is_header or entry.is_view_all:
             continue
         section = _classify_section(entry, headers, default_section=default_section)
         entry_clean = entry.text.strip()
-        is_exact = entry_clean == target
-        is_ci = entry_clean.lower() == target_lower
-        is_ws = not is_ci and (
-            (
-                len(target_compact) >= 3
-                and re.sub(r"\s+", "", entry_clean.lower()) == target_compact
+        entry_pref, entry_is_elided = split_elided_chat_prefix(entry_clean)
+        either_elided = target_meaningful_elided or (
+            entry_is_elided and has_meaningful_elided_prefix(entry_pref)
+        )
+        is_exact = not either_elided and entry_clean == target
+        is_ci = not either_elided and entry_clean.lower() == target_lower
+        is_ws = (
+            not either_elided
+            and not is_ci
+            and (
+                (
+                    len(target_compact) >= 3
+                    and re.sub(r"\s+", "", entry_clean.lower()) == target_compact
+                )
+                or matches_emoji_ocr_chat_title(entry_clean, target)
             )
-            or matches_emoji_ocr_chat_title(entry_clean, target)
+        )
+        is_elided = not is_ci and not is_ws and (
+            _same_elided_literal(entry_clean, target)
+            or _row_matches_elided_request(entry_clean, target)
         )
         is_file_transfer_alias = (
             expected_kind is None
@@ -1721,7 +1945,7 @@ def _find_exact_match_in_entries(
             and target_lower in FILE_TRANSFER_NAMES
             and entry_clean.lower() in FILE_TRANSFER_NAMES
         )
-        if not (is_ci or is_ws or is_file_transfer_alias):
+        if not (is_ci or is_ws or is_elided or is_file_transfer_alias):
             continue
 
         if section == "Contacts":
@@ -1731,15 +1955,19 @@ def _find_exact_match_in_entries(
                 contact_ci = entry.element
             elif is_ws:
                 contact_ws.append(entry.element)
+            elif is_elided:
+                contact_elided.append(entry.element)
             elif is_file_transfer_alias and feature_match is None:
                 feature_match = entry.element
-        elif section == "Most used" and (is_ci or is_ws):
+        elif section == "Most used" and (is_ci or is_ws or is_elided):
             if is_exact and most_used_exact is None:
                 most_used_exact = entry.element
             elif is_ci and most_used_ci is None:
                 most_used_ci = entry.element
             elif is_ws:
                 most_used_ws.append(entry.element)
+            elif is_elided:
+                most_used_elided.append(entry.element)
         elif section == "Group Chats":
             if is_exact and group_exact is None:
                 group_exact = entry.element
@@ -1747,6 +1975,8 @@ def _find_exact_match_in_entries(
                 group_ci = entry.element
             elif is_ws:
                 group_ws.append(entry.element)
+            elif is_elided:
+                group_elided.append(entry.element)
         elif is_file_transfer_alias:
             if feature_match is None:
                 feature_match = entry.element
@@ -1754,40 +1984,73 @@ def _find_exact_match_in_entries(
     u_contact_ws = contact_ws[0] if len(contact_ws) == 1 else None
     u_most_ws = most_used_ws[0] if len(most_used_ws) == 1 else None
     u_group_ws = group_ws[0] if len(group_ws) == 1 else None
+    u_contact_elided = contact_elided[0] if len(contact_elided) == 1 else None
+    u_most_elided = most_used_elided[0] if len(most_used_elided) == 1 else None
+    u_group_elided = group_elided[0] if len(group_elided) == 1 else None
 
     if expected_kind == "contact":
+        no_group_conflict = (
+            group_exact is None
+            and group_ci is None
+            and not group_ws
+            and not group_elided
+        )
         return (
             contact_exact
             or contact_ci
             or u_contact_ws
             or (
                 (most_used_exact or most_used_ci or u_most_ws)
+                if (allow_most_used_fallback and no_group_conflict)
+                else None
+            )
+            or u_contact_elided
+            or (
+                u_most_elided
                 if (
                     allow_most_used_fallback
-                    and group_exact is None
-                    and group_ci is None
-                    and not group_ws
+                    and no_group_conflict
+                    and len(contact_elided) == 0
                 )
                 else None
             )
         )
     if expected_kind == "group":
+        no_contact_conflict = (
+            contact_exact is None
+            and contact_ci is None
+            and not contact_ws
+            and not contact_elided
+        )
         return (
             group_exact
             or group_ci
             or u_group_ws
             or (
                 (most_used_exact or most_used_ci or u_most_ws)
+                if (allow_most_used_fallback and no_contact_conflict)
+                else None
+            )
+            or u_group_elided
+            or (
+                u_most_elided
                 if (
                     allow_most_used_fallback
-                    and contact_exact is None
-                    and contact_ci is None
-                    and not contact_ws
+                    and no_contact_conflict
+                    and len(group_elided) == 0
                 )
                 else None
             )
         )
 
+    elided_fallback = (
+        None
+        if (
+            (len(contact_elided) + len(group_elided)) > 1
+            or len(most_used_elided) > 1
+        )
+        else (u_contact_elided or u_group_elided or u_most_elided)
+    )
     return (
         contact_exact
         or contact_ci
@@ -1799,6 +2062,7 @@ def _find_exact_match_in_entries(
         or group_ci
         or u_group_ws
         or feature_match
+        or elided_fallback
     )
 
 
@@ -1917,16 +2181,26 @@ def scroll_popup_up(
 
 
 def _resolved_element_title(element: Any, fallback_name: str) -> str:
+    cleaned_fallback = fallback_name.strip()
     raw = str(getattr(element, "text", "") or "").strip()
     if raw:
         norm = _normalize_chat_title(raw) or raw
         if (
-            norm.casefold() != fallback_name.strip().casefold()
-            and matches_emoji_ocr_chat_title(norm, fallback_name)
+            norm.casefold() != cleaned_fallback.casefold()
+            and matches_emoji_ocr_chat_title(norm, cleaned_fallback)
         ):
-            return fallback_name.strip()
+            return cleaned_fallback
+        _, raw_elided = split_elided_chat_prefix(norm)
+        _, fb_elided = split_elided_chat_prefix(cleaned_fallback)
+        if (
+            raw_elided
+            and not fb_elided
+            and len(cleaned_fallback) > len(norm)
+            and _row_matches_elided_request(norm, cleaned_fallback)
+        ):
+            return cleaned_fallback
         return norm
-    return fallback_name.strip()
+    return cleaned_fallback
 
 
 def _select_contact_from_search_results(
@@ -1949,7 +2223,9 @@ def _select_contact_from_search_results(
     aggregated_contacts: list[str] = []
     aggregated_groups: list[str] = []
     explicit_opposite: set[str] = set()
+    target_section_hits = 0
     opposite_sec = "Group Chats" if expected_kind == "contact" else "Contacts"
+    wanted_sec = "Contacts" if expected_kind == "contact" else "Group Chats"
     expanded_sections: set[str] = set()
     seen_sections: list[str] = []
     prev_bottom_section: str | None = None
@@ -1969,8 +2245,18 @@ def _select_contact_from_search_results(
             hdrs = _build_section_headers(entries)
             for e in entries:
                 if not e.is_header and not e.is_view_all:
-                    if _classify_section(e, hdrs, default_section=default_sec) == opposite_sec:
-                        explicit_opposite.add(e.text.strip())
+                    e_sec = _classify_section(e, hdrs, default_section=default_sec)
+                    e_txt = e.text.strip()
+                    if e_sec == opposite_sec:
+                        explicit_opposite.add(e_txt)
+                    elif e_sec == wanted_sec and (
+                        is_same_chat_name(
+                            e_txt, contact_name, allow_file_transfer_alias=False
+                        )
+                        or _row_matches_elided_request(e_txt, contact_name)
+                    ):
+                        nonlocal target_section_hits
+                        target_section_hits += 1
         partial = _summarize_search_candidates(entries, default_section=default_sec)
         for name in partial["contacts"]:
             if name not in aggregated_contacts:
@@ -2117,8 +2403,9 @@ def _select_contact_from_search_results(
         scrolled_steps += 1
 
     if top_most_used_el is not None and expected_kind is not None:
-        if any(
+        if target_section_hits > 1 or any(
             is_same_chat_name(opp, contact_name, allow_file_transfer_alias=False)
+            or _row_matches_elided_request(opp, contact_name)
             for opp in explicit_opposite
         ):
             top_most_used_el = None
@@ -2171,37 +2458,121 @@ _ORIG_COLLECT_CHAT_ELEMENTS = collect_chat_elements
 def _match_scrollable_sidebar_target(
     targets: dict[str, ScreenTarget],
     chat_name: str,
+    *,
+    allow_elided: bool = True,
 ) -> tuple[str, ScreenTarget] | None:
     """
-    Match `chat_name` against visible `sidebar_list` OCR targets while refusing
-    ellipsis-truncated row titles (`'...'` / `'…'`) unless explicitly requested.
+    Match `chat_name` against visible `sidebar_list` OCR targets, preferring exact
+    or emoji-lookalike matches before falling back to a unique elided-prefix match.
     """
     cleaned = chat_name.strip()
     if not cleaned:
         return None
-    want_ellipsis = cleaned.endswith(("...", "…"))
+    want_pref, want_ellipsis = split_elided_chat_prefix(cleaned)
+    if want_ellipsis:
+        if not allow_elided and has_meaningful_elided_prefix(want_pref):
+            return None
+        el_matches = [
+            (title, el)
+            for title, el in targets.items()
+            if _same_elided_literal(title, cleaned)
+            or _row_matches_elided_request(title, cleaned)
+        ]
+        return el_matches[0] if len(el_matches) == 1 else None
 
-    def _eligible(row_title: str) -> bool:
-        return want_ellipsis or not row_title.rstrip().endswith(("...", "…"))
-
-    if cleaned in targets and _eligible(cleaned):
+    if cleaned in targets and not split_elided_chat_prefix(cleaned)[1]:
         return cleaned, targets[cleaned]
 
     target_low = cleaned.casefold()
     emoji_hits: list[tuple[str, ScreenTarget]] = []
+    elided_hits: list[tuple[str, ScreenTarget]] = []
     for title, el in targets.items():
-        if not _eligible(title):
-            continue
         t_low = title.strip().casefold()
-        if t_low == target_low:
-            return title, el
-        if target_low in FILE_TRANSFER_NAMES and t_low in FILE_TRANSFER_NAMES:
-            return title, el
-        if matches_emoji_ocr_chat_title(title, cleaned):
-            emoji_hits.append((title, el))
+        if not split_elided_chat_prefix(title)[1]:
+            if t_low == target_low:
+                return title, el
+            if target_low in FILE_TRANSFER_NAMES and t_low in FILE_TRANSFER_NAMES:
+                return title, el
+            if matches_emoji_ocr_chat_title(title, cleaned):
+                emoji_hits.append((title, el))
+        if allow_elided and _row_matches_elided_request(title, cleaned):
+            elided_hits.append((title, el))
     if len(emoji_hits) == 1:
         return emoji_hits[0]
+    if len(elided_hits) == 1:
+        return elided_hits[0]
     return None
+
+
+def _click_and_verify_sidebar_target(
+    element: ScreenTarget,
+    chat_name: str,
+    target_ctx: tuple[int, int] | None,
+) -> dict[str, Any] | None:
+    """
+    Click a matched sidebar row in the background, verifying on live WeChat that the
+    message pane rendered and that the active `chat_header` switched to the target
+    chat rather than staying on a previous chat or opening a different sibling group.
+    """
+    with passive_click_context():
+        if target_ctx is not None and target_ctx[1] > 0:
+            with target_window_context(target_ctx[0], target_ctx[1]):
+                click_element_center(element)
+        else:
+            click_element_center(element)
+    time.sleep(0.35)
+    resolved_sidebar = _resolved_element_title(element, chat_name)
+    if (
+        find_chat_element_by_name is _ORIG_FIND_CHAT_ELEMENT_BY_NAME
+        and collect_chat_elements is _ORIG_COLLECT_CHAT_ELEMENTS
+        and target_ctx is not None
+        and target_ctx[1] > 0
+        and is_live_wechat_pid(target_ctx[0])
+    ):
+        retried_focus_click = False
+        saw_open_pane = False
+        last_seen_hdr = ""
+
+        def _pane_ready() -> str | None:
+            nonlocal retried_focus_click, saw_open_pane, last_seen_hdr
+            invalidate_main_window_cache()
+            try:
+                _, s_chk, lay_chk = get_or_capture_main_window()
+            except Exception:  # noqa: BLE001
+                return None
+            if lay_chk.message_area is None or lay_chk.chat_header is None:
+                if not retried_focus_click:
+                    retried_focus_click = True
+                    with target_window_context(target_ctx[0], target_ctx[1]):
+                        click_screen_point(element.screen_x, element.screen_y)
+                return None
+            saw_open_pane = True
+            hdr = (extract_chat_title_from_header(s_chk, lay_chk.chat_header) or "").strip()
+            last_seen_hdr = hdr
+            if not hdr:
+                return resolved_sidebar
+            if is_same_chat_name(hdr, chat_name) or _row_matches_elided_request(
+                hdr, chat_name
+            ):
+                return hdr
+            if not retried_focus_click:
+                retried_focus_click = True
+                with target_window_context(target_ctx[0], target_ctx[1]):
+                    click_screen_point(element.screen_x, element.screen_y)
+            return None
+
+        live_hdr = poll_until(_pane_ready, timeout=0.95, interval=0.14)
+        if live_hdr:
+            return {"chat_name": live_hdr}
+        if not saw_open_pane or last_seen_hdr:
+            logger.info(
+                "Sidebar click on %r did not open matching header for %r (header=%r); falling back to global search",
+                getattr(element, "text", ""),
+                chat_name,
+                last_seen_hdr,
+            )
+            return None
+    return {"chat_name": resolved_sidebar}
 
 
 def _open_chat_via_background_sidebar_scroll(
@@ -2223,10 +2594,24 @@ def _open_chat_via_background_sidebar_scroll(
         extract_sidebar_chat_rows,
     )
 
+    _, req_was_elided = split_elided_chat_prefix(chat_name.strip())
     rows0 = extract_sidebar_chat_rows(
-        snapshot, sb, ocr_fn=ocr_region, detect_badges=False
+        snapshot, sb, ocr_fn=ocr_region, detect_badges=True
     )
+    top_elided_rows = [
+        row
+        for row in rows0
+        if _row_matches_elided_request(row.chat_name, chat_name)
+    ]
     if _is_sidebar_bottom_visible(snapshot.image_1x, sb, rows0):
+        if len(top_elided_rows) == 1 and (
+            req_was_elided or not top_elided_rows[0].unread
+        ):
+            return _click_and_verify_sidebar_target(
+                top_elided_rows[0].screen_target,
+                chat_name,
+                (pid, snapshot.window_id),
+            )
         return None
 
     top_sig_0 = compute_region_signature(
@@ -2239,6 +2624,13 @@ def _open_chat_via_background_sidebar_scroll(
         "bounds": snapshot.bounds,
     }
     needs_rewind = False
+    rewound_to_top = False
+    saw_ambiguous_elided = len(top_elided_rows) > 1
+    tracked_elided_sy = (
+        top_elided_rows[0].screen_target.screen_y
+        if len(top_elided_rows) == 1
+        else None
+    )
     upward_sign: int | None = None
     scrolled_steps = 0
     stationary = 0
@@ -2282,8 +2674,13 @@ def _open_chat_via_background_sidebar_scroll(
                 stationary = 0
                 last_sig = cur_sig
 
-                targets = extract_sidebar_chat_targets(snapshot, sb)
-                hit = _match_scrollable_sidebar_target(targets, chat_name)
+                frame_rows = extract_sidebar_chat_rows(
+                    snapshot, sb, ocr_fn=ocr_region, detect_badges=False
+                )
+                targets = _targets_from_sidebar_rows(frame_rows)
+                hit = _match_scrollable_sidebar_target(
+                    targets, chat_name, allow_elided=False
+                )
                 if hit is not None:
                     matched_title, target_el = hit
                     logger.info(
@@ -2291,12 +2688,26 @@ def _open_chat_via_background_sidebar_scroll(
                         chat_name,
                         scrolled_steps,
                     )
-                    with passive_click_context():
-                        click_element_center(target_el)
-                    time.sleep(0.32)
-                    return {
-                        "chat_name": _resolved_element_title(target_el, chat_name)
-                    }
+                    return _click_and_verify_sidebar_target(
+                        target_el, chat_name, (pid, snapshot.window_id)
+                    )
+                if not saw_ambiguous_elided:
+                    frame_elided = [
+                        row.screen_target
+                        for row in frame_rows
+                        if _row_matches_elided_request(row.chat_name, chat_name)
+                    ]
+                    if len(frame_elided) > 1:
+                        saw_ambiguous_elided = True
+                    elif len(frame_elided) == 1:
+                        if tracked_elided_sy is None or (
+                            frame_elided[0].screen_y >= tracked_elided_sy - 8.0
+                        ):
+                            saw_ambiguous_elided = True
+                        else:
+                            tracked_elided_sy = frame_elided[0].screen_y
+                    else:
+                        tracked_elided_sy = None
         finally:
             if needs_rewind and sb.width >= 110.0:
                 try:
@@ -2319,10 +2730,14 @@ def _open_chat_via_background_sidebar_scroll(
                             insets=(4, 4, 14, 4),
                         )
                         if top_sig_0 and signatures_match(rew_sig, top_sig_0):
+                            rewound_to_top = True
                             break
                         if prev_rew and signatures_match(rew_sig, prev_rew):
                             rew_stat += 1
                             if rew_stat >= 2:
+                                rewound_to_top = bool(
+                                    top_sig_0 and signatures_match(rew_sig, top_sig_0)
+                                )
                                 break
                         else:
                             rew_stat = 0
@@ -2334,6 +2749,23 @@ def _open_chat_via_background_sidebar_scroll(
                     )
                 finally:
                     invalidate_main_window_cache()
+
+    if (
+        len(top_elided_rows) == 1
+        and not saw_ambiguous_elided
+        and rewound_to_top
+        and (req_was_elided or not top_elided_rows[0].unread)
+    ):
+        logger.info(
+            "Using unique top-sidebar elided match %r for %r after exact sidebar scan",
+            top_elided_rows[0].chat_name,
+            chat_name,
+        )
+        return _click_and_verify_sidebar_target(
+            top_elided_rows[0].screen_target,
+            chat_name,
+            (pid, snapshot.window_id),
+        )
     return None
 
 
@@ -2358,7 +2790,15 @@ def open_chat_for_contact(
     )
 
     if not force_search:
-        element = find_chat_element_by_name(chat_name)
+        can_scroll_sidebar = (
+            find_chat_element_by_name is _ORIG_FIND_CHAT_ELEMENT_BY_NAME
+            and collect_chat_elements is _ORIG_COLLECT_CHAT_ELEMENTS
+            and _resolve_routed_wechat_pid() is not None
+        )
+        if can_scroll_sidebar:
+            element = find_chat_element_by_name(chat_name, allow_elided=False)
+        else:
+            element = find_chat_element_by_name(chat_name)
         if element is not None:
             logger.info("Found chat %r in sidebar, clicking center", chat_name)
             cached = getattr(_TURN_CACHE, "entry", None)
@@ -2374,20 +2814,11 @@ def open_chat_for_contact(
                     else None
                 )
             )
-            with passive_click_context():
-                if target_ctx is not None and target_ctx[1] > 0:
-                    with target_window_context(target_ctx[0], target_ctx[1]):
-                        click_element_center(element)
-                else:
-                    click_element_center(element)
-            time.sleep(0.35)
-            return {"chat_name": _resolved_element_title(element, chat_name)}
+            verified = _click_and_verify_sidebar_target(element, chat_name, target_ctx)
+            if verified is not None:
+                return verified
 
-        if (
-            find_chat_element_by_name is _ORIG_FIND_CHAT_ELEMENT_BY_NAME
-            and collect_chat_elements is _ORIG_COLLECT_CHAT_ELEMENTS
-            and _resolve_routed_wechat_pid() is not None
-        ):
+        if can_scroll_sidebar:
             scrolled_open = _open_chat_via_background_sidebar_scroll(chat_name)
             if scrolled_open is not None:
                 return scrolled_open
@@ -2399,7 +2830,7 @@ def open_chat_for_contact(
         reason="global_search_popup",
         extra={"chat_name": chat_name},
     ):
-        focus_and_type_search(chat_name)
+        focus_and_type_search(search_query_for_chat_name(chat_name))
 
         try:
             matched_title, candidates = _select_contact_from_search_results(
@@ -2425,6 +2856,16 @@ def open_chat_for_contact(
             if matched_title is not None:
                 logger.info("Opened chat for %s via search results", chat_name)
                 time.sleep(0.4)
+                if (
+                    split_elided_chat_prefix(matched_title)[1]
+                    and is_live_wechat_pid(search_pid)
+                ):
+                    try:
+                        live_hdr = get_current_chat_name()
+                        if live_hdr:
+                            matched_title = live_hdr
+                    except Exception:  # noqa: BLE001
+                        pass
                 return {"chat_name": matched_title}
 
             error_msg = (

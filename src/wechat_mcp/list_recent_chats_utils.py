@@ -1466,14 +1466,14 @@ def _extract_badge_glyph_tile(
     if pad_x1 - pad_x0 < 4.0 or pad_y1 - pad_y0 < 4.0:
         return None
 
-    crop_cg = Quartz.CGImageCreateWithImageInRect(
+    from .wechat_vision import crop_cgimage
+
+    crop_cg = crop_cgimage(
         cg_image,
-        Quartz.CGRectMake(
-            pad_x0 * scale_x,
-            pad_y0 * scale_y,
-            (pad_x1 - pad_x0) * scale_x,
-            (pad_y1 - pad_y0) * scale_y,
-        ),
+        pad_x0 * scale_x,
+        pad_y0 * scale_y,
+        (pad_x1 - pad_x0) * scale_x,
+        (pad_y1 - pad_y0) * scale_y,
     )
     if crop_cg is None:
         return None

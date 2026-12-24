@@ -1387,4 +1387,162 @@ def test_capture_window_screencapture_fallback_on_nil_or_timeout_and_sharing_zer
     assert os.environ.get("WECHAT_MCP_CAPTURE_BACKEND") is None
 
 
+def test_crop_cgimage_prevents_page_aligned_subimage_vision_sigbus_and_refine_english_toggle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+    import sys
+    from types import SimpleNamespace
+    import Quartz
+    import wechat_mcp.wechat_vision as wv
+
+    # 1. Subprocess test with real CoreGraphics + Vision on page-aligned PNG sizes
+    #    (1600x1280x4 = 8,192,000 = 500 * 16,384 ARM64 VM pages) and a bottom-right sub-crop
+    #    (x=482 > 0, y + sub_h == h) where raw CGImageCreateWithImageInRect previously overread
+    #    into an unmapped page inside CIImage/VisionCore and crashed with SIGBUS (-10).
+    probe_code = """
+import io
+from PIL import Image, ImageDraw
+import Quartz, Vision
+from wechat_mcp.wechat_vision import crop_cgimage, materialize_cgimage
+
+for w, h in ((1024, 1024), (1600, 1280)):
+    im = Image.new("RGBA", (w, h), (30, 30, 32, 255))
+    d = ImageDraw.Draw(im)
+    d.rectangle((520, 420, 760, 456), fill=(235, 235, 240, 255))
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    raw_png = buf.getvalue()
+    prov = Quartz.CGDataProviderCreateWithData(None, raw_png, len(raw_png), None)
+    png_cg = Quartz.CGImageCreateWithPNGDataProvider(prov, None, False, Quartz.kCGRenderingIntentDefault)
+    mat_cg = materialize_cgimage(png_cg)
+    sub_w, sub_h = w - 482, h - 372
+    sub_cg = crop_cgimage(mat_cg, 482, 372, sub_w, sub_h)
+    assert sub_cg is not None
+    assert int(Quartz.CGImageGetBytesPerRow(sub_cg)) == sub_w * 4
+    req = Vision.VNRecognizeTextRequest.alloc().init()
+    req.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
+    req.setRecognitionLanguages_(["zh-Hans", "zh-Hant", "en-US"])
+    handler = Vision.VNImageRequestHandler.alloc().initWithCGImage_options_(sub_cg, None)
+    ok, err = handler.performRequests_error_([req], None)
+    assert ok, err
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_code],
+        capture_output=True,
+        text=True,
+        timeout=25,
+    )
+    assert proc.returncode == 0, (
+        f"Subprocess failed with rc={proc.returncode}: stderr={proc.stderr}"
+    )
+
+    # 2. Verify ocr_region(..., refine_english=False) skips auxiliary en-US pass even on ASCII text
+    def make_obs(text: str, conf: float = 0.75) -> object:
+        cand = SimpleNamespace(string=lambda: text, confidence=lambda: conf)
+        bb = SimpleNamespace(
+            origin=SimpleNamespace(x=0.1, y=0.2),
+            size=SimpleNamespace(width=0.6, height=0.2),
+        )
+        return SimpleNamespace(topCandidates_=lambda _n: [cand], boundingBox=lambda: bb)
+
+    performed_langs: list[list[str]] = []
+
+    class SpyReq:
+        def __init__(self) -> None:
+            self.langs: list[str] = []
+            self._res: list[object] = []
+
+        @classmethod
+        def alloc(cls) -> SpyReq:
+            return cls()
+
+        def init(self) -> SpyReq:
+            return self
+
+        def setRecognitionLevel_(self, _lvl: object) -> None:
+            pass
+
+        def setRecognitionLanguages_(self, langs: list[str]) -> None:
+            self.langs = list(langs)
+
+        def setUsesLanguageCorrection_(self, _flag: bool) -> None:
+            pass
+
+        def results(self) -> list[object]:
+            return self._res
+
+    class SpyHandler:
+        @classmethod
+        def alloc(cls) -> SpyHandler:
+            return cls()
+
+        def initWithCGImage_options_(self, _cg: object, _opts: object) -> SpyHandler:
+            return self
+
+        def performRequests_error_(
+            self, reqs: list[SpyReq], _err: object
+        ) -> tuple[bool, None]:
+            for r in reqs:
+                performed_langs.append(list(r.langs))
+                r._res = [
+                    make_obs(
+                        "https://example.com/a"
+                        if r.langs == ["en-US"]
+                        else "https://example.com/o"
+                    )
+                ]
+            return True, None
+
+    cs = Quartz.CGColorSpaceCreateDeviceRGB()
+    raw = b"\x20\x20\x20\xff" * 64
+    provider = Quartz.CGDataProviderCreateWithData(None, raw, len(raw), None)
+    cg_img = Quartz.CGImageCreate(
+        8, 8, 8, 32, 32, cs, Quartz.kCGImageAlphaLast, provider, None, False, 0
+    )
+    snap = WindowSnapshot(
+        window_id=1,
+        title="Weixin",
+        bounds=Rect(0.0, 0.0, 100.0, 80.0),
+        cg_image=cg_img,
+        image_1x=Image.new("RGB", (100, 80), (32, 32, 32)),
+    )
+    monkeypatch.setattr(wv.Vision, "VNRecognizeTextRequest", SpyReq)
+    monkeypatch.setattr(wv.Vision, "VNImageRequestHandler", SpyHandler)
+
+    boxes_no_en = wv.ocr_region(snap, refine_english=False)
+    assert [b.text for b in boxes_no_en] == ["https://example.com/o"]
+    assert performed_langs == [["zh-Hans", "zh-Hant", "en-US"]]
+
+    performed_langs.clear()
+    boxes_with_en = wv.ocr_region(snap, refine_english=True)
+    assert [b.text for b in boxes_with_en] == ["https://example.com/a"]
+    assert performed_langs == [["zh-Hans", "zh-Hant", "en-US"], ["en-US"]]
+
+    # 3. ExtendedSRGB (3-component float HDR color space where 8-bit CGBitmapContextCreate
+    #    returns None unless retried with DeviceRGB) still materializes to tight sub_w * 4 stride!
+    ext_cs = Quartz.CGColorSpaceCreateWithName(Quartz.kCGColorSpaceExtendedSRGB)
+    if ext_cs is not None:
+        raw_64 = b"\x20\x40\x60\xff" * (64 * 64)
+        ext_prov = Quartz.CGDataProviderCreateWithData(None, raw_64, len(raw_64), None)
+        ext_cg = Quartz.CGImageCreate(
+            64,
+            64,
+            8,
+            32,
+            64 * 4,
+            ext_cs,
+            Quartz.kCGBitmapByteOrder32Little | Quartz.kCGImageAlphaPremultipliedFirst,
+            ext_prov,
+            None,
+            False,
+            Quartz.kCGRenderingIntentDefault,
+        )
+        ext_crop = wv.crop_cgimage(ext_cg, 16, 16, 48, 48)
+        assert ext_crop is not None
+        assert int(Quartz.CGImageGetBytesPerRow(ext_crop)) == 48 * 4
+
+
+
+
 

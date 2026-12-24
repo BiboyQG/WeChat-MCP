@@ -1925,4 +1925,239 @@ def test_direct_quote_sub_pill_split_emoji_nicknames_padded_quote_chips_and_long
     ]
 
 
+def test_fetch_messages_page_canvas_timestamps_forward_fill_and_pagination_checkpoint(
+    monkeypatch,
+) -> None:
+    import wechat_mcp.fetch_messages_by_chat_utils as fmu
+    import wechat_mcp.wechat_accessibility as wa
+    from wechat_mcp.wechat_vision import WindowSnapshot
+
+    fmu.invalidate_pagination_cache()
+
+    w, h = 964, 741
+    win_bounds = Rect(0.0, 0.0, float(w), float(h))
+    # 12 messages across ~1,100pt vertical world history with centered canvas timestamp banners
+    # AND a group member literally nicknamed "今天" (left-aligned, must NOT become a canvas time!).
+    world_timestamps = [
+        (165, "昨天 23:54"),
+        (615, "2026-10-1214:55"),
+        (975, "10：05"),
+    ]
+    world_messages = [
+        (60, "OTHER", "Alice", "Pre-timestamp oldest note"),
+        (195, "OTHER", "今天的值班同学", "Nickname starts with today"),
+        (285, "ME", None, "Late night reply two"),
+        (375, "OTHER", "Bob", "Late night reply three"),
+        (465, "ME", None, "Late night reply four"),
+        (645, "OTHER", "Alice", "Afternoon update five"),
+        (735, "ME", None, "Afternoon update six"),
+        (825, "OTHER", "Charlie", "Afternoon update seven"),
+        (1005, "OTHER", "Alice", "Morning sync eight"),
+        (1095, "ME", None, "Morning sync nine"),
+        (1185, "OTHER", "Bob", "Morning sync ten"),
+        (1275, "ME", None, "Newest bottom message eleven"),
+    ]
+    bottom_pos = 880
+    state = {"pos": bottom_pos, "extra_bottom": False}
+    ocr_calls: list[tuple[int, bool]] = []
+
+    def render_world(pos: int) -> tuple[WindowSnapshot, list[OCRTextBox]]:
+        img = make_dark_wechat_window(
+            w, h, nav_x=60, sidebar_x=300, header_y=51, composer_y=540
+        )
+        draw = ImageDraw.Draw(img)
+        # Paint static chat header title pixels so _chat_header_signature is non-empty & realistic
+        draw.rectangle((324, 18, 468, 34), fill=(228, 228, 232))
+        boxes: list[OCRTextBox] = []
+
+        for wy, ts_txt in world_timestamps:
+            sy = 52 + wy - pos
+            if 54 <= sy and sy + 14 <= 538:
+                boxes.append(OCRTextBox(ts_txt, Rect(586.0, float(sy), 92.0, 14.0), 0.98))
+        # Stray left-aligned clock-like OCR token near avatar column must NEVER act as a canvas timestamp!
+        stray_sy = 52 + 255 - pos
+        if 54 <= stray_sy and stray_sy + 14 <= 538:
+            boxes.append(OCRTextBox("11:11", Rect(368.0, float(stray_sy), 42.0, 14.0), 0.92))
+
+        items = list(world_messages)
+        if state["extra_bottom"]:
+            items.append((1365, "OTHER", "Bob", "Brand new incoming message"))
+
+        for wy, sender, nick, txt in items:
+            by0 = 52 + wy - pos
+            by1 = by0 + 42
+            if by1 <= 53 or by0 >= 539:
+                continue
+            cy0, cy1 = max(52, by0), min(539, by1)
+            if sender == "OTHER":
+                av_y0 = by0 - 18
+                av_y1 = av_y0 + 36
+                if av_y1 > 52 and av_y0 < 539:
+                    draw.rectangle(
+                        (318, max(52, av_y0), 354, min(539, av_y1)),
+                        fill=(90, 135, 190),
+                    )
+                if nick and 53 <= by0 - 17 and by0 - 3 <= 538:
+                    boxes.append(
+                        OCRTextBox(nick, Rect(368.0, float(by0 - 17), 54.0, 14.0), 0.97)
+                    )
+                if cy1 - cy0 >= 24:
+                    draw.rectangle((368, cy0, 680, cy1), fill=(47, 47, 48))
+                    if by0 >= 52 and by1 <= 539:
+                        boxes.append(
+                            OCRTextBox(txt, Rect(380.0, float(by0 + 12), 240.0, 15.0), 0.99)
+                        )
+            else:
+                if cy1 - cy0 >= 24:
+                    draw.rectangle((908, cy0, 944, min(539, cy0 + 36)), fill=(180, 145, 95))
+                    draw.rectangle((660, cy0, 892, cy1), fill=(68, 207, 141))
+                    if by0 >= 52 and by1 <= 539:
+                        boxes.append(
+                            OCRTextBox(txt, Rect(674.0, float(by0 + 12), 196.0, 15.0), 0.99)
+                        )
+        return WindowSnapshot(1, "Weixin", win_bounds, None, img), boxes
+
+    def fake_ocr(_snap: WindowSnapshot, region: Rect, *, refine_english: bool = True) -> list[OCRTextBox]:
+        ocr_calls.append((state["pos"], refine_english))
+        _, all_boxes = render_world(state["pos"])
+        return [
+            b for b in all_boxes if region.y <= b.rect.center[1] <= region.bottom
+        ]
+
+    def fake_scroll(_center: tuple[float, float], delta: int) -> None:
+        max_p = bottom_pos + (90 if state["extra_bottom"] else 0)
+        step = max(-180, min(180, int(delta * 16)))
+        state["pos"] = max(0, min(max_p, state["pos"] - step))
+
+    monkeypatch.setattr(wa, "_CACHED_UPWARD_SCROLL_SIGN", 1)
+    monkeypatch.setattr(wa, "_CACHED_PX_PER_LINE", 16.0)
+    monkeypatch.setattr(fmu, "activate_wechat", lambda: 4242)
+    monkeypatch.setattr(fmu, "ensure_main_window_frontmost", lambda *_a, **_kw: None)
+    monkeypatch.setattr(fmu.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        fmu,
+        "find_main_wechat_window",
+        lambda _pid: {"window_id": 1, "bounds": win_bounds},
+    )
+    monkeypatch.setattr(fmu, "capture_window", lambda _w: render_world(state["pos"])[0])
+    monkeypatch.setattr(fmu, "ocr_region", fake_ocr)
+    monkeypatch.setattr(fmu, "post_scroll", fake_scroll)
+
+    # Page 1: newest 4 messages (all sit below "10：05" -> normalized "10:05" forward-filled!)
+    p1 = fmu.fetch_messages_page(
+        limit=4, offset=0, expand_forwarded=False, transcribe_voice=False
+    )
+    assert [m["text"] for m in p1["messages"]] == [
+        "Morning sync eight",
+        "Morning sync nine",
+        "Morning sync ten",
+        "Newest bottom message eleven",
+    ]
+    assert [m.get("time") for m in p1["messages"]] == ["10:05"] * 4
+    assert p1["has_more"] is True
+    assert p1["next_offset"] == 4
+    p1_ocr_count = len(ocr_calls)
+    assert p1_ocr_count >= 1
+
+    # Page 2: sequential offset=4 fast-seeks to Page 1's checkpoint without re-OCRing bottom!
+    ocr_calls.clear()
+    p2 = fmu.fetch_messages_page(
+        limit=4, offset=4, expand_forwarded=False, transcribe_voice=False
+    )
+    assert [m["text"] for m in p2["messages"]] == [
+        "Late night reply four",
+        "Afternoon update five",
+        "Afternoon update six",
+        "Afternoon update seven",
+    ]
+    assert [m.get("time") for m in p2["messages"]] == [
+        "昨天 23:54",
+        "2026-10-12 14:55",
+        "2026-10-12 14:55",
+        "2026-10-12 14:55",
+    ]
+    # Fast-seek skipped re-OCRing bottom_pos!
+    assert all(pos < bottom_pos for pos, _ref in ocr_calls)
+
+    # Page 3: sequential offset=8 reaches top of history; left-aligned nickname "今天" stays
+    # sender_name="今天" under "昨天 23:54", while the message above all dividers omits "time"!
+    ocr_calls.clear()
+    p3 = fmu.fetch_messages_page(
+        limit=4, offset=8, expand_forwarded=False, transcribe_voice=False
+    )
+    assert [m["text"] for m in p3["messages"]] == [
+        "Pre-timestamp oldest note",
+        "Nickname starts with today",
+        "Late night reply two",
+        "Late night reply three",
+    ]
+    assert "time" not in p3["messages"][0]
+    assert p3["messages"][1]["sender_name"] == "今天的值班同学"
+    assert [m.get("time") for m in p3["messages"][1:]] == ["昨天 23:54"] * 3
+    assert p3["has_more"] is False
+
+    # Repeating offset=4 when history is already cached & unchanged returns in ZERO OCR calls!
+    ocr_calls.clear()
+    p2_cached = fmu.fetch_messages_page(
+        limit=4, offset=4, expand_forwarded=False, transcribe_voice=False
+    )
+    assert p2_cached["messages"] == p2["messages"]
+    assert ocr_calls == []
+
+    # Cold deep-offset scan after bottom_sig changes (new message arrives) invalidates cache
+    # immediately and uses refine_english=False on skipped newest frames, True on target page!
+    state["extra_bottom"] = True
+    state["pos"] = bottom_pos + 90
+    ocr_calls.clear()
+    p_after_new = fmu.fetch_messages_page(
+        limit=3, offset=8, expand_forwarded=False, transcribe_voice=False
+    )
+    assert p_after_new["returned_count"] == 3
+    assert any(ref is False for _pos, ref in ocr_calls)
+    assert any(ref is True for _pos, ref in ocr_calls)
+
+    # Glued evening 20:00-23:59 & single-digit day canvas timestamps normalize cleanly
+    assert fmu._normalize_canvas_timestamp("2026-10-1222:15") == "2026-10-12 22:15"
+    assert fmu._normalize_canvas_timestamp("2026-10-520:05") == "2026-10-5 20:05"
+
+    # After a deep cold offset=8 scan (where newest frames ran with refine_english=False),
+    # a subsequent shallow offset=1 call MUST NOT serve unrefined text from _PAGINATION_CACHE!
+    def url_sensitive_ocr(
+        _snap: WindowSnapshot, region: Rect, *, refine_english: bool = True
+    ) -> list[OCRTextBox]:
+        ocr_calls.append((state["pos"], refine_english))
+        _, all_boxes = render_world(state["pos"])
+        out_boxes: list[OCRTextBox] = []
+        for b in all_boxes:
+            if not (region.y <= b.rect.center[1] <= region.bottom):
+                continue
+            suffix = "/a" if refine_english else " / o"
+            txt = (
+                f"{b.text} https://example.com{suffix}"
+                if "Morning sync" in b.text
+                else b.text
+            )
+            out_boxes.append(OCRTextBox(txt, b.rect, b.confidence))
+        return out_boxes
+
+    fmu.invalidate_pagination_cache()
+    monkeypatch.setattr(fmu, "ocr_region", url_sensitive_ocr)
+    _ = fmu.fetch_messages_page(
+        limit=3, offset=8, expand_forwarded=False, transcribe_voice=False
+    )
+    ocr_calls.clear()
+    shallow_after_deep = fmu.fetch_messages_page(
+        limit=3, offset=1, expand_forwarded=False, transcribe_voice=False
+    )
+    assert all(
+        m["text"].endswith("https://example.com/a")
+        for m in shallow_after_deep["messages"]
+        if "Morning sync" in m["text"]
+    )
+    assert any(ref is True for _pos, ref in ocr_calls)
+    fmu.invalidate_pagination_cache()
+
+
+
+
 

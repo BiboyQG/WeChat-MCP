@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
+import inspect
 import re
 import time
 from typing import Any, Literal
@@ -70,6 +71,9 @@ class ChatMessage:
     voice_duration_sec: int | None = None
     voice_transcribed: bool = False
     voice_error: str | None = None
+    time: str | None = field(default=None, compare=False)
+    _time_gap_px: float | None = field(default=None, compare=False, repr=False)
+    _english_refined: bool = field(default=True, compare=False, repr=False)
     _voice_text_authoritative: bool = field(default=False, compare=False, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
@@ -78,6 +82,8 @@ class ChatMessage:
         }
         if self.sender == "OTHER" and self.sender_name:
             payload["sender_name"] = self.sender_name
+        if self.time is not None:
+            payload["time"] = self.time
         payload["text"] = self.text
         if self.is_voice:
             payload["is_voice"] = True
@@ -122,6 +128,8 @@ class LocatedChatMessage:
     voice_state: VoiceState | None = None
     voice_bar_rect: Rect | None = None
     transcript_rect: Rect | None = None
+    time: str | None = None
+    time_gap_px: float | None = None
 
     def to_chat_message(self) -> ChatMessage:
         return ChatMessage(
@@ -132,6 +140,8 @@ class LocatedChatMessage:
             voice_duration_sec=self.voice_duration_sec,
             voice_transcribed=self.voice_transcribed,
             voice_error=self.voice_error,
+            time=self.time,
+            _time_gap_px=self.time_gap_px,
         )
 
 
@@ -824,7 +834,7 @@ _CHAT_TIMESTAMP_RE = re.compile(
     rf"(?:\d{{4}}[-/.]\d{{1,2}}[-/.]\d{{1,2}}|\d{{1,2}}[-/.]\d{{1,2}}(?:[-/.]\d{{2,4}})?)\s+{_CHAT_CLOCK_PATTERN}"
     rf"|(?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+\d{{1,2}}(?:,?\s*\d{{4}})?,?\s+){_CHAT_CLOCK_PATTERN}"
     rf"|(?:Yesterday|Today|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s*{_CHAT_CLOCK_PATTERN}"
-    rf"|(?:(?:\d{{2,4}}年)?\d{{1,2}}月\d{{1,2}}日|今天|昨天|前天|(?:星期|周)[一二三四五六日天])\s*{_CHAT_CLOCK_PATTERN}"
+    rf"|(?:(?:\d{{2,4}}年)?\d{{1,2}}月\d{{1,2}}日|今天|昨天|前天|(?:星期|周|週)[一二三四五六日天])\s*{_CHAT_CLOCK_PATTERN}"
     r"|(?:(?:\d{4}[-/.])?(?:1[0-2]|0?[1-9])[-/.](?:3[01]|[12]\d|0?[1-9]))(?:[01]\d|2[0-3])[:：][0-5]\d(?:[:：][0-5]\d)?(?:\s*[AP]\.?M\.?)?"
     rf"|{_CHAT_CLOCK_PATTERN}"
     r"|\d{4}[-/.]\d{1,2}[-/.]\d{1,2}"
@@ -854,6 +864,99 @@ _SYSTEM_NOTICE_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+
+
+_GLUED_DATE_CLOCK_RE = re.compile(
+    r"^((?:\d{4}[-/.])?(?:1[0-2]|0?[1-9])[-/.](?:3[01]|[12]\d|0?[1-9]))"
+    r"((?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?(?:\s*[AP]\.?M\.?)?)$",
+    re.IGNORECASE,
+)
+
+_GLUED_WORD_CLOCK_RE = re.compile(
+    r"^((?:Yesterday|Today|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday"
+    r"|Mon|Tue|Wed|Thu|Fri|Sat|Sun"
+    r"|(?:\d{2,4}年)?\d{1,2}月\d{1,2}日|今天|昨天|前天|(?:星期|周|週)[一二三四五六日天]))"
+    r"((?:(?:上午|下午|凌晨|早上|清晨|中午|傍晚|晚上)\s*)?\d{1,2}:\d{2}.*)$",
+    re.IGNORECASE,
+)
+
+
+def _normalize_canvas_timestamp(raw: str) -> str | None:
+    """Normalize a centered WeChat canvas timestamp divider, or return None if not a timestamp."""
+    cleaned = " ".join(raw.strip().strip("-─—~").split())
+    if not cleaned or len(cleaned) > 48:
+        return None
+    if not _CHAT_TIMESTAMP_RE.match(cleaned):
+        return None
+    cleaned = re.sub(r"(?<=\d)：(?=\d)", ":", cleaned)
+    m_glued = _GLUED_DATE_CLOCK_RE.match(cleaned)
+    if m_glued is not None:
+        cleaned = f"{m_glued.group(1)} {m_glued.group(2)}"
+    else:
+        m_word = _GLUED_WORD_CLOCK_RE.match(cleaned)
+        if m_word is not None:
+            cleaned = f"{m_word.group(1)} {m_word.group(2)}"
+    return cleaned
+
+
+def _extract_canvas_timestamps(
+    ocr_boxes: Sequence[OCRTextBox],
+    bubble_owned_ids: set[int],
+    message_area: Rect,
+    *,
+    drop_top_clipped: bool,
+) -> list[tuple[Rect, str]]:
+    """
+    Extract horizontally centered bare timestamp dividers from `message_area`,
+    ordered top-to-bottom for O(log N) / linear nearest-preceding divider lookup.
+    """
+    if not ocr_boxes:
+        return []
+    candidates = [
+        box
+        for box in ocr_boxes
+        if id(box) not in bubble_owned_ids
+        and box.text
+        and box.text.strip()
+        and box.rect.x >= message_area.x + 6.0
+        and box.rect.right <= message_area.right - 6.0
+        and box.rect.y >= message_area.y - 1.0
+        and box.rect.bottom <= message_area.bottom + 1.0
+    ]
+    if not candidates:
+        return []
+    merged = _cluster_and_merge_lines(candidates, cy_tolerance=5.0, max_gap=32.0)
+    mid_x = message_area.center[0]
+    max_center_dx = min(90.0, max(30.0, message_area.width * 0.16))
+    out: list[tuple[Rect, str]] = []
+    for ln in merged:
+        if not (5.0 <= ln.rect.height <= 26.0):
+            continue
+        if drop_top_clipped and ln.rect.y <= message_area.y + 1.5 and ln.rect.height < 8.0:
+            continue
+        if abs(ln.rect.center[0] - mid_x) > max_center_dx:
+            continue
+        norm_ts = _normalize_canvas_timestamp(ln.text)
+        if norm_ts is not None:
+            out.append((ln.rect, norm_ts))
+    out.sort(key=lambda item: (item[0].center[1], item[0].x))
+    return out
+
+
+def _match_bubble_canvas_timestamp(
+    bubble_rect: Rect,
+    canvas_timestamps: Sequence[tuple[Rect, str]],
+) -> tuple[str | None, float | None]:
+    """Return `(timestamp_text, vertical_gap_px)` for the nearest canvas divider above `bubble_rect`."""
+    matched_time: str | None = None
+    matched_gap: float | None = None
+    for ts_rect, ts_text in canvas_timestamps:
+        if ts_rect.center[1] <= bubble_rect.y + 4.0 and ts_rect.y < bubble_rect.y + 1.0:
+            matched_time = ts_text
+            matched_gap = max(0.0, bubble_rect.y - ts_rect.bottom)
+        else:
+            break
+    return matched_time, matched_gap
 
 
 def _is_non_nickname_canvas_label(text: str) -> bool:
@@ -979,6 +1082,7 @@ def fuse_bubbles_and_ocr_located(
     *,
     image_1x: Image.Image | None = None,
     cg_image: Any = None,
+    include_timestamps: bool = False,
 ) -> list[LocatedChatMessage]:
     """
     Assign OCR text lines into detected 2D message bubbles, returning each fused
@@ -1017,6 +1121,16 @@ def fuse_bubbles_and_ocr_located(
     bare_lines = (
         _cluster_and_merge_lines(bare_candidates, cy_tolerance=5.0, max_gap=48.0)
         if bare_candidates
+        else []
+    )
+    canvas_timestamps = (
+        _extract_canvas_timestamps(
+            ocr_boxes,
+            bubble_owned_ids,
+            message_area,
+            drop_top_clipped=drop_top_clipped,
+        )
+        if include_timestamps
         else []
     )
     other_avatar_flags = [
@@ -1081,6 +1195,11 @@ def fuse_bubbles_and_ocr_located(
                     any_header_avatar_true=any_header_avatar_true,
                     all_known_header_avatar_false=all_known_header_avatar_false,
                 )
+                msg_time, msg_time_gap = (
+                    _match_bubble_canvas_timestamp(bubble.rect, canvas_timestamps)
+                    if canvas_timestamps
+                    else (None, None)
+                )
                 located_fast.append(
                     LocatedChatMessage(
                         sender=bubble.sender,
@@ -1088,6 +1207,8 @@ def fuse_bubbles_and_ocr_located(
                         bubble_rect=bubble.rect,
                         line_boxes=tuple(merged_lines),
                         sender_name=sender_name,
+                        time=msg_time,
+                        time_gap_px=msg_time_gap,
                     )
                 )
         return located_fast
@@ -1177,6 +1298,11 @@ def fuse_bubbles_and_ocr_located(
             any_header_avatar_true=any_header_avatar_true,
             all_known_header_avatar_false=all_known_header_avatar_false,
         )
+        msg_time, msg_time_gap = (
+            _match_bubble_canvas_timestamp(primary_bubble.rect, canvas_timestamps)
+            if canvas_timestamps
+            else (None, None)
+        )
 
         if grp.is_voice:
             located.append(
@@ -1193,6 +1319,8 @@ def fuse_bubbles_and_ocr_located(
                     voice_state=grp.voice_state,
                     voice_bar_rect=grp.voice_bar_rect,
                     transcript_rect=grp.transcript_rect,
+                    time=msg_time,
+                    time_gap_px=msg_time_gap,
                 )
             )
             continue
@@ -1213,6 +1341,8 @@ def fuse_bubbles_and_ocr_located(
                     bubble_rect=primary_bubble.rect,
                     line_boxes=tuple(merged_lines),
                     sender_name=sender_name,
+                    time=msg_time,
+                    time_gap_px=msg_time_gap,
                 )
             )
 
@@ -1229,11 +1359,13 @@ def fuse_bubbles_and_ocr(
     *,
     image_1x: Image.Image | None = None,
     cg_image: Any = None,
+    include_timestamps: bool = False,
 ) -> list[ChatMessage]:
     """
     Assign OCR text lines into detected 2D message bubbles so multi-line messages,
     file cards, and voice messages stay grouped as single ChatMessage records while
-    bare canvas timestamps are excluded and group sender headers attach to `sender_name`.
+    bare canvas timestamps are excluded (or attributed to `time` when
+    `include_timestamps=True`) and group sender headers attach to `sender_name`.
     """
     return [
         item.to_chat_message()
@@ -1246,6 +1378,7 @@ def fuse_bubbles_and_ocr(
             bottom_clip_max_height=bottom_clip_max_height,
             image_1x=image_1x,
             cg_image=cg_image,
+            include_timestamps=include_timestamps,
         )
     ]
 
@@ -1437,6 +1570,21 @@ def scroll_to_bottom(pid: int) -> tuple[WindowSnapshot, Rect, int]:
         layout_fn=detect_main_window_layout,
     )
     if layout.message_area is None:
+        def _poll_ready_layout() -> tuple[WindowSnapshot, Any] | None:
+            main_win = find_main_wechat_window(pid)
+            snap = capture_window(main_win)
+            lay = detect_main_window_layout(snap.image_1x)
+            if lay.message_area is not None:
+                return snap, lay
+            return None
+
+        recovered = poll_until(
+            _poll_ready_layout, timeout=0.6, interval=0.12, sleep_first=True
+        )
+        if recovered is not None:
+            snapshot, layout = recovered
+            _wx_ax.invalidate_main_window_cache()
+    if layout.message_area is None:
         raise RuntimeError("Could not detect WeChat chat message area on screen")
 
     ensure_main_window_frontmost(
@@ -1552,6 +1700,26 @@ def _copy_message_metadata(
 ) -> None:
     if dst.sender == src.sender and not dst.sender_name and src.sender_name:
         dst.sender_name = src.sender_name
+    if src.time is not None and (
+        dst.time is None
+        or (
+            src._time_gap_px is not None
+            and (dst._time_gap_px is None or src._time_gap_px < dst._time_gap_px - 8.0)
+        )
+    ):
+        dst.time = src.time
+        dst._time_gap_px = src._time_gap_px
+    if (
+        src._english_refined
+        and not dst._english_refined
+        and dst.forwarded_messages is None
+        and not dst.is_voice
+        and not src.is_voice
+        and len("".join(src.text.split()))
+        >= max(1, len("".join(dst.text.split())) - 2)
+    ):
+        dst.text = src.text
+        dst._english_refined = True
     _copy_forwarded_metadata(dst, src)
     _merge_voice_metadata(dst, src, allow_orphan_upgrade=allow_orphan_upgrade)
 
@@ -1822,8 +1990,16 @@ def merge_older_messages_with_alignment(
                 and not accumulated[acc_j].is_voice
                 and not older_visible[vis_i].is_voice
                 and len(older_visible[vis_i].text) > len(accumulated[acc_j].text)
+                and (
+                    older_visible[vis_i]._english_refined
+                    or not accumulated[acc_j]._english_refined
+                    or acc_j == 0
+                )
             ):
                 accumulated[acc_j].text = older_visible[vis_i].text
+                accumulated[acc_j]._english_refined = older_visible[
+                    vis_i
+                ]._english_refined
 
         if i0 < j0:
             vis_map = dict(aligned_pairs)
@@ -2008,6 +2184,80 @@ def _relocate_voice_target_on_drifted_frame(
     return best_cand
 
 
+_DEFAULT_OCR_REGION = ocr_region
+_PAGINATION_CACHE_TTL_SEC = 120.0
+
+
+@dataclass(frozen=True)
+class _PaginationCheckpoint:
+    created_monotonic: float
+    env_key: tuple[int, int, tuple[int, int], int, int, int, int]
+    header_sig: bytes
+    bottom_sig: bytes
+    resume_sig: bytes
+    resume_image_1x: Image.Image
+    resume_profile: list[Any]
+    resume_scrolls: int
+    messages: tuple[ChatMessage, ...]
+    exhausted: bool
+    english_refined_rev: frozenset[int]
+    forwarded_done_rev: frozenset[int]
+    voice_done_rev: frozenset[int]
+    resume_visible_rev: frozenset[int]
+
+
+_PAGINATION_CACHE: _PaginationCheckpoint | None = None
+
+
+def invalidate_pagination_cache() -> None:
+    """Clear the single-slot sequential pagination checkpoint."""
+    global _PAGINATION_CACHE
+    _PAGINATION_CACHE = None
+
+
+def _chat_header_signature(image_1x: Image.Image, message_area: Rect) -> bytes:
+    """Downsampled 1x RGB signature of the chat header title strip above `message_area`."""
+    w, h = image_1x.size
+    if w <= 8 or h <= 8 or message_area.y < 16.0 or message_area.width < 40.0:
+        return b""
+    x0 = min(w - 1, max(0, int(message_area.x) + 12))
+    y0 = min(h - 1, max(0, int(message_area.y) - min(46, int(message_area.y) - 2)))
+    x1 = min(w, max(x0 + 1, int(message_area.x + min(320.0, message_area.width * 0.65))))
+    y1 = min(h, max(y0 + 1, int(message_area.y) - 4))
+    if x1 <= x0 or y1 <= y0:
+        return b""
+    rgb = image_1x if image_1x.mode == "RGB" else image_1x.convert("RGB")
+    return rgb.resize((64, 16), Image.Resampling.BILINEAR, box=(x0, y0, x1, y1)).tobytes()
+
+
+def _call_ocr_region(
+    snapshot: WindowSnapshot,
+    region: Rect,
+    *,
+    refine_english: bool = True,
+) -> list[OCRTextBox]:
+    if not refine_english and (
+        ocr_region is _DEFAULT_OCR_REGION
+        or "refine_english" in inspect.signature(ocr_region).parameters
+    ):
+        return ocr_region(snapshot, region, refine_english=False)
+    return ocr_region(snapshot, region)
+
+
+def _forward_fill_message_times(messages: Sequence[ChatMessage]) -> list[ChatMessage]:
+    """Propagate visible WeChat canvas timestamp dividers chronologically to following bubbles."""
+    out: list[ChatMessage] = []
+    active_time: str | None = None
+    for msg in messages:
+        cloned = replace(msg)
+        if cloned.time is not None:
+            active_time = cloned.time
+        elif active_time is not None:
+            cloned.time = active_time
+        out.append(cloned)
+    return out
+
+
 def _collect_recent_messages_raw(
     stop_count: int,
     max_scrolls: int | None = None,
@@ -2022,6 +2272,7 @@ def _collect_recent_messages_raw(
     returning `(chronological_messages, history_exhausted)` where
     `history_exhausted` is True when scrolling reached the top of extractable history.
     """
+    global _PAGINATION_CACHE
     if stop_count <= 0:
         return [], False
 
@@ -2029,18 +2280,63 @@ def _collect_recent_messages_raw(
     snapshot, message_area, upward_sign = scroll_to_bottom(pid)
     center = snapshot.rect_to_screen_center(message_area)
     last_window_size = snapshot.image_1x.size
+    initial_bottom_sig = _message_area_signature(snapshot.image_1x, message_area)
+    initial_header_sig = _chat_header_signature(snapshot.image_1x, message_area)
+    env_key = (
+        pid,
+        snapshot.window_id,
+        last_window_size,
+        id(capture_window),
+        id(ocr_region),
+        id(post_scroll),
+        id(scroll_to_bottom),
+    )
 
     upward_lines = _compute_upward_step_units(message_area)
     page_lo = max(0, page_offset)
     page_hi = (page_lo + page_limit) if page_limit is not None else stop_count
 
+    cached = _PAGINATION_CACHE
+    can_consult_cache = (
+        page_offset > 0
+        and max_scrolls is None
+        and cached is not None
+        and (time.monotonic() - cached.created_monotonic) <= _PAGINATION_CACHE_TTL_SEC
+        and cached.env_key == env_key
+        and _signatures_match(initial_bottom_sig, cached.bottom_sig)
+        and (
+            (not initial_header_sig and not cached.header_sig)
+            or _signatures_match(initial_header_sig, cached.header_sig)
+        )
+    )
+    if can_consult_cache and cached is not None:
+        overlap_revs = range(page_lo, min(page_hi, len(cached.messages)))
+        if (len(cached.messages) >= stop_count or cached.exhausted) and (
+            all(r in cached.english_refined_rev for r in overlap_revs)
+            and (
+                not expand_forwarded
+                or all(r in cached.forwarded_done_rev for r in overlap_revs)
+            )
+            and (
+                not transcribe_voice
+                or all(r in cached.voice_done_rev for r in overlap_revs)
+            )
+        ):
+            return _forward_fill_message_times(cached.messages), cached.exhausted
+
     messages: list[ChatMessage] = []
+    prior_forwarded_done_rev: set[int] = set()
+    prior_voice_done_rev: set[int] = set()
+    visited_revs: set[int] = set()
+    required_seam_revs: frozenset[int] = frozenset()
+    seeded_from_checkpoint = False
     attempted_voice_ids: set[int] = set()
     last_sig: bytes | None = None
     prev_profile: list[Any] | None = None
     cached_image_1x: Image.Image | None = None
     cached_bubbles: list[DetectedBubble] = []
     cached_ocr_boxes: list[OCRTextBox] = []
+    cached_ocr_refined: bool = True
     cached_message_area: Rect = message_area
     cached_drop_bottom: bool = False
     cached_bottom_clip_max_h: float | None = None
@@ -2049,13 +2345,141 @@ def _collect_recent_messages_raw(
     empty_moving_scrolls = 0
     scrolls = 0
     extra_recovery_scrolls = 0
+    extra_timestamp_scrolls = 0
     viewport_mutated = False
     snapshot_stale = False
     exhausted = False
+    scan_completed_cleanly = False
+    last_resume_sig: bytes = b""
+    last_resume_image_1x: Image.Image | None = None
+    last_resume_profile: list[Any] | None = None
+    last_resume_scrolls: int = 0
+    last_vis_to_msg: dict[int, int] = {}
+    restored_bottom_sig: bytes | None = initial_bottom_sig
 
     msg_ctx = target_window_context(pid, snapshot.window_id)
     msg_ctx.__enter__()
     try:
+        if (
+            can_consult_cache
+            and cached is not None
+            and not cached.exhausted
+            and len(cached.messages) > 0
+            and cached.resume_scrolls >= 0
+        ):
+            overlap_revs = range(page_lo, min(page_hi, len(cached.messages)))
+            eng_resume_ok = all(
+                (r in cached.english_refined_rev or r in cached.resume_visible_rev)
+                for r in overlap_revs
+            )
+            fwd_resume_ok = not expand_forwarded or all(
+                (r in cached.forwarded_done_rev or r in cached.resume_visible_rev)
+                for r in overlap_revs
+            )
+            voice_resume_ok = not transcribe_voice or all(
+                (r in cached.voice_done_rev or r in cached.resume_visible_rev)
+                for r in overlap_revs
+            )
+            if eng_resume_ok and fwd_resume_ok and voice_resume_ok:
+                required_seam_revs = frozenset(
+                    r
+                    for r in overlap_revs
+                    if (r not in cached.english_refined_rev)
+                    or (expand_forwarded and r not in cached.forwarded_done_rev)
+                    or (transcribe_voice and r not in cached.voice_done_rev)
+                )
+                needs_seam_revisit = bool(required_seam_revs)
+                seek_hit = False
+                if cached.resume_scrolls == 0:
+                    seek_hit = _signatures_match(initial_bottom_sig, cached.resume_sig)
+                else:
+                    max_seek = cached.resume_scrolls + 6
+                    max_overshoot = (
+                        0
+                        if needs_seam_revisit
+                        else max(24, int(message_area.height * 0.34))
+                    )
+                    for seek_idx in range(1, max_seek + 1):
+                        snapshot_stale = True
+                        post_scroll(center, upward_sign * upward_lines)
+                        scrolls += 1
+                        if seek_idx < max(1, cached.resume_scrolls - 2):
+                            time.sleep(0.09)
+                            continue
+                        time.sleep(0.15)
+                        main_win = find_main_wechat_window(pid)
+                        snapshot = capture_window(main_win)
+                        snapshot_stale = False
+                        if snapshot.image_1x.size != last_window_size:
+                            last_window_size = snapshot.image_1x.size
+                            layout = detect_main_window_layout(snapshot.image_1x)
+                            if layout.message_area is not None:
+                                message_area = layout.message_area
+                                upward_lines = _compute_upward_step_units(message_area)
+                            center = snapshot.rect_to_screen_center(message_area)
+                            seek_hit = False
+                            break
+                        seek_sig = _message_area_signature(
+                            snapshot.image_1x, message_area
+                        )
+                        if _signatures_match(seek_sig, cached.resume_sig):
+                            seek_hit = True
+                            break
+                        seek_prof = compute_row_profile(
+                            snapshot.image_1x, message_area
+                        )
+                        if seek_prof is not None and cached.resume_profile:
+                            dy_vs_resume = estimate_vertical_shift(
+                                cached.resume_profile,
+                                seek_prof,
+                                max_shift_ratio=0.65,
+                            )
+                            if (
+                                0 < dy_vs_resume <= max_overshoot
+                                and _overlap_strip_matches(
+                                    cached.resume_image_1x,
+                                    snapshot.image_1x,
+                                    message_area,
+                                    message_area.y + float(dy_vs_resume) + 20.0,
+                                    dy_vs_resume,
+                                )
+                            ):
+                                seek_hit = True
+                                break
+                            if (
+                                seek_idx >= cached.resume_scrolls
+                                and -48 <= dy_vs_resume < 0
+                                and _overlap_strip_matches(
+                                    snapshot.image_1x,
+                                    cached.resume_image_1x,
+                                    message_area,
+                                    message_area.y + float(-dy_vs_resume) + 20.0,
+                                    -dy_vs_resume,
+                                )
+                            ):
+                                seek_hit = True
+                                break
+                if seek_hit:
+                    messages = [replace(m) for m in cached.messages]
+                    prior_forwarded_done_rev = set(cached.forwarded_done_rev)
+                    prior_voice_done_rev = set(cached.voice_done_rev)
+                    seeded_from_checkpoint = True
+                elif scrolls > 0:
+                    if snapshot_stale:
+                        main_win = find_main_wechat_window(pid)
+                        snapshot = capture_window(main_win)
+                        snapshot_stale = False
+                    snapshot, message_area = _scroll_down_until_bottom(
+                        pid,
+                        snapshot,
+                        message_area,
+                        -upward_sign,
+                        max_rounds=max(18, scrolls + 4),
+                        target_bottom_sig=initial_bottom_sig,
+                    )
+                    scrolls = 0
+                    center = snapshot.rect_to_screen_center(message_area)
+
         while True:
             cur_sig = _message_area_signature(snapshot.image_1x, message_area)
             same_frame = _signatures_match(cur_sig, last_sig)
@@ -2086,15 +2510,21 @@ def _collect_recent_messages_raw(
                 prev_image_1x = cached_image_1x
                 prev_bubbles = cached_bubbles
                 prev_ocr_boxes = cached_ocr_boxes
+                prev_ocr_refined = cached_ocr_refined
                 prev_area = cached_message_area
                 cached_bubbles = detect_message_bubbles(snapshot.image_1x, message_area)
+                need_english_pass = (len(messages) + len(cached_bubbles)) >= max(
+                    0, page_lo - 2
+                )
                 if not cached_bubbles:
                     cached_ocr_boxes = []
+                    cached_ocr_refined = True
                 elif (
                     shift_dy >= 24
                     and prev_image_1x is not None
                     and prev_ocr_boxes
                     and prev_area == message_area
+                    and (not need_english_pass or prev_ocr_refined)
                 ):
                     # Re-OCR newly revealed top content (including <22pt fragments omitted
                     # from prev_bubbles), never slicing through any current or previous
@@ -2169,7 +2599,11 @@ def _collect_recent_messages_raw(
                         )
                         fresh_boxes = [
                             b
-                            for b in ocr_region(snapshot, fresh_region)
+                            for b in _call_ocr_region(
+                                snapshot,
+                                fresh_region,
+                                refine_english=need_english_pass,
+                            )
                             if b.rect.center[1] <= fresh_bottom_y
                         ]
                         reused_boxes: list[OCRTextBox] = []
@@ -2203,10 +2637,19 @@ def _collect_recent_messages_raw(
                         cached_ocr_boxes = fresh_boxes + reused_boxes
                         cached_ocr_boxes.sort(key=lambda b: (b.rect.y, b.rect.x))
                     else:
-                        cached_ocr_boxes = ocr_region(snapshot, message_area)
+                        cached_ocr_boxes = _call_ocr_region(
+                            snapshot,
+                            message_area,
+                            refine_english=need_english_pass,
+                        )
                 else:
-                    cached_ocr_boxes = ocr_region(snapshot, message_area)
+                    cached_ocr_boxes = _call_ocr_region(
+                        snapshot,
+                        message_area,
+                        refine_english=need_english_pass,
+                    )
 
+                cached_ocr_refined = need_english_pass
                 cached_image_1x = snapshot.image_1x
                 cached_message_area = message_area
                 cached_drop_bottom = scrolls > 0
@@ -2227,15 +2670,64 @@ def _collect_recent_messages_raw(
                     bottom_clip_max_height=cached_bottom_clip_max_h,
                     image_1x=snapshot.image_1x,
                     cg_image=snapshot.cg_image,
+                    include_timestamps=True,
                 )
-                visible = [item.to_chat_message() for item in visible_located]
+                visible = []
+                for item in visible_located:
+                    cm = item.to_chat_message()
+                    cm._english_refined = need_english_pass
+                    visible.append(cm)
 
                 messages, added, vis_to_msg = merge_older_messages_with_alignment(
                     visible, messages
                 )
-                if added:
+                present_revs = {
+                    len(messages) - 1 - m_idx
+                    for m_idx in vis_to_msg.values()
+                    if 0 <= m_idx < len(messages)
+                }
+                if seeded_from_checkpoint and required_seam_revs and not (
+                    required_seam_revs <= present_revs
+                ):
+                    # Fast-seek landed past a bottom-edge seam item that still needed
+                    # expansion or English refinement -> rewind and cold-scan cleanly.
+                    snapshot, message_area = _scroll_down_until_bottom(
+                        pid,
+                        snapshot,
+                        message_area,
+                        -upward_sign,
+                        max_rounds=max(18, scrolls + 4),
+                        target_bottom_sig=initial_bottom_sig,
+                    )
+                    center = snapshot.rect_to_screen_center(message_area)
+                    messages = []
+                    prior_forwarded_done_rev.clear()
+                    prior_voice_done_rev.clear()
+                    visited_revs.clear()
+                    required_seam_revs = frozenset()
+                    seeded_from_checkpoint = False
+                    last_sig = None
+                    prev_profile = None
+                    cached_image_1x = None
+                    cached_bubbles = []
+                    cached_ocr_boxes = []
+                    cached_ocr_refined = True
+                    scrolls = 0
                     no_new_counter = 0
                     empty_moving_scrolls = 0
+                    continue
+                visited_revs.update(present_revs)
+                last_resume_sig = cur_sig
+                last_resume_image_1x = snapshot.image_1x
+                last_resume_profile = cur_profile
+                last_resume_scrolls = scrolls
+                last_vis_to_msg = dict(vis_to_msg)
+                if added:
+                    seeded_from_checkpoint = False
+                    no_new_counter = 0
+                    empty_moving_scrolls = 0
+                elif seeded_from_checkpoint:
+                    seeded_from_checkpoint = False
                 elif moved_up:
                     empty_moving_scrolls += 1
                 else:
@@ -2246,8 +2738,11 @@ def _collect_recent_messages_raw(
                         snapshot.image_1x, message_area
                     )
                     cached_ocr_boxes = (
-                        ocr_region(snapshot, message_area) if cached_bubbles else []
+                        _call_ocr_region(snapshot, message_area, refine_english=True)
+                        if cached_bubbles
+                        else []
                     )
+                    cached_ocr_refined = True
                     cached_image_1x = snapshot.image_1x
                     cached_message_area = message_area
                 if cached_bubbles and (
@@ -2266,11 +2761,22 @@ def _collect_recent_messages_raw(
                         bottom_clip_max_height=cached_bottom_clip_max_h,
                         image_1x=snapshot.image_1x,
                         cg_image=snapshot.cg_image,
+                        include_timestamps=True,
                     )
-                    visible = [item.to_chat_message() for item in visible_located]
+                    visible = []
+                    for item in visible_located:
+                        cm = item.to_chat_message()
+                        cm._english_refined = cached_ocr_refined
+                        visible.append(cm)
                     messages, added, vis_to_msg = merge_older_messages_with_alignment(
                         visible, messages
                     )
+                    visited_revs.update(
+                        len(messages) - 1 - m_idx
+                        for m_idx in vis_to_msg.values()
+                        if 0 <= m_idx < len(messages)
+                    )
+                    last_vis_to_msg = dict(vis_to_msg)
                 else:
                     added = False
                 if added:
@@ -2340,6 +2846,7 @@ def _collect_recent_messages_raw(
                             bottom_clip_max_height=cached_bottom_clip_max_h,
                             image_1x=snapshot.image_1x,
                             cg_image=snapshot.cg_image,
+                            include_timestamps=True,
                         )
                     return drifted_ref_located
 
@@ -2354,9 +2861,11 @@ def _collect_recent_messages_raw(
                     nonlocal cached_image_1x, cached_ocr_boxes, viewport_mutated
                     if action_mutated_viewport:
                         viewport_mutated = True
+                        invalidate_pagination_cache()
                     post_sig = _message_area_signature(snapshot.image_1x, message_area)
                     if not _signatures_match(post_sig, cur_sig):
                         viewport_mutated = True
+                        invalidate_pagination_cache()
                         dy_up = 0.0
                         if (
                             pre_img.size == snapshot.image_1x.size
@@ -2617,15 +3126,29 @@ def _collect_recent_messages_raw(
                     last_handled_bar_y = anchor_f_y
                     _record_post_action_drift(v_i, pre_f_img, anchor_f_y, False)
 
-            if will_exhaust:
+            if (
+                pushed_target_above_top
+                and extra_recovery_scrolls < 4
+                and (max_scrolls is None or scrolls < max_scrolls)
+            ):
+                extra_recovery_scrolls += 1
+            elif will_exhaust:
                 exhausted = True
+                scan_completed_cleanly = True
                 break
-            if len(messages) >= stop_count:
-                if pushed_target_above_top and extra_recovery_scrolls < 4:
-                    extra_recovery_scrolls += 1
+            elif len(messages) >= stop_count:
+                oldest_page_idx = max(0, len(messages) - min(page_hi, len(messages)))
+                missing_leading_timestamp = (
+                    max_scrolls is None
+                    and messages
+                    and all(m.time is None for m in messages[: oldest_page_idx + 1])
+                )
+                if missing_leading_timestamp and extra_timestamp_scrolls < 2:
+                    extra_timestamp_scrolls += 1
                 else:
+                    scan_completed_cleanly = True
                     break
-            if max_scrolls is not None and scrolls >= max_scrolls:
+            elif max_scrolls is not None and scrolls >= max_scrolls:
                 break
 
             last_sig = cur_sig
@@ -2647,6 +3170,8 @@ def _collect_recent_messages_raw(
                     upward_lines = _compute_upward_step_units(message_area)
             center = snapshot.rect_to_screen_center(message_area)
     finally:
+        if viewport_mutated:
+            invalidate_pagination_cache()
         if scrolls > 0 or viewport_mutated:
             try:
                 if snapshot_stale:
@@ -2656,21 +3181,107 @@ def _collect_recent_messages_raw(
                         layout = detect_main_window_layout(snapshot.image_1x)
                         if layout.message_area is not None:
                             message_area = layout.message_area
-                _scroll_down_until_bottom(
+                restored_snap, restored_ma = _scroll_down_until_bottom(
                     pid,
                     snapshot,
                     message_area,
                     -upward_sign,
                     max_rounds=max(18, scrolls + 4),
                 )
+                restored_bottom_sig = _message_area_signature(
+                    restored_snap.image_1x, restored_ma
+                )
             except Exception as exc:
+                restored_bottom_sig = None
                 logger.warning(
                     "Best-effort bottom viewport restore failed after upward scan: %s",
                     exc,
                 )
         msg_ctx.__exit__(None, None, None)
 
-    return messages, exhausted
+    if (
+        scan_completed_cleanly
+        and max_scrolls is None
+        and last_resume_image_1x is not None
+        and restored_bottom_sig is not None
+    ):
+        if not viewport_mutated and _signatures_match(
+            restored_bottom_sig, initial_bottom_sig
+        ):
+            done_upper = min(page_hi, len(messages))
+            eng_done = frozenset(
+                len(messages) - 1 - idx
+                for idx, m in enumerate(messages)
+                if m._english_refined
+            )
+            fwd_done = set(prior_forwarded_done_rev)
+            if expand_forwarded and done_upper > page_lo:
+                fwd_done.update(
+                    r for r in range(page_lo, done_upper) if r in visited_revs
+                )
+            v_done = set(prior_voice_done_rev)
+            if transcribe_voice and done_upper > page_lo:
+                v_done.update(
+                    r for r in range(page_lo, done_upper) if r in visited_revs
+                )
+            resume_vis_rev = frozenset(
+                len(messages) - 1 - m_idx
+                for m_idx in last_vis_to_msg.values()
+                if 0 <= m_idx < len(messages)
+            )
+            _PAGINATION_CACHE = _PaginationCheckpoint(
+                created_monotonic=time.monotonic(),
+                env_key=env_key,
+                header_sig=initial_header_sig,
+                bottom_sig=restored_bottom_sig,
+                resume_sig=last_resume_sig,
+                resume_image_1x=last_resume_image_1x,
+                resume_profile=list(last_resume_profile or ()),
+                resume_scrolls=last_resume_scrolls,
+                messages=tuple(replace(m) for m in messages),
+                exhausted=exhausted,
+                english_refined_rev=eng_done,
+                forwarded_done_rev=frozenset(fwd_done),
+                voice_done_rev=frozenset(v_done),
+                resume_visible_rev=resume_vis_rev,
+            )
+        elif viewport_mutated and exhausted:
+            done_upper = min(page_hi, len(messages))
+            eng_done = frozenset(
+                len(messages) - 1 - idx
+                for idx, m in enumerate(messages)
+                if m._english_refined
+            )
+            fwd_done = set(prior_forwarded_done_rev)
+            if expand_forwarded and done_upper > page_lo:
+                fwd_done.update(
+                    r for r in range(page_lo, done_upper) if r in visited_revs
+                )
+            v_done = set(prior_voice_done_rev)
+            if transcribe_voice and done_upper > page_lo:
+                v_done.update(
+                    r for r in range(page_lo, done_upper) if r in visited_revs
+                )
+            _PAGINATION_CACHE = _PaginationCheckpoint(
+                created_monotonic=time.monotonic(),
+                env_key=env_key,
+                header_sig=initial_header_sig,
+                bottom_sig=restored_bottom_sig,
+                resume_sig=restored_bottom_sig,
+                resume_image_1x=last_resume_image_1x,
+                resume_profile=[],
+                resume_scrolls=0,
+                messages=tuple(replace(m) for m in messages),
+                exhausted=True,
+                english_refined_rev=eng_done,
+                forwarded_done_rev=frozenset(fwd_done),
+                voice_done_rev=frozenset(v_done),
+                resume_visible_rev=frozenset(),
+            )
+        elif viewport_mutated:
+            invalidate_pagination_cache()
+
+    return _forward_fill_message_times(messages), exhausted
 
 
 def slice_messages_page(

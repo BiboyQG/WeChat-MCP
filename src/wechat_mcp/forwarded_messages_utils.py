@@ -565,13 +565,15 @@ def has_card_footer_hairline(
             sx = cg_w / float(w)
             sy = cg_h / float(h)
             if sx > 1.2 and sy > 1.2:
-                sub_rect = Quartz.CGRectMake(
+                from .wechat_vision import crop_cgimage
+
+                sub_cg = crop_cgimage(
+                    cg_image,
                     round(x0 * sx),
                     round(y0 * sy),
                     max(1, round((x1 - x0) * sx)),
                     max(1, round((y1 - y0) * sy)),
                 )
-                sub_cg = Quartz.CGImageCreateWithImageInRect(cg_image, sub_rect)
                 if sub_cg is not None:
                     pil_2x = cgimage_to_pil(sub_cg)
                     rgb_2x = pil_2x if pil_2x.mode == "RGB" else pil_2x.convert("RGB")

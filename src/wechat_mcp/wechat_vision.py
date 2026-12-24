@@ -1077,6 +1077,102 @@ def _configured_capture_backend() -> Literal["auto", "cgwindow", "screencapture"
     return "auto"
 
 
+def materialize_cgimage(cg_image: Any) -> Any:
+    """
+    Copy `cg_image` into a standalone tightly-packed (`width * 4` stride) CoreGraphics
+    raster `CGImage` so lazy PNG providers or strided sub-images never expose parent
+    row-stride tail bytes across VM page boundaries inside `CoreImage` / `Vision`.
+    """
+    if cg_image is None:
+        return None
+    try:
+        w_px = int(Quartz.CGImageGetWidth(cg_image))
+        h_px = int(Quartz.CGImageGetHeight(cg_image))
+    except Exception:  # noqa: BLE001
+        return cg_image
+    if w_px <= 0 or h_px <= 0:
+        return cg_image
+    cs = Quartz.CGImageGetColorSpace(cg_image)
+    if cs is None or Quartz.CGColorSpaceGetNumberOfComponents(cs) != 3:
+        cs = Quartz.CGColorSpaceCreateDeviceRGB()
+    row_bytes = w_px * 4
+    ctx = Quartz.CGBitmapContextCreate(
+        None,
+        w_px,
+        h_px,
+        8,
+        row_bytes,
+        cs,
+        Quartz.kCGBitmapByteOrder32Little | Quartz.kCGImageAlphaPremultipliedFirst,
+    )
+    if ctx is None:
+        ctx = Quartz.CGBitmapContextCreate(
+            None,
+            w_px,
+            h_px,
+            8,
+            row_bytes,
+            Quartz.CGColorSpaceCreateDeviceRGB(),
+            Quartz.kCGBitmapByteOrder32Little | Quartz.kCGImageAlphaPremultipliedFirst,
+        )
+    if ctx is None:
+        return cg_image
+    Quartz.CGContextDrawImage(
+        ctx, Quartz.CGRectMake(0.0, 0.0, float(w_px), float(h_px)), cg_image
+    )
+    materialized = Quartz.CGBitmapContextCreateImage(ctx)
+    return materialized if materialized is not None else cg_image
+
+
+def crop_cgimage(
+    cg_image: Any,
+    x: float,
+    y: float,
+    width: float,
+    height: float,
+) -> Any:
+    """
+    Crop `cg_image` to `(x, y, width, height)` in pixel coordinates and materialize
+    strided sub-images (`x > 0` or `bytesPerRow > sub_w * 4`) into a contiguous
+    `sub_w * 4` buffer so `-[CIImage initWithCGImage:options:]` cannot SIGBUS-overread
+    past the final scanline on page-aligned buffers.
+    """
+    if cg_image is None:
+        return None
+    try:
+        full_w = int(Quartz.CGImageGetWidth(cg_image))
+        full_h = int(Quartz.CGImageGetHeight(cg_image))
+    except Exception:  # noqa: BLE001
+        return Quartz.CGImageCreateWithImageInRect(
+            cg_image, Quartz.CGRectMake(x, y, width, height)
+        )
+    if full_w <= 0 or full_h <= 0:
+        return None
+
+    x0 = max(0, min(full_w, int(math.floor(x))))
+    y0 = max(0, min(full_h, int(math.floor(y))))
+    x1 = max(x0, min(full_w, int(math.ceil(x + width))))
+    y1 = max(y0, min(full_h, int(math.ceil(y + height))))
+    sub_w = x1 - x0
+    sub_h = y1 - y0
+    if sub_w <= 0 or sub_h <= 0:
+        return None
+
+    sub_cg = Quartz.CGImageCreateWithImageInRect(
+        cg_image,
+        Quartz.CGRectMake(float(x0), float(y0), float(sub_w), float(sub_h)),
+    )
+    if sub_cg is None:
+        return None
+    try:
+        bpr = int(Quartz.CGImageGetBytesPerRow(sub_cg))
+    except Exception:  # noqa: BLE001
+        return sub_cg
+    if x0 > 0 or bpr > sub_w * 4:
+        return materialize_cgimage(sub_cg)
+    return sub_cg
+
+
 def _capture_cgimage_via_screencapture(window_id: int) -> Any | None:
     """
     Capture `window_id`'s unclipped backing buffer via `/usr/sbin/screencapture -x -o -l`
@@ -1117,9 +1213,10 @@ def _capture_cgimage_via_screencapture(window_id: int) -> Any | None:
         provider = Quartz.CGDataProviderCreateWithCFData(cf_data)
         if provider is None:
             return None
-        return Quartz.CGImageCreateWithPNGDataProvider(
+        png_cg = Quartz.CGImageCreateWithPNGDataProvider(
             provider, None, False, Quartz.kCGRenderingIntentDefault
         )
+        return materialize_cgimage(png_cg) if png_cg is not None else None
     except Exception as exc:  # noqa: BLE001
         logger.debug("screencapture -l fallback failed for window_id=%s: %s", window_id, exc)
         return None
@@ -1946,6 +2043,8 @@ def ocr_region(
     languages: tuple[str, ...] = ("zh-Hans", "zh-Hant", "en-US"),
     min_confidence: float = 0.20,
     uses_language_correction: bool = True,
+    *,
+    refine_english: bool = True,
 ) -> list[OCRTextBox]:
     """
     Run Apple Vision Accurate OCR on a window sub-region (or the entire window)
@@ -1969,13 +2068,13 @@ def ocr_region(
     if region is None:
         sub_cg = snapshot.cg_image
     else:
-        crop_rect = Quartz.CGRectMake(
+        sub_cg = crop_cgimage(
+            snapshot.cg_image,
             target_rect.x * scale_x,
             target_rect.y * scale_y,
             target_rect.width * scale_x,
             target_rect.height * scale_y,
         )
-        sub_cg = Quartz.CGImageCreateWithImageInRect(snapshot.cg_image, crop_rect)
         if sub_cg is None:
             return []
 
@@ -1993,7 +2092,12 @@ def ocr_region(
 
     boxes = _observations_to_boxes(request.results(), target_rect, min_confidence)
     has_cjk = any(lang.startswith(("zh", "yue", "ja", "ko")) for lang in languages)
-    if has_cjk and "en-US" in languages and _needs_english_ocr_refinement(boxes):
+    if (
+        refine_english
+        and has_cjk
+        and "en-US" in languages
+        and _needs_english_ocr_refinement(boxes)
+    ):
         en_request = Vision.VNRecognizeTextRequest.alloc().init()
         en_request.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
         en_request.setRecognitionLanguages_(["en-US"])
