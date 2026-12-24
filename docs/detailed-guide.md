@@ -106,6 +106,7 @@ Tool calls run one at a time. A single lock guards all WeChat window and clipboa
 | --- | --- | --- |
 | `WECHAT_MCP_LOG_DIR` | `logs` under the current working directory | Directory for `wechat_mcp.log`. When the working directory is read-only, the server falls back to `~/Library/Logs/wechat_mcp`. |
 | `WECHAT_MCP_DOWNLOAD_DIR` | `~/Library/Caches/wechat_mcp/downloads` | Default `output_dir` for [`download_chat_media`](#download_chat_media). |
+| `WECHAT_MCP_CAPTURE_BACKEND` | `auto` | Window capture backend (`auto`, `cgwindow`, or `screencapture`). `auto` probes `CGWindowListCreateImage` with a `1.5s` watchdog and stickily switches to `/usr/sbin/screencapture -x -o -l` when macOS 15+/27+ blocks or times out the obsoleted CoreGraphics bridge in unbundled daemon hosts. |
 
 ### Background window-routed execution
 
@@ -118,7 +119,7 @@ Logging goes to two places:
 
 ## Tools
 
-The server exposes fourteen tools: seven that read and seven that send or edit.
+The server exposes fourteen tools: six that read and eight that send, download, or edit.
 
 ### Conventions
 

@@ -1688,4 +1688,245 @@ def test_album_multiframe_scroll_pin_visual_dedup_and_details_comment_index_repl
     assert clicked_pts[0][0] >= col_l + 180.0
 
 
+def test_single_post_album_no_duplicate_on_scrollbar_fade_no_false_emoji_and_three_pin_tiles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import wechat_mcp.moments_navigation as nav_mod
+    import wechat_mcp.moments_workflow as wf_mod
+
+    # 1. Three adjacent `~138pt` `Pin` tiles separated by narrow `4pt` / `2pt` gutters must segment into 3 tiles
+    pin3_img = Image.new("RGB", (1080, 920), (25, 25, 25))
+    _paint_rect(pin3_img, Rect(0, 48, 1080, 240), (88, 118, 148))
+    album_left, split_x, _ = detect_album_column_span(1080.0)
+    t1_x = int(split_x + 12)
+    t2_x = t1_x + 138 + 4  # 4px gutter (previously merged by `> 6` step-2 scan)
+    t3_x = t2_x + 138 + 2  # 2px touching-border gutter (split by valley subdivision)
+    for tx, col in ((t1_x, (165, 80, 60)), (t2_x, (65, 130, 175)), (t3_x, (90, 155, 85))):
+        ImageDraw.Draw(pin3_img).rectangle((tx, 336, tx + 137, 473), fill=col)
+    parsed_3pins = parse_album_frame(
+        pin3_img,
+        [_box("置顶", album_left, 344, 42, 18)],
+        owner_name="Alice",
+    )
+    pinned_only = [p for p in parsed_3pins.posts if p.pinned]
+    assert len(pinned_only) == 3
+    assert [p.pin_index for p in pinned_only] == [0, 1, 2]
+
+    # Workflow must emit all 3 horizontal `Pin` tiles (not deduplicate pin_index=1,2 against pin_index=0 at same y_top)
+    pin3_snap = make_snapshot(pin3_img, window_id=889, title="WeChat (Window)")
+    sess_3p = MomentsSession(22875, 100, "contact", "Alice", 889, 0.0, True, "new_window", None, False)
+    sess_3p.capture_host = lambda: pin3_snap  # type: ignore[method-assign]
+    monkeypatch.setattr(wf_mod, "open_moments_session", lambda _sc, _cn: sess_3p)
+    monkeypatch.setattr(wf_mod, "rewind_moments_to_top", lambda _s: (pin3_snap, 1))
+    monkeypatch.setattr(wf_mod, "close_moments_session", lambda _s: None)
+    monkeypatch.setattr(wf_mod, "target_window_context", _noop_ctx)
+    monkeypatch.setattr(wf_mod, "post_scroll", lambda *_a, **_k: None)
+    monkeypatch.setattr(wf_mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        wf_mod,
+        "ocr_region_banded",
+        lambda *_a, **_k: [_box("置顶", album_left, 344, 42, 18), _box("Only 3 days of Moments are visible", 420, 560, 240, 16)],
+    )
+    res_3p = read_moments_workflow(
+        validate_read_moments_arguments(chat_name="Alice", limit=5, offset=0, include_interactions=False)
+    )
+    assert res_3p["ok"] is True and res_3p["returned_count"] == 3
+
+    # 2. Single-post contact album (`limit=5`, `include_interactions=True`) where:
+    #    - `Details` misses the header text box (so `det_post.author` starts empty with `author_is_emoji=True`),
+    #    - Boundary scroll attempts trigger a transient right-edge overlay scrollbar (`shift_dy == 0` with channel diff > 4).
+    #    Must return `returned_count == 1` (never 3 duplicates!), drill `Details` once, and keep `author_is_emoji` unset.
+    alb_base = Image.new("RGB", (1080, 860), (25, 25, 25))
+    _paint_rect(alb_base, Rect(0, 48, 1080, 232), (88, 118, 148))
+    thumb_r = Rect(split_x + 14, 336, 138, 138)
+    ImageDraw.Draw(alb_base).rectangle(
+        (int(thumb_r.x), int(thumb_r.y), int(thumb_r.right), int(thumb_r.bottom)),
+        fill=(140, 96, 128),
+    )
+    alb_with_scrollbar = alb_base.copy()
+    # Paint bright overlay scrollbar near right edge + mild 1-level hover jitter inside feed
+    ImageDraw.Draw(alb_with_scrollbar).rectangle((1066, 160, 1073, 520), fill=(150, 150, 150))
+    ImageDraw.Draw(alb_with_scrollbar).rectangle((int(split_x + 40), 540, int(split_x + 56), 556), fill=(35, 35, 35))
+
+    s_alb_0 = make_snapshot(alb_base, window_id=888, title="WeChat (Window)")
+    s_alb_1 = make_snapshot(alb_with_scrollbar, window_id=888, title="WeChat (Window)")
+
+    det_single = Image.new("RGB", (1080, 860), (25, 25, 25))
+    col_l, col_r = detect_moments_column_span(det_single, 0.0, 1080.0, [])
+    av = _paint_avatar(det_single, col_l + 8, 118)
+    _paint_dots_pill(det_single, col_r - 40, 232)
+    ImageDraw.Draw(det_single).rectangle(
+        (int(av.right + 12), 182, int(av.right + 180), 218),
+        fill=(140, 96, 128),
+    )
+    s_det = make_snapshot(det_single, window_id=888, title="WeChat (Window)")
+
+    alb_boxes = [
+        _box("12月14日", album_left, 344, 62, 18),
+        _box("没有咪比上海咪更懂魅影", thumb_r.right + 14, 346, 220, 16),
+        _box("Meow for me, My angel of Meowsic！", thumb_r.right + 14, 368, 260, 16),
+    ]
+    # Deliberately omit author header box in Details to reproduce fallback to `base_item.author` ("抖啊抖")
+    det_boxes = [
+        _box("详情", 518, 62, 44, 16),
+        _box("没有咪比上海咪更懂魅影", av.right + 12, 146, 220, 16),
+        _box("Meow for me, My angel of Meowsic！", av.right + 12, 164, 260, 16),
+        _box("2026-12-14 13:54", av.right + 12, 234, 132, 15),
+    ]
+
+    host_frames = [s_alb_0, s_alb_1, s_alb_0, s_alb_1]
+    frame_cursor = 0
+    details_entries = 0
+
+    def next_host_frame() -> WindowSnapshot:
+        nonlocal frame_cursor
+        idx = min(frame_cursor, len(host_frames) - 1)
+        frame_cursor += 1
+        return host_frames[idx]
+
+    def count_enter_details(*_a: Any, **_k: Any) -> tuple[WindowSnapshot, tuple[float, float]]:
+        nonlocal details_entries
+        details_entries += 1
+        return (s_det, (26.0, 70.0))
+
+    sess_1post = MomentsSession(
+        22875, 100, "contact", "抖啊抖", 888, 0.0, True, "new_window", None, False
+    )
+    sess_1post.capture_host = next_host_frame  # type: ignore[method-assign]
+
+    monkeypatch.setattr(wf_mod, "open_moments_session", lambda _sc, _cn: sess_1post)
+    monkeypatch.setattr(wf_mod, "rewind_moments_to_top", lambda _s: (s_alb_0, 1))
+    monkeypatch.setattr(wf_mod, "close_moments_session", lambda _s: None)
+    monkeypatch.setattr(wf_mod, "enter_album_item_details", count_enter_details)
+    monkeypatch.setattr(wf_mod, "return_from_details_to_album", lambda *_a, **_k: s_alb_0)
+    monkeypatch.setattr(wf_mod, "target_window_context", _noop_ctx)
+    monkeypatch.setattr(wf_mod, "post_scroll", lambda *_a, **_k: None)
+    monkeypatch.setattr(wf_mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        wf_mod,
+        "ocr_region_banded",
+        lambda s, *_a, **_k: det_boxes if s is s_det else alb_boxes,
+    )
+
+    res = read_moments_workflow(
+        validate_read_moments_arguments(
+            chat_name="抖啊抖",
+            scope="contact",
+            limit=5,
+            offset=0,
+            include_interactions=True,
+        )
+    )
+    assert res["ok"] is True
+    assert res["returned_count"] == 1
+    assert res["has_more"] is False
+    assert details_entries == 1
+    m0 = res["moments"][0]
+    assert m0["author"] == "抖啊抖"
+    assert "author_is_emoji" not in m0
+    assert m0["time"] == "2026-12-14 13:54"
+
+    # 3. Contacts-tab `moments_open_failed` falls through gracefully instead of aborting,
+    #    whereas `moments_unavailable` (`Chats Only`) still propagates immediately.
+    restored_slots: list[bool] = []
+    main_img = Image.new("RGB", (920, 680), (25, 25, 25))
+    main_snap = make_snapshot(main_img, window_id=100, title="Weixin")
+    fake_layout = type(
+        "_L",
+        (),
+        {
+            "nav_rail": Rect(0, 0, 60, 680),
+            "sidebar_list": Rect(60, 0, 220, 680),
+        },
+    )()
+
+    monkeypatch.setattr(nav_mod, "find_wechat_window_by_id", lambda _p, _w: {"window_id": 100, "title": "Weixin", "bounds": main_snap.bounds})
+    monkeypatch.setattr(nav_mod, "capture_window", lambda _w: main_snap)
+    monkeypatch.setattr(nav_mod, "detect_main_window_layout", lambda _im: fake_layout)
+    monkeypatch.setattr(nav_mod, "_detect_nav_rail_icon_slots", lambda _im: [(30.0, 110.0, True), (30.0, 160.0, False)])
+    monkeypatch.setattr(nav_mod, "get_upward_scroll_sign", lambda *_a: 1)
+    monkeypatch.setattr(nav_mod, "target_window_context", _noop_ctx)
+    monkeypatch.setattr(nav_mod, "passive_click_context", lambda: _noop_ctx())
+    monkeypatch.setattr(nav_mod, "click_screen_point", lambda *_a: None)
+    monkeypatch.setattr(nav_mod, "post_scroll", lambda *_a: None)
+    monkeypatch.setattr(nav_mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(nav_mod, "ocr_region", lambda *_a: [_box("抖啊抖", 96, 140, 64, 18)])
+    monkeypatch.setattr(nav_mod, "ocr_region_banded", lambda *_a: [_box("朋友圈", 340, 260, 52, 18)])
+    monkeypatch.setattr(nav_mod, "_restore_nav_slot", lambda _p, _m, _o, sw: restored_slots.append(sw))
+    orig_click_moments_row = nav_mod._click_moments_row_and_wait_album
+    monkeypatch.setattr(
+        nav_mod,
+        "_click_moments_row_and_wait_album",
+        lambda *_a, **_k: (_ for _ in ()).throw(MomentsError("moments_open_failed", "did not open")),
+    )
+
+    fallback_res = nav_mod._try_open_contact_album_via_contacts_tab(22875, 100, "抖啊抖")
+    assert fallback_res == (None, None, False)
+    assert restored_slots == [True]
+
+    # 4. Details short emoji-author post with steel-blue location ("上海 · 静安寺") or likes ("♡ Alice")
+    #    must NOT swallow caption or misclassify location/likes as `author`!
+    det_emoji_img = Image.new("RGB", (1080, 720), (25, 25, 25))
+    cl_e, cr_e = detect_moments_column_span(det_emoji_img, 0.0, 1080.0, [])
+    av_e = _paint_avatar(det_emoji_img, cl_e + 8, 110)
+    loc_box = _box("上海 · 静安寺", av_e.right + 12, 160, 96, 14)
+    like_box = _box("♡ Alice, Bob", cl_e + 16, 208, 110, 15)
+    _paint_steel_blue_box(det_emoji_img, loc_box.rect)
+    _paint_steel_blue_box(det_emoji_img, like_box.rect)
+    _paint_dots_pill(det_emoji_img, cr_e - 40, 182)
+    parsed_det_emoji = parse_timeline_or_details_frame(
+        det_emoji_img,
+        [
+            _box("详情", 518, 62, 44, 16),
+            _box("好天气出去走走", av_e.right + 12, 138, 128, 16),
+            loc_box,
+            _box("2026-12-23 15:20", av_e.right + 12, 184, 128, 15),
+            like_box,
+        ],
+        is_details=True,
+    )
+    assert len(parsed_det_emoji.posts) == 1
+    p_em = parsed_det_emoji.posts[0]
+    assert p_em.author == ""
+    assert p_em.author_is_emoji is True
+    assert p_em.text == "好天气出去走走"
+    assert p_em.location == "上海 · 静安寺"
+    assert p_em.likes == ["Alice", "Bob"]
+
+    # 5. `close_moments_session` restores SLPS key focus to `main_wid`, and `_click_moments_row_and_wait_album`
+    #    with `host_is_popover=True` pins `host_wid` (not `main_wid`) passively so layer==0 profile cards work.
+    slps_restored: list[tuple[int, int]] = []
+    monkeypatch.setattr(nav_mod, "require_foreground_session", _noop_ctx)
+    monkeypatch.setattr(nav_mod, "_close_moments_aux_window", lambda *_a: None)
+    monkeypatch.setattr(nav_mod, "is_routed_backend_available", lambda: True)
+    monkeypatch.setattr(nav_mod, "is_live_wechat_pid", lambda _pid: True)
+    monkeypatch.setattr(nav_mod, "ensure_slps_key_window", lambda p, w: slps_restored.append((p, w)) or True)
+    close_moments_session(
+        MomentsSession(22875, 100, "contact", "抖啊抖", 888, 0.0, True, "new_window", None, False)
+    )
+    assert slps_restored == [(22875, 100)]
+
+    pinned_targets: list[tuple[int, int]] = []
+
+    @contextmanager
+    def record_target_ctx(p: int, w: int):
+        pinned_targets.append((p, w))
+        yield
+
+    monkeypatch.setattr(nav_mod, "target_window_context", record_target_ctx)
+    monkeypatch.setattr(nav_mod, "_snapshot_existing_aux_windows", lambda *_a, **_k: ({100, 250}, {}))
+    monkeypatch.setattr(
+        nav_mod,
+        "_poll_opened_album_window",
+        lambda *_a, **_k: ({"window_id": 888, "title": "WeChat (Window)", "bounds": Rect(0, 0, 800, 900)}, "new_window"),
+    )
+    card_snap = make_snapshot(Image.new("RGB", (300, 420), (30, 30, 30)), window_id=250, title="")
+    orig_click_moments_row(
+        22875, 100, 250, card_snap, _box("朋友圈", 24, 230, 48, 16), host_is_popover=True
+    )
+    assert pinned_targets == [(22875, 250)]
+
+
+
+
 

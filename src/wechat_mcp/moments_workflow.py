@@ -70,12 +70,26 @@ class _SeenPostTrack:
     y_top: float
     y_bot: float
     post: ParsedMomentPost
+    album_post: ParsedMomentPost | None = None
 
 
 def _scroll_region_for_session(session: MomentsSession, snap: WindowSnapshot) -> Rect:
     x0 = session.pane_x + 12.0
-    w = max(160.0, snap.bounds.width - x0 - 20.0)
+    # Exclude the rightmost 36pt so transient macOS overlay scrollbars never pollute stationary checks
+    w = max(160.0, snap.bounds.width - x0 - 36.0)
     return Rect(x0, 84.0, w, max(180.0, snap.bounds.height - 96.0))
+
+
+def _is_scroll_stationary(prev_sig: bytes, next_sig: bytes, shift_dy: int) -> bool:
+    """
+    Detect a 0px boundary scroll even when macOS fades an overlay scrollbar or cursor
+    hover highlight (`shift_dy == 0` with small mean signature delta).
+    """
+    if signatures_match(next_sig, prev_sig):
+        return True
+    return shift_dy == 0 and signatures_match(
+        next_sig, prev_sig, max_mean_diff=0.45, max_channel_diff=24
+    )
 
 
 def _scroll_cursor_for_session(session: MomentsSession, snap: WindowSnapshot) -> tuple[float, float]:
@@ -201,7 +215,11 @@ def _enrich_post_from_details(
                     existing_keys[key].row_rect = c.row_rect
                     existing_keys[key].colon_x = c.colon_x
 
-    det_post.author = det_post.author or base_item.author
+    if not det_post.author and base_item.author:
+        det_post.author = base_item.author
+        det_post.author_is_emoji = base_item.author_is_emoji
+    elif det_post.author and re.search(r"[\w\u4e00-\u9fff]", det_post.author):
+        det_post.author_is_emoji = False
     det_post.pinned = base_item.pinned
     det_post.pin_index = base_item.pin_index
     det_post.location = det_post.location or base_item.location
@@ -368,7 +386,7 @@ def _read_timeline_moments(
         shift_dy = estimate_vertical_shift(prev_prof, next_prof, max_shift_ratio=0.72)
         next_sig = compute_region_signature(next_snap.image_1x, next_sr, grid_size=(48, 48))
 
-        if signatures_match(next_sig, prev_sig):
+        if _is_scroll_stationary(prev_sig, next_sig, shift_dy):
             stationary_steps += 1
             snap = next_snap
             if stationary_steps >= 2:
@@ -431,12 +449,26 @@ def _read_album_moments(
 
             dup = False
             for tr in seen_tracks:
+                ref_album = tr.album_post if tr.album_post is not None else tr.post
                 overlap_y = min(tr.y_bot, item.card_bottom) - max(tr.y_top, item.card_top)
                 min_h = max(1.0, min(tr.y_bot - tr.y_top, item.card_bottom - item.card_top))
+                same_pin_slot = (
+                    (item.pinned and ref_album.pinned and item.pin_index == ref_album.pin_index)
+                    or (not item.pinned and not ref_album.pinned)
+                )
                 if (
-                    (abs(tr.y_top - item.card_top) <= 26.0 and abs(tr.post.card_bottom - tr.post.card_top - (item.card_bottom - item.card_top)) <= 40.0 and (not item.pinned or tr.post.pinned))
-                    or ((overlap_y / min_h) >= 0.58 and not item.pinned)
-                    or (not item.pinned and not tr.post.pinned and item.time == tr.post.time and _same_moment_identity(tr.post, item, is_album=True))
+                    (
+                        same_pin_slot
+                        and abs(tr.y_top - item.card_top) <= 28.0
+                        and abs((ref_album.card_bottom - ref_album.card_top) - (item.card_bottom - item.card_top)) <= 40.0
+                    )
+                    or ((overlap_y / min_h) >= 0.55 and not item.pinned and not ref_album.pinned)
+                    or (
+                        not item.pinned
+                        and not ref_album.pinned
+                        and item.time == ref_album.time
+                        and _same_moment_identity(ref_album, item, is_album=True)
+                    )
                 ):
                     dup = True
                     break
@@ -449,7 +481,7 @@ def _read_album_moments(
                 and _same_moment_identity(p, item, is_album=True)
                 for p in pinned_fingerprints
             ):
-                seen_tracks.append(_SeenPostTrack(item.card_top, item.card_bottom, item))
+                seen_tracks.append(_SeenPostTrack(item.card_top, item.card_bottom, item, album_post=item))
                 continue
 
             if item.pinned:
@@ -473,10 +505,34 @@ def _read_album_moments(
                     finally:
                         snap = return_from_details_to_album(session, back_pt)
 
+            # Post-Details identity guard: even if scroll tracking drifted before Details,
+            # never emit a post whose resolved Details timestamp + caption/media matches an existing item
+            if final_item is not item:
+                if not final_item.pinned and any(
+                    _same_moment_identity(p, final_item, is_album=False)
+                    for p in pinned_fingerprints
+                ):
+                    seen_tracks.append(
+                        _SeenPostTrack(item.card_top, item.card_bottom, final_item, album_post=item)
+                    )
+                    continue
+                if any(
+                    existing.pinned == final_item.pinned
+                    and existing.time == final_item.time
+                    and _same_moment_identity(existing, final_item, is_album=False)
+                    for existing in collected
+                ):
+                    seen_tracks.append(
+                        _SeenPostTrack(item.card_top, item.card_bottom, final_item, album_post=item)
+                    )
+                    continue
+
             if final_item.pinned and final_item is not item:
                 pinned_fingerprints.append(final_item)
             collected.append(final_item)
-            seen_tracks.append(_SeenPostTrack(item.card_top, item.card_bottom, final_item))
+            seen_tracks.append(
+                _SeenPostTrack(item.card_top, item.card_bottom, final_item, album_post=item)
+            )
             if len(collected) >= target_total:
                 break
 
@@ -503,7 +559,7 @@ def _read_album_moments(
         shift_dy = estimate_vertical_shift(prev_prof, next_prof, max_shift_ratio=0.72)
         next_sig = compute_region_signature(next_snap.image_1x, next_sr, grid_size=(48, 48))
 
-        if signatures_match(next_sig, prev_sig):
+        if _is_scroll_stationary(prev_sig, next_sig, shift_dy):
             stationary_steps += 1
             snap = next_snap
         else:
@@ -722,7 +778,8 @@ def _locate_target_moment_for_interaction(
             next_snap = session.capture_host()
             next_sr = _scroll_region_for_session(session, next_snap)
             shift_dy = estimate_vertical_shift(prev_prof, compute_row_profile(next_snap.image_1x, next_sr), max_shift_ratio=0.72)
-            if signatures_match(compute_region_signature(next_snap.image_1x, next_sr, grid_size=(48, 48)), prev_sig):
+            next_sig = compute_region_signature(next_snap.image_1x, next_sr, grid_size=(48, 48))
+            if _is_scroll_stationary(prev_sig, next_sig, shift_dy):
                 stationary += 1
             else:
                 stationary = 0
@@ -762,7 +819,13 @@ def _locate_target_moment_for_interaction(
                 if item.card_bottom > snap.bounds.height - 14.0 and parsed_alb.visibility_notice is None and stationary < 2:
                     continue
                 if any(
-                    (abs(tr.y_top - item.card_top) <= 26.0 and (not item.pinned or tr.post.pinned))
+                    (
+                        abs(tr.y_top - item.card_top) <= 26.0
+                        and (
+                            (item.pinned and tr.post.pinned and item.pin_index == tr.post.pin_index)
+                            or (not item.pinned and not tr.post.pinned)
+                        )
+                    )
                     or (not item.pinned and not tr.post.pinned and item.time == tr.post.time and _same_moment_identity(tr.post, item, is_album=True))
                     for tr in seen_tracks
                 ):
@@ -833,7 +896,8 @@ def _locate_target_moment_for_interaction(
             next_snap = session.capture_host()
             next_sr = _scroll_region_for_session(session, next_snap)
             shift_dy = estimate_vertical_shift(prev_prof, compute_row_profile(next_snap.image_1x, next_sr), max_shift_ratio=0.72)
-            if signatures_match(compute_region_signature(next_snap.image_1x, next_sr, grid_size=(48, 48)), prev_sig):
+            next_sig = compute_region_signature(next_snap.image_1x, next_sr, grid_size=(48, 48))
+            if _is_scroll_stationary(prev_sig, next_sig, shift_dy):
                 stationary += 1
             else:
                 stationary = 0

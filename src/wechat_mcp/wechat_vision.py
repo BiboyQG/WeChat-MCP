@@ -4,8 +4,13 @@ from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 import math
 from operator import sub
+import os
+from pathlib import Path
 import re
-from typing import Any, Never
+import subprocess
+import tempfile
+import threading
+from typing import Any, Literal, Never
 
 import Quartz
 import Vision
@@ -777,8 +782,8 @@ def estimate_vertical_shift(
     return best_dy
 
 
-def _query_window_sharing_state(window_id: int) -> int | None:
-    """Query live `kCGWindowSharingState` for `window_id` from WindowServer (`0` = `kCGWindowSharingNone`)."""
+def _query_window_info_entry(window_id: int) -> dict[str, Any] | None:
+    """Query live WindowServer metadata dictionary for `window_id`, or `None` if absent."""
     raw_windows = (
         Quartz.CGWindowListCopyWindowInfo(
             Quartz.kCGWindowListOptionIncludingWindow, window_id
@@ -787,9 +792,17 @@ def _query_window_sharing_state(window_id: int) -> int | None:
     )
     for win in raw_windows:
         if win.get("kCGWindowNumber") == window_id:
-            raw_state = win.get("kCGWindowSharingState")
-            return None if raw_state is None else int(raw_state)
+            return dict(win)
     return None
+
+
+def _query_window_sharing_state(window_id: int) -> int | None:
+    """Query live `kCGWindowSharingState` for `window_id` from WindowServer (`0` = `kCGWindowSharingNone`)."""
+    entry = _query_window_info_entry(window_id)
+    if entry is None:
+        return None
+    raw_state = entry.get("kCGWindowSharingState")
+    return None if raw_state is None else int(raw_state)
 
 
 def _inspect_wechat_app_window_state(pid: int) -> tuple[bool, bool, bool]:
@@ -1041,11 +1054,220 @@ def _raise_window_sharing_disabled(window_id: int, bounds: Rect) -> Never:
     )
 
 
+_SCREENCAPTURE_BIN = "/usr/sbin/screencapture"
+_CGWINDOW_PROBE_TIMEOUT_SEC = 1.5
+_SCREENCAPTURE_TIMEOUT_SEC = 5.0
+_capture_backend_lock = threading.Lock()
+_cgwindow_backend_state: Literal["untested", "ok", "fallback_screencapture"] = "untested"
+_cgwindow_tested_fn: Any = None
+
+
+def _reset_capture_backend_state() -> None:
+    """Reset sticky capture-backend auto-detection state (used by unit tests)."""
+    global _cgwindow_backend_state, _cgwindow_tested_fn
+    with _capture_backend_lock:
+        _cgwindow_backend_state = "untested"
+        _cgwindow_tested_fn = None
+
+
+def _configured_capture_backend() -> Literal["auto", "cgwindow", "screencapture"]:
+    raw = os.environ.get("WECHAT_MCP_CAPTURE_BACKEND", "auto").strip().lower()
+    if raw in ("cgwindow", "screencapture"):
+        return raw  # type: ignore[return-value]
+    return "auto"
+
+
+def _capture_cgimage_via_screencapture(window_id: int) -> Any | None:
+    """
+    Capture `window_id`'s unclipped backing buffer via `/usr/sbin/screencapture -x -o -l`
+    and decode it into an in-memory `CGImageRef` before unlinking the temporary PNG.
+
+    Used on macOS 15+ / 27+ environments where CoreGraphics's obsoleted
+    `CGWindowListCreateImage` ScreenCaptureKit XPC bridge hangs for ~30s and returns
+    `None` inside unbundled CLI / daemon MCP host processes.
+    """
+    fd, tmp_name = tempfile.mkstemp(prefix=f"wechat_mcp_win_{window_id}_", suffix=".png")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        cp = subprocess.run(
+            [
+                _SCREENCAPTURE_BIN,
+                "-x",
+                "-o",
+                "-l",
+                str(window_id),
+                "-t",
+                "png",
+                str(tmp_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=_SCREENCAPTURE_TIMEOUT_SEC,
+            check=False,
+        )
+        if cp.returncode != 0 or not tmp_path.is_file():
+            return None
+        png_bytes = tmp_path.read_bytes()
+        if not png_bytes:
+            return None
+        cf_data = Quartz.CFDataCreate(None, png_bytes, len(png_bytes))
+        if cf_data is None:
+            return None
+        provider = Quartz.CGDataProviderCreateWithCFData(cf_data)
+        if provider is None:
+            return None
+        return Quartz.CGImageCreateWithPNGDataProvider(
+            provider, None, False, Quartz.kCGRenderingIntentDefault
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("screencapture -l fallback failed for window_id=%s: %s", window_id, exc)
+        return None
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _call_cgwindow_create_image_with_timeout(
+    create_fn: Callable[..., Any],
+    window_id: int,
+    timeout_sec: float,
+) -> tuple[Any | None, bool]:
+    """
+    Run `CGWindowListCreateImage` in a daemon thread on first probe so a 30s macOS 27+
+    ScreenCaptureKit bridge hang fails over to `screencapture -l` within `timeout_sec`.
+    Returns `(cg_image, timed_out)`.
+    """
+    box: list[Any] = [None]
+    err_box: list[BaseException] = []
+
+    def _worker() -> None:
+        try:
+            box[0] = create_fn(
+                Quartz.CGRectNull,
+                Quartz.kCGWindowListOptionIncludingWindow,
+                window_id,
+                Quartz.kCGWindowImageBoundsIgnoreFraming,
+            )
+        except BaseException as exc:  # noqa: BLE001
+            err_box.append(exc)
+
+    t = threading.Thread(
+        target=_worker,
+        name=f"cgwindow-probe-{window_id}",
+        daemon=True,
+    )
+    t.start()
+    t.join(timeout=timeout_sec)
+    if t.is_alive():
+        return (None, True)
+    if err_box:
+        raise err_box[0]
+    return (box[0], False)
+
+
+def _capture_window_cgimage(window_id: int, bounds: Rect) -> Any:
+    """
+    Capture `window_id` as a `CGImage`, probing `CGWindowListCreateImage` with a fast
+    watchdog on first use and stickily switching to `screencapture -x -o -l` when the
+    obsoleted CoreGraphics bridge times out or returns `None` on a live sharable window.
+    """
+    global _cgwindow_backend_state, _cgwindow_tested_fn
+    mode = _configured_capture_backend()
+    if mode == "screencapture":
+        cg_sc = _capture_cgimage_via_screencapture(window_id)
+        if cg_sc is not None:
+            return cg_sc
+        if _query_window_sharing_state(window_id) == 0:
+            _raise_window_sharing_disabled(window_id, bounds)
+        raise RuntimeError(
+            f"screencapture -l failed for window_id={window_id} ({bounds})"
+        )
+
+    create_fn = Quartz.CGWindowListCreateImage
+    if mode == "cgwindow":
+        cg_only = create_fn(
+            Quartz.CGRectNull,
+            Quartz.kCGWindowListOptionIncludingWindow,
+            window_id,
+            Quartz.kCGWindowImageBoundsIgnoreFraming,
+        )
+        if cg_only is None:
+            if _query_window_sharing_state(window_id) == 0:
+                _raise_window_sharing_disabled(window_id, bounds)
+            raise RuntimeError(
+                f"CGWindowListCreateImage failed for window_id={window_id} ({bounds})"
+            )
+        return cg_only
+
+    with _capture_backend_lock:
+        if _cgwindow_tested_fn is not create_fn:
+            _cgwindow_backend_state = "untested"
+            _cgwindow_tested_fn = create_fn
+        state = _cgwindow_backend_state
+
+    if state == "fallback_screencapture":
+        cg_fb = _capture_cgimage_via_screencapture(window_id)
+        if cg_fb is not None:
+            return cg_fb
+        if _query_window_sharing_state(window_id) == 0:
+            _raise_window_sharing_disabled(window_id, bounds)
+        raise RuntimeError(
+            f"screencapture -l fallback failed for window_id={window_id} ({bounds})"
+        )
+
+    timed_out = False
+    if state == "untested":
+        cg_image, timed_out = _call_cgwindow_create_image_with_timeout(
+            create_fn, window_id, _CGWINDOW_PROBE_TIMEOUT_SEC
+        )
+        if cg_image is not None:
+            with _capture_backend_lock:
+                if _cgwindow_tested_fn is create_fn:
+                    _cgwindow_backend_state = "ok"
+            return cg_image
+    else:
+        cg_image = create_fn(
+            Quartz.CGRectNull,
+            Quartz.kCGWindowListOptionIncludingWindow,
+            window_id,
+            Quartz.kCGWindowImageBoundsIgnoreFraming,
+        )
+        if cg_image is not None:
+            return cg_image
+
+    win_entry = _query_window_info_entry(window_id)
+    if win_entry is not None:
+        raw_sh = win_entry.get("kCGWindowSharingState")
+        if raw_sh is not None and int(raw_sh) == 0:
+            _raise_window_sharing_disabled(window_id, bounds)
+
+    if timed_out or win_entry is not None:
+        cg_sc = _capture_cgimage_via_screencapture(window_id)
+        if cg_sc is not None:
+            with _capture_backend_lock:
+                if _cgwindow_tested_fn is create_fn:
+                    _cgwindow_backend_state = "fallback_screencapture"
+            logger.info(
+                "Switched window capture backend to screencapture -l (reason=%s, window_id=%d)",
+                "cgwindow_timeout" if timed_out else "cgwindow_nil",
+                window_id,
+            )
+            return cg_sc
+
+    raise RuntimeError(
+        f"CGWindowListCreateImage failed for window_id={window_id} ({bounds})"
+    )
+
+
 def capture_window(window_info: dict[str, Any]) -> WindowSnapshot:
     """
     Capture a single WeChat window's full unclipped backing buffer by CGWindowID via
-    `Quartz.CGRectNull` so multi-monitor negative coordinates, overlapping windows,
-    and off-edge / Stage Manager / Show Desktop positions never clip the frame.
+    `Quartz.CGRectNull` (automatically falling back to `screencapture -x -o -l` when
+    `CGWindowListCreateImage` hangs or returns `None` on macOS 15+/27+) so multi-monitor
+    negative coordinates, overlapping windows, and off-edge positions never clip the frame.
     """
     ensure_screen_recording_permission()
     bounds: Rect = window_info["bounds"]
@@ -1053,18 +1275,7 @@ def capture_window(window_info: dict[str, Any]) -> WindowSnapshot:
     if window_info.get("sharing_state") == 0:
         _raise_window_sharing_disabled(window_id, bounds)
 
-    cg_image = Quartz.CGWindowListCreateImage(
-        Quartz.CGRectNull,
-        Quartz.kCGWindowListOptionIncludingWindow,
-        window_id,
-        Quartz.kCGWindowImageBoundsIgnoreFraming,
-    )
-    if cg_image is None:
-        if _query_window_sharing_state(window_id) == 0:
-            _raise_window_sharing_disabled(window_id, bounds)
-        raise RuntimeError(
-            f"CGWindowListCreateImage failed for window_id={window_id} ({bounds})"
-        )
+    cg_image = _capture_window_cgimage(window_id, bounds)
 
     pil_native = cgimage_to_pil(cg_image)
     target_w = max(1, int(round(bounds.width)))

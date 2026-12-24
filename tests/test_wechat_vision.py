@@ -1294,3 +1294,97 @@ def test_find_main_wechat_window_diagnoses_hidden_minimized_and_other_space(
     assert chosen["window_id"] == 501
 
 
+def test_capture_window_screencapture_fallback_on_nil_or_timeout_and_sharing_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    from pathlib import Path
+    import subprocess
+    import threading
+    import wechat_mcp.wechat_vision as wv
+    from wechat_mcp.wechat_errors import WeChatOperationError
+
+    monkeypatch.setattr(wv.Quartz, "CGPreflightScreenCaptureAccess", lambda: True)
+    monkeypatch.delenv("WECHAT_MCP_CAPTURE_BACKEND", raising=False)
+    bounds = Rect(x=42.0, y=67.0, width=260.0, height=180.0)
+
+    # 1. Verify _capture_cgimage_via_screencapture decodes PNG into in-memory CGImage and unlinks temp file
+    created_tmp_paths: list[Path] = []
+
+    def fake_screencapture_run(cmd, **_kwargs):
+        out_png = Path(cmd[-1])
+        created_tmp_paths.append(out_png)
+        img = Image.new("RGB", (520, 360), (24, 92, 168))
+        img.save(out_png, format="PNG")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(wv.subprocess, "run", fake_screencapture_run)
+    cg_from_png = wv._capture_cgimage_via_screencapture(239)
+    assert cg_from_png is not None
+    assert len(created_tmp_paths) == 1
+    assert not created_tmp_paths[0].exists()
+    decoded_pil = wv.cgimage_to_pil(cg_from_png)
+    assert decoded_pil.size == (520, 360)
+    r0, g0, b0 = decoded_pil.getpixel((10, 10))
+    assert abs(r0 - 24) <= 2 and abs(g0 - 92) <= 2 and abs(b0 - 168) <= 2
+
+    # 2. CGWindowListCreateImage returns None on sharable window -> sticky fallback to screencapture
+    wv._reset_capture_backend_state()
+    cg_calls = 0
+
+    def nil_cgwindow(*_args):
+        nonlocal cg_calls
+        cg_calls += 1
+        return None
+
+    monkeypatch.setattr(wv.Quartz, "CGWindowListCreateImage", nil_cgwindow)
+    monkeypatch.setattr(
+        wv.Quartz,
+        "CGWindowListCopyWindowInfo",
+        lambda _opts, wid: [{"kCGWindowNumber": wid, "kCGWindowSharingState": 1}],
+    )
+    snap1 = wv.capture_window({"window_id": 239, "title": "Weixin", "bounds": bounds})
+    snap2 = wv.capture_window({"window_id": 239, "title": "Weixin", "bounds": bounds})
+    assert snap1.image_1x.size == (260, 180)
+    assert snap2.image_1x.size == (260, 180)
+    # Second call used sticky screencapture backend without calling CGWindowListCreateImage again
+    assert cg_calls == 1
+    assert len(created_tmp_paths) == 3
+
+    # 3. CGWindowListCreateImage hangs past probe timeout -> fast failover without 30s block
+    wv._reset_capture_backend_state()
+    release_evt = threading.Event()
+    monkeypatch.setattr(wv, "_CGWINDOW_PROBE_TIMEOUT_SEC", 0.05)
+
+    def hanging_cgwindow(*_args):
+        release_evt.wait(timeout=0.5)
+        return None
+
+    monkeypatch.setattr(wv.Quartz, "CGWindowListCreateImage", hanging_cgwindow)
+    try:
+        snap_timeout = wv.capture_window(
+            {"window_id": 239, "title": "Weixin", "bounds": bounds}
+        )
+        assert snap_timeout.image_1x.size == (260, 180)
+        assert wv._cgwindow_backend_state == "fallback_screencapture"
+    finally:
+        release_evt.set()
+
+    # 4. kCGWindowSharingState == 0 still raises window_sharing_disabled without invoking screencapture
+    wv._reset_capture_backend_state()
+    sc_before = len(created_tmp_paths)
+    monkeypatch.setattr(wv.Quartz, "CGWindowListCreateImage", lambda *_a: None)
+    monkeypatch.setattr(
+        wv.Quartz,
+        "CGWindowListCopyWindowInfo",
+        lambda _opts, wid: [{"kCGWindowNumber": wid, "kCGWindowSharingState": 0}],
+    )
+    with pytest.raises(WeChatOperationError) as exc_sh0:
+        wv.capture_window({"window_id": 239, "title": "Weixin", "bounds": bounds})
+    assert exc_sh0.value.error_code == "window_sharing_disabled"
+    assert len(created_tmp_paths) == sc_before
+    wv._reset_capture_backend_state()
+    assert os.environ.get("WECHAT_MCP_CAPTURE_BACKEND") is None
+
+
+

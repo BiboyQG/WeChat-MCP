@@ -1339,6 +1339,10 @@ def _parse_post_slice(
                 ):
                     return None
 
+    post_dots = next(
+        (d for d in dots_list if y_top + 12.0 <= d.center[1] <= y_bot + 4.0),
+        None,
+    )
     author = ""
     author_is_emoji = False
     content_y0 = y_top
@@ -1346,24 +1350,53 @@ def _parse_post_slice(
         hdr_boxes = [
             b
             for b in _merge_row_boxes(slice_boxes)
-            if avatar_rect.y - 6.0 <= b.rect.center[1] <= avatar_rect.y + 20.0
+            if avatar_rect.y - 8.0 <= b.rect.center[1] <= avatar_rect.y + 24.0
             and body_left - 6.0 <= b.rect.x <= col_right - 120.0
         ]
         if hdr_boxes and _is_steel_blue_box(image_1x, hdr_boxes[0].rect):
             author = hdr_boxes[0].text.strip()
             content_y0 = hdr_boxes[0].rect.bottom + 2.0
-        elif hdr_boxes and len(hdr_boxes) == 1 and hdr_boxes[0].rect.y <= avatar_rect.y + 8.0:
+        elif (
+            hdr_boxes
+            and len(hdr_boxes) == 1
+            and hdr_boxes[0].rect.y <= avatar_rect.y + 16.0
+            and _TIMELINE_TIME_RE.match(hdr_boxes[0].text.strip()) is None
+        ):
             author = hdr_boxes[0].text.strip()
             content_y0 = hdr_boxes[0].rect.bottom + 2.0
+        elif is_details:
+            body_rows = [
+                b
+                for b in _merge_row_boxes(slice_boxes)
+                if b.rect.y >= 74.0 and b.rect.x >= body_left - 8.0
+            ]
+            hdr_y_cap = min(
+                avatar_rect.bottom + 6.0,
+                (post_dots.y - 18.0) if post_dots is not None else (y_bot - 24.0),
+            )
+            top_b = body_rows[0] if body_rows else None
+            top_txt = top_b.text.strip() if top_b is not None else ""
+            if (
+                top_b is not None
+                and top_b.rect.y <= hdr_y_cap
+                and top_b.rect.x <= col_right - 100.0
+                and top_txt
+                and not top_txt.startswith(("♡", "❤", "♥", "http://", "https://"))
+                and not any(sep in top_txt for sep in ("·", "•", "・"))
+                and top_txt.lower() not in (_FULL_TEXT_LABELS | _COLLAPSE_LABELS)
+                and _TIMELINE_TIME_RE.match(top_txt) is None
+                and _is_steel_blue_box(image_1x, top_b.rect)
+            ):
+                author = top_txt
+                content_y0 = top_b.rect.bottom + 2.0
+            else:
+                author = ""
+                author_is_emoji = True
+                content_y0 = avatar_rect.y + 20.0
         else:
             author = ""
             author_is_emoji = True
             content_y0 = avatar_rect.y + 20.0
-
-    post_dots = next(
-        (d for d in dots_list if y_top + 12.0 <= d.center[1] <= y_bot + 4.0),
-        None,
-    )
     merged_lines = _merge_row_boxes(
         [b for b in slice_boxes if b.rect.x >= body_left - 10.0], max_gap=14.0
     )
@@ -1811,22 +1844,49 @@ def parse_album_frame(
         next_non_pin = next((a[0] for a in anchors if not a[2] and a[0] > pin_anchor[0] + 30.0), float( pin_y0 + 170 ))
         pin_y1 = min(ry1, int(min(pin_y0 + 175.0, next_non_pin - 18.0)))
         non_pin_y0 = max(ry0, pin_y1 + 8)
-        # Segment horizontal square tiles (`~140x140`) across `[rx0 .. rx1 - 36]`
+        # Segment horizontal square tiles (`~136..145pt`, separated by `4..8pt` gutters) across `[rx0 .. rx1 - 32]`
+        bg_rgb = (bg_r, bg_g, bg_b)
+        col_hit_counts: dict[int, int] = {}
         active_cols: list[int] = []
-        for xx in range(rx0, max(rx0 + 1, rx1 - 32), 2):
+        for xx in range(rx0, max(rx0 + 1, rx1 - 32)):
             col_hits = sum(
                 1
-                for yy in range(pin_y0, pin_y1, 4)
-                if max(abs(px[xx, yy][i] - bg_r) for i in range(3)) >= 7
+                for yy in range(pin_y0, pin_y1, 3)
+                if max(abs(px[xx, yy][i] - bg_rgb[i]) for i in range(3)) >= 7
             )
-            if col_hits >= 10:
+            col_hit_counts[xx] = col_hits
+            if col_hits >= 12:
                 active_cols.append(xx)
-        x_spans: list[tuple[int, int]] = []
+        raw_x_spans: list[tuple[int, int]] = []
         for xx in active_cols:
-            if not x_spans or xx - x_spans[-1][1] > 6:
-                x_spans.append((xx, xx))
+            if not raw_x_spans or xx - raw_x_spans[-1][1] > 2:
+                raw_x_spans.append((xx, xx))
             else:
-                x_spans[-1] = (x_spans[-1][0], xx)
+                raw_x_spans[-1] = (raw_x_spans[-1][0], xx)
+        x_spans: list[tuple[int, int]] = []
+        for sx0, sx1 in raw_x_spans:
+            span_w = sx1 - sx0 + 1
+            if span_w >= 196:
+                n_tiles = max(2, min(4, int(round((span_w + 4) / 142.0))))
+                cuts = [sx0]
+                for k in range(1, n_tiles):
+                    ideal = int(round(sx0 + (span_w * k) / n_tiles))
+                    lo_c = max(cuts[-1] + 72, ideal - 16)
+                    hi_c = min(sx1 - 72, ideal + 16)
+                    cut_x = (
+                        min(range(lo_c, hi_c + 1), key=lambda cx: col_hit_counts.get(cx, 0))
+                        if lo_c <= hi_c
+                        else ideal
+                    )
+                    cuts.append(cut_x)
+                cuts.append(sx1 + 2)
+                for k in range(len(cuts) - 1):
+                    c0 = cuts[k] + (2 if k > 0 else 0)
+                    c1 = cuts[k + 1] - 2
+                    if c1 - c0 >= 70:
+                        x_spans.append((c0, c1))
+            else:
+                x_spans.append((sx0, sx1))
         pin_ord = 0
         for sx0, sx1 in x_spans:
             if (sx1 - sx0) < 70:
@@ -1866,13 +1926,14 @@ def parse_album_frame(
             pin_ord += 1
 
     # Segment vertical post rows below `non_pin_y0`
+    bg_rgb_rows = (bg_r, bg_g, bg_b)
     row_bands: list[tuple[int, int, int, int]] = []
     cur_band: list[tuple[int, int, int]] = []
     for yy in range(non_pin_y0, ry1, 2):
         xs = [
             xx
             for xx in range(rx0, rx1, 3)
-            if max(abs(px[xx, yy][i] - bg_r) for i in range(3)) >= 7
+            if max(abs(px[xx, yy][i] - bg_rgb_rows[i]) for i in range(3)) >= 7
         ]
         if len(xs) >= 8:
             if cur_band and (yy - cur_band[-1][0]) > 10:

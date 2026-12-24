@@ -73,6 +73,9 @@ from .wechat_accessibility import (
 )
 from .wechat_errors import find_wechat_operation_error
 from .wechat_input import (
+    ensure_slps_key_window,
+    is_live_wechat_pid,
+    is_routed_backend_available,
     passive_click_context,
     require_foreground_session,
     target_window_context,
@@ -602,15 +605,23 @@ def _click_moments_row_and_wait_album(
     host_wid: int,
     host_snap: WindowSnapshot,
     moments_box: OCRTextBox,
+    *,
+    host_is_popover: bool = False,
+    allow_foreground_retry: bool = True,
 ) -> tuple[dict[str, Any], AlbumWindowMode]:
     pre_wids, pre_aux_sigs = _snapshot_existing_aux_windows(
         pid, main_wid, exclude_wids={host_wid}
     )
     click_x1 = min(host_snap.bounds.width - 36.0, moments_box.rect.right + 68.0)
     click_y = moments_box.rect.center[1]
-    with target_window_context(pid, host_wid):
-        click_screen_point(*host_snap.to_screen_point(click_x1, click_y))
-    opened = _poll_opened_album_window(pid, main_wid, pre_wids, pre_aux_sigs, timeout=1.3)
+    if host_is_popover:
+        # Pin `host_wid` (works for both layer==0 aux cards and layer>0 popovers) without SLPS promotion
+        with target_window_context(pid, host_wid), passive_click_context():
+            click_screen_point(*host_snap.to_screen_point(click_x1, click_y))
+    else:
+        with target_window_context(pid, host_wid):
+            click_screen_point(*host_snap.to_screen_point(click_x1, click_y))
+    opened = _poll_opened_album_window(pid, main_wid, pre_wids, pre_aux_sigs, timeout=2.0)
     if opened is not None:
         return opened
 
@@ -618,11 +629,31 @@ def _click_moments_row_and_wait_album(
     live_host = find_wechat_window_by_id(pid, host_wid)
     if live_host is not None:
         fresh_snap = capture_window(live_host)
-        with target_window_context(pid, host_wid):
-            click_screen_point(*fresh_snap.rect_to_screen_center(moments_box.rect))
-        opened = _poll_opened_album_window(pid, main_wid, pre_wids, pre_aux_sigs, timeout=1.6)
+        if host_is_popover:
+            with target_window_context(pid, host_wid), passive_click_context():
+                click_screen_point(*fresh_snap.rect_to_screen_center(moments_box.rect))
+        else:
+            with target_window_context(pid, host_wid):
+                click_screen_point(*fresh_snap.rect_to_screen_center(moments_box.rect))
+        opened = _poll_opened_album_window(pid, main_wid, pre_wids, pre_aux_sigs, timeout=2.2)
         if opened is not None:
             return opened
+
+    # Fallback 3: if WeChat ignored a background Contacts-pane click right after closing a
+    # previous `'WeChat (Window)'`, acquire a brief foreground lease and click once cleanly.
+    if allow_foreground_retry and not host_is_popover and host_wid == main_wid:
+        live_host = find_wechat_window_by_id(pid, host_wid)
+        if live_host is not None:
+            with (
+                target_window_context(pid, host_wid),
+                require_foreground_session(pid, reason="contacts_moments_open_retry"),
+            ):
+                fg_snap = capture_window(find_wechat_window_by_id(pid, host_wid) or live_host)
+                fg_click_x = min(fg_snap.bounds.width - 36.0, moments_box.rect.right + 68.0)
+                click_screen_point(*fg_snap.to_screen_point(fg_click_x, moments_box.rect.center[1]))
+                opened = _poll_opened_album_window(pid, main_wid, pre_wids, pre_aux_sigs, timeout=2.2)
+                if opened is not None:
+                    return opened
 
     raise MomentsError(
         "moments_open_failed",
@@ -722,7 +753,12 @@ def _open_contact_album_via_open_chat_drawer(
                     extra={"chat_name": expected_name},
                 )
             album_opened = _click_moments_row_and_wait_album(
-                pid, main_wid, int(card_snap.window_id), card_snap, m_box
+                pid,
+                main_wid,
+                int(card_snap.window_id),
+                card_snap,
+                m_box,
+                host_is_popover=(int(card_snap.window_id) != main_wid),
             )
             # Preserve the newly opened `'WeChat (Window)'` Album during drawer cleanup!
             keep_ov.add(int(album_opened[0]["window_id"]))
@@ -830,9 +866,19 @@ def _try_open_contact_album_via_contacts_tab(
                         )
                     # Saved Group or non-contact row in Contacts -> fall through to Path 3
                     return (None, orig_slot, switched)
-                album_opened = _click_moments_row_and_wait_album(
-                    pid, main_wid, main_wid, pane_snap, m_box
-                )
+                try:
+                    album_opened = _click_moments_row_and_wait_album(
+                        pid, main_wid, main_wid, pane_snap, m_box
+                    )
+                except MomentsError as m_err:
+                    if m_err.error_code != "moments_open_failed":
+                        raise
+                    logger.debug(
+                        "Contacts-tab Moments open failed for %r; falling back to chat drawer path",
+                        contact_name,
+                    )
+                    _restore_nav_slot(pid, main_wid, orig_slot, switched)
+                    return (None, None, False)
                 return (album_opened, orig_slot, switched)
 
             if step < 4:
@@ -981,7 +1027,12 @@ def open_moments_session(
                         raise MomentsError("moments_unavailable", "Self Profile Card did not expose a 'Moments' row.")
                     try:
                         opened = _click_moments_row_and_wait_album(
-                            pid, main_wid, int(cs.window_id), cs, m_box
+                            pid,
+                            main_wid,
+                            int(cs.window_id),
+                            cs,
+                            m_box,
+                            host_is_popover=(int(cs.window_id) != main_wid),
                         )
                     except Exception:
                         with target_window_context(pid, int(cs.window_id)):
@@ -1062,11 +1113,19 @@ def open_moments_session(
                 self_is_emoji=init_self_emoji,
             )
 
-        # Fallback path 3: restore `Chats` tab and resolve contact via `open_chat_for_contact`
+        # Fallback path 3: ensure `Chats` tab (`slot 0`) is active before `open_chat_for_contact`
         if switched_nav:
             _restore_nav_slot(pid, main_wid, orig_slot, True)
             switched_nav = False
             orig_slot = None
+        nav_check_snap = capture_window(find_wechat_window_by_id(pid, main_wid) or main_win)
+        nav_slots = _detect_nav_rail_icon_slots(nav_check_snap.image_1x)
+        if len(nav_slots) >= 2 and not nav_slots[0][2]:
+            orig_slot = next(((sx, sy) for sx, sy, is_g in nav_slots if is_g), None)
+            switched_nav = orig_slot is not None
+            with target_window_context(pid, main_wid), passive_click_context():
+                click_screen_point(*nav_check_snap.to_screen_point(nav_slots[0][0], nav_slots[0][1]))
+            time.sleep(0.32)
 
         open_res = open_chat_for_contact(chat_name, expected_kind="contact")
         if isinstance(open_res, dict) and open_res.get("error"):
@@ -1110,8 +1169,8 @@ def open_moments_session(
             pane_x=0.0,
             is_standalone=True,
             album_mode=album_mode,
-            orig_nav_slot=None,
-            switched_nav=False,
+            orig_nav_slot=orig_slot,
+            switched_nav=switched_nav,
             focus_guard=focus_guard,
             self_nickname=init_self_nick,
             self_is_emoji=init_self_emoji,
@@ -1207,6 +1266,14 @@ def close_moments_session(session: MomentsSession | None) -> None:
                 session.orig_nav_slot,
                 session.switched_nav,
             )
+            # Restore internal SLPS key-window focus back to `main_wid` after closing `'WeChat (Window)'`
+            if (
+                session.host_wid != session.main_wid
+                and session.main_wid > 0
+                and is_routed_backend_available()
+                and is_live_wechat_pid(session.pid)
+            ):
+                ensure_slps_key_window(session.pid, session.main_wid)
             invalidate_main_window_cache()
     finally:
         if guard is not None:
