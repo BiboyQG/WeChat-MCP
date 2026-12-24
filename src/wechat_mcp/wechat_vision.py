@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 import math
 from operator import sub
@@ -904,7 +904,11 @@ def diagnose_missing_main_window(pid: int) -> WeChatOperationError | None:
     return None
 
 
-def find_main_wechat_window(pid: int) -> dict[str, Any]:
+def find_main_wechat_window(
+    pid: int,
+    *,
+    exclude_window_ids: set[int] | frozenset[int] = frozenset(),
+) -> dict[str, Any]:
     """
     Locate the main WeChat window across arbitrary displays and window managers.
 
@@ -912,7 +916,11 @@ def find_main_wechat_window(pid: int) -> dict[str, Any]:
     minimized, or other-Space main windows before falling back to the largest
     non-dialog layer-0 WeChat window (>= 450x320 pt).
     """
-    windows = list_wechat_windows(pid)
+    windows = [
+        w
+        for w in list_wechat_windows(pid)
+        if w["window_id"] not in exclude_window_ids
+    ]
     titled = [
         w
         for w in windows
@@ -1791,6 +1799,115 @@ def ocr_region(
 
     boxes.sort(key=lambda b: (b.rect.y, b.rect.x))
     return boxes
+
+
+def ocr_region_banded(
+    snapshot: WindowSnapshot,
+    region: Rect | None = None,
+    *,
+    band_height: float = 600.0,
+    overlap: float = 72.0,
+    ocr_fn: Callable[[WindowSnapshot, Rect | None], list[OCRTextBox]] | None = None,
+) -> list[OCRTextBox]:
+    """
+    Run Apple Vision OCR across tall windows (`height > 700pt`, e.g. portrait
+    `1080x1879` `'WeChat (Window)'` Moments views where full-frame Vision downscales
+    small text below detection threshold) by slicing into overlapping horizontal
+    bands, skipping uniform solid-background bands, and deduplicating seam overlaps.
+    """
+    eff_ocr = ocr_fn or ocr_region
+    win_w = snapshot.bounds.width
+    win_h = snapshot.bounds.height
+    target = (
+        region.clamp(win_w, win_h)
+        if region is not None
+        else Rect(0.0, 0.0, win_w, win_h)
+    )
+    if target.width < 4.0 or target.height < 4.0:
+        return []
+    if target.height <= 700.0:
+        return eff_ocr(snapshot, region)
+
+    bh = max(280.0, float(band_height))
+    ov = max(32.0, min(bh * 0.35, float(overlap)))
+    stride = bh - ov
+
+    bands: list[Rect] = []
+    cur_y = target.y
+    while cur_y < target.bottom:
+        if target.bottom - cur_y <= bh:
+            y0 = min(cur_y, max(target.y, target.bottom - bh))
+            bands.append(Rect(target.x, y0, target.width, target.bottom - y0))
+            break
+        bands.append(Rect(target.x, cur_y, target.width, bh))
+        cur_y += stride
+
+    merged: list[OCRTextBox] = []
+    prev_band: Rect | None = None
+    for b_idx, b_rect in enumerate(bands):
+        ext = _region_rgb_extrema(snapshot.image_1x, b_rect)
+        if ext is not None and max(hi - lo for lo, hi in ext) <= 10:
+            prev_band = b_rect
+            continue
+
+        cur_boxes = eff_ocr(snapshot, b_rect)
+        if b_idx == 0 or prev_band is None:
+            merged.extend(cur_boxes)
+            prev_band = b_rect
+            continue
+
+        seam_top = b_rect.y
+        seam_bot = prev_band.bottom
+        seam_mid = (seam_top + seam_bot) * 0.5
+
+        if seam_bot > seam_top:
+            kept_prev: list[OCRTextBox] = []
+            for pb in merged:
+                if not (seam_top - 4.0 <= pb.rect.center[1] <= seam_bot + 4.0):
+                    kept_prev.append(pb)
+                    continue
+                # Drop previous-band fragments whose center falls below seam_mid when
+                # covered by a cleaner box in the current band.
+                suppressed = False
+                if pb.rect.center[1] > seam_mid or (seam_bot - pb.rect.bottom) < 5.0:
+                    for cb in cur_boxes:
+                        h_inter = min(pb.rect.right, cb.rect.right) - max(pb.rect.x, cb.rect.x)
+                        v_inter = min(pb.rect.bottom, cb.rect.bottom) - max(pb.rect.y, cb.rect.y)
+                        min_w = max(1.0, min(pb.rect.width, cb.rect.width))
+                        min_h = max(1.0, min(pb.rect.height, cb.rect.height))
+                        if h_inter / min_w >= 0.50 and (
+                            v_inter / min_h >= 0.35
+                            or abs(pb.rect.center[1] - cb.rect.center[1]) <= 0.60 * min_h
+                        ):
+                            suppressed = True
+                            break
+                if not suppressed:
+                    kept_prev.append(pb)
+            merged = kept_prev
+
+        for cb in cur_boxes:
+            if seam_bot > seam_top and (seam_top - 4.0 <= cb.rect.center[1] <= seam_bot + 4.0):
+                duplicate = False
+                for pb in merged:
+                    if not (seam_top - 12.0 <= pb.rect.center[1] <= seam_bot + 12.0):
+                        continue
+                    h_inter = min(pb.rect.right, cb.rect.right) - max(pb.rect.x, cb.rect.x)
+                    v_inter = min(pb.rect.bottom, cb.rect.bottom) - max(pb.rect.y, cb.rect.y)
+                    min_w = max(1.0, min(pb.rect.width, cb.rect.width))
+                    min_h = max(1.0, min(pb.rect.height, cb.rect.height))
+                    if h_inter / min_w >= 0.50 and (
+                        v_inter / min_h >= 0.35
+                        or abs(pb.rect.center[1] - cb.rect.center[1]) <= 0.60 * min_h
+                    ):
+                        duplicate = True
+                        break
+                if duplicate:
+                    continue
+            merged.append(cb)
+        prev_band = b_rect
+
+    merged.sort(key=lambda b: (b.rect.y, b.rect.x))
+    return merged
 
 
 def _min_required_hits(n_samples: int, min_ratio: float) -> int:

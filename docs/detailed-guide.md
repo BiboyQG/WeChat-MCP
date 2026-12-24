@@ -9,8 +9,8 @@ Reference for the `wechat-mcp` server: setup, transports, configuration, the too
 - [Running the server](#running-the-server)
 - [Configuration](#configuration)
 - [Tools](#tools)
-  - Read: [`list_recent_chats`](#list_recent_chats), [`fetch_messages_by_chat`](#fetch_messages_by_chat), [`search_chat_messages`](#search_chat_messages), [`get_chat_info`](#get_chat_info), [`download_chat_media`](#download_chat_media), [`read_chat_link`](#read_chat_link)
-  - Write: [`reply_to_messages_by_chat`](#reply_to_messages_by_chat), [`forward_message_by_chat`](#forward_message_by_chat), [`edit_contact_info`](#edit_contact_info), [`edit_group_chat_info`](#edit_group_chat_info), [`add_contact_by_wechat_id`](#add_contact_by_wechat_id), [`publish_moment`](#publish_moment)
+  - Read: [`list_recent_chats`](#list_recent_chats), [`fetch_messages_by_chat`](#fetch_messages_by_chat), [`search_chat_messages`](#search_chat_messages), [`get_chat_info`](#get_chat_info), [`download_chat_media`](#download_chat_media), [`read_chat_link`](#read_chat_link), [`read_moments`](#read_moments)
+  - Write: [`reply_to_messages_by_chat`](#reply_to_messages_by_chat), [`forward_message_by_chat`](#forward_message_by_chat), [`edit_contact_info`](#edit_contact_info), [`edit_group_chat_info`](#edit_group_chat_info), [`add_contact_by_wechat_id`](#add_contact_by_wechat_id), [`interact_moment`](#interact_moment), [`publish_moment`](#publish_moment)
 - [Architecture](#architecture)
 - [Development](#development)
 - [Troubleshooting](#troubleshooting)
@@ -118,7 +118,7 @@ Logging goes to two places:
 
 ## Tools
 
-The server exposes twelve tools: six that read and six that send or edit.
+The server exposes fourteen tools: seven that read and seven that send or edit.
 
 ### Conventions
 
@@ -149,12 +149,12 @@ with up to 15 candidates per category. Pick an exact display name from `candidat
 
 | Tools | `readOnlyHint` | `idempotentHint` | `openWorldHint` |
 | --- | --- | --- | --- |
-| `list_recent_chats`, `fetch_messages_by_chat`, `search_chat_messages`, `get_chat_info` | true | true | false |
+| `list_recent_chats`, `fetch_messages_by_chat`, `search_chat_messages`, `get_chat_info`, `read_moments` | true | true | false |
 | `read_chat_link` | true | true | true |
 | `download_chat_media` | false | false | false |
 | `edit_contact_info` | false | true | false |
 | `edit_group_chat_info` | false | true | true |
-| `reply_to_messages_by_chat`, `forward_message_by_chat`, `add_contact_by_wechat_id`, `publish_moment` | false | false | true |
+| `reply_to_messages_by_chat`, `forward_message_by_chat`, `add_contact_by_wechat_id`, `interact_moment`, `publish_moment` | false | false | true |
 
 ### `list_recent_chats`
 
@@ -529,6 +529,59 @@ Parameters:
 
 Returns `{"ok": true, "status": "request_sent" | "added", ...}` on success, or `{"ok": false, "error_code": "already_contact" | "user_not_found" | "search_entry_not_found" | ..., "stage": "...", "error": "..."}`.
 
+### `read_moments`
+
+```text
+read_moments(
+    chat_name: str | null = null,
+    scope: "timeline" | "contact" | "self" | null = null,
+    limit: int = 10,
+    offset: int = 0,
+    include_interactions: bool = true,
+) -> dict
+```
+
+Reads WeChat Moments posts in `newest_first` order from the global timeline (`scope="timeline"`), a specific 1-on-1 contact's personal Moments album (`scope="contact"`), or the logged-in user's own Moments album (`scope="self"`), automatically filtering `Sponsored` / `广告` ad cards and deduplicating `Pin` / `置顶` album posts.
+
+Parameters:
+
+- `chat_name`: exact display name (remark or nickname) of a 1-on-1 contact for `scope="contact"`. Must be `null` when `scope` is `"timeline"` or `"self"`. Group chats and built-in accounts return `error_code="chat_type_mismatch"`; `"Chats Only"` / hidden contacts without a Moments entry return `error_code="moments_unavailable"`.
+- `scope`: `"timeline"` (default when `chat_name` is `null`), `"contact"` (default when `chat_name` is provided), or `"self"`.
+- `limit` (`1..30`, default `10`) and `offset` (`>= 0`, default `0`): non-overlapping `newest_first` pagination (`offset=next_offset`).
+- `include_interactions`: when `true` (default), includes `likes` (`list[str]`) and `comments` (`[{"comment_index", "author", "reply_to", "text"}]`) on each returned Moment (drilling into each returned row's `Details` / `详情` view and returning via `<` Back on personal albums). Pass `false` for fast album caption/date/media scanning without opening `Details`.
+
+Returns `{"ok": true, "scope": scope, "chat_name": str | null, "self_nickname": str | null, "order": "newest_first", "visibility_notice": str | null, "moments": [...], "returned_count": int, "offset": offset, "limit": limit, "has_more": bool, "next_offset": int | null}`.
+
+### `interact_moment`
+
+```text
+interact_moment(
+    action: "like" | "unlike" | "comment" | "reply_comment",
+    chat_name: str | null = null,
+    scope: "timeline" | "contact" | "self" | null = null,
+    query: str | null = null,
+    author: str | null = null,
+    occurrence: int = 1,
+    comment_text: str | null = null,
+    reply_to_author: str | null = null,
+    reply_to_query: str | null = null,
+    comment_index: int | null = null,
+    comment_occurrence: int = 1,
+    confirm: bool = false,
+) -> dict
+```
+
+Likes, unlikes, comments on, or replies to another user's comment on a WeChat Moment. Defaults to `confirm=false` (dry-run preview), verifying `matched_moment` (plus live `already_liked` / `would_act` state from the `••` popover or `matched_comment`) without mutating state.
+
+Parameters:
+
+- `action`: `"like"`, `"unlike"`, `"comment"`, or `"reply_comment"`.
+- `chat_name`, `scope`: target Moments surface (`"timeline"`, `"contact"`, or `"self"`).
+- `query`, `author`, `occurrence`: post selectors (`scope="timeline"` requires at least one of `author` or `query`, and pure-emoji `author` values also require `query`).
+- `comment_text`: required non-empty text when `action` is `"comment"` or `"reply_comment"` (`null` for `"like"` / `"unlike"`).
+- `reply_to_author`, `reply_to_query`, `comment_index`, `comment_occurrence`: comment selectors for `action="reply_comment"`. Clicking the logged-in user's own comment in WeChat triggers `Delete` instead of `Reply`, so self-comment replies are blocked statically (`error_code="cannot_reply_to_self_comment"`) and guarded at runtime (`error_code="delete_guard_triggered"`).
+- `confirm`: `false` (default) performs a dry-run preview; `true` executes the action (`"like"` / `"unlike"` are idempotent, returning `status="already_liked"` or `"not_liked"` when already in the target state).
+
 ### `publish_moment`
 
 ```text
@@ -559,7 +612,7 @@ The package lives in `src/wechat_mcp`. `mcp_server.py` defines the tools, `wecha
 The entry point, `wechat_mcp.mcp_server:main`, exposed as the `wechat-mcp` script. It:
 
 - Creates the `MCPServer` instance (`mcp 2.x`) with server-level workflow `instructions`
-- Registers the twelve `@mcp.tool()` functions with their `ToolAnnotations`
+- Registers the fourteen `@mcp.tool()` functions with their `ToolAnnotations`
 - Serializes WeChat window and clipboard interaction behind a worker-thread GUI lock
 - Handles the three transports (stdio, streamable-http, sse)
 
@@ -569,7 +622,7 @@ Provides the native macOS visual perception layer replacing broken internal AX w
 
 - `list_wechat_windows` / `find_main_wechat_window` / `diagnose_missing_main_window` / `find_wechat_window_by_title` / `find_search_popup_window` / `list_wechat_overlay_windows` - Enumerate on-screen WeChat `CGWindow`s (including `layer=3` floating search popups, context-menu / profile-card / modal overlay windows, and negative multi-display coordinates) and diagnose `app_hidden`, `window_minimized`, and `window_on_other_space` states.
 - `capture_window` + `WindowSnapshot` - Capture single windows by `CGWindowID` via unclipped `Quartz.CGRectNull` backing-store reads at native Retina resolution alongside a `1x` logical-point RGB image, local-to-screen coordinate transforms, and `kCGWindowSharingState == 0` (`window_sharing_disabled`) detection.
-- `ocr_region` - Run dual-pass Apple `Vision` Accurate OCR (`zh-Hans`/`zh-Hant`/`en-US` + `en-US` Latin refinement) in a single `VNImageRequestHandler` pass.
+- `ocr_region` / `ocr_region_banded` - Run dual-pass Apple `Vision` Accurate OCR (`zh-Hans`/`zh-Hant`/`en-US` + `en-US` Latin refinement) in a single `VNImageRequestHandler` pass, slicing tall windows (`> 700pt`) into overlapping horizontal bands with solid-band skipping and seam deduplication.
 - `detect_main_window_layout` - Dynamically detect the 3-pane WeChat dividers (`nav_rail`, `sidebar_search_bar`, `sidebar_list`, `chat_header`, `message_area`, `composer_area`) across arbitrary window sizes and splitter widths.
 - `compute_row_profile` / `estimate_vertical_shift` - Measure vertical scroll displacement via mean-centered Pearson cross-correlation.
 
@@ -607,6 +660,14 @@ Implements the Vision-backed flow for adding contacts by WeChat ID:
 - `add_contact_by_wechat_id(...)` - Drive the `"Search Weixin ID"` → `"Add Contacts"` → `"Send Friend Request"` flow with dialog cleanup on entry and exit.
 - `_click_search_weixin_id_card()` / `_click_add_to_contacts_button(pid)` - Scroll and click the search ID card and `"Add to Contacts"` button.
 - `compute_friend_request_field_points(bounds, boxes)` / `inspect_row_control_state(image_1x, label_rect)` - Anchor text inputs on `"Send Friend Request"` and `"Alias"` headers and visually detect/toggle left checkboxes, right switches, and green checkmarks inside rounded group cards.
+
+### `moments_vision.py`, `moments_navigation.py` & `moments_workflow.py`
+
+Implement read-only browsing and dry-run-gated social interactions across the global Moments timeline and 1-on-1 personal Moments albums:
+
+- `parse_timeline_or_details_frame(...)` / `parse_album_frame(...)` / `merge_headless_tail_into_post(...)` - Dynamically detect centered fixed-width Moments columns across embedded, standalone, and tall `WeChat (Window)` views, filter `Sponsored` / `广告` ad cards and screenshot-interior OCR noise, split multi-tile `Pin` / `置顶` album strips, and parse comma-delimited `♡` likes and steel-blue / emoji comment threads.
+- `open_moments_session(...)` / `enter_album_item_details(...)` / `close_moments_session(...)` - Navigate `Discover → Moments`, zero-unread `Contacts`-tab friend profiles, or `Chat Info` profile cards into `'WeChat (Window)'` (`new_window` vs `reused_tab`), drill into `Details` (`详情`) rows with `<` Back recovery, and unconditionally restore owned tabs/windows, `nav_rail` selection, and foreground app focus.
+- `read_moments_workflow(...)` / `interact_moment_workflow(...)` - Stitch multi-frame timeline/album pagination (`offset=next_offset`), inspect `layer=3` `••` `[Like/Cancel | Comment]` popovers for dry-run and idempotent likes, and submit inline comments/replies with 4-layer self-comment `Delete` protection.
 
 ### `publish_moment_utils.py`
 

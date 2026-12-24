@@ -80,6 +80,8 @@ Each name links to its signature and return payload. Shared error codes are unde
 | [`forward_message_by_chat`](docs/detailed-guide.md#forward_message_by_chat) | Forwards to 1 to 9 chats. Dry run unless `confirm_forward=true`. |
 | [`edit_contact_info`](docs/detailed-guide.md#edit_contact_info) | Sets or clears a contact's remark and description. |
 | [`edit_group_chat_info`](docs/detailed-guide.md#edit_group_chat_info) | Sets or clears your private remark for a group and your alias in it. |
+| [`read_moments`](docs/detailed-guide.md#read_moments) | Reads the global Moments timeline or a contact's / your own Moments album, with likes and comments. |
+| [`interact_moment`](docs/detailed-guide.md#interact_moment) | Likes, unlikes, comments, or replies to a comment on a Moment. Dry run unless `confirm=true`. |
 | [`publish_moment`](docs/detailed-guide.md#publish_moment) | Posts text, up to 9 images, or 1 video. `publish=false` stops at a draft. |
 | [`add_contact_by_wechat_id`](docs/detailed-guide.md#add_contact_by_wechat_id) | Sends a friend request by WeChat ID or phone number. |
 

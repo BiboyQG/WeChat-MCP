@@ -32,6 +32,15 @@ from .forward_message_by_chat_utils import (
 )
 from .get_chat_info_utils import get_chat_info_for_open_chat
 from .logging_config import logger
+from .moments_vision import (
+    MomentsError,
+    validate_interact_moment_arguments,
+    validate_read_moments_arguments,
+)
+from .moments_workflow import (
+    interact_moment_workflow,
+    read_moments_workflow,
+)
 from .publish_moment_utils import publish_moment as _publish_moment
 from .read_chat_link_utils import (
     ChatLinkError,
@@ -108,7 +117,18 @@ _SERVER_INSTRUCTIONS = (
     "group remark, my alias, visible members, or contact WeChat ID/nickname/remark/description/tags), "
     "edit_contact_info (remark / description) for 1-on-1 contacts, and edit_group_chat_info "
     "(local group_remark / my_alias_in_group) for groups; after changing a remark, use the returned "
-    "`chat_name` for subsequent calls."
+    "`chat_name` for subsequent calls. "
+    "(9) Use read_moments(chat_name=..., scope='timeline' | 'contact' | 'self', limit=10, offset=0, "
+    "include_interactions=True) to browse the global Moments timeline (`chat_name=None`), a specific "
+    "1-on-1 contact's Moments album (`chat_name='...'`), or the user's own Moments album (`scope='self'`) "
+    "in `newest_first` order with `offset=next_offset` pagination (pass `include_interactions=False` for "
+    "faster album index scans when likes/comments are not needed). Use interact_moment(action='like' | "
+    "'unlike' | 'comment' | 'reply_comment', chat_name=..., scope=..., query=..., author=..., "
+    "comment_text=..., reply_to_author=..., reply_to_query=..., comment_index=..., confirm=False) to "
+    "like/unlike, comment, or reply to another user's comment — always run with `confirm=False` first "
+    "to dry-run-verify `matched_moment` (and `already_liked` / `matched_comment`) before re-calling with "
+    "`confirm=True`, and use publish_moment(content=..., media_paths=..., publish=False) to draft or "
+    "publish new Moments posts."
 )
 
 mcp = MCPServer(
@@ -1453,6 +1473,205 @@ def add_contact_by_wechat_id(
                 exc,
             )
             return _exception_error_payload(exc, wechat_id=wechat_id)
+
+
+@mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
+def read_moments(
+    chat_name: str | None = None,
+    scope: Literal["timeline", "contact", "self"] | None = None,
+    limit: int = 10,
+    offset: int = 0,
+    include_interactions: bool = True,
+) -> dict[str, Any]:
+    """
+    Read WeChat Moments posts in reverse chronological (`newest_first`) order from
+    the global timeline, a specific 1-on-1 contact's personal Moments album, or the
+    logged-in user's own Moments album, including timestamps, media counts, likes,
+    and comment/reply threads.
+
+    Args:
+    - `chat_name`: Optional exact display name (remark or nickname) of a 1-on-1 contact
+      whose personal Moments album should be opened. Omit or pass `None` for `"timeline"`
+      or `"self"`. Must not be a group chat or built-in account (`error_code="chat_type_mismatch"`).
+    - `scope`: `"timeline"` (global Discover -> Moments feed; default when `chat_name` is `None`),
+      `"contact"` (a specific contact's Moments album; default when `chat_name` is provided),
+      or `"self"` (the current logged-in account's own Moments album).
+    - `limit`: Maximum number of Moments posts to return in this page (`1..30`, default `10`).
+    - `offset`: Number of newest Moments posts to skip (`>= 0`, default `0`) for non-overlapping
+      pagination (`offset=next_offset`).
+    - `include_interactions`: When `True` (default), includes `likes` (`list[str]`) and
+      `comments` (`[{"comment_index", "author", "reply_to", "text"}]`) on each returned post
+      (drilling into each returned item's `Details` / `详情` view for `"contact"` and `"self"`
+      albums and returning via `<` Back). Pass `False` for fast album caption/date/media scans
+      without opening `Details`.
+
+    Returns a dict with `ok`, `scope`, `chat_name`, `self_nickname`, `order` (`"newest_first"`),
+    `visibility_notice` (e.g. `"Only 3 days of Moments are visible"` / `"朋友仅展示最近三天的朋友圈"`
+    when present, else `None`), `moments` (`[{"index", "author", "text", "time", "media_type",
+    "media_count", "interactions_loaded", "likes"?, "comments"?, "pinned"?, "location"?,
+    "shared_title"?, ...}]`), `returned_count`, `offset`, `limit`, `has_more`, and `next_offset`.
+    """
+    try:
+        req = validate_read_moments_arguments(
+            chat_name=chat_name,
+            scope=scope,
+            limit=limit,
+            offset=offset,
+            include_interactions=include_interactions,
+        )
+    except MomentsError as v_exc:
+        extra = {"chat_name": chat_name} if chat_name is not None else {}
+        return _error_payload(v_exc.error_code, v_exc.message, **{**extra, **v_exc.extra})
+
+    with _run_serialized():
+        logger.info(
+            "Tool read_moments called (chat=%r, scope=%r, limit=%r, offset=%r, include_interactions=%r)",
+            req.chat_name,
+            req.scope,
+            req.limit,
+            req.offset,
+            req.include_interactions,
+        )
+        try:
+            return read_moments_workflow(req)
+        except MomentsError as m_exc:
+            op_err = find_wechat_operation_error(m_exc)
+            if op_err is not None:
+                extra = {"chat_name": req.chat_name} if req.chat_name is not None else {}
+                return _exception_error_payload(op_err, **extra)
+            logger.warning(
+                "read_moments failed (%s) for scope=%r chat=%r: %s",
+                m_exc.error_code,
+                req.scope,
+                req.chat_name,
+                m_exc.message,
+            )
+            extra = {"chat_name": req.chat_name} if req.chat_name is not None else {}
+            return _error_payload(m_exc.error_code, m_exc.message, **{**extra, **m_exc.extra})
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error in read_moments (scope=%r, chat=%r): %s",
+                req.scope,
+                req.chat_name,
+                exc,
+            )
+            extra = {"chat_name": req.chat_name} if req.chat_name is not None else {}
+            return _exception_error_payload(exc, **extra)
+
+
+@mcp.tool(annotations=_ACTION_ANNOTATIONS)
+def interact_moment(
+    action: Literal["like", "unlike", "comment", "reply_comment"],
+    chat_name: str | None = None,
+    scope: Literal["timeline", "contact", "self"] | None = None,
+    query: str | None = None,
+    author: str | None = None,
+    occurrence: int = 1,
+    comment_text: str | None = None,
+    reply_to_author: str | None = None,
+    reply_to_query: str | None = None,
+    comment_index: int | None = None,
+    comment_occurrence: int = 1,
+    confirm: bool = False,
+) -> dict[str, Any]:
+    """
+    Like, unlike, comment on, or reply to a comment on a WeChat Moment across the
+    global timeline, a 1-on-1 contact's Moments album, or the user's own Moments album.
+
+    Defaults to `confirm=False` (dry-run preview): locates the exact target Moment
+    (and inspects live `Like` / `Cancel` state or matches the target comment) without
+    mutating state, returning `matched_moment` (plus `already_liked` / `would_act` or
+    `matched_comment`) so the user or agent can verify before re-calling with `confirm=True`.
+
+    Args:
+    - `action`: `"like"`, `"unlike"`, `"comment"`, or `"reply_comment"`.
+    - `chat_name`: Optional 1-on-1 contact display name when targeting that contact's
+      personal Moments album (`scope="contact"`). Omit or pass `None` for `"timeline"` or `"self"`.
+    - `scope`: `"timeline"` (default when `chat_name` is `None`), `"contact"` (default when
+      `chat_name` is set), or `"self"`.
+    - `query`: Substring matching the Moment's caption text, shared link title, or location.
+      On `scope="timeline"`, at least one of `author` or `query` is required (and pure-emoji
+      `author` values also require `query`).
+    - `author`: Optional author display name filter (`scope="timeline"` only).
+    - `occurrence`: `1`-based match index scanning newest-to-oldest (`1` = newest matching Moment).
+    - `comment_text`: Required non-empty comment or reply text for `action="comment"` and
+      `action="reply_comment"` (must be `None` for `"like"` / `"unlike"`).
+    - `reply_to_author`: Optional comment author display name when `action="reply_comment"`.
+    - `reply_to_query`: Optional comment text substring when `action="reply_comment"`.
+    - `comment_index`: Optional `1`-based `comment_index` from `read_moments` when
+      `action="reply_comment"`. At least one of `reply_to_author`, `reply_to_query`, or
+      `comment_index` is required for `"reply_comment"`. Replying to the logged-in user's
+      own comment is blocked (`error_code="cannot_reply_to_self_comment"`) because clicking
+      one's own comment in WeChat Moments triggers `Delete` instead of `Reply`.
+    - `comment_occurrence`: `1`-based match index among comments matching `reply_to_author` /
+      `reply_to_query` top-to-bottom (default `1`).
+    - `confirm`: `False` (default) performs a zero-mutation dry-run verification; `True`
+      executes the like, unlike (`status="already_liked"` / `"not_liked"` when already in
+      the requested state), comment, or comment reply.
+
+    Returns a dict with `ok`, `action`, `scope`, `chat_name`, `status` (`"dry_run"`,
+    `"liked"`, `"already_liked"`, `"unliked"`, `"not_liked"`, `"commented"`, or `"replied"`),
+    `dry_run`, `requires_confirmation`, `acted`, and `matched_moment` (plus `already_liked` /
+    `would_act` on `"like"` / `"unlike"`, and `comment_text` / `matched_comment` on
+    `"comment"` / `"reply_comment"`).
+    """
+    try:
+        req = validate_interact_moment_arguments(
+            action=action,
+            chat_name=chat_name,
+            scope=scope,
+            query=query,
+            author=author,
+            occurrence=occurrence,
+            comment_text=comment_text,
+            reply_to_author=reply_to_author,
+            reply_to_query=reply_to_query,
+            comment_index=comment_index,
+            comment_occurrence=comment_occurrence,
+            confirm=confirm,
+        )
+    except MomentsError as v_exc:
+        extra = {"chat_name": chat_name} if chat_name is not None else {}
+        return _error_payload(v_exc.error_code, v_exc.message, **{**extra, **v_exc.extra})
+
+    with _run_serialized():
+        logger.info(
+            "Tool interact_moment called (action=%r, scope=%r, chat=%r, author=%r, query=%r, occurrence=%r, confirm=%r)",
+            req.action,
+            req.scope,
+            req.chat_name,
+            req.author,
+            req.query,
+            req.occurrence,
+            req.confirm,
+        )
+        try:
+            return interact_moment_workflow(req)
+        except MomentsError as m_exc:
+            op_err = find_wechat_operation_error(m_exc)
+            if op_err is not None:
+                extra = {"chat_name": req.chat_name} if req.chat_name is not None else {}
+                return _exception_error_payload(op_err, **extra)
+            logger.warning(
+                "interact_moment failed (%s) for action=%r scope=%r chat=%r: %s",
+                m_exc.error_code,
+                req.action,
+                req.scope,
+                req.chat_name,
+                m_exc.message,
+            )
+            extra = {"chat_name": req.chat_name} if req.chat_name is not None else {}
+            return _error_payload(m_exc.error_code, m_exc.message, **{**extra, **m_exc.extra})
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error in interact_moment (action=%r, scope=%r, chat=%r): %s",
+                req.action,
+                req.scope,
+                req.chat_name,
+                exc,
+            )
+            extra = {"chat_name": req.chat_name} if req.chat_name is not None else {}
+            return _exception_error_payload(exc, **extra)
 
 
 @mcp.tool(annotations=_ACTION_ANNOTATIONS)

@@ -8,9 +8,11 @@ description: >-
   from rich link share cards, draft or send natural multi-bubble, quoted, or
   file/image IM replies, forward messages/media/cards to contacts or groups
   with dry-run confirmation, triage unread or priority chats, inspect or edit
-  contact and group chat metadata, add contacts by WeChat ID, and publish or
-  stage Moments posts with photos or video. Use whenever the user mentions
-  WeChat, Weixin, 微信, 文件传输助手, Moments, or 朋友圈.
+  contact and group chat metadata, add contacts by WeChat ID, browse global or
+  contact/self Moments timelines with likes and comments, like/comment/reply on
+  Moments with dry-run confirmation, and publish or stage Moments posts with
+  photos or video. Use whenever the user mentions WeChat, Weixin, 微信,
+  文件传输助手, Moments, or 朋友圈.
 ---
 
 # WeChat Automation Workflows
@@ -62,7 +64,9 @@ When asked to check multiple chats or catch up on unread updates:
 - **Contact remark & description**: Call `edit_contact_info(chat_name, remark=..., description=...)` (`None` = leave unchanged, `""` = clear). When `remark` changes, use the returned `chat_name` for any subsequent calls to that contact.
 - **Group local remark & my group alias**: Call `edit_group_chat_info(chat_name, group_remark=..., my_alias_in_group=...)` (`None` = leave unchanged, `""` = clear). `group_remark` is a private local alias visible only to the user (never changes the public `Group Name`), whereas `my_alias_in_group` updates the user's own display nickname seen by group members. Use the returned `chat_name` for subsequent calls if `group_remark` changed.
 - **Friend requests**: Call `add_contact_by_wechat_id(wechat_id, friending_msg=..., remark=..., privacy="all" | "chats_only", hide_my_posts=..., hide_their_posts=...)`. Report `error_code: "already_contact"` or `"user_not_found"` directly without retrying blindly.
-- **Moments (`publish=False` draft-first)**: `publish_moment(content="", media_paths=[...], publish=...)` supports text only, `1..9` images attached in exact list order, or `1` video. Unless the user explicitly says to post immediately, default to `publish=False` so the populated WeChat Moments composer stays open on screen for final review.
+- **Read Moments timelines & personal albums**: Call `read_moments(chat_name=..., scope="timeline" | "contact" | "self", limit=10, offset=0, include_interactions=True)` to browse the global Moments feed (`chat_name=None`), a specific 1-on-1 contact's Moments album (`chat_name="..."`), or the logged-in user's own Moments album (`scope="self"`) in `newest_first` order with `offset=next_offset` pagination. Pass `include_interactions=False` for fast album caption/date/media scanning when `likes` and `comments` are not needed, and surface `visibility_notice` (such as `"Only 3 days of Moments are visible"` / `"朋友仅展示最近三天的朋友圈"`) when present.
+- **Like, comment, or reply on Moments (`confirm=False` dry-run first)**: Call `interact_moment(action="like" | "unlike" | "comment" | "reply_comment", chat_name=..., scope=..., query=..., author=..., occurrence=1, comment_text=..., reply_to_author=..., reply_to_query=..., comment_index=..., comment_occurrence=1, confirm=False)`. Unless the user already explicitly confirmed the exact post and action, run with `confirm=False` (default) first to verify `matched_moment` (plus `already_liked` / `would_act` or `matched_comment`), then re-call with `confirm=True`. Note that WeChat Moments clicking your own comment triggers `Delete` rather than `Reply`, so replying to the user's own comment returns `error_code="cannot_reply_to_self_comment"`.
+- **Publish Moments (`publish=False` draft-first)**: `publish_moment(content="", media_paths=[...], publish=...)` supports text only, `1..9` images attached in exact list order, or `1` video. Unless the user explicitly says to post immediately, default to `publish=False` so the populated WeChat Moments composer stays open on screen for final review.
 
 ## 6. macOS Permission & Runtime Troubleshooting
 

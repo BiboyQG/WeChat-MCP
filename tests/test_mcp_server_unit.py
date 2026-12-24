@@ -118,6 +118,97 @@ def test_mcp_v2_tools_annotations_schemas_and_ergonomics(
     dl_calls: list[dict[str, object]] = []
     search_calls: list[dict[str, object]] = []
     forward_calls: list[dict[str, object]] = []
+    read_moments_calls: list[dict[str, object]] = []
+    interact_moment_calls: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        server_mod,
+        "read_moments_workflow",
+        lambda req: (
+            read_moments_calls.append(
+                {
+                    "chat_name": req.chat_name,
+                    "scope": req.scope,
+                    "limit": req.limit,
+                    "offset": req.offset,
+                    "include_interactions": req.include_interactions,
+                }
+            )
+            or {
+                "ok": True,
+                "scope": req.scope,
+                "chat_name": req.chat_name,
+                "self_nickname": "Tester",
+                "order": "newest_first",
+                "visibility_notice": None,
+                "moments": [
+                    {
+                        "index": req.offset + 1,
+                        "author": req.chat_name or "Alice",
+                        "text": "Sunny afternoon walk",
+                        "time": "2 hours ago",
+                        "media_type": "image",
+                        "media_count": 2,
+                        "interactions_loaded": req.include_interactions,
+                        **(
+                            {
+                                "likes": ["Bob"],
+                                "comments": [
+                                    {
+                                        "comment_index": 1,
+                                        "author": "Bob",
+                                        "reply_to": None,
+                                        "text": "Great view!",
+                                    }
+                                ],
+                            }
+                            if req.include_interactions
+                            else {}
+                        ),
+                    }
+                ],
+                "returned_count": 1,
+                "offset": req.offset,
+                "limit": req.limit,
+                "has_more": False,
+                "next_offset": None,
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        server_mod,
+        "interact_moment_workflow",
+        lambda req: (
+            interact_moment_calls.append(
+                {
+                    "action": req.action,
+                    "chat_name": req.chat_name,
+                    "scope": req.scope,
+                    "query": req.query,
+                    "author": req.author,
+                    "occurrence": req.occurrence,
+                    "comment_text": req.comment_text,
+                    "reply_to_author": req.reply_to_author,
+                    "confirm": req.confirm,
+                }
+            )
+            or {
+                "ok": True,
+                "action": req.action,
+                "scope": req.scope,
+                "chat_name": req.chat_name,
+                "status": "liked" if (req.confirm and req.action == "like") else "dry_run",
+                "dry_run": not req.confirm,
+                "requires_confirmation": not req.confirm,
+                "acted": bool(req.confirm),
+                "matched_moment": {
+                    "author": req.author or req.chat_name or "Alice",
+                    "time": "2 hours ago",
+                    "text": req.query or "Sunny afternoon walk",
+                    "media_type": "image",
+                },
+            }
+        ),
+    )
     monkeypatch.setattr(server_mod, "dismiss_stale_session_pickers", lambda: 0)
     monkeypatch.setattr(
         server_mod,
@@ -240,8 +331,27 @@ def test_mcp_v2_tools_annotations_schemas_and_ergonomics(
                 "edit_contact_info",
                 "edit_group_chat_info",
                 "add_contact_by_wechat_id",
+                "read_moments",
+                "interact_moment",
                 "publish_moment",
             }
+            rm_props = by_name["read_moments"].input_schema["properties"]
+            assert rm_props["limit"]["default"] == 10
+            assert rm_props["offset"]["default"] == 0
+            assert rm_props["include_interactions"]["default"] is True
+            assert by_name["read_moments"].annotations.read_only_hint is True
+            assert by_name["read_moments"].annotations.open_world_hint is False
+            im_props = by_name["interact_moment"].input_schema["properties"]
+            assert im_props["action"]["enum"] == [
+                "like",
+                "unlike",
+                "comment",
+                "reply_comment",
+            ]
+            assert im_props["confirm"]["default"] is False
+            assert im_props["occurrence"]["default"] == 1
+            assert by_name["interact_moment"].annotations.read_only_hint is False
+            assert by_name["interact_moment"].annotations.open_world_hint is True
             link_props = by_name["read_chat_link"].input_schema["properties"]
             assert link_props["include_content"]["default"] is True
             assert link_props["max_scrolls"]["default"] == 2
@@ -368,6 +478,44 @@ def test_mcp_v2_tools_annotations_schemas_and_ergonomics(
                 await client.call_tool("search_chat_messages", {"query": "发票"})
             )
             assert r_search_global["ok"] is True
+
+            # 2a-moments. read_moments and interact_moment MCP schemas + validation
+            r_rm = _extract_payload(
+                await client.call_tool(
+                    "read_moments", {"chat_name": "Alice", "limit": 5, "include_interactions": False}
+                )
+            )
+            assert r_rm["ok"] is True
+            assert r_rm["scope"] == "contact"
+            assert read_moments_calls[-1] == {
+                "chat_name": "Alice",
+                "scope": "contact",
+                "limit": 5,
+                "offset": 0,
+                "include_interactions": False,
+            }
+            r_rm_bad = _extract_payload(
+                await client.call_tool(
+                    "read_moments", {"scope": "timeline", "chat_name": "Alice"}
+                )
+            )
+            assert r_rm_bad["ok"] is False
+            assert r_rm_bad["error_code"] == "invalid_argument"
+
+            r_im_dry = _extract_payload(
+                await client.call_tool(
+                    "interact_moment",
+                    {"action": "like", "author": "Alice", "query": "Sunny"},
+                )
+            )
+            assert r_im_dry["ok"] is True
+            assert r_im_dry["dry_run"] is True
+            assert interact_moment_calls[-1]["confirm"] is False
+            r_im_bad = _extract_payload(
+                await client.call_tool("interact_moment", {"action": "like"})
+            )
+            assert r_im_bad["ok"] is False
+            assert r_im_bad["error_code"] == "invalid_argument"
             assert r_search_global["scope"] == "global"
             assert r_search_global["order"] == "newest_first"
             assert search_calls[-1] == {
@@ -888,6 +1036,8 @@ def test_plugin_bundle_and_skill_manifests_stay_consistent() -> None:
         "edit_contact_info",
         "edit_group_chat_info",
         "add_contact_by_wechat_id",
+        "read_moments",
+        "interact_moment",
         "publish_moment",
     ):
         assert tool_name in skill_md

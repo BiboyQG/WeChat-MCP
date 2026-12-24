@@ -80,6 +80,8 @@ mkdir -p ~/.gemini/config/skills/wechat && curl -fsSL https://raw.githubusercont
 | [`forward_message_by_chat`](detailed-guide.md#forward_message_by_chat) | 把消息转发给 1 到 9 个会话。不传 `confirm_forward=true` 只预演。 |
 | [`edit_contact_info`](detailed-guide.md#edit_contact_info) | 修改或清空联系人的备注和描述。 |
 | [`edit_group_chat_info`](detailed-guide.md#edit_group_chat_info) | 修改或清空仅自己可见的群备注和我在本群的昵称。 |
+| [`read_moments`](detailed-guide.md#read_moments) | 分页读取朋友圈时间线或指定好友 / 自己的相册，带点赞与评论回复列表。 |
+| [`interact_moment`](detailed-guide.md#interact_moment) | 对朋友圈点赞、取消赞、留言或回复留言。不传 `confirm=true` 只预演。 |
 | [`publish_moment`](detailed-guide.md#publish_moment) | 发朋友圈：文字、最多 9 张图片或 1 个视频。`publish=false` 只留草稿。 |
 | [`add_contact_by_wechat_id`](detailed-guide.md#add_contact_by_wechat_id) | 按微信号或手机号发送好友申请。 |
 
