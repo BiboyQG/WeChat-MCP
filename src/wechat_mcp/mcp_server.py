@@ -77,7 +77,7 @@ from .wechat_errors import find_wechat_operation_error
 try:
     _PACKAGE_VERSION = version("wechat-mcp-server")
 except PackageNotFoundError:
-    _PACKAGE_VERSION = "2026.12.24.1"
+    _PACKAGE_VERSION = "2026.12.24.2"
 
 _SERVER_INSTRUCTIONS = (
     "Automate WeChat for Mac via native Vision OCR and synthetic input. "
@@ -90,7 +90,8 @@ _SERVER_INSTRUCTIONS = (
     "chat pane or clearing unread badges; note that search results are ordered `newest_first` (reverse "
     "chronological), unlike fetch_messages_by_chat which returns `oldest -> newest`. "
     "(3) Call fetch_messages_by_chat(chat_name, limit=..., offset=0) before replying or when surrounding "
-    "chronological context is needed (group OTHER messages carry sparse `sender_name` when group nicknames "
+    "chronological context is needed (messages preceded by a canvas timestamp divider carry sparse `time`, "
+    "group OTHER messages carry sparse `sender_name` when group nicknames "
     "are visible, forwarded 'Chat History' / '聊天记录' bundles are expanded automatically into "
     "`forwarded_messages` by default, and voice bubbles are natively transcribed via WeChat 'Audio to Text' / "
     "'语音转文字' into `text` with sparse `is_voice=True`, `voice_transcribed`, and `voice_duration_sec` "

@@ -71,7 +71,7 @@ Each name links to its signature and return payload. Shared error codes are unde
 | Tool | What it does |
 | --- | --- |
 | [`list_recent_chats`](docs/detailed-guide.md#list_recent_chats) | Lists sidebar chats with unread counts and previews. Never clicks. |
-| [`fetch_messages_by_chat`](docs/detailed-guide.md#fetch_messages_by_chat) | Reads a chat in pages, with group sender names and voice transcripts. |
+| [`fetch_messages_by_chat`](docs/detailed-guide.md#fetch_messages_by_chat) | Reads a chat in pages, with timestamps, group sender names, and voice transcripts. |
 | [`search_chat_messages`](docs/detailed-guide.md#search_chat_messages) | Searches local history in one chat or all of them, without opening any. |
 | [`get_chat_info`](docs/detailed-guide.md#get_chat_info) | Reads a group's notice and members, or a contact's profile card. |
 | [`download_chat_media`](docs/detailed-guide.md#download_chat_media) | Saves a chat or forwarded-bundle image or file to disk. Returns its path, type, and size. |
