@@ -21,7 +21,7 @@ type Tool = {
 const callLabel: L10n = { en: 'Call', zh: '调用' }
 const returnsLabel: L10n = { en: 'Returns', zh: '返回' }
 
-// Signatures, defaults and result shapes follow src/wechat_mcp/mcp_server.py at v2026.12.23.
+// Signatures, defaults and result shapes follow src/wechat_mcp/mcp_server.py at v2026.12.24.
 export const tools: Tool[] = [
   {
     name: 'list_recent_chats',
@@ -474,6 +474,115 @@ export const tools: Tool[] = [
   "sub_index": 2,
   "sub_sender": "Zhang Hao",
   "sub_time": "2026-12-22 14:08"
+}`,
+      },
+    ],
+  },
+  {
+    name: 'read_moments',
+    kind: 'read',
+    signature: `read_moments(
+    chat_name: str | None = None,
+    scope: Literal["timeline", "contact", "self"] | None = None,
+    limit: int = 10,
+    offset: int = 0,
+    include_interactions: bool = True,
+) -> dict`,
+    summary: {
+      en: 'Reads Moments posts newest-first from the global Moments timeline (`scope="timeline"`), a 1-on-1 contact’s personal Moments album (`scope="contact"` via `chat_name`), or your own Moments album (`scope="self"`). Skips `Sponsored` ad cards, expands `Show More` long captions in place, surfaces album privacy banners (`visibility_notice`), deduplicates `Pin` tiles against chronological rows, and drills through `Details` (including two-stage `Pinned Posts` sub-lists) when `include_interactions=True` to collect likes and comment/reply threads before restoring every window.',
+      zh: '按从新到旧分页读取朋友圈全局时间线（`scope="timeline"`）、指定单聊联系人的个人相册（`scope="contact"`，传 `chat_name`）或你自己的朋友圈相册（`scope="self"`）。自动过滤「广告」卡片、原地展开「全文」折叠长文、提取相册隐私范围提示（`visibility_notice`）、将「置顶」卡片与时间轴条目去重合并，并在 `include_interactions=True` 时进入「详情」（含二级置顶列表页）补齐点赞列表与双行时间戳评论，返回前逐级退出并恢复原窗口。',
+    },
+    params: [
+      {
+        name: 'chat_name',
+        type: 'str | None',
+        fallback: 'None',
+        note: {
+          en: 'Exact 1-on-1 contact display name when opening a friend’s Moments album. Rejects groups and built-in accounts with `chat_type_mismatch`.',
+          zh: '查看好友个人朋友圈相册时的完整单聊显示名。误传群聊或内置账号时直接返回 `chat_type_mismatch`。',
+        },
+      },
+      {
+        name: 'scope',
+        type: '"timeline" | "contact" | "self" | None',
+        fallback: 'None',
+        note: {
+          en: 'Defaults to `"contact"` when `chat_name` is set, or `"timeline"` when `chat_name` is `None`. Pass `"self"` to read your own Moments album.',
+          zh: '传了 `chat_name` 时默认为 `"contact"`，未传时默认为 `"timeline"`；传 `"self"` 查看你自己的朋友圈相册。',
+        },
+      },
+      {
+        name: 'limit',
+        type: 'int',
+        fallback: '10',
+        note: {
+          en: 'Maximum Moments posts to return in this page (`1..30`).',
+          zh: '单页最多返回的朋友圈动态条数（`1..30`）。',
+        },
+      },
+      {
+        name: 'offset',
+        type: 'int',
+        fallback: '0',
+        note: {
+          en: 'Number of newest Moments posts to skip (`>= 0`). Pass `offset=next_offset` on subsequent calls to page down without overlap.',
+          zh: '跳过的最新朋友圈动态条数（`>= 0`）。翻下一页时传上一次返回的 `next_offset`。',
+        },
+      },
+      {
+        name: 'include_interactions',
+        type: 'bool',
+        fallback: 'True',
+        note: {
+          en: 'Include `likes` and `comments` (`[{"comment_index", "author", "reply_to", "text"}]`). On `"contact"` and `"self"` albums, pass `False` for fast caption/date/media scans without opening each post’s `Details` view.',
+          zh: '是否包含 `likes` 与 `comments`（`[{"comment_index", "author", "reply_to", "text"}]`）。在 `"contact"` 与 `"self"` 相册模式下传 `False` 可跳过逐条进入「详情」，快速扫描配文、日期与媒体类型。',
+        },
+      },
+    ],
+    note: {
+      en: 'When `chat_name` is not the currently open chat, `read_moments` first looks up the contact’s profile card via the Contacts directory so opening their Moments album does not clear unread badges in the Chats list.',
+      zh: '目标联系人不是当前已打开的会话时，`read_moments` 优先通过通讯录搜索名片进入对方相册，不切换主聊天面板、也不消除聊天列表里的未读角标。',
+    },
+    examples: [
+      {
+        label: callLabel,
+        code: 'read_moments(chat_name="Lin Wei", limit=2)',
+      },
+      {
+        label: returnsLabel,
+        code: `{
+  "ok": true,
+  "scope": "contact",
+  "chat_name": "Lin Wei",
+  "self_nickname": "Banghao",
+  "order": "newest_first",
+  "visibility_notice": "Only 3 days of Moments are visible",
+  "moments": [
+    {
+      "index": 1,
+      "author": "Lin Wei",
+      "text": "周末骑行环湖 42km，风刚刚好",
+      "time": "2026-12-23 17:40",
+      "media_type": "image",
+      "media_count": 4,
+      "pinned": true,
+      "interactions_loaded": true,
+      "likes": ["Chen Yu", "Banghao"],
+      "comments": [
+        {
+          "comment_index": 1,
+          "author": "Chen Yu",
+          "reply_to": null,
+          "text": "配速很稳！"
+        }
+      ]
+    }
+  ],
+  "returned_count": 1,
+  "offset": 0,
+  "limit": 2,
+  "has_more": false,
+  "next_offset": null
 }`,
       },
     ],
@@ -974,6 +1083,181 @@ export const tools: Tool[] = [
     ],
   },
   {
+    name: 'interact_moment',
+    kind: 'action',
+    signature: `interact_moment(
+    action: Literal["like", "unlike", "comment", "reply_comment"],
+    chat_name: str | None = None,
+    scope: Literal["timeline", "contact", "self"] | None = None,
+    query: str | None = None,
+    author: str | None = None,
+    occurrence: int = 1,
+    comment_text: str | None = None,
+    reply_to_author: str | None = None,
+    reply_to_query: str | None = None,
+    comment_index: int | None = None,
+    comment_occurrence: int = 1,
+    confirm: bool = False,
+) -> dict`,
+    summary: {
+      en: 'Likes, unlikes, comments on, or replies to a comment on a Moment across the global timeline, a 1-on-1 contact’s Moments album, or your own Moments album. `confirm` defaults to `False` (zero-side-effect dry run): it locates the target post, checks live `Like` / `Cancel` state or resolves `matched_comment`, and returns what would happen without notifying anyone. Re-call with `confirm=True` to execute.',
+      zh: '在朋友圈全局时间线、单聊联系人个人相册或本人朋友圈相册中对指定动态点赞、取消点赞、发表评论或回复已有评论。默认 `confirm=False` 只做零副作用预检：定位目标动态并读取当前点赞状态或匹配到的 `matched_comment`，不发出任何点赞或评论通知；确认无误后传 `confirm=True` 执行。',
+    },
+    params: [
+      {
+        name: 'action',
+        type: '"like" | "unlike" | "comment" | "reply_comment"',
+        fallback: null,
+        note: {
+          en: 'Interaction to preview (`confirm=False`) or perform (`confirm=True`). `"like"` and `"unlike"` are idempotent (`status="already_liked"` / `"not_liked"` when already in that state).',
+          zh: '要预检（`confirm=False`）或执行（`confirm=True`）的互动类型。`"like"` 与 `"unlike"` 具备状态幂等保护（已处于目标状态时返回 `status="already_liked"` 或 `"not_liked"`，不会反向误点）。',
+        },
+      },
+      {
+        name: 'chat_name',
+        type: 'str | None',
+        fallback: 'None',
+        note: {
+          en: '1-on-1 contact display name when targeting that friend’s Moments album (`scope="contact"`).',
+          zh: '操作指定好友个人相册动态时的单聊显示名（`scope="contact"`）。',
+        },
+      },
+      {
+        name: 'scope',
+        type: '"timeline" | "contact" | "self" | None',
+        fallback: 'None',
+        note: {
+          en: 'Defaults to `"contact"` when `chat_name` is set, or `"timeline"` otherwise; pass `"self"` for your own Moments album.',
+          zh: '传了 `chat_name` 时默认为 `"contact"`，未传时默认为 `"timeline"`；传 `"self"` 操作本人相册。',
+        },
+      },
+      {
+        name: 'query',
+        type: 'str | None',
+        fallback: 'None',
+        note: {
+          en: 'Substring matching the post’s caption, shared link title or location. On `"timeline"`, at least one of `author` or `query` is required.',
+          zh: '匹配动态正文、分享标题或地点的子串。在 `"timeline"` 上，`author` 与 `query` 至少传一项。',
+        },
+      },
+      {
+        name: 'author',
+        type: 'str | None',
+        fallback: 'None',
+        note: {
+          en: 'Optional author display name filter on `scope="timeline"` (pure-emoji author names also require `query`).',
+          zh: '`scope="timeline"` 下可选的作者昵称过滤（纯 Emoji 昵称须同时配合 `query`）。',
+        },
+      },
+      {
+        name: 'occurrence',
+        type: 'int',
+        fallback: '1',
+        note: {
+          en: '1-based newest-to-oldest match index among posts matching `author` / `query`.',
+          zh: '满足 `author` / `query` 过滤条件的动态按从新到旧排列的 1 起始序号。',
+        },
+      },
+      {
+        name: 'comment_text',
+        type: 'str | None',
+        fallback: 'None',
+        note: {
+          en: 'Required non-empty comment or reply text for `"comment"` and `"reply_comment"` (must be `None` for `"like"` / `"unlike"`).',
+          zh: '`"comment"` 与 `"reply_comment"` 必填的非空评论或回复正文（点赞/取消点赞时必须为 `None`）。',
+        },
+      },
+      {
+        name: 'reply_to_author',
+        type: 'str | None',
+        fallback: 'None',
+        note: {
+          en: 'Comment author display name to reply to when `action="reply_comment"`.',
+          zh: '`action="reply_comment"` 时目标评论的作者显示名。',
+        },
+      },
+      {
+        name: 'reply_to_query',
+        type: 'str | None',
+        fallback: 'None',
+        note: {
+          en: 'Substring matching the target comment text when `action="reply_comment"`.',
+          zh: '`action="reply_comment"` 时匹配目标评论内容的子串。',
+        },
+      },
+      {
+        name: 'comment_index',
+        type: 'int | None',
+        fallback: 'None',
+        note: {
+          en: '1-based `comment_index` from `read_moments` when `action="reply_comment"`. At least one of `reply_to_author`, `reply_to_query` or `comment_index` is required.',
+          zh: '`action="reply_comment"` 时来自 `read_moments` 的 1 起始 `comment_index`（与 `reply_to_author`、`reply_to_query` 至少传一项）。',
+        },
+      },
+      {
+        name: 'comment_occurrence',
+        type: 'int',
+        fallback: '1',
+        note: {
+          en: '1-based top-to-bottom match index among comments matching `reply_to_author` / `reply_to_query`.',
+          zh: '满足 `reply_to_author` / `reply_to_query` 的评论按从上到下排列的 1 起始序号。',
+        },
+      },
+      {
+        name: 'confirm',
+        type: 'bool',
+        fallback: 'False',
+        note: {
+          en: '`False` previews `matched_moment` (and `matched_comment`) without mutating state; `True` executes the action.',
+          zh: '`False` 仅做零修改预检并返回 `matched_moment`（及 `matched_comment`）；`True` 真正执行点赞、评论或回复。',
+        },
+      },
+    ],
+    note: {
+      en: 'In WeChat Moments, clicking your own comment opens an inline `Delete` prompt instead of a reply box. `interact_moment` enforces a 4-layer guard (self-nickname check returning `cannot_reply_to_self_comment`, inline composer verification, `Delete` pill detection with `Escape` abort, and confirmation-modal abort) so a comment is never deleted.',
+      zh: '在微信朋友圈里点击自己的评论会弹出原地「删除」而非回复输入框。`interact_moment` 设有 4 层防误删保护（本人昵称自检返回 `cannot_reply_to_self_comment`、点击后内联输入框出现校验、原地 `Delete`/`删除` 胶囊检测与 `Escape` 取消、二次确认弹窗拦截），绝不删除已有评论。',
+    },
+    examples: [
+      {
+        label: { en: 'Dry-run a comment reply (default)', zh: '默认预检回复评论（不真正发出）' },
+        code: `interact_moment(
+    action="reply_comment",
+    chat_name="Lin Wei",
+    query="环湖 42km",
+    comment_index=1,
+    comment_text="下次算我一个！",
+)`,
+      },
+      {
+        label: returnsLabel,
+        code: `{
+  "ok": true,
+  "action": "reply_comment",
+  "scope": "contact",
+  "chat_name": "Lin Wei",
+  "status": "dry_run",
+  "dry_run": true,
+  "requires_confirmation": true,
+  "acted": false,
+  "comment_text": "下次算我一个！",
+  "matched_moment": {
+    "author": "Lin Wei",
+    "text": "周末骑行环湖 42km，风刚刚好",
+    "time": "2026-12-23 17:40",
+    "media_type": "image",
+    "media_count": 4
+  },
+  "matched_comment": {
+    "comment_index": 1,
+    "author": "Chen Yu",
+    "reply_to": null,
+    "text": "配速很稳！"
+  }
+}`,
+      },
+    ],
+  },
+  {
     name: 'publish_moment',
     kind: 'action',
     signature: `publish_moment(
@@ -1136,10 +1420,10 @@ export const tools: Tool[] = [
 ]
 
 export const toolsCopy = {
-  title: { en: 'Twelve tools', zh: '十二个工具' },
+  title: { en: 'Fourteen tools', zh: '十四个工具' },
   lede: {
-    en: 'Five read and seven act. Together they cover unread triage, local history search, voice transcription, forwarded chat history, rich link URL and article reading, images and files in both directions (including inside forwarded bundles), forwarding with a dry run, contact and group info, remarks, friend requests and Moments. Every result is a dict with `ok`; a failure adds an `error_code` an agent can branch on.',
-    zh: '五个只读，七个执行操作。合起来覆盖未读分拣、本地聊天记录搜索、语音转文字、合并转发的聊天记录、图文链接 URL 与正文读取、图片和文件的收发（含合并转发内部附件）、先预检的转发、联系人与群聊资料、备注、加好友和朋友圈。每个返回值都是带 `ok` 的 dict，失败时附带 `error_code`，agent 可以据此分支。',
+    en: 'Six read and eight act. Together they cover unread triage, local history search, voice transcription, forwarded chat history, rich link URL and article reading, images and files in both directions (including inside forwarded bundles), forwarding with a dry run, contact and group info, remarks, friend requests, and Moments reading, liking, commenting and publishing. Every result is a dict with `ok`; a failure adds an `error_code` an agent can branch on.',
+    zh: '六个只读，八个执行操作。合起来覆盖未读分拣、本地聊天记录搜索、语音转文字、合并转发的聊天记录、图文链接 URL 与正文读取、图片和文件的收发（含合并转发内部附件）、先预检的转发、联系人与群聊资料、备注、加好友，以及朋友圈时间线与相册浏览、点赞、评论与发表。每个返回值都是带 `ok` 的 dict，失败时附带 `error_code`，agent 可以据此分支。',
   },
   tablist: { en: 'Tool', zh: '工具' },
   kind: {
@@ -1207,8 +1491,8 @@ export const skill = {
       zh: '没有用户的明确确认，不替用户承诺金钱、日程、审批，也不透露第三方的隐私信息。',
     },
     {
-      en: 'Keep `publish=False` on Moments unless you say to post now, so the filled composer stays open for a final look.',
-      zh: '发朋友圈时，除非用户明确说立即发布，否则用 `publish=False`，填好的编辑框留在屏幕上等最后确认。',
+      en: 'Dry-run Moments likes, comments and replies with `interact_moment(..., confirm=False)` first, and keep `publish=False` on `publish_moment` unless you say to post now, because social notifications and published posts cannot be undone by the MCP tools.',
+      zh: '对朋友圈点赞、评论或回复先用 `interact_moment(..., confirm=False)` 预检目标动态与评论；发朋友圈时除非用户明确说立即发布，否则保持 `publish=False` 留出编辑框供最后确认。',
     },
   ],
 }

@@ -24,6 +24,57 @@ export const changelogCopy = {
 
 export const releases: Release[] = [
   {
+    version: '2026.12.24',
+    date: '2026-12-24',
+    title: {
+      en: 'Moments timeline and user album reading, dry-run-gated liking and commenting',
+      zh: '朋友圈时间线与指定用户相册浏览、预检驱动的点赞与评论回复',
+    },
+    summary: {
+      en: 'Grows the server to fourteen tools with `read_moments` and `interact_moment`. Paginates the global Moments timeline, any 1-on-1 contact’s personal Moments album (without clearing unread chat badges), or your own Moments album with `Pin` deduplication, privacy visibility notices, likes and comment threads; previews and executes likes, unlikes, comments and comment replies behind `confirm=False` with a 4-layer self-comment delete guard.',
+      zh: '新增 `read_moments` 与 `interact_moment`，工具总数扩展至 14 个：支持分页浏览朋友圈全局时间线、指定单聊好友的个人朋友圈相册（不消除聊天列表未读角标）与本人朋友圈相册，自动完成置顶卡片去重、可见范围提示识别、点赞与评论回复线程提取；支持默认 `confirm=False` 预检的点赞、取消点赞、评论与回复评论，并内置 4 层本人评论防误删保护。',
+    },
+    install: 'pip install -U wechat-mcp-server',
+    groups: [
+      {
+        heading: {
+          en: 'Moments timeline and personal album reading',
+          zh: '朋友圈时间线与个人相册分页读取',
+        },
+        items: [
+          {
+            en: 'New `read_moments(chat_name=None, scope=None, limit=10, offset=0, include_interactions=True)`: reads Moments posts newest-first across `scope="timeline"` (global `"Moments"` window), `scope="contact"` (a 1-on-1 friend’s Moments album via Contacts directory profile lookup so unread badges in Chats stay intact), and `scope="self"`, rejecting groups and built-in accounts upfront with `chat_type_mismatch`.',
+            zh: '新增 `read_moments(chat_name=None, scope=None, limit=10, offset=0, include_interactions=True)`：支持按从新到旧分页读取 `scope="timeline"`（全局朋友圈窗口）、`scope="contact"`（单聊好友个人相册，优先经通讯录名片进入以保留聊天列表未读角标）与 `scope="self"`（本人相册），对群聊与内置账号直接返回 `chat_type_mismatch`。',
+          },
+          {
+            en: 'Filters `Sponsored` / `广告` ad cards, expands `Show More` / `全文` collapsed captions in place, detects color-emoji author names (`author_is_emoji=True`) and `self_nickname`, surfaces album privacy banners (`visibility_notice`, such as `"Only 3 days of Moments are visible"`), deduplicates `Pin` / `置顶` tiles against chronological rows (including textless photo/video `Pin` tiles via thumbnail visual signatures), and drills through both direct `Details` views and two-stage `"Pinned Posts"` sub-lists when `include_interactions=True` to collect full captions, exact timestamps, `likes` and two-line timestamped comments.',
+            zh: '自动过滤「广告」卡片、原地展开「全文」折叠长文、识别含彩色 Emoji 作者昵称（`author_is_emoji=True`）与本人昵称 `self_nickname`、提取相册可见范围提示（`visibility_notice`，如「仅展示最近三天的朋友圈」）、通过正文与缩略图视觉签名将「置顶」卡片与时间轴条目去重合并，并在 `include_interactions=True` 时支持直接进入「详情」或经二级置顶列表页进入「详情」提取完整正文、精确时间、点赞列表与双行时间戳评论。',
+          },
+          {
+            en: 'Adds zero-gap overlapping horizontal `ocr_region_banded` slicing in `wechat_vision.py` for dense tall portrait Moments feeds and extends `find_main_wechat_window` with `exclude_window_ids` so standalone `WeChat (Window)` album windows are never mistaken for the main chat window.',
+            zh: '在 `wechat_vision.py` 中新增零盲区重叠水平分带 `ocr_region_banded` 以提升高竖屏朋友圈流的小字号识别率，并为 `find_main_wechat_window` 增加 `exclude_window_ids` 参数，防止独立 `WeChat (Window)` 相册窗口被误判为主聊天窗口。',
+          },
+        ],
+      },
+      {
+        heading: {
+          en: 'Dry-run-gated Moments liking, commenting and self-delete protection',
+          zh: '预检驱动的朋友圈点赞、评论回复与本人评论防误删',
+        },
+        items: [
+          {
+            en: 'New `interact_moment(action, chat_name=None, scope=None, query=None, author=None, occurrence=1, comment_text=None, reply_to_author=None, reply_to_query=None, comment_index=None, comment_occurrence=1, confirm=False)`: previews (`confirm=False`) or executes (`confirm=True`) `"like"`, `"unlike"`, `"comment"` and `"reply_comment"`, using passive `layer=3` `••` action-pill routing so `hidesOnDeactivate` popovers are not dismissed before click delivery and checking live `Like` / `Cancel` labels for idempotent `already_liked` / `not_liked` results.',
+            zh: '新增 `interact_moment(action, chat_name=None, scope=None, query=None, author=None, occurrence=1, comment_text=None, reply_to_author=None, reply_to_query=None, comment_index=None, comment_occurrence=1, confirm=False)`：支持对 `"like"`、`"unlike"`、`"comment"` 与 `"reply_comment"` 先做 `confirm=False` 零副作用预检再以 `confirm=True` 执行；采用被动 `layer=3` `••` 胶囊点击避免 `hidesOnDeactivate` 浮层失焦收起，并根据实时 `Like` / `Cancel` 状态保证点赞与取消点赞的幂等性。',
+          },
+          {
+            en: 'Prevents accidental comment deletion when clicking your own comment in WeChat Moments via a 4-layer guard: zero-click `self_nickname` check (`cannot_reply_to_self_comment`), post-click inline composer verification, inline `Delete` / `删除` pill detection with `Escape` abort, and pre-submit confirmation-modal abort.',
+            zh: '针对微信朋友圈点击本人评论会弹出删除提示的机制内置 4 层防误删保护：`self_nickname` 零点击自检（`cannot_reply_to_self_comment`）、点击后内联输入框出现校验、原地 `Delete`/`删除` 胶囊检测与 `Escape` 取消，以及提交前确认弹窗拦截。',
+          },
+        ],
+      },
+    ],
+  },
+  {
     version: '2026.12.23',
     date: '2026-12-23',
     title: {

@@ -1,6 +1,6 @@
 import type { L10n } from '../prefs'
 
-export const VERSION = '2026.12.23'
+export const VERSION = '2026.12.24'
 
 export const links = {
   github: 'https://github.com/BiboyQG/WeChat-MCP',
@@ -49,8 +49,8 @@ export const hero = {
     zh: '此前的版本靠遍历微信的 `AXUIElement` 控件层级工作，4.x 不再暴露这棵树之后就失效了。WeChat MCP 在后台按 `CGWindowID` 截取微信窗口，用 Apple `Vision` 做 OCR，从像素里定位分栏、气泡和媒体卡片，再通过窗口定向的 `CGEvent` 完成点击、滚动与文字直输，不挪动你的物理鼠标。',
   },
   scope: {
-    en: 'Its 12 tools cover text, voice transcription, images and files in both directions (including inside forwarded bundles), rich link URL and article reading, unread triage, local history search, contact and group info, forwarding with a dry run first, friend requests and Moments. The server runs locally on your Mac.',
-    zh: '12 个工具覆盖文字、语音转文字、图片和文件的收发（含合并转发内部附件）、图文链接 URL 与正文读取、未读分拣、本地聊天记录搜索、联系人与群聊资料、先预检再发出的转发、加好友和朋友圈。服务器只在你的 Mac 本地运行。',
+    en: 'Its 14 tools cover text, voice transcription, images and files in both directions (including inside forwarded bundles), rich link URL and article reading, unread triage, local history search, contact and group info, forwarding with a dry run first, friend requests, and Moments reading, liking, commenting and publishing. The server runs locally on your Mac.',
+    zh: '14 个工具覆盖文字、语音转文字、图片和文件的收发（含合并转发内部附件）、图文链接 URL 与正文读取、未读分拣、本地聊天记录搜索、联系人与群聊资料、先预检再发出的转发、加好友，以及朋友圈时间线与好友相册浏览、点赞、评论与发表。服务器只在你的 Mac 本地运行。',
   },
 } satisfies Record<string, L10n>
 
@@ -131,7 +131,7 @@ export const walkthrough = {
     en: 'A teammate leaves a voice note, a PDF and a question in a group chat. These are the five calls an agent makes to handle it, with what each one touches in the WeChat window and what it returns. Pick a step, or click a number in the window, and the view stays on it.',
     zh: '同事在群里留了一条语音、一个 PDF 和一句提问。下面是 Agent 处理这件事的五次调用：每一次动了微信窗口里的哪一块，返回了什么。选一个步骤，或者直接点窗口里的编号，画面就停在那一步。',
   },
-  allTools: { en: 'See all 12 tools', zh: '查看全部 12 个工具' },
+  allTools: { en: 'See all 14 tools', zh: '查看全部 14 个工具' },
   stepGroup: { en: 'Step', zh: '步骤' },
   call: { en: 'Call', zh: '调用' },
   returns: { en: 'Returns (abridged)', zh: '返回（节选）' },
@@ -375,8 +375,8 @@ export const faq = {
         zh: '除了文字还能读什么，哪些读不到？',
       },
       a: {
-        en: '`fetch_messages_by_chat` has WeChat transcribe `1"` to `60"` voice bars with its own `Audio to Text` and returns the transcript, without playing audio. A forwarded `Chat History` or `Group Chat History` card is opened and its messages come back as `forwarded_messages`, with actionable sub-items sparsely tagged by `index` and `kind` (`"file" | "link" | "image" | "forwarded"`). Photos, screenshots and file cards — in a chat or inside a forwarded bundle (`depth <= 2`) — are saved to disk by `download_chat_media`, while rich `[Link]` share cards are opened in WeChat’s built-in browser by `read_chat_link` to return the exact `http(s)` URL and rendered article body. In a group, an `"OTHER"` bubble carries `sender_name` when WeChat shows member names above bubbles. Out of reach: a sticker or a photo with no text in the main chat may not appear in `messages`, and `download_chat_media` skips stickers, videos and voice bars. WeChat cannot forward a voice bar (`voice_not_forwardable`), and the MCP tools cannot recall a message after it is sent.',
-        zh: '`fetch_messages_by_chat` 让微信用自带的「语音转文字」转写 `1"` 到 `60"` 的语音条并返回文字，不播放声音。合并转发的「聊天记录」或「群聊的聊天记录」卡片会被打开，里面的消息放在 `forwarded_messages` 里返回，其中的文件、链接、图片和嵌套转发子项会稀疏标注 `index` 与 `kind`（`"file" | "link" | "image" | "forwarded"`）。主会话或合并转发（最多 2 层）里的照片、截图和文件卡片可由 `download_chat_media` 存到本地；图文 `[Link]` 分享卡片可由 `read_chat_link` 在微信内置浏览器中提取精确 `http(s)` URL 与渲染正文。群聊里微信在气泡上方显示成员昵称时，对方的气泡带 `sender_name`。读不到的：主会话中没有文字的表情和纯图片可能不出现在 `messages` 里，`download_chat_media` 会跳过表情、视频和语音条。微信不支持转发语音条（`voice_not_forwardable`），MCP 工具也无法撤回已发出的消息。',
+        en: '`fetch_messages_by_chat` has WeChat transcribe `1"` to `60"` voice bars with its own `Audio to Text` and returns the transcript, without playing audio. A forwarded `Chat History` or `Group Chat History` card is opened and its messages come back as `forwarded_messages`, with actionable sub-items sparsely tagged by `index` and `kind` (`"file" | "link" | "image" | "forwarded"`). Photos, screenshots and file cards — in a chat or inside a forwarded bundle (`depth <= 2`) — are saved to disk by `download_chat_media`, while rich `[Link]` share cards are opened in WeChat’s built-in browser by `read_chat_link` to return the exact `http(s)` URL and rendered article body. `read_moments` paginates the global Moments timeline or a 1-on-1 contact’s / your own Moments album with timestamps, media counts, privacy visibility notices, likes and comment threads. In a group, an `"OTHER"` bubble carries `sender_name` when WeChat shows member names above bubbles. Out of reach: a sticker or a photo with no text in the main chat may not appear in `messages`, and `download_chat_media` skips stickers, videos and voice bars. WeChat cannot forward a voice bar (`voice_not_forwardable`), clicking your own Moments comment triggers `Delete` rather than `Reply` (blocked by `cannot_reply_to_self_comment`), and the MCP tools cannot recall a message after it is sent.',
+        zh: '`fetch_messages_by_chat` 让微信用自带的「语音转文字」转写 `1"` 到 `60"` 的语音条并返回文字，不播放声音。合并转发的「聊天记录」或「群聊的聊天记录」卡片会被打开，里面的消息放在 `forwarded_messages` 里返回，其中的文件、链接、图片和嵌套转发子项会稀疏标注 `index` 与 `kind`（`"file" | "link" | "image" | "forwarded"`）。主会话或合并转发（最多 2 层）里的照片、截图和文件卡片可由 `download_chat_media` 存到本地；图文 `[Link]` 分享卡片可由 `read_chat_link` 在微信内置浏览器中提取精确 `http(s)` URL 与渲染正文；`read_moments` 可分页读取朋友圈全局时间线及好友或本人的个人相册（含时间、图片数、可见范围提示、点赞与评论回复列表）。群聊里微信在气泡上方显示成员昵称时，对方的气泡带 `sender_name`。读不到的：主会话中没有文字的表情和纯图片可能不出现在 `messages` 里，`download_chat_media` 会跳过表情、视频和语音条。微信不支持转发语音条（`voice_not_forwardable`），在朋友圈点击自己的评论会触发删除而非回复（由 `cannot_reply_to_self_comment` 拦截），MCP 工具也无法撤回已发出的消息。',
       },
     },
     {
