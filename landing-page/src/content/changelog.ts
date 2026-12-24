@@ -24,6 +24,49 @@ export const changelogCopy = {
 
 export const releases: Release[] = [
   {
+    version: '2026.12.24.1',
+    date: '2026-12-24',
+    title: {
+      en: 'macOS 27.2 screencapture auto-fallback and contact Moments album stability fixes',
+      zh: 'macOS 27.2 窗口截图自动回退与好友朋友圈相册稳定性修复',
+    },
+    summary: {
+      en: 'Probes `CGWindowListCreateImage` with a `1.5s` watchdog and stickily fails over to `/usr/sbin/screencapture -x -o -l` (`WECHAT_MCP_CAPTURE_BACKEND`) when macOS 15+/27.2 blocks or hangs the obsoleted CoreGraphics bridge in unbundled daemon hosts. Fixes duplicate posts, false `author_is_emoji` flags on CJK remarks, horizontal multi-tile `Pin` merging, and consecutive-call `moments_open_failed` edge cases in `read_moments(scope="contact")`.',
+      zh: '为 `capture_window` 增加首次 `1.5s` 守护线程探测并在 macOS 15+/27.2 无 `.app` RunLoop 守护进程宿主触发 `CGWindowListCreateImage` 30 秒挂起或返回 `nil` 时粘性切换至 `/usr/sbin/screencapture -x -o -l`（`WECHAT_MCP_CAPTURE_BACKEND`）；修复 `read_moments(scope="contact")` 在详情补齐下的重复返回、中文备注误标 `author_is_emoji`、横向多格置顶合并及连续调用偶发 `moments_open_failed` 问题。',
+    },
+    install: 'pip install -U wechat-mcp-server',
+    groups: [
+      {
+        heading: {
+          en: 'Window capture watchdog and `screencapture -l` fallback',
+          zh: '窗口截图超时守护与 `screencapture -l` 粘性回退',
+        },
+        items: [
+          {
+            en: '`capture_window` now probes `Quartz.CGWindowListCreateImage` with a `1.5s` watchdog on first use (`WECHAT_MCP_CAPTURE_BACKEND=auto`, or explicit `cgwindow` / `screencapture`). When CoreGraphics’s obsoleted ScreenCaptureKit bridge times out (~30s) or returns `None` on a live sharable window (`kCGWindowSharingState != 0`), the server switches stickily to `/usr/sbin/screencapture -x -o -l <window_id> -t png`, decoding into an in-memory `CGImage` while keeping `window_sharing_disabled` diagnostics intact.',
+            zh: '`capture_window` 在默认 `WECHAT_MCP_CAPTURE_BACKEND=auto`（亦支持显式 `cgwindow` / `screencapture`）下首次调用以 `1.5s` 超时守护探测 `Quartz.CGWindowListCreateImage`；若在 macOS 27.2 后台宿主环境中遇到 CoreGraphics 旧桥接超时或对 `kCGWindowSharingState != 0` 的窗口返回 `None`，立即粘性切换至 `/usr/sbin/screencapture -x -o -l <window_id> -t png` 并读入内存 `CGImage`，同时完整保留 `window_sharing_disabled` 诊断。',
+          },
+        ],
+      },
+      {
+        heading: {
+          en: 'Contact Moments album deduplication, multi-tile pins and session recovery',
+          zh: '好友朋友圈相册去重、多格置顶切分与连续会话恢复',
+        },
+        items: [
+          {
+            en: 'Preserves Level-1 album row geometry and date labels alongside `Details`-enriched items, adds post-`Details` identity deduplication, excludes right-edge macOS overlay scrollbars from stationary boundary checks (`shift_dy == 0`), and keys horizontal `Pin` row deduplication by `pin_index` plus `1px`/valley multi-tile splitting so side-by-side pinned posts are neither duplicated nor merged.',
+            zh: '在 `_SeenPostTrack` 中同时保留一级相册行几何/日期与 `Details` 富化结果并增加出详情后的二次身份去重；滚动检测区排除右侧悬浮滚动条并在 `shift_dy == 0` 触底时保持追踪坐标静止；横向多格「置顶」支持 `1px` 步进谷值切分并按 `pin_index` 区分槽位，避免重复返回或合并丢失。',
+          },
+          {
+            en: 'Clears false `author_is_emoji` flags when `Details` falls back to a contact’s remark name (and guards short emoji-author `Details` posts against steel-blue location or likes lines), routes profile-card clicks passively to `host_wid`, adds foreground retry plus chat-drawer fallback on Contacts-tab `moments_open_failed`, and restores `SLPS` key focus to `main_wid` on session close.',
+            zh: '修复 `Details` 回退联系人中文备注时残留 `author_is_emoji=True` 的问题（并防止短动态把钢蓝色定位行或点赞行误判为作者名）；资料卡点击统一被动定向至 `host_wid`，为后台通讯录打开相册增加短暂前台重试与会话抽屉自动回退，并在会话关闭时调用 `ensure_slps_key_window` 将内部焦点归还主窗口。',
+          },
+        ],
+      },
+    ],
+  },
+  {
     version: '2026.12.24',
     date: '2026-12-24',
     title: {

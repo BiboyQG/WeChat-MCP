@@ -21,7 +21,7 @@ type Tool = {
 const callLabel: L10n = { en: 'Call', zh: '调用' }
 const returnsLabel: L10n = { en: 'Returns', zh: '返回' }
 
-// Signatures, defaults and result shapes follow src/wechat_mcp/mcp_server.py at v2026.12.24.
+// Signatures, defaults and result shapes follow src/wechat_mcp/mcp_server.py at v2026.12.24.1.
 export const tools: Tool[] = [
   {
     name: 'list_recent_chats',
