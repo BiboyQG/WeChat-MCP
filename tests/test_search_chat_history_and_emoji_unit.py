@@ -791,3 +791,116 @@ def test_round1_date_timeline_empty_text_alignment_and_media_bottom_header() -> 
     assert by_sender["Alice"] == "2026-12-23"
     assert by_sender["Carol"] == "2026-12-24"
     assert by_sender["Dave"] == "2026-12-25"
+
+
+def _paint_header_history_bubble_and_chevron(
+    draw: ImageDraw.ImageDraw,
+    bubble_x0: int,
+    cy: int,
+    color: tuple[int, int, int],
+) -> None:
+    """Paint a synthetic `18x16` speech bubble `[💬...]` + `7pt` gap + `6x4` `⌄` chevron."""
+    bx1 = bubble_x0 + 17
+    by0, by1 = cy - 8, cy + 7
+    draw.rectangle((bubble_x0, by0, bx1, by1), outline=color, width=2)
+    for dx in (bubble_x0 + 4, bubble_x0 + 8, bubble_x0 + 12):
+        draw.rectangle((dx, cy - 1, dx + 1, cy), fill=color)
+    cx0 = bx1 + 8
+    draw.rectangle((cx0, cy - 1, cx0 + 5, cy + 2), fill=color)
+
+
+def test_detect_chat_header_history_button_and_file_transfer_direct_open() -> None:
+    for dark in (True, False):
+        bg = (30, 30, 31) if dark else (245, 245, 245)
+        fg = (190, 190, 194) if dark else (85, 85, 90)
+
+        # 1. Drawerless built-in header (`File Transfer`): `[💬...] ⌄` alone at right edge
+        ft_img = Image.new("RGB", (1080, 120), bg)
+        d_ft = ImageDraw.Draw(ft_img)
+        hdr = Rect(300.0, 0.0, 780.0, 52.0)
+        _paint_header_history_bubble_and_chevron(d_ft, 1080 - 65, 26, fg)
+
+        pt_ft = wx_ax.detect_chat_header_history_button(ft_img, hdr)
+        assert pt_ft is not None
+        assert abs(pt_ft[0] - (1080 - 56.5)) <= 1.5
+        assert abs(pt_ft[1] - 25.5) <= 1.5
+        # `detect_chat_header_more_button` must NOT mistake either `[💬...]`, `⌄`, or a
+        # tighter-margin / `gap=5` merged `[💬...] ⌄` cluster for `...`:
+        assert wx_ax.detect_chat_header_more_button(ft_img, hdr) is None
+        ft_tight = Image.new("RGB", (1080, 120), bg)
+        d_tight = ImageDraw.Draw(ft_tight)
+        d_tight.rectangle((1080 - 58, 18, 1080 - 41, 33), outline=fg, width=2)
+        d_tight.rectangle((1080 - 35, 25, 1080 - 30, 28), fill=fg)  # gap=5 -> merged in more_button
+        assert wx_ax.detect_chat_header_history_button(ft_tight, hdr) is not None
+        assert wx_ax.detect_chat_header_more_button(ft_tight, hdr) is None
+
+        # Adjacent title glyph + hyphen far (`80pt`) to the left of `...` must NOT spoof `[💬...] ⌄`:
+        txt_only = Image.new("RGB", (540, 120), bg)
+        d_txt = ImageDraw.Draw(txt_only)
+        hdr_narrow = Rect(300.0, 0.0, 240.0, 52.0)
+        d_txt.rectangle((395, 19, 408, 33), fill=fg)  # preceding word glyph `3pt` before tail glyph
+        _paint_header_history_bubble_and_chevron(d_txt, 412, 26, fg)
+        for dx in (540 - 36, 540 - 30, 540 - 24):
+            d_txt.rectangle((dx, 25, dx + 3, 28), fill=fg)
+        assert wx_ax.detect_chat_header_history_button(txt_only, hdr_narrow) is None
+
+        # 2. Normal 3-slot contact/group header: `[💬...] ⌄` + call icon + `...`
+        grp_img = Image.new("RGB", (1080, 120), bg)
+        d_grp = ImageDraw.Draw(grp_img)
+        _paint_header_history_bubble_and_chevron(d_grp, 1080 - 129, 26, fg)
+        d_grp.rectangle((1080 - 79, 18, 1080 - 62, 33), outline=fg, width=2)
+        for dx in (1080 - 42, 1080 - 36, 1080 - 30):
+            d_grp.rectangle((dx, 25, dx + 3, 28), fill=fg)
+
+        pt_grp = wx_ax.detect_chat_header_history_button(grp_img, hdr)
+        assert pt_grp is not None
+        assert abs(pt_grp[0] - (1080 - 120.5)) <= 1.5
+        more_grp = wx_ax.detect_chat_header_more_button(grp_img, hdr)
+        assert more_grp is not None
+        assert abs(more_grp[0] - (1080 - 34.5)) <= 3.0
+
+    # 3. End-to-end `_open_per_chat_history_window_from_open_chat` on `"File Transfer"`
+    # clicks `[💬...]` directly and opens `'Chat history with "File Transfer"'` without opening drawer:
+    ft_win_img = make_dark_wechat_window(1080, 720, header_y=51, composer_y=560)
+    _paint_header_history_bubble_and_chevron(ImageDraw.Draw(ft_win_img), 1080 - 65, 26, (190, 190, 194))
+    ft_snap = make_snapshot(ft_win_img, window_id=100, title="Weixin")
+    ft_layout = wx_vis.detect_main_window_layout(ft_win_img)
+    p_img = Image.new("RGB", (560, 720), (25, 25, 25))
+    p_snap = make_snapshot(p_img, window_id=915, title='Chat history with "File Transfer"')
+    p_win_dict = {
+        "window_id": 915,
+        "title": 'Chat history with "File Transfer"',
+        "bounds": Rect(200.0, 120.0, 560.0, 720.0),
+    }
+    clicked_pts: list[tuple[float, float]] = []
+    win_seq = [
+        [{"window_id": 100, "title": "Weixin", "bounds": ft_snap.bounds}],
+        [{"window_id": 100, "title": "Weixin", "bounds": ft_snap.bounds}],
+        [{"window_id": 100, "title": "Weixin", "bounds": ft_snap.bounds}, p_win_dict],
+        [{"window_id": 100, "title": "Weixin", "bounds": ft_snap.bounds}, p_win_dict],
+    ]
+    with (
+        patch.object(
+            wx_ax,
+            "get_or_capture_main_window",
+            return_value=({"window_id": 100, "bounds": ft_snap.bounds, "title": "Weixin"}, ft_snap, ft_layout),
+        ),
+        patch.object(
+            wx_ax, "extract_chat_title_and_count_from_header", return_value=("File Transfer", None)
+        ),
+        patch.object(wx_vis, "list_wechat_windows", side_effect=win_seq),
+        patch.object(sch_utils, "_list_all_pid_cgwindows", return_value=[]),
+        patch.object(wx_ax, "click_screen_point", side_effect=lambda x, y: clicked_pts.append((x, y))),
+        patch.object(wx_vis, "capture_window", return_value=p_snap),
+        patch.object(sch_utils, "_capture_open_drawer") as drawer_mock,
+    ):
+        pwin, _psnap, owned, cname = sch_utils._open_per_chat_history_window_from_open_chat(
+            999, 100, "File Transfer"
+        )
+
+    assert pwin["window_id"] == 915
+    assert owned is True
+    assert cname == "File Transfer"
+    assert len(clicked_pts) == 1
+    assert abs(clicked_pts[0][0] - (1080 - 56.5)) <= 1.5
+    drawer_mock.assert_not_called()

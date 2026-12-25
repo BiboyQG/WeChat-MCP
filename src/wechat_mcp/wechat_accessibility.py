@@ -742,6 +742,134 @@ def extract_chat_title_from_header(
     return title
 
 
+def _detect_chat_header_history_control(
+    image_1x: Image.Image, chat_header: Rect
+) -> tuple[float, float, int, int] | None:
+    """
+    Internal helper returning `(bubble_cx, bubble_cy, bubble_x0, chevron_x1)` for
+    WeChat 4.x's top-right `[💬...] ⌄` chat-history control inside `chat_header`.
+    """
+    w, h = image_1x.size
+    if w <= 16 or h <= 16 or chat_header.width < 120.0 or chat_header.height < 24.0:
+        return None
+
+    clamped = chat_header.clamp(float(w), float(h))
+    scan_w = min(168.0, max(72.0, clamped.width - 36.0))
+    x0 = max(0, int(clamped.right - scan_w))
+    x1 = min(w, int(clamped.right) - 12)
+    y0 = max(0, int(clamped.y) + 11)
+    y1 = min(h, int(clamped.bottom) - 10)
+    if x1 - x0 < 28 or y1 - y0 < 12:
+        return None
+
+    rgb = image_1x if image_1x.mode == "RGB" else image_1x.convert("RGB")
+    px = rgb.load()
+    if px is None:
+        return None
+
+    rs: list[int] = []
+    gs: list[int] = []
+    bs: list[int] = []
+    for sx in range(x0, x1, max(1, (x1 - x0) // 20)):
+        for sy in (y0, y1 - 1):
+            r, g, b = px[sx, sy]
+            rs.append(r)
+            gs.append(g)
+            bs.append(b)
+    if not rs:
+        return None
+    mid = len(rs) // 2
+    bg_r = sorted(rs)[mid]
+    bg_g = sorted(gs)[mid]
+    bg_b = sorted(bs)[mid]
+
+    cols: list[tuple[int, int, int, int]] = []
+    for x in range(x0, x1):
+        ys = [
+            y
+            for y in range(y0, y1)
+            if max(
+                abs(px[x, y][0] - bg_r),
+                abs(px[x, y][1] - bg_g),
+                abs(px[x, y][2] - bg_b),
+            )
+            >= 26
+            and (max(px[x, y]) - min(px[x, y])) <= 45
+        ]
+        if ys:
+            cols.append((x, min(ys), max(ys), len(ys)))
+
+    if len(cols) < 2:
+        return None
+
+    spans: list[list[tuple[int, int, int, int]]] = [[cols[0]]]
+    for col in cols[1:]:
+        if col[0] - spans[-1][-1][0] <= 1:
+            spans[-1].append(col)
+        else:
+            spans.append([col])
+
+    for idx in range(len(spans) - 2, -1, -1):
+        b_sp = spans[idx]
+        c_sp = spans[idx + 1]
+        bx0, bx1 = b_sp[0][0], b_sp[-1][0]
+        if idx > 0 and (bx0 - spans[idx - 1][-1][0] - 1) < 8:
+            continue
+        cx0, cx1 = c_sp[0][0], c_sp[-1][0]
+        gap = cx0 - bx1 - 1
+        if not (4 <= gap <= 13):
+            continue
+        bw = bx1 - bx0 + 1
+        by0 = min(c[1] for c in b_sp)
+        by1 = max(c[2] for c in b_sp)
+        bh = by1 - by0 + 1
+        bhits = sum(c[3] for c in b_sp)
+        cw = cx1 - cx0 + 1
+        cy0 = min(c[1] for c in c_sp)
+        cy1 = max(c[2] for c in c_sp)
+        ch = cy1 - cy0 + 1
+        chits = sum(c[3] for c in c_sp)
+        if not (13 <= bw <= 25 and 11 <= bh <= 23 and 36 <= bhits <= 240):
+            continue
+        if not (0.70 <= (bw / float(bh)) <= 1.60):
+            continue
+        inner_cols = [c for c in b_sp if bx0 + 2 <= c[0] <= bx1 - 2 and c[3] >= 2]
+        if len(inner_cols) < max(6, int((bw - 4) * 0.75)):
+            continue
+        if not (4 <= cw <= 10 and 2 <= ch <= 8 and 5 <= chits <= 38 and ch <= bh * 0.58):
+            continue
+        b_cy = (by0 + by1) * 0.5
+        c_cy = (cy0 + cy1) * 0.5
+        if abs(c_cy - b_cy) > 6.0:
+            continue
+        is_rightmost_slot = (idx + 1 == len(spans) - 1) and (cx1 >= clamped.right - 54.0)
+        has_right_icons = (
+            (idx + 1 < len(spans) - 1)
+            and (10 <= (spans[idx + 2][0][0] - cx1 - 1) <= 36)
+            and (clamped.right - 140.0 <= cx1 <= clamped.right - 46.0)
+        )
+        if is_rightmost_slot or has_right_icons:
+            return ((bx0 + bx1) * 0.5, b_cy, bx0, cx1)
+
+    return None
+
+
+def detect_chat_header_history_button(
+    image_1x: Image.Image, chat_header: Rect
+) -> tuple[float, float] | None:
+    """
+    Detect the window-local center `(cx, cy)` of WeChat 4.x's top-right `[💬...]`
+    chat-history speech-bubble icon (paired with a trailing `⌄` chevron `4..13pt`
+    to its right) inside `chat_header` across Dark and Light Mode.
+
+    Supports 3-slot contact/group headers (`[💬...] ⌄` + call + `...`), 2-slot
+    headers (`[💬...] ⌄` + `...`), and 1-slot drawerless built-in headers such as
+    `File Transfer` (`[💬...] ⌄` alone).
+    """
+    ctrl = _detect_chat_header_history_control(image_1x, chat_header)
+    return (ctrl[0], ctrl[1]) if ctrl is not None else None
+
+
 def detect_chat_header_more_button(
     image_1x: Image.Image, chat_header: Rect
 ) -> tuple[float, float] | None:
@@ -816,9 +944,20 @@ def detect_chat_header_more_button(
         if clamped.width >= 100.0
         else clamped.x + clamped.width * 0.45
     )
+    hist_ctrl = _detect_chat_header_history_control(image_1x, chat_header)
     for cluster in reversed(clusters):
-        span_w = cluster[-1][0] - cluster[0][0] + 1
+        c_x0, c_x1 = cluster[0][0], cluster[-1][0]
+        span_w = c_x1 - c_x0 + 1
         total_hits = sum(c[2] for c in cluster)
+        # Exclude both the `[💬...]` speech bubble and its trailing `⌄` chevron
+        # (including merged clusters when `gap <= 6`) so drawerless `[💬...] ⌄`
+        # headers never masquerade as `...`.
+        if (
+            hist_ctrl is not None
+            and c_x0 <= hist_ctrl[3] + 1
+            and c_x1 >= hist_ctrl[2] - 1
+        ):
+            continue
         if 6 <= span_w <= 34 and total_hits >= 4:
             cx = sum(c[0] * c[2] for c in cluster) / total_hits
             cy = sum(c[1] * c[2] for c in cluster) / total_hits

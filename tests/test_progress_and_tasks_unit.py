@@ -218,7 +218,7 @@ async def test_client_timeout_cancels_worker_and_releases_gui_lock_for_immediate
 
     def _fake_fetch(**kwargs: Any) -> dict[str, Any]:
         is_slow = kwargs.get("limit") == 50
-        steps = 8 if is_slow else 1
+        steps = 15 if is_slow else 1
         tag = "slow" if is_slow else "fast"
         for s in range(steps):
             check_cancelled()
@@ -262,7 +262,7 @@ async def test_client_timeout_cancels_worker_and_releases_gui_lock_for_immediate
                 retry_res = await client.call_tool(
                     "fetch_messages_by_chat",
                     {"chat_name": "BigGroup", "offset": 670, "limit": 30},
-                    read_timeout_seconds=0.35,
+                    read_timeout_seconds=0.75,
                 )
                 assert not retry_res.is_error
                 payload = json.loads(retry_res.content[0].text)

@@ -2673,7 +2673,7 @@ def _try_zero_switch_global_keyword_fast_path(
                                 break
 
                 if matched_row is None:
-                    if not hit_left_bottom and target_chat.casefold() not in BUILTIN_NO_DRAWER_CHAT_NAMES:
+                    if not hit_left_bottom:
                         return None
                     need_verify_zero_hits = True
                 else:
@@ -2794,15 +2794,64 @@ def _try_zero_switch_global_keyword_fast_path(
     return None
 
 
+def _probe_per_chat_history_window(
+    pid: int,
+    main_wid: int,
+    pre_wids: set[int],
+    hdr_title: str | None,
+    resolved_chat: str,
+) -> tuple[dict[str, Any], bool] | None:
+    """Locate a newly opened or matching `UniqueChatSearchMsgWindow` for `resolved_chat`."""
+    for w in _wx_vis.list_wechat_windows(pid):
+        wid = int(w["window_id"])
+        if wid == main_wid:
+            continue
+        wt = str(w.get("title") or "")
+        if wid not in pre_wids and (
+            is_per_chat_search_window_title(wt)
+            or (w["bounds"].width >= 420.0 and w["bounds"].height >= 420.0)
+        ):
+            return (w, True)
+        parsed = parse_per_chat_search_window_title(wt)
+        if parsed is not None and (
+            _wx_ax.is_same_chat_name(parsed[0], hdr_title or resolved_chat)
+            or _wx_ax.is_same_chat_name(parsed[0], resolved_chat)
+            or _wx_ax._row_matches_elided_request(
+                parsed[0], hdr_title or resolved_chat
+            )
+        ):
+            return (w, wid not in pre_wids)
+    return None
+
+
+def _session_supports_per_chat_history_window(
+    msnap: WindowSnapshot,
+    chat_header: Rect | None,
+    resolved_chat: str,
+) -> bool:
+    """Return True if the open chat header exposes `[💬...]` history or a `Chat Info` drawer."""
+    if chat_header is None:
+        return False
+    if _wx_ax.detect_chat_header_history_button(msnap.image_1x, chat_header) is not None:
+        return True
+    if resolved_chat.casefold() in BUILTIN_NO_DRAWER_CHAT_NAMES:
+        return False
+    if _wx_ax.detect_chat_header_more_button(msnap.image_1x, chat_header) is not None:
+        return True
+    _, hdr_cnt = _wx_ax.extract_chat_title_and_count_from_header(msnap, chat_header)
+    return hdr_cnt is not None
+
+
 def _open_per_chat_history_window_from_open_chat(
     pid: int,
     main_wid: int,
     resolved_chat: str,
 ) -> tuple[dict[str, Any], WindowSnapshot, bool, str]:
     """
-    Open `<chat>`'s `Chat Info` (`...`) drawer, click `'Search Chat History'` (strictly
-    rejecting `'Clear Chat History'`), close the drawer immediately, and return
-    `(per_chat_window, snapshot, owned_by_us, canonical_unicode_chat_name)`.
+    Open `<chat>`'s standalone `Search Chat History` (`UniqueChatSearchMsgWindow`) directly
+    via WeChat 4.x's top-right `[💬...]` chat-header button (supporting built-in sessions
+    such as `File Transfer` with zero drawer round-trip), falling back to `<chat>`'s
+    `Chat Info` (`...`) drawer -> `'Search Chat History'` when the header icon is absent.
     """
     existing = _find_existing_per_chat_window(pid, main_wid, resolved_chat)
     if existing is not None:
@@ -2822,165 +2871,177 @@ def _open_per_chat_history_window_from_open_chat(
             "No chat pane is open in WeChat.",
         )
 
-    if resolved_chat.casefold() in BUILTIN_NO_DRAWER_CHAT_NAMES:
-        raise SearchChatHistoryError(
-            "history_window_unsupported",
-            (
-                f"Built-in session {resolved_chat!r} has no Chat Info drawer or category/date "
-                "history window; pass a `query` keyword with `category='all'` instead."
-            ),
-            {"chat_name": resolved_chat},
-        )
-
     hdr_title, hdr_cnt = _wx_ax.extract_chat_title_and_count_from_header(
         msnap, mlay.chat_header
     )
-    detected_more = _wx_ax.detect_chat_header_more_button(
+    found_p: tuple[dict[str, Any], bool] | None = None
+
+    # Primary path: direct `[💬...]` chat-header button (works on contacts, groups, and File Transfer).
+    hist_btn = _wx_ax.detect_chat_header_history_button(
         msnap.image_1x, mlay.chat_header
     )
-    if detected_more is None and hdr_cnt is None:
-        raise SearchChatHistoryError(
-            "history_window_unsupported",
-            f"Session {resolved_chat!r} does not expose a Chat Info ('...') drawer.",
-            {"chat_name": resolved_chat},
-        )
-
-    more_lx, more_ly = (
-        detected_more
-        if detected_more is not None
-        else _wx_ax.locate_chat_header_more_button(msnap.image_1x, mlay.chat_header)
-    )
-    more_pt = msnap.to_screen_point(more_lx, more_ly)
-    pre_pane_x = float(mlay.chat_pane.x)
-    base_ov = _snapshot_overlay_ids(pid, min_width=120.0, min_height=80.0)
-    pre_wids = {int(w["window_id"]) for w in _wx_vis.list_wechat_windows(pid)}
-
-    opened_drawer: OpenedDrawer | None = None
-    found_p: tuple[dict[str, Any], bool] | None = None
-    try:
+    if hist_btn is not None:
+        hist_pt = msnap.to_screen_point(hist_btn[0], hist_btn[1])
+        pre_wids_direct = {int(w["window_id"]) for w in _wx_vis.list_wechat_windows(pid)}
+        pre_all_direct = {int(x["window_id"]) for x in _list_all_pid_cgwindows(pid)}
         with target_window_context(pid, main_wid), passive_click_context():
-            _wx_ax.click_screen_point(more_pt[0], more_pt[1])
-        opened_drawer = _wx_ax.poll_until(
-            lambda: _capture_open_drawer(
-                pid, pre_overlay_ids=base_ov, chat_pane_x=pre_pane_x
+            _wx_ax.click_screen_point(hist_pt[0], hist_pt[1])
+        found_p = _wx_ax.poll_until(
+            lambda: _probe_per_chat_history_window(
+                pid, main_wid, pre_wids_direct, hdr_title, resolved_chat
             ),
             timeout=1.8,
-            interval=0.15,
+            interval=0.08,
             sleep_first=True,
         )
-        if opened_drawer is None:
-            raise SearchChatHistoryError(
-                "history_window_unavailable",
-                "Clicked Chat Info ('...') button, but the drawer did not appear.",
-                {"chat_name": resolved_chat},
-            )
+        if found_p is None:
+            # Dismiss any stray dropdown menu if the header click missed the bubble icon.
+            with uninterruptible_cleanup():
+                for lp in _list_all_pid_cgwindows(pid, min_width=28.0, min_height=24.0):
+                    if int(lp["window_id"]) not in pre_all_direct and int(lp["layer"]) >= 1:
+                        with target_window_context(pid, int(lp["window_id"])):
+                            _wx_ax.press_escape()
+                        time.sleep(0.08)
 
-        sch_box: OCRTextBox | None = None
-        cur_dr: OpenedDrawer | None = opened_drawer
-        for step in range(5):
-            if cur_dr is None:
-                break
-            ds, dr_rect, dboxes, is_ov = cur_dr
-            merged = _wx_ax._cluster_and_merge_lines(
-                dboxes, cy_tolerance=6.5, max_gap=14.0
-            )
-            for ln in merged:
-                cleaned_lbl = _clean_label_text(
-                    re.sub(r"\s*[>＞›»]\s*$", "", ln.text.strip())
-                )
-                if cleaned_lbl in _DRAWER_FORBIDDEN_CLEAR_LABELS:
-                    continue
-                if (
-                    cleaned_lbl in _DRAWER_SEARCH_HISTORY_LABELS
-                    and dr_rect.y + 42.0 <= ln.rect.center[1] <= dr_rect.bottom - 10.0
-                ):
-                    sch_box = ln
-                    opened_drawer = cur_dr
-                    break
-            if sch_box is not None or step >= 4:
-                break
-            win_info = (
-                {"window_id": ds.window_id, "title": ds.title, "bounds": ds.bounds}
-                if is_ov
-                else _wx_vis.find_main_wechat_window(pid)
-            )
-            up_sign = _wx_ax.get_upward_scroll_sign(win_info, dr_rect)
-            units = _wx_ax.compute_scroll_lines(
-                max(90.0, (dr_rect.height - 52.0) * 0.48), min_lines=2, max_lines=22
-            )
-            with target_window_context(pid, ds.window_id):
-                _wx_ax.post_scroll(
-                    ds.to_screen_point(
-                        dr_rect.center[0], dr_rect.y + dr_rect.height * 0.62
-                    ),
-                    -up_sign * units,
-                )
-            time.sleep(0.22)
-            cur_dr = _capture_open_drawer(
-                pid, pre_overlay_ids=base_ov, chat_pane_x=pre_pane_x
-            )
-
-        if sch_box is None or opened_drawer is None:
+    if found_p is None:
+        if resolved_chat.casefold() in BUILTIN_NO_DRAWER_CHAT_NAMES:
             raise SearchChatHistoryError(
                 "history_window_unsupported",
-                f"Could not locate 'Search Chat History' entry in Chat Info drawer for {resolved_chat!r}.",
+                (
+                    f"Built-in session {resolved_chat!r} has neither a header Search Chat History "
+                    "button nor a Chat Info drawer; pass a `query` keyword with `category='all'` instead."
+                ),
                 {"chat_name": resolved_chat},
             )
 
-        ds_click = opened_drawer[0]
-        sx, sy = ds_click.rect_to_screen_center(sch_box.rect)
-        with target_window_context(pid, ds_click.window_id), passive_click_context():
-            _wx_ax.click_screen_point(sx, sy)
-
-        def _probe_pwin() -> tuple[dict[str, Any], bool] | None:
-            for w in _wx_vis.list_wechat_windows(pid):
-                wid = int(w["window_id"])
-                if wid == main_wid:
-                    continue
-                wt = str(w.get("title") or "")
-                if wid not in pre_wids and (
-                    is_per_chat_search_window_title(wt)
-                    or (w["bounds"].width >= 420.0 and w["bounds"].height >= 420.0)
-                ):
-                    return (w, True)
-                parsed = parse_per_chat_search_window_title(wt)
-                if parsed is not None and (
-                    _wx_ax.is_same_chat_name(parsed[0], hdr_title or resolved_chat)
-                    or _wx_ax.is_same_chat_name(parsed[0], resolved_chat)
-                    or _wx_ax._row_matches_elided_request(
-                        parsed[0], hdr_title or resolved_chat
-                    )
-                ):
-                    return (w, wid not in pre_wids)
-            return None
-
-        found_p = _wx_ax.poll_until(
-            _probe_pwin, timeout=2.2, interval=0.10, sleep_first=True
+        detected_more = _wx_ax.detect_chat_header_more_button(
+            msnap.image_1x, mlay.chat_header
         )
-        if found_p is None:
+        if detected_more is None and hdr_cnt is None:
             raise SearchChatHistoryError(
-                "history_window_unavailable",
-                "Timed out waiting for WeChat 'Search Chat History' window to open.",
+                "history_window_unsupported",
+                f"Session {resolved_chat!r} does not expose a Search Chat History button or Chat Info ('...') drawer.",
                 {"chat_name": resolved_chat},
             )
-    finally:
-        with uninterruptible_cleanup():
-            try:
-                excl_ov = (
-                    base_ov | {int(found_p[0]["window_id"])}
-                    if found_p is not None
-                    else base_ov
+
+        more_lx, more_ly = (
+            detected_more
+            if detected_more is not None
+            else _wx_ax.locate_chat_header_more_button(msnap.image_1x, mlay.chat_header)
+        )
+        more_pt = msnap.to_screen_point(more_lx, more_ly)
+        pre_pane_x = float(mlay.chat_pane.x)
+        base_ov = _snapshot_overlay_ids(pid, min_width=120.0, min_height=80.0)
+        pre_wids = {int(w["window_id"]) for w in _wx_vis.list_wechat_windows(pid)}
+
+        opened_drawer: OpenedDrawer | None = None
+        try:
+            with target_window_context(pid, main_wid), passive_click_context():
+                _wx_ax.click_screen_point(more_pt[0], more_pt[1])
+            opened_drawer = _wx_ax.poll_until(
+                lambda: _capture_open_drawer(
+                    pid, pre_overlay_ids=base_ov, chat_pane_x=pre_pane_x
+                ),
+                timeout=1.8,
+                interval=0.15,
+                sleep_first=True,
+            )
+            if opened_drawer is None:
+                raise SearchChatHistoryError(
+                    "history_window_unavailable",
+                    "Clicked Chat Info ('...') button, but the drawer did not appear.",
+                    {"chat_name": resolved_chat},
                 )
-                _close_drawer_and_overlays(
-                    pid,
-                    excl_ov,
-                    more_pt,
-                    known_open_drawer=None,
-                    chat_pane_x=pre_pane_x,
+
+            sch_box: OCRTextBox | None = None
+            cur_dr: OpenedDrawer | None = opened_drawer
+            for step in range(5):
+                if cur_dr is None:
+                    break
+                ds, dr_rect, dboxes, is_ov = cur_dr
+                merged = _wx_ax._cluster_and_merge_lines(
+                    dboxes, cy_tolerance=6.5, max_gap=14.0
                 )
-            except Exception:  # noqa: BLE001
-                pass
-            _wx_ax.invalidate_main_window_cache()
+                for ln in merged:
+                    cleaned_lbl = _clean_label_text(
+                        re.sub(r"\s*[>＞›»]\s*$", "", ln.text.strip())
+                    )
+                    if cleaned_lbl in _DRAWER_FORBIDDEN_CLEAR_LABELS:
+                        continue
+                    if (
+                        cleaned_lbl in _DRAWER_SEARCH_HISTORY_LABELS
+                        and dr_rect.y + 42.0 <= ln.rect.center[1] <= dr_rect.bottom - 10.0
+                    ):
+                        sch_box = ln
+                        opened_drawer = cur_dr
+                        break
+                if sch_box is not None or step >= 4:
+                    break
+                win_info = (
+                    {"window_id": ds.window_id, "title": ds.title, "bounds": ds.bounds}
+                    if is_ov
+                    else _wx_vis.find_main_wechat_window(pid)
+                )
+                up_sign = _wx_ax.get_upward_scroll_sign(win_info, dr_rect)
+                units = _wx_ax.compute_scroll_lines(
+                    max(90.0, (dr_rect.height - 52.0) * 0.48), min_lines=2, max_lines=22
+                )
+                with target_window_context(pid, ds.window_id):
+                    _wx_ax.post_scroll(
+                        ds.to_screen_point(
+                            dr_rect.center[0], dr_rect.y + dr_rect.height * 0.62
+                        ),
+                        -up_sign * units,
+                    )
+                time.sleep(0.22)
+                cur_dr = _capture_open_drawer(
+                    pid, pre_overlay_ids=base_ov, chat_pane_x=pre_pane_x
+                )
+
+            if sch_box is None or opened_drawer is None:
+                raise SearchChatHistoryError(
+                    "history_window_unsupported",
+                    f"Could not locate 'Search Chat History' entry in Chat Info drawer for {resolved_chat!r}.",
+                    {"chat_name": resolved_chat},
+                )
+
+            ds_click = opened_drawer[0]
+            sx, sy = ds_click.rect_to_screen_center(sch_box.rect)
+            with target_window_context(pid, ds_click.window_id), passive_click_context():
+                _wx_ax.click_screen_point(sx, sy)
+
+            found_p = _wx_ax.poll_until(
+                lambda: _probe_per_chat_history_window(
+                    pid, main_wid, pre_wids, hdr_title, resolved_chat
+                ),
+                timeout=2.2,
+                interval=0.10,
+                sleep_first=True,
+            )
+            if found_p is None:
+                raise SearchChatHistoryError(
+                    "history_window_unavailable",
+                    "Timed out waiting for WeChat 'Search Chat History' window to open.",
+                    {"chat_name": resolved_chat},
+                )
+        finally:
+            with uninterruptible_cleanup():
+                try:
+                    excl_ov = (
+                        base_ov | {int(found_p[0]["window_id"])}
+                        if found_p is not None
+                        else base_ov
+                    )
+                    _close_drawer_and_overlays(
+                        pid,
+                        excl_ov,
+                        more_pt,
+                        known_open_drawer=None,
+                        chat_pane_x=pre_pane_x,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+                _wx_ax.invalidate_main_window_cache()
 
     pwin, owned_by_us = found_p
     time.sleep(0.10)
@@ -3180,12 +3241,18 @@ def search_chat_history_workflow(
     order: str = "oldest_first" if use_date_jump else "newest_first"
 
     if parsed_from is not None and parsed_from > today:
-        if resolved_chat.casefold() in BUILTIN_NO_DRAWER_CHAT_NAMES:
-            raise SearchChatHistoryError(
-                "history_window_unsupported",
-                f"Built-in session {resolved_chat!r} has no Chat Info drawer or category/date history window.",
-                {"chat_name": resolved_chat},
+        if pre_existing is None:
+            _, msnap_chk, mlay_chk = _wx_ax.get_or_capture_main_window(
+                post_activate_sleep=0.05
             )
+            if not _session_supports_per_chat_history_window(
+                msnap_chk, mlay_chk.chat_header, resolved_chat
+            ):
+                raise SearchChatHistoryError(
+                    "history_window_unsupported",
+                    f"Session {resolved_chat!r} has neither a header Search Chat History button nor a Chat Info drawer.",
+                    {"chat_name": resolved_chat},
+                )
         return {
             "ok": True,
             "chat_name": resolved_chat,

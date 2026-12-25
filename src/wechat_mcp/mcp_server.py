@@ -678,9 +678,11 @@ def search_chat_history(
       global `Search chat history` window without switching the main window's active
       chat or clearing unread red badges.
     - When `category != "all"` or `query` is `None`, opens the target session's
-      `Chat Info (...) -> Search Chat History` window in background routed mode (zero
-      foreground focus steal; if `chat_name` is already the active chat or `None`, zero
-      session switch; switching to a non-active chat focuses that session in WeChat).
+      `Search Chat History` window directly via the chat header's `[💬...]` history
+      button (falling back to `Chat Info (...) -> Search Chat History` when needed) in
+      background routed mode — supporting contacts, group chats, and built-in sessions
+      such as `"File Transfer"` with zero foreground focus steal (switching to a
+      non-active chat focuses that session in WeChat).
 
     Args:
     - `chat_name`: Exact display name of the contact or group. Omit or pass `None` to
