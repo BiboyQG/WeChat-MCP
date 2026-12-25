@@ -59,6 +59,11 @@ from .forwarded_messages_utils import (
     parse_wechat_size_to_bytes,
 )
 from .logging_config import logger
+from .operation_monitor import (
+    check_cancelled,
+    report_progress,
+    uninterruptible_cleanup,
+)
 from .reply_to_messages_by_chat_utils import (
     compute_bubble_nudge_px,
     normalize_quote_query,
@@ -233,60 +238,61 @@ def cleanup_forwarded_session(session: OpenedForwardedCardSession | None) -> Non
     guard = session.focus_guard
     session.focus_guard = None
 
-    try:
-        with require_foreground_session(
-            pid,
-            reason="cleanup_forwarded_popups",
-            allow_hid_input=False,
-            activate_on_enter=False,
-        ):
-            for popup_win, owned_by_us, _title in reversed(session.popup_stack):
-                p_wid = int(popup_win["window_id"])
-                try:
-                    if owned_by_us:
-                        _close_owned_popup_window(pid, p_wid, main_wid, popup_win)
-                        time.sleep(0.08)
-                    else:
-                        main_live = next(
-                            (w for w in list_wechat_windows(pid) if w["window_id"] == main_wid),
-                            None,
-                        )
-                        if main_live is not None:
-                            _raise_window_by_id(pid, main_live)
-                except Exception as exc:  # noqa: BLE001
-                    logger.debug("Best-effort forwarded popup close failed (wid=%s): %s", p_wid, exc)
+    with uninterruptible_cleanup():
+        try:
+            with require_foreground_session(
+                pid,
+                reason="cleanup_forwarded_popups",
+                allow_hid_input=False,
+                activate_on_enter=False,
+            ):
+                for popup_win, owned_by_us, _title in reversed(session.popup_stack):
+                    p_wid = int(popup_win["window_id"])
+                    try:
+                        if owned_by_us:
+                            _close_owned_popup_window(pid, p_wid, main_wid, popup_win)
+                            time.sleep(0.08)
+                        else:
+                            main_live = next(
+                                (w for w in list_wechat_windows(pid) if w["window_id"] == main_wid),
+                                None,
+                            )
+                            if main_live is not None:
+                                _raise_window_by_id(pid, main_live)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("Best-effort forwarded popup close failed (wid=%s): %s", p_wid, exc)
 
-        if session.viewport_moved or session.scrolls > 0:
-            try:
-                cur_win = find_main_wechat_window(pid)
-                cur_snap = capture_window(cur_win)
-                cur_ma = session.message_area
-                if (
-                    int(cur_snap.bounds.width) != int(session.main_bounds.width)
-                    or int(cur_snap.bounds.height) != int(session.main_bounds.height)
-                ):
-                    refreshed = detect_main_window_layout(cur_snap.image_1x)
-                    if refreshed.message_area is not None:
-                        cur_ma = refreshed.message_area
-                with target_window_context(pid, int(cur_win["window_id"])):
-                    _scroll_down_until_bottom(
-                        pid,
-                        cur_snap,
-                        cur_ma,
-                        -session.upward_sign,
-                        max_rounds=max(18, session.scrolls + 4),
-                        min_confirm_rounds=2,
-                        target_bottom_sig=session.initial_bottom_sig,
+            if session.viewport_moved or session.scrolls > 0:
+                try:
+                    cur_win = find_main_wechat_window(pid)
+                    cur_snap = capture_window(cur_win)
+                    cur_ma = session.message_area
+                    if (
+                        int(cur_snap.bounds.width) != int(session.main_bounds.width)
+                        or int(cur_snap.bounds.height) != int(session.main_bounds.height)
+                    ):
+                        refreshed = detect_main_window_layout(cur_snap.image_1x)
+                        if refreshed.message_area is not None:
+                            cur_ma = refreshed.message_area
+                    with target_window_context(pid, int(cur_win["window_id"])):
+                        _scroll_down_until_bottom(
+                            pid,
+                            cur_snap,
+                            cur_ma,
+                            -session.upward_sign,
+                            max_rounds=max(18, session.scrolls + 4),
+                            min_confirm_rounds=2,
+                            target_bottom_sig=session.initial_bottom_sig,
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Best-effort bottom viewport restore failed after forwarded lookup: %s",
+                        exc,
                     )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "Best-effort bottom viewport restore failed after forwarded lookup: %s",
-                    exc,
-                )
-        _wx_ax.invalidate_main_window_cache()
-    finally:
-        if guard is not None:
-            guard.close()
+            _wx_ax.invalidate_main_window_cache()
+        finally:
+            if guard is not None:
+                guard.close()
 
 
 def locate_and_open_outer_forwarded_card(
@@ -344,7 +350,13 @@ def locate_and_open_outer_forwarded_card(
 
     try:
         while True:
+            check_cancelled()
             can_scroll_more = (not at_top) and (scrolls < max_scrolls)
+            report_progress(
+                float(scrolls),
+                float(max_scrolls),
+                f"Scanning chat history for forwarded bundle ({scrolls} screens scrolled)...",
+            )
             bubbles = detect_message_bubbles(snapshot.image_1x, message_area)
             boxes = ocr_region(snapshot, message_area) if bubbles else []
             located = fuse_bubbles_and_ocr_located(
@@ -611,7 +623,7 @@ def locate_and_open_outer_forwarded_card(
                 f"(forwarded_occurrence={forwarded_occurrence}) in recent chat history."
             ),
         )
-    except Exception:
+    except BaseException:
         cleanup_forwarded_session(session)
         raise
 
@@ -700,6 +712,7 @@ def locate_target_item_in_popup(
         frame_subs: list[ForwardedSubMessage] = []
 
         while True:
+            check_cancelled()
             cur_sig = compute_region_signature(
                 psnap.image_1x,
                 content_area,
@@ -955,6 +968,7 @@ def locate_target_item_in_popup(
             if at_bottom or scrolls >= MAX_FORWARDED_SCROLLS:
                 break
 
+            check_cancelled()
             last_sig = cur_sig
             prev_profile = cur_profile
             step_px = _compute_popup_step_px(content_area)
@@ -968,6 +982,11 @@ def locate_target_item_in_popup(
             )
             time.sleep(0.18)
             scrolls += 1
+            report_progress(
+                float(scrolls),
+                float(MAX_FORWARDED_SCROLLS),
+                f"Scanning forwarded Chat History items ({len(cleaned_acc)} items, {scrolls} screens)...",
+            )
 
             live = next(
                 (w for w in list_wechat_windows(pid) if w["window_id"] == popup_wid),

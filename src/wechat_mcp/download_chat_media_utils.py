@@ -56,6 +56,11 @@ from .forwarded_messages_utils import (
     parse_wechat_size_to_bytes,
 )
 from .logging_config import logger
+from .operation_monitor import (
+    check_cancelled,
+    report_progress,
+    uninterruptible_cleanup,
+)
 from .wechat_input import require_foreground_session, target_window_context
 from .reply_to_messages_by_chat_utils import (
     _NESTED_QUOTE_FOOTER_RE,
@@ -740,7 +745,7 @@ def place_file_atomically(
             try:
                 os.replace(temp_file, cand_path)
                 return cand_path
-            except Exception:
+            except BaseException:
                 cand_path.unlink(missing_ok=True)
                 raise
 
@@ -3654,7 +3659,13 @@ def download_chat_media_from_open_chat(
     media_main_ctx.__enter__()
     try:
         while True:
+            check_cancelled()
             can_scroll_more = (not at_top) and (scrolls < max_scrolls)
+            report_progress(
+                float(scrolls),
+                float(max_scrolls),
+                f"Scanning chat history for media ({scrolls} screens scrolled)...",
+            )
             candidates = locate_visible_media_candidates(
                 snapshot,
                 message_area,
@@ -3946,45 +3957,46 @@ def download_chat_media_from_open_chat(
             ),
         )
     finally:
-        _close_save_panel_if_present()
-        try:
-            rem_overlays = list_wechat_overlay_windows(
-                pid,
-                min_width=40.0,
-                min_height=24.0,
-                exclude_window_ids=pre_overlay_ids,
-            )
-            if rem_overlays:
-                press_escape()
-                time.sleep(0.10)
-        except Exception:  # noqa: BLE001
-            pass
-
-        if stage_dir is not None:
-            shutil.rmtree(stage_dir, ignore_errors=True)
-
-        if viewport_moved or scrolls > 0:
+        with uninterruptible_cleanup():
+            _close_save_panel_if_present()
             try:
-                cur_win = find_main_wechat_window(pid)
-                cur_snap = capture_window(cur_win)
-                cur_ma = message_area
-                if cur_snap.image_1x.size != snapshot.image_1x.size:
-                    refreshed = detect_main_window_layout(cur_snap.image_1x)
-                    if refreshed.message_area is not None:
-                        cur_ma = refreshed.message_area
-                _scroll_down_until_bottom(
+                rem_overlays = list_wechat_overlay_windows(
                     pid,
-                    cur_snap,
-                    cur_ma,
-                    -upward_sign,
-                    max_rounds=max(18, scrolls + 4),
-                    min_confirm_rounds=2,
-                    target_bottom_sig=initial_bottom_sig,
+                    min_width=40.0,
+                    min_height=24.0,
+                    exclude_window_ids=pre_overlay_ids,
                 )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "Best-effort bottom viewport restore failed after media scan: %s",
-                    exc,
-                )
-        media_main_ctx.__exit__(None, None, None)
-        _wx_ax.invalidate_main_window_cache()
+                if rem_overlays:
+                    press_escape()
+                    time.sleep(0.10)
+            except Exception:  # noqa: BLE001
+                pass
+
+            if stage_dir is not None:
+                shutil.rmtree(stage_dir, ignore_errors=True)
+
+            if viewport_moved or scrolls > 0:
+                try:
+                    cur_win = find_main_wechat_window(pid)
+                    cur_snap = capture_window(cur_win)
+                    cur_ma = message_area
+                    if cur_snap.image_1x.size != snapshot.image_1x.size:
+                        refreshed = detect_main_window_layout(cur_snap.image_1x)
+                        if refreshed.message_area is not None:
+                            cur_ma = refreshed.message_area
+                    _scroll_down_until_bottom(
+                        pid,
+                        cur_snap,
+                        cur_ma,
+                        -upward_sign,
+                        max_rounds=max(18, scrolls + 4),
+                        min_confirm_rounds=2,
+                        target_bottom_sig=initial_bottom_sig,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Best-effort bottom viewport restore failed after media scan: %s",
+                        exc,
+                    )
+            media_main_ctx.__exit__(None, None, None)
+            _wx_ax.invalidate_main_window_cache()

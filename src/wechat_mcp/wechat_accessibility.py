@@ -2891,6 +2891,9 @@ def open_chat_for_contact(
                 exc,
             )
             raise
+        except BaseException:
+            dismiss_search_popup_if_open()
+            raise
 
 
 def axvalue_to_point(ax_value: Any) -> tuple[float, float] | None:

@@ -18,6 +18,12 @@ from .forwarded_messages_utils import (
     expand_forwarded_card,
 )
 from .logging_config import logger
+from .operation_monitor import (
+    OperationCancelledError,
+    check_cancelled,
+    report_progress,
+    uninterruptible_cleanup,
+)
 from .wechat_input import target_window_context
 from .voice_transcription_utils import (
     VoiceState,
@@ -2297,9 +2303,8 @@ def _collect_recent_messages_raw(
     page_hi = (page_lo + page_limit) if page_limit is not None else stop_count
 
     cached = _PAGINATION_CACHE
-    can_consult_cache = (
-        page_offset > 0
-        and max_scrolls is None
+    cached_matches_current_chat = (
+        max_scrolls is None
         and cached is not None
         and (time.monotonic() - cached.created_monotonic) <= _PAGINATION_CACHE_TTL_SEC
         and cached.env_key == env_key
@@ -2309,6 +2314,7 @@ def _collect_recent_messages_raw(
             or _signatures_match(initial_header_sig, cached.header_sig)
         )
     )
+    can_consult_cache = page_offset > 0 and cached_matches_current_chat
     if can_consult_cache and cached is not None:
         overlap_revs = range(page_lo, min(page_hi, len(cached.messages)))
         if (len(cached.messages) >= stop_count or cached.exhausted) and (
@@ -2350,12 +2356,33 @@ def _collect_recent_messages_raw(
     snapshot_stale = False
     exhausted = False
     scan_completed_cleanly = False
+    scan_cancelled = False
+    committed_visited_revs: set[int] = set()
+    committed_ckpt: (
+        tuple[
+            tuple[ChatMessage, ...],
+            bytes,
+            Image.Image,
+            list[Any],
+            int,
+            frozenset[int],
+            frozenset[int],
+        ]
+        | None
+    ) = None
     last_resume_sig: bytes = b""
     last_resume_image_1x: Image.Image | None = None
     last_resume_profile: list[Any] | None = None
     last_resume_scrolls: int = 0
     last_vis_to_msg: dict[int, int] = {}
     restored_bottom_sig: bytes | None = initial_bottom_sig
+
+    report_progress(
+        0.0,
+        float(stop_count),
+        f"Scanning chat history (0/{stop_count} messages)...",
+        force=True,
+    )
 
     msg_ctx = target_window_context(pid, snapshot.window_id)
     msg_ctx.__enter__()
@@ -2400,9 +2427,16 @@ def _collect_recent_messages_raw(
                         else max(24, int(message_area.height * 0.34))
                     )
                     for seek_idx in range(1, max_seek + 1):
+                        check_cancelled()
                         snapshot_stale = True
                         post_scroll(center, upward_sign * upward_lines)
                         scrolls += 1
+                        if seek_idx % 4 == 0:
+                            report_progress(
+                                float(min(len(cached.messages), stop_count - 1)),
+                                float(stop_count),
+                                f"Fast-seeking cached chat checkpoint (screen {seek_idx}/{cached.resume_scrolls})...",
+                            )
                         if seek_idx < max(1, cached.resume_scrolls - 2):
                             time.sleep(0.09)
                             continue
@@ -2481,6 +2515,7 @@ def _collect_recent_messages_raw(
                     center = snapshot.rect_to_screen_center(message_area)
 
         while True:
+            check_cancelled()
             cur_sig = _message_area_signature(snapshot.image_1x, message_area)
             same_frame = _signatures_match(cur_sig, last_sig)
             if same_frame:
@@ -2903,6 +2938,7 @@ def _collect_recent_messages_raw(
                         cached_ocr_boxes = []
 
                 for v_i in range(len(visible_located) - 1, -1, -1):
+                    check_cancelled()
                     m_i = vis_to_msg.get(v_i)
                     if m_i is None or not (0 <= m_i < len(messages)):
                         continue
@@ -3126,6 +3162,41 @@ def _collect_recent_messages_raw(
                     last_handled_bar_y = anchor_f_y
                     _record_post_action_drift(v_i, pre_f_img, anchor_f_y, False)
 
+            if vis_to_msg:
+                committed_visited_revs.update(
+                    len(messages) - 1 - m_idx
+                    for m_idx in vis_to_msg.values()
+                    if 0 <= m_idx < len(messages)
+                )
+            if (
+                not viewport_mutated
+                and not seeded_from_checkpoint
+                and last_resume_image_1x is not None
+                and messages
+            ):
+                committed_ckpt = (
+                    tuple(replace(m) for m in messages),
+                    last_resume_sig,
+                    last_resume_image_1x,
+                    list(last_resume_profile or ()),
+                    last_resume_scrolls,
+                    frozenset(
+                        len(messages) - 1 - m_idx
+                        for m_idx in last_vis_to_msg.values()
+                        if 0 <= m_idx < len(messages)
+                    ),
+                    frozenset(committed_visited_revs),
+                )
+
+            report_progress(
+                float(min(len(messages), stop_count)),
+                float(stop_count),
+                (
+                    f"Scanned {len(messages)}/{stop_count} messages "
+                    f"({scrolls} screen{'s' if scrolls != 1 else ''} scrolled)..."
+                ),
+            )
+
             if (
                 pushed_target_above_top
                 and extra_recovery_scrolls < 4
@@ -3151,6 +3222,7 @@ def _collect_recent_messages_raw(
             elif max_scrolls is not None and scrolls >= max_scrolls:
                 break
 
+            check_cancelled()
             last_sig = cur_sig
             prev_profile = cur_profile
 
@@ -3169,35 +3241,99 @@ def _collect_recent_messages_raw(
                     message_area = layout.message_area
                     upward_lines = _compute_upward_step_units(message_area)
             center = snapshot.rect_to_screen_center(message_area)
+    except OperationCancelledError:
+        scan_cancelled = True
+        raise
     finally:
-        if viewport_mutated:
-            invalidate_pagination_cache()
-        if scrolls > 0 or viewport_mutated:
-            try:
-                if snapshot_stale:
-                    main_win = find_main_wechat_window(pid)
-                    snapshot = capture_window(main_win)
-                    if snapshot.image_1x.size != last_window_size:
-                        layout = detect_main_window_layout(snapshot.image_1x)
-                        if layout.message_area is not None:
-                            message_area = layout.message_area
-                restored_snap, restored_ma = _scroll_down_until_bottom(
-                    pid,
-                    snapshot,
-                    message_area,
-                    -upward_sign,
-                    max_rounds=max(18, scrolls + 4),
-                )
-                restored_bottom_sig = _message_area_signature(
-                    restored_snap.image_1x, restored_ma
-                )
-            except Exception as exc:
-                restored_bottom_sig = None
-                logger.warning(
-                    "Best-effort bottom viewport restore failed after upward scan: %s",
-                    exc,
-                )
-        msg_ctx.__exit__(None, None, None)
+        with uninterruptible_cleanup():
+            if viewport_mutated:
+                invalidate_pagination_cache()
+            if scrolls > 0 or viewport_mutated:
+                try:
+                    if snapshot_stale:
+                        main_win = find_main_wechat_window(pid)
+                        snapshot = capture_window(main_win)
+                        if snapshot.image_1x.size != last_window_size:
+                            layout = detect_main_window_layout(snapshot.image_1x)
+                            if layout.message_area is not None:
+                                message_area = layout.message_area
+                    restored_snap, restored_ma = _scroll_down_until_bottom(
+                        pid,
+                        snapshot,
+                        message_area,
+                        -upward_sign,
+                        max_rounds=max(18, scrolls + 4),
+                    )
+                    restored_bottom_sig = _message_area_signature(
+                        restored_snap.image_1x, restored_ma
+                    )
+                except Exception as exc:
+                    restored_bottom_sig = None
+                    logger.warning(
+                        "Best-effort bottom viewport restore failed after upward scan: %s",
+                        exc,
+                    )
+            if scan_cancelled:
+                if restored_bottom_sig is None or not _signatures_match(
+                    restored_bottom_sig, initial_bottom_sig
+                ):
+                    invalidate_pagination_cache()
+                elif (
+                    not viewport_mutated
+                    and max_scrolls is None
+                    and committed_ckpt is not None
+                ):
+                    (
+                        ckpt_msgs,
+                        ckpt_res_sig,
+                        ckpt_res_img,
+                        ckpt_res_prof,
+                        ckpt_res_scrolls,
+                        ckpt_vis_rev,
+                        ckpt_committed_revs,
+                    ) = committed_ckpt
+                    if (
+                        not cached_matches_current_chat
+                        or cached is None
+                        or len(ckpt_msgs) > len(cached.messages)
+                    ):
+                        done_upper_c = min(page_hi, len(ckpt_msgs))
+                        eng_done_c = frozenset(
+                            len(ckpt_msgs) - 1 - idx
+                            for idx, m in enumerate(ckpt_msgs)
+                            if m._english_refined
+                        )
+                        fwd_done_c = set(prior_forwarded_done_rev)
+                        if expand_forwarded and done_upper_c > page_lo:
+                            fwd_done_c.update(
+                                r
+                                for r in range(page_lo, done_upper_c)
+                                if r in ckpt_committed_revs
+                            )
+                        v_done_c = set(prior_voice_done_rev)
+                        if transcribe_voice and done_upper_c > page_lo:
+                            v_done_c.update(
+                                r
+                                for r in range(page_lo, done_upper_c)
+                                if r in ckpt_committed_revs
+                            )
+                        _PAGINATION_CACHE = _PaginationCheckpoint(
+                            created_monotonic=time.monotonic(),
+                            env_key=env_key,
+                            header_sig=initial_header_sig,
+                            bottom_sig=restored_bottom_sig,
+                            resume_sig=ckpt_res_sig,
+                            resume_image_1x=ckpt_res_img,
+                            resume_profile=ckpt_res_prof,
+                            resume_scrolls=ckpt_res_scrolls,
+                            messages=ckpt_msgs,
+                            exhausted=False,
+                            english_refined_rev=eng_done_c,
+                            forwarded_done_rev=frozenset(fwd_done_c),
+                            voice_done_rev=frozenset(v_done_c),
+                            resume_visible_rev=ckpt_vis_rev,
+                        )
+            msg_ctx.__exit__(None, None, None)
 
     if (
         scan_completed_cleanly

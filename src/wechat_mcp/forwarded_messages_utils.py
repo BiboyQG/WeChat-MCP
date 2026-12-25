@@ -26,6 +26,11 @@ import Quartz
 
 from . import wechat_accessibility as _wx_ax
 from .logging_config import logger
+from .operation_monitor import (
+    check_cancelled,
+    report_progress,
+    uninterruptible_cleanup,
+)
 from .wechat_errors import find_wechat_operation_error
 from .wechat_input import (
     is_in_foreground_lease,
@@ -3038,6 +3043,7 @@ def expand_forwarded_card(
         scrolls = 0
 
         while True:
+            check_cancelled()
             cur_sig = compute_region_signature(
                 psnap.image_1x,
                 content_area,
@@ -3158,12 +3164,18 @@ def expand_forwarded_card(
             last_sig = cur_sig
             prev_profile = cur_profile
 
+            check_cancelled()
             step_px = _compute_popup_step_px(content_area)
             step_units = compute_scroll_lines(step_px, min_lines=1, max_lines=64)
             p_center = psnap.rect_to_screen_center(content_area)
             post_scroll(p_center, downward_sign * step_units)
             time.sleep(0.18)
             scrolls += 1
+            report_progress(
+                float(len(collected)),
+                float(max_messages),
+                f"Reading forwarded Chat History ({len(collected)} entries, {scrolls} screens)...",
+            )
 
             live = next(
                 (w for w in list_wechat_windows(pid) if w["window_id"] == popup_wid),
@@ -3233,20 +3245,21 @@ def expand_forwarded_card(
         error_msg = str(exc)
         truncated = True
     finally:
-        popup_ctx.__exit__(None, None, None)
-        try:
-            if owned_by_us:
-                _close_owned_popup_window(pid, popup_wid, main_wid, popup_win)
-            else:
-                main_live = next(
-                    (w for w in list_wechat_windows(pid) if w["window_id"] == main_wid),
-                    None,
-                )
-                if main_live is not None:
-                    _raise_window_by_id(pid, main_live)
-        finally:
-            focus_guard.__exit__(None, None, None)
-        invalidate_main_window_cache()
+        with uninterruptible_cleanup():
+            popup_ctx.__exit__(None, None, None)
+            try:
+                if owned_by_us:
+                    _close_owned_popup_window(pid, popup_wid, main_wid, popup_win)
+                else:
+                    main_live = next(
+                        (w for w in list_wechat_windows(pid) if w["window_id"] == main_wid),
+                        None,
+                    )
+                    if main_live is not None:
+                        _raise_window_by_id(pid, main_live)
+            finally:
+                focus_guard.__exit__(None, None, None)
+            invalidate_main_window_cache()
 
     # Drop any empty-text non-media stub entry if truncated mid-way, and assign 1-based `index`
     # on actionable items (`file`, `link`, `image`, `forwarded`) while leaving plain text untouched.

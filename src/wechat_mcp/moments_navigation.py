@@ -32,6 +32,7 @@ from .get_chat_info_utils import (
     parse_contact_profile_card,
 )
 from .logging_config import logger
+from .operation_monitor import uninterruptible_cleanup
 from .moments_vision import (
     MomentsError,
     MomentsScope,
@@ -888,7 +889,7 @@ def _try_open_contact_album_via_contacts_tab(
                 time.sleep(0.20)
 
         return (None, orig_slot, switched)
-    except Exception:
+    except BaseException:
         _restore_nav_slot(pid, main_wid, orig_slot, switched)
         raise
 
@@ -1034,7 +1035,7 @@ def open_moments_session(
                             m_box,
                             host_is_popover=(int(cs.window_id) != main_wid),
                         )
-                    except Exception:
+                    except BaseException:
                         with target_window_context(pid, int(cs.window_id)):
                             press_escape()
                         raise
@@ -1175,11 +1176,12 @@ def open_moments_session(
             self_nickname=init_self_nick,
             self_is_emoji=init_self_emoji,
         )
-    except Exception:
-        try:
-            _restore_nav_slot(pid, main_wid, orig_slot, switched_nav)
-        finally:
-            focus_guard.close()
+    except BaseException:
+        with uninterruptible_cleanup():
+            try:
+                _restore_nav_slot(pid, main_wid, orig_slot, switched_nav)
+            finally:
+                focus_guard.close()
         raise
 
 
@@ -1244,40 +1246,41 @@ def close_moments_session(session: MomentsSession | None) -> None:
         return
     guard = session.focus_guard
     session.focus_guard = None
-    try:
-        with require_foreground_session(
-            session.pid,
-            reason="cleanup_moments_session",
-            allow_hid_input=False,
-            activate_on_enter=False,
-        ):
-            if session.album_mode == "new_window" and session.host_wid != session.main_wid:
-                _close_moments_aux_window(session.pid, session.host_wid, session.main_wid)
-                time.sleep(0.08)
-            elif session.album_mode == "reused_tab" and session.host_wid != session.main_wid:
-                live = find_wechat_window_by_id(session.pid, session.host_wid)
-                if live is not None:
-                    with target_window_context(session.pid, session.host_wid):
-                        send_key_with_modifiers(KEY_W, Quartz.kCGEventFlagMaskCommand)
-                    time.sleep(0.12)
-            _restore_nav_slot(
+    with uninterruptible_cleanup():
+        try:
+            with require_foreground_session(
                 session.pid,
-                session.main_wid,
-                session.orig_nav_slot,
-                session.switched_nav,
-            )
-            # Restore internal SLPS key-window focus back to `main_wid` after closing `'WeChat (Window)'`
-            if (
-                session.host_wid != session.main_wid
-                and session.main_wid > 0
-                and is_routed_backend_available()
-                and is_live_wechat_pid(session.pid)
+                reason="cleanup_moments_session",
+                allow_hid_input=False,
+                activate_on_enter=False,
             ):
-                ensure_slps_key_window(session.pid, session.main_wid)
-            invalidate_main_window_cache()
-    finally:
-        if guard is not None:
-            guard.close()
+                if session.album_mode == "new_window" and session.host_wid != session.main_wid:
+                    _close_moments_aux_window(session.pid, session.host_wid, session.main_wid)
+                    time.sleep(0.08)
+                elif session.album_mode == "reused_tab" and session.host_wid != session.main_wid:
+                    live = find_wechat_window_by_id(session.pid, session.host_wid)
+                    if live is not None:
+                        with target_window_context(session.pid, session.host_wid):
+                            send_key_with_modifiers(KEY_W, Quartz.kCGEventFlagMaskCommand)
+                        time.sleep(0.12)
+                _restore_nav_slot(
+                    session.pid,
+                    session.main_wid,
+                    session.orig_nav_slot,
+                    session.switched_nav,
+                )
+                # Restore internal SLPS key-window focus back to `main_wid` after closing `'WeChat (Window)'`
+                if (
+                    session.host_wid != session.main_wid
+                    and session.main_wid > 0
+                    and is_routed_backend_available()
+                    and is_live_wechat_pid(session.pid)
+                ):
+                    ensure_slps_key_window(session.pid, session.main_wid)
+                invalidate_main_window_cache()
+        finally:
+            if guard is not None:
+                guard.close()
 
 
 def enter_album_item_details(

@@ -60,6 +60,11 @@ from .forwarded_messages_utils import (
     is_standalone_file_metadata_line,
 )
 from .logging_config import logger
+from .operation_monitor import (
+    check_cancelled,
+    report_progress,
+    uninterruptible_cleanup,
+)
 from .reply_to_messages_by_chat_utils import compute_bubble_nudge_px
 from .wechat_accessibility import (
     _cluster_and_merge_lines,
@@ -945,9 +950,15 @@ def _read_webview_article_content(
         at_page_bottom = max_bot < body_rect.bottom - 64.0 and len(acc_lines) > 0
 
         for step in range(max_scrolls):
+            check_cancelled()
             cur_chars = sum(len(ln) + 1 for ln in acc_lines)
             if cur_chars >= MAX_LINK_CONTENT_CHARS:
                 break
+            report_progress(
+                float(step),
+                float(max_scrolls),
+                f"Reading rendered link article ({cur_chars} chars, page {step + 1})...",
+            )
             prev_prof = compute_row_profile(snap.image_1x, body_rect)
             prev_sig = compute_region_signature(
                 snap.image_1x,
@@ -1268,55 +1279,56 @@ def extract_link_from_webview(
             )
         return (url, content, content_truncated, content_error)
     finally:
-        try:
-            cur_excl = pre_overlay_ids | (
-                {int(web_win["window_id"])} if web_win is not None else set()
-            )
-            lingering_menus = [
-                w
-                for w in list_wechat_overlay_windows(
-                    pid,
-                    min_width=40.0,
-                    min_height=24.0,
-                    include_aux_layer0=False,
-                    exclude_window_ids=cur_excl,
-                )
-                if int(w.get("layer", 0)) >= 20
-            ]
-            if lingering_menus:
-                win_ctx = (
-                    target_window_context(pid, int(web_win["window_id"]))
-                    if web_win is not None
-                    else nullcontext()
-                )
-                with (
-                    win_ctx,
-                    require_foreground_session(
-                        pid,
-                        reason="dismiss_lingering_webview_menu",
-                        allow_hid_input=True,
-                    ),
-                ):
-                    press_escape()
-                time.sleep(0.10)
-        except Exception:  # noqa: BLE001
-            pass
-        if web_win is not None and web_owned:
+        with uninterruptible_cleanup():
             try:
-                with require_foreground_session(
-                    pid,
-                    reason="close_link_webview",
-                    allow_hid_input=False,
-                    activate_on_enter=False,
-                ):
-                    _close_owned_popup_window(
+                cur_excl = pre_overlay_ids | (
+                    {int(web_win["window_id"])} if web_win is not None else set()
+                )
+                lingering_menus = [
+                    w
+                    for w in list_wechat_overlay_windows(
                         pid,
-                        int(web_win["window_id"]),
-                        main_wid,
-                        web_win,
+                        min_width=40.0,
+                        min_height=24.0,
+                        include_aux_layer0=False,
+                        exclude_window_ids=cur_excl,
                     )
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("Best-effort close of WeChat browser window failed: %s", exc)
+                    if int(w.get("layer", 0)) >= 20
+                ]
+                if lingering_menus:
+                    win_ctx = (
+                        target_window_context(pid, int(web_win["window_id"]))
+                        if web_win is not None
+                        else nullcontext()
+                    )
+                    with (
+                        win_ctx,
+                        require_foreground_session(
+                            pid,
+                            reason="dismiss_lingering_webview_menu",
+                            allow_hid_input=True,
+                        ),
+                    ):
+                        press_escape()
+                    time.sleep(0.10)
+            except Exception:  # noqa: BLE001
+                pass
+            if web_win is not None and web_owned:
+                try:
+                    with require_foreground_session(
+                        pid,
+                        reason="close_link_webview",
+                        allow_hid_input=False,
+                        activate_on_enter=False,
+                    ):
+                        _close_owned_popup_window(
+                            pid,
+                            int(web_win["window_id"]),
+                            main_wid,
+                            web_win,
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Best-effort close of WeChat browser window failed: %s", exc)
 
 
 def _read_forwarded_chat_link(
@@ -1446,7 +1458,13 @@ def _read_main_chat_link(
 
     try:
         while True:
+            check_cancelled()
             can_scroll_more = (not at_top) and (scrolls < max_history_scrolls)
+            report_progress(
+                float(scrolls),
+                float(max_history_scrolls),
+                f"Scanning chat history for link card ({scrolls} screens scrolled)...",
+            )
             bubbles = detect_message_bubbles(snapshot.image_1x, message_area)
             boxes = ocr_region(snapshot, message_area) if bubbles else []
             located = fuse_bubbles_and_ocr_located(
@@ -1751,35 +1769,36 @@ def _read_main_chat_link(
             f"Could not find rich link card{q_desc}{s_desc} (occurrence={req.occurrence}) in recent chat history.",
         )
     finally:
-        if viewport_moved or scrolls > 0:
-            try:
-                cur_win = find_main_wechat_window(pid)
-                cur_snap = capture_window(cur_win)
-                cur_ma = message_area
-                if (
-                    int(cur_snap.bounds.width) != int(initial_bounds.width)
-                    or int(cur_snap.bounds.height) != int(initial_bounds.height)
-                ):
-                    refreshed = detect_main_window_layout(cur_snap.image_1x)
-                    if refreshed.message_area is not None:
-                        cur_ma = refreshed.message_area
-                with target_window_context(pid, int(cur_win["window_id"])):
-                    _scroll_down_until_bottom(
-                        pid,
-                        cur_snap,
-                        cur_ma,
-                        -upward_sign,
-                        max_rounds=max(18, scrolls + 4),
-                        min_confirm_rounds=2,
-                        target_bottom_sig=initial_bottom_sig,
+        with uninterruptible_cleanup():
+            if viewport_moved or scrolls > 0:
+                try:
+                    cur_win = find_main_wechat_window(pid)
+                    cur_snap = capture_window(cur_win)
+                    cur_ma = message_area
+                    if (
+                        int(cur_snap.bounds.width) != int(initial_bounds.width)
+                        or int(cur_snap.bounds.height) != int(initial_bounds.height)
+                    ):
+                        refreshed = detect_main_window_layout(cur_snap.image_1x)
+                        if refreshed.message_area is not None:
+                            cur_ma = refreshed.message_area
+                    with target_window_context(pid, int(cur_win["window_id"])):
+                        _scroll_down_until_bottom(
+                            pid,
+                            cur_snap,
+                            cur_ma,
+                            -upward_sign,
+                            max_rounds=max(18, scrolls + 4),
+                            min_confirm_rounds=2,
+                            target_bottom_sig=initial_bottom_sig,
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Best-effort bottom viewport restore failed after read_chat_link (wid=%s): %s",
+                        initial_wid,
+                        exc,
                     )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "Best-effort bottom viewport restore failed after read_chat_link (wid=%s): %s",
-                    initial_wid,
-                    exc,
-                )
-        _wx_ax.invalidate_main_window_cache()
+            _wx_ax.invalidate_main_window_cache()
 
 
 def read_chat_link_from_open_chat(

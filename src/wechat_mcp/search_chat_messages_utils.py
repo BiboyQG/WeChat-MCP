@@ -42,6 +42,11 @@ from .forwarded_messages_utils import (
     merge_newer_forwarded_messages,
 )
 from .logging_config import logger
+from .operation_monitor import (
+    check_cancelled,
+    report_progress,
+    uninterruptible_cleanup,
+)
 from .wechat_errors import find_wechat_operation_error
 from .wechat_input import require_foreground_session, target_window_context
 from .wechat_vision import (
@@ -1960,6 +1965,7 @@ def verify_chat_exists_zero_click(
             center = _wx_ax.get_list_center(search_list)
 
             for step in range(16):
+                check_cancelled()
                 entries = _wx_ax._collect_search_entries(search_list)
                 if not entries:
                     break
@@ -2193,6 +2199,7 @@ def _collect_right_pane_messages(
     hit_bottom = False
 
     while True:
+        check_cancelled()
         detail_area = cur_layout.right_list
         cur_sig = compute_region_signature(
             snap.image_1x,
@@ -2314,6 +2321,7 @@ def _collect_right_pane_messages(
         if scrolls >= max_scrolls:
             break
 
+        check_cancelled()
         last_sig = cur_sig
         prev_profile = cur_profile
 
@@ -2329,6 +2337,11 @@ def _collect_right_pane_messages(
         _wx_ax.post_scroll(scroll_pt, downward_sign * step_units)
         time.sleep(0.18)
         scrolls += 1
+        report_progress(
+            float(min(len(collected), needed_count)),
+            float(needed_count),
+            f"Scanning search results for {chat_label!r} ({len(collected)}/{needed_count} matches, {scrolls} screens)...",
+        )
 
         live = next(
             (w for w in _wx_vis.list_wechat_windows(pid) if w["window_id"] == search_wid),
@@ -2646,7 +2659,16 @@ def search_chat_messages_workflow(
 
     search_wid: int | None = None
     owned_by_us = False
+    triggered_chat_history = False
     need_zero_click_chat_verify = False
+
+    check_cancelled()
+    report_progress(
+        0.0,
+        None,
+        f"Searching WeChat chat history for {cleaned_query!r}...",
+        force=True,
+    )
 
     try:
         search_win: dict[str, Any] | None = None
@@ -2664,6 +2686,7 @@ def search_chat_messages_workflow(
             triggered = _locate_and_click_chat_history_in_popup(
                 pid, main_bounds, preferred_chat_name=cleaned_chat
             )
+            triggered_chat_history = bool(triggered)
             if not triggered:
                 _wx_ax.dismiss_search_popup_if_open()
                 if cleaned_chat is None:
@@ -2753,24 +2776,44 @@ def search_chat_messages_workflow(
                         clicker=clicker,
                     )
     finally:
-        try:
-            _wx_ax.dismiss_search_popup_if_open()
-        except Exception as exc:
-            logger.debug("Cleanup step dismiss_search_popup_if_open failed: %s", exc)
-
-        if search_wid is not None and owned_by_us and search_wid != main_wid:
+        with uninterruptible_cleanup():
             try:
-                close_owned_search_msg_window(pid, search_wid, main_wid)
+                _wx_ax.dismiss_search_popup_if_open()
             except Exception as exc:
-                logger.debug("Cleanup step close_owned_search_msg_window failed: %s", exc)
+                logger.debug("Cleanup step dismiss_search_popup_if_open failed: %s", exc)
 
-        try:
-            if owned_by_us or main_was_frontmost or need_zero_click_chat_verify:
-                ensure_main_window_frontmost(pid, main_wid, main_bounds, main_title)
-        except Exception as exc:
-            logger.debug("Cleanup step ensure_main_window_frontmost failed: %s", exc)
-        finally:
-            _wx_ax.invalidate_main_window_cache()
+            close_target_wid = search_wid
+            close_owned = owned_by_us
+            if close_target_wid is None and triggered_chat_history:
+                try:
+                    for w in _wx_vis.list_wechat_windows(pid):
+                        wid = int(w["window_id"])
+                        w_title = str(w.get("title") or "").strip()
+                        if (
+                            wid not in pre_wids
+                            and wid != main_wid
+                            and w_title not in UNIQUE_CHAT_SEARCH_WINDOW_TITLES
+                            and is_search_msg_window_title(w_title)
+                        ):
+                            close_target_wid = wid
+                            close_owned = True
+                            break
+                except Exception:  # noqa: BLE001
+                    pass
+
+            if close_target_wid is not None and close_owned and close_target_wid != main_wid:
+                try:
+                    close_owned_search_msg_window(pid, close_target_wid, main_wid)
+                except Exception as exc:
+                    logger.debug("Cleanup step close_owned_search_msg_window failed: %s", exc)
+
+            try:
+                if close_owned or main_was_frontmost or need_zero_click_chat_verify:
+                    ensure_main_window_frontmost(pid, main_wid, main_bounds, main_title)
+            except Exception as exc:
+                logger.debug("Cleanup step ensure_main_window_frontmost failed: %s", exc)
+            finally:
+                _wx_ax.invalidate_main_window_cache()
 
     # Zero-click verification runs after `Cmd+F` / owned `SearchMsgWindow` are closed
     # and `main_wid` is guaranteed frontmost (even when `owned_by_us=False`).
@@ -2842,7 +2885,13 @@ def _execute_single_chat_search(
     ] | None = None
 
     for page_idx in range(MAX_SEARCH_LEFT_SCROLLS + 1):
+        check_cancelled()
         current_page_idx = page_idx
+        report_progress(
+            float(page_idx),
+            float(MAX_SEARCH_LEFT_SCROLLS + 1),
+            f"Scanning matched chats for {cleaned_chat!r} (page {page_idx + 1})...",
+        )
         left_boxes = _wx_vis.ocr_region(snap, layout.left_list)
         left_rows = parse_search_msg_left_rows(snap.image_1x, layout.left_list, left_boxes)
         logger.debug(
@@ -3060,6 +3109,7 @@ def _execute_global_search(
     if len(first_rows) >= 4 and len(discovered_rows) < target_scan:
         hit_left_bottom = False
         for scroll_idx in range(MAX_SEARCH_LEFT_SCROLLS):
+            check_cancelled()
             snap, layout, moved = _scroll_left_pane(
                 pid,
                 search_wid,
@@ -3114,6 +3164,7 @@ def _execute_global_search(
 
     if expand_k > 0:
         for idx in range(expand_k):
+            check_cancelled()
             rem_budget = limit - len(matches)
             if rem_budget <= 0:
                 any_chat_truncated = True
@@ -3121,6 +3172,11 @@ def _execute_global_search(
             rem_chats = expand_k - idx
             chat_cap = max(1, math.ceil(rem_budget / rem_chats))
             target_summary = discovered_rows[idx]
+            report_progress(
+                float(idx),
+                float(expand_k),
+                f"Reading search matches in {target_summary.chat_name!r} ({idx + 1}/{expand_k} chats)...",
+            )
 
             # Locate `target_summary` in the live left pane (scrolling downward if below fold).
             live_row: SearchLeftChatRow | None = None

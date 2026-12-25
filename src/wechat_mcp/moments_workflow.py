@@ -36,6 +36,12 @@ from .moments_vision import (
     parse_details_overflow_comments,
     parse_timeline_or_details_frame,
 )
+from .operation_monitor import (
+    check_cancelled,
+    current_monitor,
+    report_progress,
+    uninterruptible_cleanup,
+)
 from .wechat_accessibility import (
     click_screen_point,
     compute_scroll_lines,
@@ -271,6 +277,12 @@ def _read_timeline_moments(
         seen_tracks.append(_SeenPostTrack(post.card_top, post.card_bottom, post))
 
     for step in range(max_scrolls + 1):
+        check_cancelled()
+        report_progress(
+            float(min(len(collected), target_total)),
+            float(target_total),
+            f"Scanning Moments timeline ({len(collected)}/{target_total} posts, {step} scrolls)...",
+        )
         pane_rect = Rect(session.pane_x, 0.0, snap.bounds.width - session.pane_x, snap.bounds.height)
         boxes = ocr_region_banded(snap, pane_rect)
         parsed = parse_timeline_or_details_frame(
@@ -429,6 +441,12 @@ def _read_album_moments(
     stationary_steps = 0
 
     for step in range(max_scrolls + 1):
+        check_cancelled()
+        report_progress(
+            float(min(len(collected), target_total)),
+            float(target_total),
+            f"Scanning Moments album ({len(collected)}/{target_total} posts, {step} scrolls)...",
+        )
         boxes = ocr_region_banded(snap)
         parsed = parse_album_frame(
             snap.image_1x, boxes, owner_name=owner_name, initial_year=active_year
@@ -495,6 +513,7 @@ def _read_album_moments(
                 and item.detail_click_pt is not None
                 and item.media_type != "link"
             ):
+                check_cancelled()
                 entered = enter_album_item_details(session, snap, item)
                 if entered is not None:
                     det_snap, back_pt = entered
@@ -503,7 +522,12 @@ def _read_album_moments(
                             session, det_snap, item, up_sign, scroll_comments=True
                         )
                     finally:
-                        snap = return_from_details_to_album(session, back_pt)
+                        if not (
+                            current_monitor().cancel_requested
+                            and session.is_standalone
+                        ):
+                            with uninterruptible_cleanup():
+                                snap = return_from_details_to_album(session, back_pt)
 
             # Post-Details identity guard: even if scroll tracking drifted before Details,
             # never emit a post whose resolved Details timestamp + caption/media matches an existing item
@@ -606,7 +630,8 @@ def read_moments_workflow(req: ReadMomentsRequest) -> dict[str, Any]:
             "next_offset": (req.offset + len(serialized)) if has_more else None,
         }
     finally:
-        close_moments_session(session)
+        with uninterruptible_cleanup():
+            close_moments_session(session)
 
 
 def _nudge_post_for_interaction(
@@ -686,6 +711,7 @@ def _locate_target_moment_for_interaction(
         pending: ParsedMomentPost | None = None
         counted_tracks: list[_SeenPostTrack] = []
         for step in range(max_scrolls + 1):
+            check_cancelled()
             pane_r = Rect(session.pane_x, 0.0, snap.bounds.width - session.pane_x, snap.bounds.height)
             parsed = parse_timeline_or_details_frame(
                 snap.image_1x,
@@ -811,6 +837,7 @@ def _locate_target_moment_for_interaction(
 
         stop_cb = _stop_on_visible_target_cmt if need_scroll_cmts else None
         for step in range(max_scrolls + 1):
+            check_cancelled()
             parsed_alb = parse_album_frame(
                 snap.image_1x, ocr_region_banded(snap), owner_name=owner, initial_year=active_yr
             )
@@ -1410,4 +1437,5 @@ def interact_moment_workflow(req: InteractMomentRequest) -> dict[str, Any]:
                 "matched_comment": re_cmt.to_dict(),
             }
     finally:
-        close_moments_session(session)
+        with uninterruptible_cleanup():
+            close_moments_session(session)

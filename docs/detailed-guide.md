@@ -98,7 +98,7 @@ Without an install, prefix the command with `uvx --from git+https://github.com/B
 | `--port` | `8000` | Bind port for `streamable-http` and `sse` |
 | `--mcp-debug` | off | DEBUG-level logs, with function names and line numbers, for the server and the `mcp`, `anyio`, `httpx`, and `httpcore` loggers |
 
-Tool calls run one at a time. A single lock guards all WeChat window and clipboard interaction, so concurrent calls from a client queue up instead of interleaving.
+Tool calls run one at a time. A single lock guards all WeChat window and clipboard interaction, so concurrent calls from a client queue up instead of interleaving. Multi-scroll scans emit request-scoped `notifications/progress` updates (when the client provides `_meta.progressToken`, resetting idle request timeouts in clients such as `pi`) and cooperatively honor `notifications/cancelled` / disconnects—rewinding viewports, closing owned auxiliary windows, preserving any committed pagination checkpoint prefix, and releasing the GUI lock immediately instead of leaving zombie background workers. On protocol revision `2026-07-28`, the server also advertises the official MCP Tasks extension (`io.modelcontextprotocol/tasks`, SEP-2663), automatically promoting long-running calls into durable task handles (`tasks/get`, `tasks/cancel`, `tasks/update`).
 
 ## Configuration
 
@@ -107,6 +107,10 @@ Tool calls run one at a time. A single lock guards all WeChat window and clipboa
 | `WECHAT_MCP_LOG_DIR` | `logs` under the current working directory | Directory for `wechat_mcp.log`. When the working directory is read-only, the server falls back to `~/Library/Logs/wechat_mcp`. |
 | `WECHAT_MCP_DOWNLOAD_DIR` | `~/Library/Caches/wechat_mcp/downloads` | Default `output_dir` for [`download_chat_media`](#download_chat_media). |
 | `WECHAT_MCP_CAPTURE_BACKEND` | `auto` | Window capture backend (`auto`, `cgwindow`, or `screencapture`). `auto` probes `CGWindowListCreateImage` with a `1.5s` watchdog and stickily switches to `/usr/sbin/screencapture -x -o -l` when macOS 15+/27+ blocks or times out the obsoleted CoreGraphics bridge in unbundled daemon hosts. |
+| `WECHAT_MCP_TASK_GRACE_SECONDS` | `5.0` | Inline execution grace window (seconds) for `2026-07-28` clients declaring `io.modelcontextprotocol/tasks`: fast calls return inline `CallToolResult`, while calls still running or queued past this window return `CreateTaskResult` (`resultType: "task"`). Set `0` to promote immediately. |
+| `WECHAT_MCP_TASK_TTL_MS` | `600000` | Retention duration (milliseconds) for completed/cancelled/failed SEP-2663 tasks in `TaskManager`. |
+| `WECHAT_MCP_TASK_POLL_INTERVAL_MS` | `1000` | Suggested `pollIntervalMs` returned in active SEP-2663 task snapshots. |
+| `WECHAT_MCP_MAX_TASKS` / `WECHAT_MCP_MAX_ACTIVE_TASKS` | `128` / `16` | Maximum retained task entries and maximum concurrent active background tasks. |
 
 ### Background window-routed execution
 
@@ -609,13 +613,15 @@ Returns `{"ok": true, "content": content, "media_paths": [...], "media_count": k
 
 The package lives in `src/wechat_mcp`. `mcp_server.py` defines the tools, `wechat_vision.py`, `wechat_input.py`, `wechat_accessibility.py`, and `wechat_errors.py` provide perception, background window-routed input, and structured diagnostics, and each tool's workflow sits in its own `*_utils.py` module.
 
-### `mcp_server.py`
+### `mcp_server.py`, `operation_monitor.py` & `tasks_extension.py`
 
-The entry point, `wechat_mcp.mcp_server:main`, exposed as the `wechat-mcp` script. It:
+The entry point, `wechat_mcp.mcp_server:main`, exposed as the `wechat-mcp` script. Together with `operation_monitor.py` and `tasks_extension.py`, it:
 
-- Creates the `MCPServer` instance (`mcp 2.x`) with server-level workflow `instructions`
+- Creates the `MCPServer` instance (`mcp 2.x`) with server-level workflow `instructions`, the SEP-2663 `WeChatTasksExtension` (`io.modelcontextprotocol/tasks`), capability-checking subscription middleware, and a graceful shutdown lifespan
 - Registers the fourteen `@mcp.tool()` functions with their `ToolAnnotations`
-- Serializes WeChat window and clipboard interaction behind a worker-thread GUI lock
+- Serializes WeChat window and clipboard interaction behind a cancellable worker-thread GUI lock (`_run_serialized`) that emits queued keepalive progress and drops cancelled waiters before they touch WeChat UI
+- Bridges synchronous Vision/GUI worker threads to async MCP request streams via `ContextVar`-bound `OperationMonitor` (`notifications/progress` coalescing, cooperative `OperationCancelledError(BaseException)` abort, and `uninterruptible_cleanup()` UI restoration shielding)
+- Serves `tasks/get`, `tasks/cancel`, and `tasks/update` on `2026-07-28` connections with grace-window automatic task promotion and Streamable HTTP `Mcp-Name` routing header validation
 - Handles the three transports (stdio, streamable-http, sse)
 
 ### `wechat_vision.py`

@@ -1933,7 +1933,7 @@ def get_chat_info_for_open_chat(
             "pin_to_top": pin,
         }
         return result_payload
-    except Exception:
+    except BaseException:
         latest_verified_drawer = None
         raise
     finally:

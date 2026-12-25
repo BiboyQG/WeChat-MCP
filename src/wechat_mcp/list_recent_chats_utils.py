@@ -13,6 +13,11 @@ import Vision
 
 from .forwarded_messages_utils import ensure_main_window_frontmost
 from .logging_config import logger
+from .operation_monitor import (
+    check_cancelled,
+    report_progress,
+    uninterruptible_cleanup,
+)
 from . import wechat_accessibility as _wx_ax
 from .wechat_input import target_window_context
 from .wechat_vision import (
@@ -2268,7 +2273,13 @@ def inspect_recent_chats(
                         _merge_sidebar_rows(accumulated, cal_rows)
 
             while scrolled_steps < eff_max_scrolls and sb.width >= 110.0:
+                check_cancelled()
                 comp = [r for r in accumulated if not r.bottom_clipped]
+                report_progress(
+                    float(scrolled_steps),
+                    float(eff_max_scrolls),
+                    f"Scanning recent chats sidebar ({len(comp)} chats inspected, {scrolled_steps} scrolls)...",
+                )
                 if target_complete is not None and len(comp) >= target_complete:
                     break
                 if (
@@ -2337,54 +2348,55 @@ def inspect_recent_chats(
                 else:
                     no_progress_count = 0
         finally:
-            if needs_rewind:
-                try:
-                    eff_sign = (
-                        upward_sign
-                        if upward_sign is not None
-                        else (_wx_ax._CACHED_UPWARD_SCROLL_SIGN or 1)
-                    )
-                    already_at_top = (
-                        scrolled_steps > 0
-                        and top_sig_0 is not None
-                        and last_sig is not None
-                        and signatures_match(last_sig, top_sig_0)
-                    )
-                    if not already_at_top and sb.width >= 110.0:
-                        max_rewind_rounds = max(12, scrolled_steps + 5)
-                        prev_rew_sig: bytes | None = last_sig
-                        rew_stationary = 0
-                        for _ in range(max_rewind_rounds):
-                            center = snapshot.rect_to_screen_center(sb)
-                            for burst_idx in range(3):
-                                _wx_ax.post_scroll(center, eff_sign * 90)
-                                if burst_idx < 2:
-                                    time.sleep(0.015)
-                            time.sleep(0.10)
-                            main_win = _wx_ax.find_main_wechat_window(pid)
-                            rew_snap = _wx_ax.capture_window(main_win)
-                            snapshot = rew_snap
-                            rew_sig = _sidebar_signature(rew_snap.image_1x, sb)
-                            if top_sig_0 is not None and signatures_match(
-                                rew_sig, top_sig_0
-                            ):
-                                break
-                            if prev_rew_sig is not None and signatures_match(
-                                rew_sig, prev_rew_sig
-                            ):
-                                rew_stationary += 1
-                                if rew_stationary >= 2:
+            with uninterruptible_cleanup():
+                if needs_rewind:
+                    try:
+                        eff_sign = (
+                            upward_sign
+                            if upward_sign is not None
+                            else (_wx_ax._CACHED_UPWARD_SCROLL_SIGN or 1)
+                        )
+                        already_at_top = (
+                            scrolled_steps > 0
+                            and top_sig_0 is not None
+                            and last_sig is not None
+                            and signatures_match(last_sig, top_sig_0)
+                        )
+                        if not already_at_top and sb.width >= 110.0:
+                            max_rewind_rounds = max(12, scrolled_steps + 5)
+                            prev_rew_sig: bytes | None = last_sig
+                            rew_stationary = 0
+                            for _ in range(max_rewind_rounds):
+                                center = snapshot.rect_to_screen_center(sb)
+                                for burst_idx in range(3):
+                                    _wx_ax.post_scroll(center, eff_sign * 90)
+                                    if burst_idx < 2:
+                                        time.sleep(0.015)
+                                time.sleep(0.10)
+                                main_win = _wx_ax.find_main_wechat_window(pid)
+                                rew_snap = _wx_ax.capture_window(main_win)
+                                snapshot = rew_snap
+                                rew_sig = _sidebar_signature(rew_snap.image_1x, sb)
+                                if top_sig_0 is not None and signatures_match(
+                                    rew_sig, top_sig_0
+                                ):
                                     break
-                            else:
-                                rew_stationary = 0
-                            prev_rew_sig = rew_sig
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        "Failed to rewind sidebar scroll position cleanly: %s", exc
-                    )
-                finally:
-                    _wx_ax.invalidate_main_window_cache()
-            sidebar_ctx.__exit__(None, None, None)
+                                if prev_rew_sig is not None and signatures_match(
+                                    rew_sig, prev_rew_sig
+                                ):
+                                    rew_stationary += 1
+                                    if rew_stationary >= 2:
+                                        break
+                                else:
+                                    rew_stationary = 0
+                                prev_rew_sig = rew_sig
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "Failed to rewind sidebar scroll position cleanly: %s", exc
+                        )
+                    finally:
+                        _wx_ax.invalidate_main_window_cache()
+                sidebar_ctx.__exit__(None, None, None)
 
     if default_single_frame or exhausted:
         usable = accumulated

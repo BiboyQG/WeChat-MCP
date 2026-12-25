@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from importlib.metadata import PackageNotFoundError, version
 import logging
 import threading
+import time
 from typing import Any, Callable, Iterator, Literal
 
 from mcp.server.mcpserver import MCPServer
@@ -44,6 +45,7 @@ from .moments_workflow import (
     interact_moment_workflow,
     read_moments_workflow,
 )
+from .operation_monitor import check_cancelled, report_progress
 from .publish_moment_utils import publish_moment as _publish_moment
 from .read_chat_link_utils import (
     ChatLinkError,
@@ -64,6 +66,7 @@ from .search_chat_messages_utils import (
     search_chat_messages_workflow,
     validate_search_chat_messages_arguments,
 )
+from .tasks_extension import WeChatTasksExtension, build_tasks_lifespan
 from .wechat_accessibility import (
     get_current_chat_name,
     inspect_recent_chats,
@@ -135,10 +138,15 @@ _SERVER_INSTRUCTIONS = (
     "publish new Moments posts."
 )
 
+_TASKS_EXTENSION = WeChatTasksExtension()
+
 mcp = MCPServer(
     "WeChat Helper MCP Server",
     version=_PACKAGE_VERSION,
     instructions=_SERVER_INSTRUCTIONS,
+    extensions=[_TASKS_EXTENSION],
+    middleware=[_TASKS_EXTENSION.subscriptions_middleware],
+    lifespan=build_tasks_lifespan(_TASKS_EXTENSION),
 )
 # mcp 2.x dispatches sync tools onto AnyIO worker threads; serialize physical
 # WeChat window/clipboard interactions across concurrent tool invocations.
@@ -184,9 +192,41 @@ _GROUP_EDIT_ANNOTATIONS = ToolAnnotations(
 
 @contextmanager
 def _run_serialized() -> Iterator[None]:
-    """Serialize physical WeChat GUI operations and enable turn-scoped frame caching."""
-    with _WECHAT_GUI_LOCK, wechat_turn_cache():
-        yield
+    """
+    Serialize physical WeChat GUI operations and enable turn-scoped frame caching,
+    while allowing queued requests to respond to cancellation and emit keepalive progress.
+    """
+    check_cancelled()
+    acquired = _WECHAT_GUI_LOCK.acquire(blocking=False)
+    if not acquired:
+        wait_start = time.monotonic()
+        last_heartbeat = wait_start
+        report_progress(
+            0.0,
+            None,
+            "Waiting for active WeChat GUI operation to finish...",
+            force=True,
+        )
+        while not acquired:
+            check_cancelled()
+            acquired = _WECHAT_GUI_LOCK.acquire(blocking=True, timeout=0.10)
+            if not acquired:
+                now = time.monotonic()
+                if (now - last_heartbeat) >= 5.0:
+                    last_heartbeat = now
+                    waited = now - wait_start
+                    report_progress(
+                        0.0,
+                        None,
+                        f"Waiting for active WeChat GUI operation ({waited:.0f}s)...",
+                        force=True,
+                    )
+    try:
+        check_cancelled()
+        with wechat_turn_cache():
+            yield
+    finally:
+        _WECHAT_GUI_LOCK.release()
 
 
 def _error_payload(error_code: str, error: str, **extra: Any) -> dict[str, Any]:

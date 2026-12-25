@@ -1122,7 +1122,7 @@ def _open_moments_timeline(
             raise RuntimeError(
                 "Could not open WeChat Moments view (neither standalone window nor Discover sidebar appeared)"
             )
-    except Exception:
+    except BaseException:
         if not was_discover and attempted_switch:
             _restore_chats_tab_if_switched(True, pid=pid)
         else:
@@ -1319,7 +1319,7 @@ def _open_or_reuse_text_composer(
         raise RuntimeError(
             "Timed out waiting for Moments text composer dialog after long-pressing camera button"
         )
-    except Exception:
+    except BaseException:
         _restore_chats_tab_if_switched(switched_tab, pid=pid)
         raise
 
@@ -1419,7 +1419,7 @@ def _open_media_composer(
                         staged_dir=staged_dir,
                         expected_count=len(media_files),
                     )
-                except Exception:
+                except BaseException:
                     _close_open_panel_if_present()
                     raise
 
@@ -1432,7 +1432,7 @@ def _open_media_composer(
         raise RuntimeError(
             "Timed out waiting for Moments composer dialog after confirming media files"
         )
-    except Exception:
+    except BaseException:
         _restore_chats_tab_if_switched(switched_tab, pid=pid)
         raise
 
