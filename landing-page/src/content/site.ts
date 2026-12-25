@@ -1,6 +1,6 @@
 import type { L10n } from '../prefs'
 
-export const VERSION = '2026.12.24.2'
+export const VERSION = '2026.12.25'
 
 export const links = {
   github: 'https://github.com/BiboyQG/WeChat-MCP',
@@ -385,8 +385,8 @@ export const faq = {
         zh: '往前翻页为什么不会重复返回消息？',
       },
       a: {
-        en: '`offset` counts back from the newest message, not down from the top. The server scrolls up, runs OCR on each newly revealed screen, and joins consecutive screens with a suffix-to-prefix sequence alignment so the overlap is kept once. It then skips `offset` messages from the bottom, returns the next `limit`, and adds `has_more` and `next_offset`. Pass `offset=next_offset` on the next call and you get only older messages, provided nothing new arrived in between: `offset` is counted from the newest message at the time of each call, so every new message that shows up in `messages`, received or sent by you, between two calls makes the next page repeat one message.',
-        zh: '`offset` 从最新一条消息往回数，而不是从顶部数。服务器向上滚动，对每一屏新露出的画面做 OCR，再用后缀对前缀的序列比对把相邻两屏拼起来，重叠的部分只保留一份。最后从底部跳过 `offset` 条、取 `limit` 条返回，并附带 `has_more` 和 `next_offset`。下一次传 `offset=next_offset`，拿到的就只有更早的消息，前提是这期间会话里没有新消息：`offset` 按每次调用时的最新一条往回数，期间每新增一条会出现在 `messages` 里的消息（对方发来的或你发出的），下一页就会重复一条。',
+        en: '`offset` counts back from the newest message, not down from the top. The server scrolls up, runs OCR on each newly revealed screen, streams `notifications/progress` updates (keeping idle-timeout clients alive across deep pages while cooperatively honoring cancellation or promoting long scans into SEP-2663 `io.modelcontextprotocol/tasks` handles on `2026-07-28`), and joins consecutive screens with a suffix-to-prefix sequence alignment so the overlap is kept once. It then skips `offset` messages from the bottom, returns the next `limit`, and adds `has_more` and `next_offset`. Pass `offset=next_offset` on the next call and you get only older messages, provided nothing new arrived in between: `offset` is counted from the newest message at the time of each call, so every new message that shows up in `messages`, received or sent by you, between two calls makes the next page repeat one message.',
+        zh: '`offset` 从最新一条消息往回数，而不是从顶部数。服务器向上滚动，对每一屏新露出的画面做 OCR，实时推送 `notifications/progress` 进度通知（持续重置客户端空闲超时、支持协作取消与已提交分页前缀缓存，并在 `2026-07-28` 协议下支持自动升级为 SEP-2663 `io.modelcontextprotocol/tasks` 后台任务），再用后缀对前缀的序列比对把相邻两屏拼起来，重叠的部分只保留一份。最后从底部跳过 `offset` 条、取 `limit` 条返回，并附带 `has_more` 和 `next_offset`。下一次传 `offset=next_offset`，拿到的就只有更早的消息，前提是这期间会话里没有新消息：`offset` 按每次调用时的最新一条往回数，期间每新增一条会出现在 `messages` 里的消息（对方发来的或你发出的），下一页就会重复一条。',
       },
     },
   ],

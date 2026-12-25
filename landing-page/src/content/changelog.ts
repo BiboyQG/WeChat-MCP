@@ -24,6 +24,57 @@ export const changelogCopy = {
 
 export const releases: Release[] = [
   {
+    version: '2026.12.25',
+    date: '2026-12-25',
+    title: {
+      en: 'Progress notifications, cooperative cancellation, and official MCP Tasks extension (SEP-2663)',
+      zh: '长耗时扫描进度保活通知、协作取消即刻释锁与官方 MCP Tasks 扩展（SEP-2663）',
+    },
+    summary: {
+      en: 'Streams request-scoped `notifications/progress` updates across multi-scroll Vision scans and GUI lock queues so idle-timeout MCP clients (such as `pi`) never drop multi-minute history pages. Adds `ContextVar`-bound cooperative cancellation (`OperationCancelledError(BaseException)`) that aborts cancelled waiters before touching WeChat UI, halts in-flight scans at the next frame boundary, shields `finally:` window restoration, preserves committed `_PAGINATION_CACHE` prefixes, and releases `_WECHAT_GUI_LOCK` immediately. Implements the official `2026-07-28` MCP Tasks extension (`io.modelcontextprotocol/tasks`, SEP-2663) with grace-window automatic task promotion (`WECHAT_MCP_TASK_GRACE_SECONDS`).',
+      zh: '在多屏 Vision 滚动扫描与 GUI 锁排队期间实时推送请求作用域 `notifications/progress` 通知，使 `pi` 等带空闲超时的客户端在数分钟深层分页中持续重置计时器而不丢结果；新增基于 `ContextVar` 的跨线程协作取消机制（`OperationCancelledError(BaseException)`），支持排队取消零 UI 触碰退出、扫描中途下一帧即停、`uninterruptible_cleanup()` 无中断窗口复位、已提交 `_PAGINATION_CACHE` 干净前缀保留与 `_WECHAT_GUI_LOCK` 立即释放；并在 `2026-07-28` 协议上完整实现官方 MCP Tasks 扩展（`io.modelcontextprotocol/tasks`，SEP-2663）及短宽限期自动任务晋升（`WECHAT_MCP_TASK_GRACE_SECONDS`）。',
+    },
+    install: 'pip install -U wechat-mcp-server',
+    groups: [
+      {
+        heading: {
+          en: 'Request-scoped `notifications/progress` across deep scans and GUI lock queues',
+          zh: '深层分页与锁排队阶段的 `notifications/progress` 实时进度推送',
+        },
+        items: [
+          {
+            en: 'Emits monotonic, coalesced `notifications/progress` updates via non-blocking `call_soon_threadsafe` wakeups whenever `_meta.progressToken` is supplied across `fetch_messages_by_chat` (including fast-seek and forwarded `Chat History` popup scrolling), `search_chat_messages`, `read_moments`, `list_recent_chats`, `read_chat_link`, `download_chat_media`, and `_WECHAT_GUI_LOCK` wait heartbeats.',
+            zh: '当客户端传入 `_meta.progressToken` 时，通过非阻塞 `call_soon_threadsafe` 单槽合并泵在 `fetch_messages_by_chat`（含缓存快进与合并转发弹窗滚动）、`search_chat_messages`、`read_moments`、`list_recent_chats`、`read_chat_link`、`download_chat_media` 及 `_WECHAT_GUI_LOCK` 排队等待心跳中推送严格单调递增的 `notifications/progress`。',
+          },
+        ],
+      },
+      {
+        heading: {
+          en: 'Cooperative cancellation, shielded UI cleanup, and partial pagination checkpoints',
+          zh: '跨线程协作取消、无中断窗口清理与部分分页检查点保留',
+        },
+        items: [
+          {
+            en: 'Bridges `notifications/cancelled`, Streamable HTTP disconnects, and `tasks/cancel` into synchronous worker threads via `OperationMonitor`, aborting queued waiters within `<=100ms` without touching WeChat UI, halting active scans at the next frame boundary, wrapping `finally:` restoration (`_scroll_down_until_bottom`, closing owned auxiliary windows, restoring `SLPS` focus) in `uninterruptible_cleanup()`, and saving committed unmutated frame prefixes to `_PAGINATION_CACHE` for instant fast-seek retries.',
+            zh: '通过 `OperationMonitor` 将 `notifications/cancelled`、Streamable HTTP 断连与 `tasks/cancel` 传入同步工作线程：排队阶段 `<=100ms` 即刻放弃且不触碰 UI，扫描阶段在下一帧边界立刻停止，在 `uninterruptible_cleanup()` 保护下完整执行回滚到底部、关闭辅助窗口及恢复 `SLPS` 焦点，并将已完整提交的干净帧前缀写入 `_PAGINATION_CACHE` 供紧随其后的重试快进续扫。',
+          },
+        ],
+      },
+      {
+        heading: {
+          en: 'Official MCP Tasks extension (`io.modelcontextprotocol/tasks`, SEP-2663)',
+          zh: '官方 MCP Tasks 异步任务扩展（`io.modelcontextprotocol/tasks`，SEP-2663）',
+        },
+        items: [
+          {
+            en: 'Advertises `io.modelcontextprotocol/tasks` on `2026-07-28` and serves `tasks/get`, `tasks/cancel`, and `tasks/update` with grace-window automatic promotion (`WECHAT_MCP_TASK_GRACE_SECONDS`, default `5.0s`, `0` for immediate handles), live `statusMessage` tracking, bounded TTL retention (`WECHAT_MCP_TASK_TTL_MS`), `-32021` capability enforcement (including `subscriptions/listen` `taskIds`), and Streamable HTTP `Mcp-Name` routing header validation.',
+            zh: '在 `2026-07-28` 协议上声明 `io.modelcontextprotocol/tasks` 并提供 `tasks/get`、`tasks/cancel`、`tasks/update`：默认以 `5.0s` 短宽限期（`WECHAT_MCP_TASK_GRACE_SECONDS`，设 `0` 立即转异步句柄）区分内联快返回与后台长任务晋升，实时同步 `statusMessage` 进度文本，并完整覆盖 TTL 保活（`WECHAT_MCP_TASK_TTL_MS`）、`-32021` 能力校验与 Streamable HTTP `Mcp-Name` 路由头校验。',
+          },
+        ],
+      },
+    ],
+  },
+  {
     version: '2026.12.24.2',
     date: '2026-12-24',
     title: {
