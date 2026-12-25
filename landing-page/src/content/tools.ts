@@ -21,7 +21,7 @@ type Tool = {
 const callLabel: L10n = { en: 'Call', zh: '调用' }
 const returnsLabel: L10n = { en: 'Returns', zh: '返回' }
 
-// Signatures, defaults and result shapes follow src/wechat_mcp/mcp_server.py at v2026.12.25.1.
+// Signatures, defaults and result shapes follow src/wechat_mcp/mcp_server.py at v2026.12.25.2.
 export const tools: Tool[] = [
   {
     name: 'list_recent_chats',
@@ -319,8 +319,8 @@ export const tools: Tool[] = [
     offset: int = 0,
 ) -> dict`,
     summary: {
-      en: 'Browses or filters a chat’s local history by date range (`YYYY-MM-DD`) and/or WeChat `Search Chat History` category tab (`files`, `media`, `links`, `music`, `mini_programs`, `channels`) without downloading attachments. When `category="all"` and `query` is non-empty, it takes a zero-switch fast path through WeChat’s global `Search chat history` window without opening the chat; when `category != "all"` or `query=None`, it drives `<chat>`’s per-chat `Search Chat History` window in background routed mode and closes it before returning.',
-      zh: '按日期区间（`YYYY-MM-DD`）或微信「查找聊天内容」分类标签（`files`、`media`、`links`、`music`、`mini_programs`、`channels`）浏览或检索会话历史记录，不提前下载附件。`category="all"` 且 `query` 非空时自动走全局「搜索聊天记录」零切会话快路径，不打开会话、不消未读角标；`category != "all"` 或 `query=None` 时在后台路由驱动单会话「查找聊天内容」窗口，并在返回前自动关闭。',
+      en: 'Browses or filters a chat’s local history by date range (`YYYY-MM-DD`) and/or WeChat `Search Chat History` category tab (`files`, `media`, `links`, `music`, `mini_programs`, `channels`) without downloading attachments. When `category="all"` and `query` is non-empty, it takes a zero-switch fast path through WeChat’s global `Search chat history` window without opening the chat; when `category != "all"` or `query=None`, it clicks the chat header’s `[💬...]` `Search Chat History` button directly (supporting built-in sessions such as `"File Transfer"` as well as 1-on-1 contacts and groups, with a `Chat Info` drawer fallback), drives the per-chat `Search Chat History` window in background routed mode, and closes it before returning.',
+      zh: '按日期区间（`YYYY-MM-DD`）或微信「查找聊天内容」分类标签（`files`、`media`、`links`、`music`、`mini_programs`、`channels`）浏览或检索会话历史记录，不提前下载附件。`category="all"` 且 `query` 非空时自动走全局「搜索聊天记录」零切会话快路径，不打开会话、不消未读角标；`category != "all"` 或 `query=None` 时直接点击会话顶栏的 `[💬...]`「查找聊天内容」按钮（同时支持「文件传输助手」等无抽屉内置会话以及单聊、群聊，缺省时回退「聊天信息」抽屉），在后台路由驱动单会话「查找聊天内容」窗口并在返回前自动关闭。',
     },
     params: [
       {
@@ -328,8 +328,8 @@ export const tools: Tool[] = [
         type: 'str | None',
         fallback: 'None',
         note: {
-          en: 'Exact contact or group display name (emoji-bearing group names are resolved to WeChat’s true Unicode window title when available). Omit it to inspect whichever chat is currently open.',
-          zh: '联系人或群聊的完整显示名（带 emoji 的群名在单会话搜索窗口可用时自动还原为系统窗口真实 Unicode 名称）；省略时读取当前打开的会话。',
+          en: 'Exact contact, group, or built-in session display name (such as `"File Transfer"`; emoji-bearing group names are resolved to WeChat’s true Unicode window title when available). Omit it to inspect whichever chat is currently open.',
+          zh: '联系人、群聊或内置会话（如 `"File Transfer"` / `"文件传输助手"`）的完整显示名（带 emoji 的群名在单会话搜索窗口可用时自动还原为系统窗口真实 Unicode 名称）；省略时读取当前打开的会话。',
         },
       },
       {

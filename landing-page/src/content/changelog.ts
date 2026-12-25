@@ -24,6 +24,37 @@ export const changelogCopy = {
 
 export const releases: Release[] = [
   {
+    version: '2026.12.25.2',
+    date: '2026-12-25',
+    title: {
+      en: 'Direct header `Search Chat History` button and built-in session (`File Transfer`) category & date filtering',
+      zh: '顶栏「查找聊天内容」图标直达打开与内置会话（文件传输助手）分类及日期筛选',
+    },
+    summary: {
+      en: 'Detects and clicks WeChat 4.x’s chat-header `[💬...]` `Search Chat History` speech-bubble button directly in background routed mode, opening `UniqueChatSearchMsgWindow` in one passive click (~0.3s, saving ~1.5s of `Chat Info` drawer opening and OCR on every chat) and unlocking full `Select send date` date-range browsing and `files` / `media` / `links` / `music` / `mini_programs` / `channels` category filtering on drawerless built-in sessions such as `"File Transfer"`. Also hardens Retina 2x thin tab-bar OCR against 180° orientation flips.',
+      zh: '支持在后台窗口定向模式下直接识别并点击微信 4.x 会话顶栏的 `[💬...]`「查找聊天内容」气泡图标，单次被动点击（约 0.3s，省去每次约 1.5s 的「聊天信息」抽屉开关与 OCR）直达 `UniqueChatSearchMsgWindow`，解锁「文件传输助手」等无抽屉内置会话的完整「按日期查找」区间浏览与 `files` / `media` / `links` / `music` / `mini_programs` / `channels` 分类检索，并修复 Retina 2x 窄标签条在 Vision OCR 中的 180° 倒置翻转问题。',
+    },
+    install: 'pip install -U wechat-mcp-server',
+    groups: [
+      {
+        heading: {
+          en: 'Direct chat-header `[💬...]` button detection & built-in session history filtering',
+          zh: '会话顶栏 `[💬...]` 气泡图标像素识别与内置会话全量历史筛选',
+        },
+        items: [
+          {
+            en: 'Adds Dark/Light Mode pixel-cluster detection for the `18×16pt` `[💬...]` speech-bubble + `7pt` gap + `6×4pt` `⌄` chevron control across 1-, 2-, and 3-slot chat headers (with left-whitespace and right-neighbor gap guards, and overlap exclusion in `detect_chat_header_more_button`), falling back to the `Chat Info` (`...`) drawer only when the header button is absent.',
+            zh: '新增适配深浅色模式及 1/2/3 槽位顶栏的 `18×16pt` `[💬...]` 气泡 + `7pt` 间距 + `6×4pt` `⌄` 箭头像素聚类检测（含左侧留白、右侧邻距边界校验及与 `...` 更多按钮的互斥排除），仅在顶栏无该图标时回退至「聊天信息」抽屉路径。',
+          },
+          {
+            en: 'Enables `search_chat_history` category tabs and empty-query `date_from` / `date_to` `Select send date` calendar browsing on `"File Transfer"` and other drawerless built-in sessions that expose `[💬...]`, and OCRs the full upright header chrome (`_ocr_top_chrome_boxes`) so short 5-letter Retina 2x tab labels (`Music`, `Links`) are never flipped upside-down by Apple Vision.',
+            zh: '为「文件传输助手」等具备顶栏 `[💬...]` 图标的无抽屉内置会话全面开通分类标签筛选与无关键词 `date_from` / `date_to` 日历区间浏览，并改为对完整正向顶栏区域执行 OCR（`_ocr_top_chrome_boxes`），消除 Retina 2x 窄条裁剪下 `Music`、`Links` 等 5 字母英文标签被 Apple Vision 180° 倒置识别的问题。',
+          },
+        ],
+      },
+    ],
+  },
+  {
     version: '2026.12.25.1',
     date: '2026-12-25',
     title: {
