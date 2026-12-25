@@ -1,6 +1,6 @@
 import type { L10n } from '../prefs'
 
-export const VERSION = '2026.12.25'
+export const VERSION = '2026.12.25.1'
 
 export const links = {
   github: 'https://github.com/BiboyQG/WeChat-MCP',
@@ -49,8 +49,8 @@ export const hero = {
     zh: '此前的版本靠遍历微信的 `AXUIElement` 控件层级工作，4.x 不再暴露这棵树之后就失效了。WeChat MCP 在后台按 `CGWindowID` 截取微信窗口，用 Apple `Vision` 做 OCR，从像素里定位分栏、气泡和媒体卡片，再通过窗口定向的 `CGEvent` 完成点击、滚动与文字直输，不挪动你的物理鼠标。',
   },
   scope: {
-    en: 'Its 14 tools cover text, voice transcription, images and files in both directions (including inside forwarded bundles), rich link URL and article reading, unread triage, local history search, contact and group info, forwarding with a dry run first, friend requests, and Moments reading, liking, commenting and publishing. The server runs locally on your Mac.',
-    zh: '14 个工具覆盖文字、语音转文字、图片和文件的收发（含合并转发内部附件）、图文链接 URL 与正文读取、未读分拣、本地聊天记录搜索、联系人与群聊资料、先预检再发出的转发、加好友，以及朋友圈时间线与好友相册浏览、点赞、评论与发表。服务器只在你的 Mac 本地运行。',
+    en: 'Its 15 tools cover text, voice transcription, images and files in both directions (including inside forwarded bundles), rich link URL and article reading, unread triage, local history search and category/date-range history filtering, contact and group info, forwarding with a dry run first, friend requests, and Moments reading, liking, commenting and publishing. The server runs locally on your Mac.',
+    zh: '15 个工具覆盖文字、语音转文字、图片和文件的收发（含合并转发内部附件）、图文链接 URL 与正文读取、未读分拣、本地聊天记录搜索与分类/日期区间筛选、联系人与群聊资料、先预检再发出的转发、加好友，以及朋友圈时间线与好友相册浏览、点赞、评论与发表。服务器只在你的 Mac 本地运行。',
   },
 } satisfies Record<string, L10n>
 
@@ -131,7 +131,7 @@ export const walkthrough = {
     en: 'A teammate leaves a voice note, a PDF and a question in a group chat. These are the five calls an agent makes to handle it, with what each one touches in the WeChat window and what it returns. Pick a step, or click a number in the window, and the view stays on it.',
     zh: '同事在群里留了一条语音、一个 PDF 和一句提问。下面是 Agent 处理这件事的五次调用：每一次动了微信窗口里的哪一块，返回了什么。选一个步骤，或者直接点窗口里的编号，画面就停在那一步。',
   },
-  allTools: { en: 'See all 14 tools', zh: '查看全部 14 个工具' },
+  allTools: { en: 'See all 15 tools', zh: '查看全部 15 个工具' },
   stepGroup: { en: 'Step', zh: '步骤' },
   call: { en: 'Call', zh: '调用' },
   returns: { en: 'Returns (abridged)', zh: '返回（节选）' },

@@ -21,7 +21,7 @@ type Tool = {
 const callLabel: L10n = { en: 'Call', zh: '调用' }
 const returnsLabel: L10n = { en: 'Returns', zh: '返回' }
 
-// Signatures, defaults and result shapes follow src/wechat_mcp/mcp_server.py at v2026.12.24.2.
+// Signatures, defaults and result shapes follow src/wechat_mcp/mcp_server.py at v2026.12.25.1.
 export const tools: Tool[] = [
   {
     name: 'list_recent_chats',
@@ -300,6 +300,121 @@ export const tools: Tool[] = [
   "returned_count": 2,
   "offset": 0,
   "limit": 4,
+  "has_more": false,
+  "next_offset": null
+}`,
+      },
+    ],
+  },
+  {
+    name: 'search_chat_history',
+    kind: 'read',
+    signature: `search_chat_history(
+    chat_name: str | None = None,
+    category: "all" | "files" | "media" | "links" | "music" | "mini_programs" | "channels" = "all",
+    query: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    limit: int = 20,
+    offset: int = 0,
+) -> dict`,
+    summary: {
+      en: 'Browses or filters a chat’s local history by date range (`YYYY-MM-DD`) and/or WeChat `Search Chat History` category tab (`files`, `media`, `links`, `music`, `mini_programs`, `channels`) without downloading attachments. When `category="all"` and `query` is non-empty, it takes a zero-switch fast path through WeChat’s global `Search chat history` window without opening the chat; when `category != "all"` or `query=None`, it drives `<chat>`’s per-chat `Search Chat History` window in background routed mode and closes it before returning.',
+      zh: '按日期区间（`YYYY-MM-DD`）或微信「查找聊天内容」分类标签（`files`、`media`、`links`、`music`、`mini_programs`、`channels`）浏览或检索会话历史记录，不提前下载附件。`category="all"` 且 `query` 非空时自动走全局「搜索聊天记录」零切会话快路径，不打开会话、不消未读角标；`category != "all"` 或 `query=None` 时在后台路由驱动单会话「查找聊天内容」窗口，并在返回前自动关闭。',
+    },
+    params: [
+      {
+        name: 'chat_name',
+        type: 'str | None',
+        fallback: 'None',
+        note: {
+          en: 'Exact contact or group display name (emoji-bearing group names are resolved to WeChat’s true Unicode window title when available). Omit it to inspect whichever chat is currently open.',
+          zh: '联系人或群聊的完整显示名（带 emoji 的群名在单会话搜索窗口可用时自动还原为系统窗口真实 Unicode 名称）；省略时读取当前打开的会话。',
+        },
+      },
+      {
+        name: 'category',
+        type: '"all" | "files" | "media" | "links" | "music" | "mini_programs" | "channels"',
+        fallback: '"all"',
+        note: {
+          en: 'Content filter tab in WeChat’s `Search Chat History` window.',
+          zh: '微信「查找聊天内容」窗口中的分类筛选标签。',
+        },
+      },
+      {
+        name: 'query',
+        type: 'str | None',
+        fallback: 'None',
+        note: {
+          en: 'Optional search keyword (`None` lists all items matching `date_from`/`date_to` or `category`; with `category="media"`, searches text inside images).',
+          zh: '可选检索关键词（传 `None` 列出符合日期区间或该分类的全部记录；`category="media"` 时检索图片内文字）。',
+        },
+      },
+      {
+        name: 'date_from',
+        type: 'str | None',
+        fallback: 'None',
+        note: {
+          en: 'Optional inclusive start date `"YYYY-MM-DD"`. Pass identical `date_from` and `date_to` to inspect a single calendar day.',
+          zh: '可选起始日期 `"YYYY-MM-DD"`（闭区间）。单日查询将 `date_from` 与 `date_to` 设为同一天即可。',
+        },
+      },
+      {
+        name: 'date_to',
+        type: 'str | None',
+        fallback: 'None',
+        note: {
+          en: 'Optional inclusive end date `"YYYY-MM-DD"`.',
+          zh: '可选结束日期 `"YYYY-MM-DD"`（闭区间）。',
+        },
+      },
+      {
+        name: 'limit',
+        type: 'int',
+        fallback: '20',
+        note: { en: 'Maximum items to return (`1..100`).', zh: '最多返回的条目数（`1..100`）。' },
+      },
+      {
+        name: 'offset',
+        type: 'int',
+        fallback: '0',
+        note: {
+          en: 'Number of items to skip (`>= 0`) for non-overlapping pagination.',
+          zh: '翻页时跳过的条目数（`>= 0`），用于无重叠分页。',
+        },
+      },
+    ],
+    note: {
+      en: 'Empty-query date browsing (`category="all"`, `query=None`, `date_from != None`) jumps directly via WeChat’s `Select send date` calendar picker and returns chronological `"order": "oldest_first"`; all other modes return `"order": "newest_first"`.',
+      zh: '无关键词按日期浏览（`category="all"`、`query=None`、`date_from != None`）直接通过微信「按日期查找」日历跳到区间内最早活跃日，按时间正序 `"order": "oldest_first"` 返回；其余模式均按 `"order": "newest_first"` 返回。',
+    },
+    examples: [
+      {
+        label: callLabel,
+        code: 'search_chat_history("♿FinNLP@ACL♿", date_from="2026-12-24", date_to="2026-12-24", limit=20)',
+      },
+      {
+        label: returnsLabel,
+        code: `{
+  "ok": true,
+  "chat_name": "♿FinNLP@ACL♿",
+  "category": "all",
+  "query": null,
+  "date_from": "2026-12-24",
+  "date_to": "2026-12-24",
+  "order": "oldest_first",
+  "items": [
+    {
+      "chat_name": "♿FinNLP@ACL♿",
+      "sender": "Lin Wei",
+      "time": "10:15",
+      "date": "2026-12-24",
+      "text": "Camera-ready checklist发群里了，大家今天核对一下作者署名"
+    }
+  ],
+  "returned_count": 1,
+  "offset": 0,
+  "limit": 20,
   "has_more": false,
   "next_offset": null
 }`,
@@ -1422,10 +1537,10 @@ export const tools: Tool[] = [
 ]
 
 export const toolsCopy = {
-  title: { en: 'Fourteen tools', zh: '十四个工具' },
+  title: { en: 'Fifteen tools', zh: '十五个工具' },
   lede: {
-    en: 'Six read and eight act. Together they cover unread triage, local history search, voice transcription, forwarded chat history, rich link URL and article reading, images and files in both directions (including inside forwarded bundles), forwarding with a dry run, contact and group info, remarks, friend requests, and Moments reading, liking, commenting and publishing. Every result is a dict with `ok`; a failure adds an `error_code` an agent can branch on.',
-    zh: '六个只读，八个执行操作。合起来覆盖未读分拣、本地聊天记录搜索、语音转文字、合并转发的聊天记录、图文链接 URL 与正文读取、图片和文件的收发（含合并转发内部附件）、先预检的转发、联系人与群聊资料、备注、加好友，以及朋友圈时间线与相册浏览、点赞、评论与发表。每个返回值都是带 `ok` 的 dict，失败时附带 `error_code`，agent 可以据此分支。',
+    en: 'Seven read and eight act. Together they cover unread triage, local history search, category and date-range history filtering, voice transcription, forwarded chat history, rich link URL and article reading, images and files in both directions (including inside forwarded bundles), forwarding with a dry run, contact and group info, remarks, friend requests, and Moments reading, liking, commenting and publishing. Every result is a dict with `ok`; a failure adds an `error_code` an agent can branch on.',
+    zh: '七个只读，八个执行操作。合起来覆盖未读分拣、本地聊天记录搜索、分类与日期区间记录筛选、语音转文字、合并转发的聊天记录、图文链接 URL 与正文读取、图片和文件的收发（含合并转发内部附件）、先预检的转发、联系人与群聊资料、备注、加好友，以及朋友圈时间线与相册浏览、点赞、评论与发表。每个返回值都是带 `ok` 的 dict，失败时附带 `error_code`，agent 可以据此分支。',
   },
   tablist: { en: 'Tool', zh: '工具' },
   kind: {

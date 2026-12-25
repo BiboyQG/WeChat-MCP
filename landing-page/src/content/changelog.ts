@@ -24,6 +24,49 @@ export const changelogCopy = {
 
 export const releases: Release[] = [
   {
+    version: '2026.12.25.1',
+    date: '2026-12-25',
+    title: {
+      en: '`search_chat_history` category & date-range filtering, and emoji-bearing chat title matching',
+      zh: '新增 `search_chat_history` 分类与日期区间检索，加固带首尾 emoji 会话名识别匹配',
+    },
+    summary: {
+      en: 'Adds the 15th read-only MCP tool `search_chat_history` to browse or filter any conversation by `YYYY-MM-DD` date range (`Select send date` calendar picker, `oldest_first` single-day / multi-day digests even without a keyword) and WeChat `Search Chat History` category tabs (`files`, `media`, `links`, `music`, `mini_programs`, `channels`), with an automatic zero-chat-switch `SearchMsgWindow` fast path for `category="all"` keyword searches. Hardens emoji-bearing chat name resolution across all tools via `in_box` vs `outside_box` color-emoji pixel-edge verification, true Unicode window-title extraction, and two-stage `Cmd+F` stem fallback while strictly protecting numbered sibling groups.',
+      zh: '新增第 15 个只读工具 `search_chat_history`，支持按 `YYYY-MM-DD` 日期区间（驱动微信「按日期查找」日历选择器，无关键词亦可按 `oldest_first` 正序拉取单日或多日全部消息）及分类标签（`files`、`media`、`links`、`music`、`mini_programs`、`channels`）检索会话记录，并在 `category="all"` 非空关键词场景下自动走零切会话快路径；同时通过盒内/盒外彩色 emoji 像素边缘校验、系统窗口真实 Unicode 标题提取与同一前景租约内二段 `Cmd+F` 词干回退，全面解决带首尾 emoji 群名的跨视图 OCR 漂移并严格保护编号相邻分群。',
+    },
+    install: 'pip install -U wechat-mcp-server',
+    groups: [
+      {
+        heading: {
+          en: '`search_chat_history`: category tabs, `Select send date` calendar jump, and zero-switch fast path',
+          zh: '`search_chat_history`：分类标签页、原生 `Select send date` 日历跳转与零切会话快路径',
+        },
+        items: [
+          {
+            en: 'Drives WeChat 4.2’s per-chat `Search Chat History` (`UniqueChatSearchMsgWindow`) in background window-routed mode across `files` (`filename`, `sender`, `file_size`, `size_bytes`), `links` / `music` / `mini_programs` / `channels` (`title`, `source`, `sender` with `|`/`｜`/`丨` pipe splitting and `#07C160` highlighted title merging), and `media` thumbnail grids (`time_bucket`, `bucket_date_range`, `media_kind`, video `duration`, plus `"Search for Text in Images"`), while keeping `category="all"` keyword searches on the unread-safe `SearchMsgWindow` fast path.',
+            zh: '在后台窗口定向模式下驱动单会话「查找聊天内容」（`UniqueChatSearchMsgWindow`），解析 `files`（文件名、发送者、大小与字节数）、`links` / `music` / `mini_programs` / `channels`（标题、来源与发送者，兼容 `|`/`｜`/`丨` 分隔及 `#07C160` 绿色高亮长标题拼接）与 `media` 缩略图网格（时间分桶、起止日期、图片/视频与 `mm:ss` 时长，及图片内文字检索），并在 `category="all"` 非空关键词时自动复用不消未读红点的全局 `SearchMsgWindow` 快路径。',
+          },
+          {
+            en: 'Implements native `Select send date` calendar navigation (`Year` / `Month` combo-box dropdowns + calibrated 6×7 day grid) for empty-query `date_from` / `date_to` browsing, short-circuiting in O(1) when a month range has zero active days and scanning forward chronologically (`oldest_first`) across `YYYY-MM-DD` banners.',
+            zh: '实现原生「按日期查找」日历面板导航（年份/月份下拉菜单与 6×7 网格自校准），支持无关键词 `date_from` / `date_to` 单日及跨月区间检索：区间无活跃日时 O(1) 即刻返回空结果，命中后沿 `YYYY-MM-DD` 日期横幅按 `oldest_first` 正序采集至 `date_to`。',
+          },
+        ],
+      },
+      {
+        heading: {
+          en: 'Emoji-bearing chat title pixel-edge verification and two-stage `Cmd+F` fallback',
+          zh: '带首尾 emoji 会话名像素边缘校验与二段 `Cmd+F` 词干回退',
+        },
+        items: [
+          {
+            en: 'Separates `in_box` Vision emoji lookalikes (`®`, `③`, `⑤`, `3 `, ` 3`, ` 。Y`) from `outside_box` dropped emojis while excluding `#07C160` highlight green, unifying 4-tier matching (`P1` -> `P4`), active-chat reuse, `get_chat_info` drawer `group_name` cleanup, `SessionPickerWindow` recipient matching, true Unicode `kCGWindowName` extraction, and `ambiguous_chat_match` sibling-collision protection.',
+            zh: '精确区分盒内彩色 emoji 替代字符（`®`、`③`、`⑤`、`3 `、` 3`、` 。Y`）与盒外丢字像素并排除 `#07C160` 搜索高亮绿，统一全部工具的四级匹配优先级、已开会话复用、`get_chat_info` 抽屉群名净化、转发选人匹配、系统窗口真实 Unicode 群名提取及重名兄弟群 `ambiguous_chat_match` 防串群保护。',
+          },
+        ],
+      },
+    ],
+  },
+  {
     version: '2026.12.25',
     date: '2026-12-25',
     title: {
