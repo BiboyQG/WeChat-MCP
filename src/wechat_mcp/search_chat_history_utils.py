@@ -1,0 +1,3449 @@
+from __future__ import annotations
+
+import calendar
+from dataclasses import dataclass
+from datetime import date
+import math
+import re
+import time
+from typing import Any, Literal
+
+from ApplicationServices import (
+    AXUIElementCreateApplication,
+    AXUIElementPerformAction,
+    kAXCloseButtonAttribute,
+    kAXPositionAttribute,
+    kAXPressAction,
+    kAXSizeAttribute,
+    kAXTitleAttribute,
+    kAXWindowsAttribute,
+)
+from PIL import Image, ImageStat
+import Quartz
+
+from . import wechat_accessibility as _wx_ax
+from . import wechat_vision as _wx_vis
+from .chat_history_dates import (
+    parse_history_date_banner,
+    parse_iso_date_arg,
+    resolve_media_bucket_range,
+    resolve_wechat_date_with_year_flag,
+)
+from .chat_title_utils import canonicalize_chat_title
+from .edit_chat_info_utils import (
+    OpenedDrawer,
+    _capture_open_drawer,
+    _clean_label_text,
+    _close_drawer_and_overlays,
+    _snapshot_overlay_ids,
+)
+from .forwarded_messages_utils import (
+    ForwardedSubMessage,
+    _is_point_unoccluded_for_window,
+    _raise_window_by_id,
+    ensure_main_window_frontmost,
+    merge_newer_forwarded_messages,
+    parse_wechat_size_to_bytes,
+)
+from .get_chat_info_utils import BUILTIN_NO_DRAWER_CHAT_NAMES
+from .logging_config import logger
+from .operation_monitor import (
+    check_cancelled,
+    report_progress,
+    uninterruptible_cleanup,
+)
+from .publish_moment_utils import _detect_nav_rail_icon_slots
+from .search_chat_messages_utils import (
+    MAX_SEARCH_LEFT_SCROLLS,
+    SearchChatMessagesError,
+    _DETAIL_TIMESTAMP_RE,
+    _LeftPaneSingleClicker,
+    _NO_RESULTS_RE,
+    _locate_and_click_chat_history_in_popup,
+    _normalize_search_timestamp,
+    _scroll_left_pane,
+    _select_left_row_and_wait_detail,
+    _wait_for_search_msg_window,
+    close_owned_search_msg_window,
+    detect_search_msg_window_layout,
+    is_matching_search_chat_name,
+    is_primary_or_highlight_text_box,
+    parse_search_detail_entries,
+    parse_search_msg_left_rows,
+    verify_chat_exists_zero_click,
+)
+from .wechat_errors import find_wechat_operation_error
+from .wechat_input import (
+    passive_click_context,
+    require_foreground_session,
+    target_window_context,
+    type_routed_unicode_text,
+)
+from .wechat_vision import (
+    MAIN_WINDOW_TITLES,
+    OCRTextBox,
+    Rect,
+    WindowSnapshot,
+    _find_horizontal_divider,
+    _visual_text_units,
+    compute_region_signature,
+    compute_row_profile,
+    estimate_vertical_shift,
+    is_per_chat_search_window_title,
+    is_primary_text_box,
+    parse_per_chat_search_window_title,
+    signatures_match,
+)
+
+HistoryCategory = Literal[
+    "all", "files", "media", "links", "music", "mini_programs", "channels"
+]
+
+VALID_HISTORY_CATEGORIES: tuple[str, ...] = (
+    "all",
+    "files",
+    "media",
+    "links",
+    "music",
+    "mini_programs",
+    "channels",
+)
+
+MAX_HISTORY_SCROLLS = 35
+MAX_FASTFORWARD_SCROLLS = 60
+MAX_CALENDAR_MONTHS_SCAN = 36
+
+_HISTORY_EMPTY_RE = re.compile(
+    r"^(?:"
+    r"No\s+content|No\s+results?\s+found|No\s+chat\s+history.*"
+    r"|无内容|無內容|暂无内容|暫無內容|无结果|無結果|无相关结果|無相關結果|暂无相关结果|暫無相關結果"
+    r"|(?:未|没有|沒有)找到相[关關](?:结果|結果|聊天[记記][录錄]|内容|內容)"
+    r")$",
+    re.IGNORECASE,
+)
+
+_DRAWER_SEARCH_HISTORY_LABELS = frozenset(
+    {
+        "search chat history",
+        "查找聊天内容",
+        "尋找聊天內容",
+        "查找聊天记录",
+        "尋找聊天記錄",
+        "搜索聊天记录",
+        "搜尋聊天記錄",
+    }
+)
+_DRAWER_FORBIDDEN_CLEAR_LABELS = frozenset(
+    {
+        "clear chat history",
+        "清空聊天记录",
+        "清空聊天記錄",
+    }
+)
+
+_TAB_ALIASES: dict[str, tuple[str, ...]] = {
+    "files": ("files", "文件", "檔案"),
+    "media": (
+        "media",
+        "photos & videos",
+        "图片与视频",
+        "圖片與影片",
+        "图片和视频",
+    ),
+    "links": ("links", "链接", "連結"),
+    "music": ("music & audio", "music", "音乐与音频", "音樂與音訊", "音乐", "音樂"),
+    "mini_programs": ("mini programs", "小程序", "小程式"),
+    "channels": ("channels", "视频号", "影音號"),
+    "date": ("date", "日期"),
+}
+_ORDERED_TAB_KEYS: tuple[str, ...] = (
+    "files",
+    "media",
+    "links",
+    "music",
+    "mini_programs",
+    "channels",
+    "date",
+)
+_SEARCH_PLACEHOLDER_RE = re.compile(
+    r"^(?:[QqOo0🔍🔎]\s*)?(?:search(?:\s+for\s+text\s+in\s+images)?|搜索|搜尋)(?:\s*[🎤🎙])?$",
+    re.IGNORECASE,
+)
+_PIPE_SPLIT_RE = re.compile(r"\s*[|｜丨¦]\s*")
+_VIDEO_DURATION_RE = re.compile(r"^\d{1,2}:\d{2}(?::\d{2})?$")
+_OK_LABELS = frozenset({"ok", "confirm", "确定", "確定", "完成"})
+_CANCEL_LABELS = frozenset({"cancel", "取消"})
+_TRIM_TAB_CHEVRONS_RE = re.compile(r"^[<＜‹«\s]+|[>＞›»\s]+$")
+
+
+class SearchChatHistoryError(Exception):
+    """Structured domain error raised during per-chat history & category/date search."""
+
+    def __init__(
+        self,
+        error_code: str,
+        message: str,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.message = message
+        self.extra = dict(extra) if extra else {}
+
+
+@dataclass(frozen=True)
+class PerChatHistoryLayout:
+    """Detected geometry of WeChat's standalone `Chat history of/with "<chat>"` window."""
+
+    window_size: tuple[int, int]
+    divider_y: float
+    search_bar: Rect
+    tab_bar: Rect
+    list_area: Rect
+
+
+def validate_search_chat_history_arguments(
+    chat_name: Any = None,
+    category: Any = "all",
+    query: Any = None,
+    date_from: Any = None,
+    date_to: Any = None,
+    limit: Any = 20,
+    offset: Any = 0,
+) -> tuple[str | None, str, str | None, date | None, date | None, int, int]:
+    """Validate and normalize `search_chat_history` inputs before any GUI access."""
+    cleaned_chat: str | None = None
+    if chat_name is not None:
+        if not isinstance(chat_name, str) or not chat_name.strip():
+            raise SearchChatHistoryError(
+                "invalid_argument",
+                "chat_name must be a non-empty string or None",
+                {"chat_name": chat_name},
+            )
+        cleaned_chat = chat_name.strip()
+
+    if not isinstance(category, str) or category.strip().lower() not in VALID_HISTORY_CATEGORIES:
+        raise SearchChatHistoryError(
+            "invalid_argument",
+            f"category must be one of {list(VALID_HISTORY_CATEGORIES)}",
+        )
+    norm_cat = category.strip().lower()
+
+    cleaned_query: str | None = None
+    if query is not None:
+        if not isinstance(query, str) or not query.strip():
+            raise SearchChatHistoryError(
+                "invalid_argument",
+                "query must be a non-empty string or None",
+            )
+        cleaned_query = query.strip()
+
+    try:
+        parsed_from = parse_iso_date_arg(date_from, "date_from")
+        parsed_to = parse_iso_date_arg(date_to, "date_to")
+    except ValueError as exc:
+        raise SearchChatHistoryError("invalid_argument", str(exc)) from exc
+
+    if parsed_from is not None and parsed_to is not None and parsed_from > parsed_to:
+        raise SearchChatHistoryError(
+            "invalid_argument",
+            f"date_from ({parsed_from.isoformat()}) cannot be after date_to ({parsed_to.isoformat()})",
+        )
+
+    if not isinstance(limit, int) or isinstance(limit, bool) or not (1 <= limit <= 100):
+        raise SearchChatHistoryError(
+            "invalid_argument",
+            "limit must be an integer between 1 and 100",
+        )
+    if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+        raise SearchChatHistoryError(
+            "invalid_argument",
+            "offset must be a non-negative integer",
+        )
+
+    return (
+        cleaned_chat,
+        norm_cat,
+        cleaned_query,
+        parsed_from,
+        parsed_to,
+        limit,
+        offset,
+    )
+
+
+def detect_per_chat_history_layout(image_1x: Image.Image) -> PerChatHistoryLayout:
+    """Detect the search bar, category tab strip, and scrollable content list."""
+    w, h = image_1x.size
+    rgb = image_1x if image_1x.mode == "RGB" else image_1x.convert("RGB")
+    raw = rgb.tobytes()
+
+    x_start = min(max(8, w - 12), 16)
+    x_end = max(x_start + 12, w - 16)
+    x_samples = range(x_start, x_end, max(2, (x_end - x_start) // 140))
+    div_y = _find_horizontal_divider(
+        raw,
+        w,
+        y_min=min(108, max(72, h - 40)),
+        y_max=min(176, max(120, h - 32)),
+        x_samples=x_samples,
+        min_edge_ratio=0.70,
+        pick_first=True,
+    )
+    divider_y = float(div_y if div_y is not None else 138.0)
+    search_bar = Rect(16.0, 42.0, max(40.0, float(w) - 32.0), 48.0)
+    tab_y0 = 92.0
+    tab_bar = Rect(12.0, tab_y0, max(40.0, float(w) - 24.0), max(24.0, divider_y - tab_y0))
+    list_area = Rect(
+        0.0,
+        divider_y + 2.0,
+        float(w),
+        max(40.0, float(h) - (divider_y + 2.0)),
+    )
+    return PerChatHistoryLayout(
+        window_size=(w, h),
+        divider_y=divider_y,
+        search_bar=search_bar,
+        tab_bar=tab_bar,
+        list_area=list_area,
+    )
+
+
+def _is_history_empty_boxes(boxes: list[OCRTextBox]) -> bool:
+    for b in boxes:
+        cleaned = " ".join(b.text.strip().split())
+        if cleaned and (_HISTORY_EMPTY_RE.match(cleaned) or _NO_RESULTS_RE.match(cleaned)):
+            return True
+    return False
+
+
+def _list_all_pid_cgwindows(
+    pid: int,
+    *,
+    min_width: float = 28.0,
+    min_height: float = 24.0,
+) -> list[dict[str, Any]]:
+    """List all visible on-screen CGWindows owned by `pid` across all window layers."""
+    opts = (
+        Quartz.kCGWindowListOptionOnScreenOnly
+        | Quartz.kCGWindowListExcludeDesktopElements
+    )
+    raw_list = Quartz.CGWindowListCopyWindowInfo(opts, Quartz.kCGNullWindowID) or []
+    out: list[dict[str, Any]] = []
+    for info in raw_list:
+        if info.get("kCGWindowOwnerPID") != pid:
+            continue
+        if float(info.get("kCGWindowAlpha", 1.0)) <= 0.01:
+            continue
+        b_dict = info.get("kCGWindowBounds") or {}
+        bw = float(b_dict.get("Width", 0.0))
+        bh = float(b_dict.get("Height", 0.0))
+        if bw < min_width or bh < min_height:
+            continue
+        out.append(
+            {
+                "window_id": int(info.get("kCGWindowNumber", 0)),
+                "layer": int(info.get("kCGWindowLayer", 0)),
+                "title": str(info.get("kCGWindowName") or ""),
+                "bounds": Rect(
+                    float(b_dict.get("X", 0.0)),
+                    float(b_dict.get("Y", 0.0)),
+                    bw,
+                    bh,
+                ),
+            }
+        )
+    return out
+
+
+def _close_per_chat_history_window(pid: int, target_wid: int, main_wid: int) -> None:
+    """Close an owned `UniqueChatSearchMsgWindow` via `AXCloseButton` -> title Escape -> red button."""
+    if target_wid == main_wid:
+        return
+
+    def _get_live() -> dict[str, Any] | None:
+        return next(
+            (w for w in _wx_vis.list_wechat_windows(pid) if int(w["window_id"]) == target_wid),
+            None,
+        )
+
+    def _gone() -> bool | None:
+        return True if _get_live() is None else None
+
+    live = _get_live()
+    if live is None:
+        return
+
+    live_title = str(live.get("title") or "").strip()
+    try:
+        app_ref = AXUIElementCreateApplication(pid)
+        ranked_ax: list[tuple[int, float, Any]] = []
+        for ax_win in _wx_ax.ax_get(app_ref, kAXWindowsAttribute) or []:
+            ax_t = str(_wx_ax.ax_get(ax_win, kAXTitleAttribute) or "").strip()
+            if ax_t in MAIN_WINDOW_TITLES:
+                continue
+            if live_title and ax_t and ax_t != live_title:
+                continue
+            pos = _wx_ax.axvalue_to_point(_wx_ax.ax_get(ax_win, kAXPositionAttribute))
+            sz = _wx_ax.axvalue_to_size(_wx_ax.ax_get(ax_win, kAXSizeAttribute))
+            title_rank = 0 if (live_title and ax_t == live_title) else 1
+            if pos is not None and sz is not None:
+                dist = (
+                    abs(pos[0] - live["bounds"].x)
+                    + abs(pos[1] - live["bounds"].y)
+                    + abs(sz[0] - live["bounds"].width)
+                    + abs(sz[1] - live["bounds"].height)
+                )
+                if dist <= 48.0 or title_rank == 0:
+                    ranked_ax.append((title_rank, dist, ax_win))
+            elif title_rank == 0 and is_per_chat_search_window_title(ax_t):
+                ranked_ax.append((0, 0.0, ax_win))
+        ranked_ax.sort(key=lambda item: (item[0], item[1]))
+        if ranked_ax:
+            cbtn = _wx_ax.ax_get(ranked_ax[0][2], kAXCloseButtonAttribute)
+            if cbtn is not None:
+                AXUIElementPerformAction(cbtn, kAXPressAction)
+                if _wx_ax.poll_until(_gone, timeout=0.45, interval=0.06, sleep_first=True):
+                    return
+    except Exception:  # noqa: BLE001
+        pass
+
+    wins = _wx_vis.list_wechat_windows(pid)
+    live = next((w for w in wins if int(w["window_id"]) == target_wid), None)
+    if live is None:
+        return
+    b: Rect = live["bounds"]
+    if _is_point_unoccluded_for_window(wins, target_wid, b.x + 18.5, b.y + 19.0):
+        with target_window_context(pid, target_wid), passive_click_context():
+            _wx_ax.click_screen_point(b.x + 18.5, b.y + 19.0)
+        _wx_ax.poll_until(_gone, timeout=0.40, interval=0.06, sleep_first=True)
+
+
+def _find_existing_per_chat_window(
+    pid: int,
+    main_wid: int,
+    target_chat: str | None,
+) -> tuple[dict[str, Any], str] | None:
+    """Return `(window_dict, true_unicode_title)` if `target_chat`'s history window is already open."""
+    if not target_chat or not target_chat.strip():
+        return None
+    cleaned_target = target_chat.strip()
+    candidates: list[tuple[dict[str, Any], str]] = []
+    for w in _wx_vis.list_wechat_windows(pid):
+        wid = int(w["window_id"])
+        if wid == main_wid:
+            continue
+        parsed = parse_per_chat_search_window_title(str(w.get("title") or ""))
+        if parsed is None:
+            continue
+        true_title, _ = parsed
+        if (
+            _wx_ax.is_same_chat_name(true_title, cleaned_target)
+            or _wx_ax._row_matches_elided_request(true_title, cleaned_target)
+        ):
+            candidates.append((w, true_title))
+    if len(candidates) == 1:
+        return candidates[0]
+    return None
+
+
+def _type_text_without_select_all(pid: int, wid: int, text: str) -> None:
+    """Insert `text` at the current cursor position WITHOUT `Cmd+A` so an active category chip stays intact."""
+    _wx_ax.invalidate_main_window_cache()
+    if _wx_ax._resolve_routed_wechat_pid() is not None:
+        with target_window_context(pid, wid):
+            if type_routed_unicode_text(pid, text, select_all=False):
+                time.sleep(0.10)
+                return
+    with _wx_ax.preserve_general_pasteboard() as pb:
+        pb.clearContents()
+        import AppKit
+
+        pb.setString_forType_(text, AppKit.NSPasteboardTypeString)
+        time.sleep(0.06)
+        with target_window_context(pid, wid):
+            _wx_ax.send_key_with_modifiers(
+                _wx_ax.KEY_V, Quartz.kCGEventFlagMaskCommand
+            )
+        time.sleep(0.12)
+
+
+def _get_calibrated_upward_sign(
+    pid: int,
+    win_id: int,
+    snap: WindowSnapshot,
+    scroll_area: Rect,
+) -> int:
+    """Return calibrated upward scroll polarity, calibrating lazily on cold start before scrolling."""
+    if _wx_ax._CACHED_UPWARD_SCROLL_SIGN is not None:
+        return _wx_ax._CACHED_UPWARD_SCROLL_SIGN
+    if not _wx_ax.is_live_wechat_pid(pid):
+        return 1
+    with target_window_context(pid, win_id):
+        return _wx_ax.get_upward_scroll_sign(
+            {"window_id": win_id, "title": snap.title, "bounds": snap.bounds},
+            scroll_area,
+        )
+
+
+def _ocr_top_chrome_boxes(
+    snap: WindowSnapshot,
+    layout: PerChatHistoryLayout,
+) -> list[OCRTextBox]:
+    """
+    OCR the full upright header chrome (`0 .. divider_y + 42pt`) in one pass so
+    Apple Vision never flips isolated 5-letter tab labels 180° on thin ribbon crops.
+    """
+    w, h = layout.window_size
+    top_rect = Rect(0.0, 0.0, float(w), min(float(h), layout.divider_y + 42.0))
+    return _wx_vis.ocr_region(snap, top_rect)
+
+
+def _search_bar_boxes_from_chrome(
+    snap: WindowSnapshot,
+    layout: PerChatHistoryLayout,
+) -> list[OCRTextBox]:
+    return [
+        b
+        for b in _ocr_top_chrome_boxes(snap, layout)
+        if layout.search_bar.y - 4.0 <= b.rect.center[1] <= layout.search_bar.bottom + 4.0
+    ]
+
+
+def _tab_bar_boxes_from_chrome(
+    snap: WindowSnapshot,
+    layout: PerChatHistoryLayout,
+) -> list[OCRTextBox]:
+    return [
+        b
+        for b in _ocr_top_chrome_boxes(snap, layout)
+        if layout.tab_bar.y - 4.0 <= b.rect.center[1] <= layout.tab_bar.bottom + 4.0
+    ]
+
+
+def _reset_reused_per_chat_window(
+    pid: int,
+    pwid: int,
+    snap: WindowSnapshot,
+    layout: PerChatHistoryLayout,
+) -> WindowSnapshot:
+    """Clear any stale filter chip / search text and scroll back to top when reusing an existing window."""
+    sb_boxes = _search_bar_boxes_from_chrome(snap, layout)
+    only_placeholder = bool(sb_boxes) and all(
+        _SEARCH_PLACEHOLDER_RE.match(" ".join(b.text.strip().split()))
+        for b in sb_boxes
+        if b.text.strip()
+    )
+    if not only_placeholder and sb_boxes:
+        click_x = max(210.0, float(layout.window_size[0]) - 88.0)
+        click_y = layout.search_bar.center[1]
+        with target_window_context(pid, pwid):
+            _wx_ax.click_screen_point(*snap.to_screen_point(click_x, click_y))
+            time.sleep(0.06)
+            _wx_ax.clear_focused_text()
+            for _ in range(3):
+                _wx_ax.send_key_with_modifiers(_wx_ax.KEY_DELETE, 0)
+                time.sleep(0.05)
+        time.sleep(0.28)
+
+    up_sign = _get_calibrated_upward_sign(pid, pwid, snap, layout.list_area)
+    center_pt = snap.to_screen_point(
+        layout.list_area.center[0], layout.list_area.center[1]
+    )
+    with target_window_context(pid, pwid):
+        for _ in range(4):
+            _wx_ax.post_scroll(center_pt, up_sign * 75)
+            time.sleep(0.04)
+    time.sleep(0.18)
+    live = next(
+        (w for w in _wx_vis.list_wechat_windows(pid) if int(w["window_id"]) == pwid),
+        None,
+    )
+    return _wx_vis.capture_window(live) if live is not None else snap
+
+
+def _split_merged_box_valleys(
+    image_1x: Image.Image,
+    rect: Rect,
+) -> list[tuple[float, float]]:
+    """Split a merged horizontal tab-bar OCR box into individual tab X spans across `>=10pt` blank gaps."""
+    w, h = image_1x.size
+    clamped = rect.clamp(float(w), float(h))
+    x0, y0 = max(0, int(clamped.x)), max(0, int(clamped.y))
+    x1, y1 = min(w, int(clamped.right)), min(h, int(clamped.bottom))
+    if x1 - x0 < 20 or y1 - y0 < 6:
+        return [(clamped.x, clamped.right)]
+
+    rgb = image_1x if image_1x.mode == "RGB" else image_1x.convert("RGB")
+    px = rgb.load()
+    if px is None:
+        return [(clamped.x, clamped.right)]
+
+    bgs: list[tuple[int, int, int]] = []
+    bg_y = max(0, y0 - 2)
+    for sx in range(x0, x1, max(1, (x1 - x0) // 16)):
+        bgs.append(px[sx, bg_y])
+    bg_r = sorted(c[0] for c in bgs)[len(bgs) // 2]
+    bg_g = sorted(c[1] for c in bgs)[len(bgs) // 2]
+    bg_b = sorted(c[2] for c in bgs)[len(bgs) // 2]
+
+    fg_col: list[bool] = []
+    for x in range(x0, x1):
+        hits = 0
+        for y in range(y0, y1):
+            r, g, b = px[x, y]
+            if max(abs(r - bg_r), abs(g - bg_g), abs(b - bg_b)) >= 20:
+                hits += 1
+        fg_col.append(hits >= 1)
+
+    spans: list[tuple[float, float]] = []
+    i = 0
+    n = len(fg_col)
+    while i < n:
+        if not fg_col[i]:
+            i += 1
+            continue
+        seg_start = i
+        seg_end = i
+        j = i + 1
+        while j < n:
+            if fg_col[j]:
+                seg_end = j
+                j += 1
+            else:
+                gap_end = j
+                while gap_end < n and not fg_col[gap_end]:
+                    gap_end += 1
+                if gap_end < n and (gap_end - j) < 10:
+                    seg_end = gap_end
+                    j = gap_end + 1
+                else:
+                    break
+        spans.append((float(x0 + seg_start), float(x0 + seg_end + 1)))
+        i = seg_end + 1
+    return spans or [(clamped.x, clamped.right)]
+
+
+_ALL_ASCII_TAB_ALIASES: tuple[str, ...] = tuple(
+    sorted(
+        {
+            al.casefold()
+            for k in _ORDERED_TAB_KEYS
+            for al in _TAB_ALIASES[k]
+            if al.isascii()
+        },
+        key=len,
+        reverse=True,
+    )
+)
+_SORTED_TAB_ALIAS_PAIRS: tuple[tuple[str, str], ...] = tuple(
+    sorted(
+        [(al, k) for k in _ORDERED_TAB_KEYS for al in _TAB_ALIASES[k]],
+        key=lambda pair: len(pair[0]),
+        reverse=True,
+    )
+)
+
+
+def _match_tabs_in_merged_label(cleaned: str) -> list[tuple[int, int, str]]:
+    """
+    Match non-overlapping tab labels inside `cleaned` (longest alias first), handling
+    glued Vision OCR tokens such as `'LinksMusic'`, `'MusicMini Programs'`, and `'ChannelsDate'`.
+    """
+    low_clean = cleaned.casefold()
+    occupied = [False] * len(cleaned)
+    found: list[tuple[int, int, str]] = []
+    seen_keys: set[str] = set()
+    for al, cand_key in _SORTED_TAB_ALIAS_PAIRS:
+        if cand_key in seen_keys:
+            continue
+        al_low = al.casefold()
+        start_pos = 0
+        while True:
+            idx = low_clean.find(al_low, start_pos)
+            if idx < 0:
+                break
+            end = idx + len(al)
+            start_pos = idx + 1
+            if any(occupied[idx:end]):
+                continue
+            if al.isascii():
+                left_ok = (
+                    idx == 0
+                    or not cleaned[idx - 1].isalpha()
+                    or (cleaned[idx - 1].islower() and cleaned[idx].isupper())
+                    or any(low_clean[:idx].endswith(o) for o in _ALL_ASCII_TAB_ALIASES)
+                )
+                right_ok = (
+                    end == len(cleaned)
+                    or not cleaned[end].isalpha()
+                    or (cleaned[end - 1].islower() and cleaned[end].isupper())
+                    or any(low_clean[end:].startswith(o) for o in _ALL_ASCII_TAB_ALIASES)
+                )
+                if not (left_ok and right_ok):
+                    continue
+            for k_i in range(idx, end):
+                occupied[k_i] = True
+            seen_keys.add(cand_key)
+            found.append((idx, end, cand_key))
+            break
+    found.sort(key=lambda item: item[0])
+    return found
+
+
+def locate_per_chat_filter_tab(
+    snap: WindowSnapshot,
+    layout: PerChatHistoryLayout,
+    tab_key: str,
+    *,
+    tab_boxes: list[OCRTextBox] | None = None,
+) -> tuple[float, float] | None:
+    """
+    Locate window-local `(cx, cy)` of `tab_key` inside `layout.tab_bar`, handling
+    trailing `'Date＞'` chevron merges and glued/multi-tab merged boxes (`'LinksMusic'`, `'MusicMini Programs'`).
+    """
+    aliases = _TAB_ALIASES[tab_key]
+    boxes = (
+        _tab_bar_boxes_from_chrome(snap, layout)
+        if tab_boxes is None
+        else tab_boxes
+    )
+    if not boxes:
+        return None
+
+    for box in boxes:
+        raw = " ".join(box.text.strip().split())
+        if not raw:
+            continue
+        has_lead_chev = bool(re.match(r"^[<＜‹«]", raw))
+        has_trail_chev = bool(re.search(r"[>＞›»]$", raw))
+        cleaned = _TRIM_TAB_CHEVRONS_RE.sub("", raw).strip()
+        if not cleaned:
+            continue
+        eff_x0 = box.rect.x + (18.0 if has_lead_chev and box.rect.width > 34.0 else 0.0)
+        eff_x1 = box.rect.right - (
+            20.0 if has_trail_chev and box.rect.width > 36.0 else 0.0
+        )
+        eff_rect = Rect(eff_x0, box.rect.y, max(12.0, eff_x1 - eff_x0), box.rect.height)
+        low = cleaned.casefold()
+
+        if any(low == al.casefold() for al in aliases):
+            return (eff_rect.center[0], eff_rect.center[1])
+
+        found_tabs = _match_tabs_in_merged_label(cleaned)
+        target_idx = next(
+            (idx for idx, it in enumerate(found_tabs) if it[2] == tab_key),
+            None,
+        )
+        if target_idx is None:
+            continue
+
+        valleys = _split_merged_box_valleys(snap.image_1x, eff_rect)
+        if len(valleys) == len(found_tabs):
+            vx0, vx1 = valleys[target_idx]
+            return ((vx0 + vx1) * 0.5, eff_rect.center[1])
+
+        t_start, t_end, _ = found_tabs[target_idx]
+        total_u = max(1.0, _visual_text_units(cleaned))
+        pre_u = _visual_text_units(cleaned[:t_start])
+        mid_u = _visual_text_units(cleaned[t_start:t_end])
+        frac = (pre_u + 0.5 * mid_u) / total_u
+        cx = eff_rect.x + eff_rect.width * min(0.95, max(0.05, frac))
+        return (cx, eff_rect.center[1])
+
+    return None
+
+
+def _detect_search_bar_chip_right(
+    snap: WindowSnapshot,
+    layout: PerChatHistoryLayout,
+    tab_key: str,
+) -> float | None:
+    """Return the window-local right edge `x` of an active `[ ⊞ <Category> × ]` chip, or `None`."""
+    sb_boxes = _search_bar_boxes_from_chrome(snap, layout)
+    aliases = _TAB_ALIASES[tab_key]
+    alias_boxes: list[OCRTextBox] = []
+    close_boxes: list[OCRTextBox] = []
+    for b in sb_boxes:
+        txt = " ".join(b.text.strip().split())
+        if not txt or _SEARCH_PLACEHOLDER_RE.match(txt):
+            continue
+        low = txt.casefold()
+        if b.rect.x <= 175.0 and any(al.casefold() in low for al in aliases):
+            alias_boxes.append(b)
+        elif txt in ("×", "✕", "✖", "x", "X"):
+            close_boxes.append(b)
+    if not alias_boxes:
+        return None
+    max_r = max(b.rect.right for b in alias_boxes)
+    for cb in close_boxes:
+        if max_r - 6.0 <= cb.rect.x <= max_r + 34.0:
+            max_r = max(max_r, cb.rect.right)
+    return max_r
+
+
+def _activate_category_tab(
+    pid: int,
+    pwid: int,
+    snap: WindowSnapshot,
+    layout: PerChatHistoryLayout,
+    tab_key: str,
+) -> tuple[WindowSnapshot, PerChatHistoryLayout, float]:
+    """Click `tab_key`, verify the search-bar category chip & list refresh, and return `(snap, layout, chip_right)`."""
+    tb = _tab_bar_boxes_from_chrome(snap, layout)
+    pt = locate_per_chat_filter_tab(snap, layout, tab_key, tab_boxes=tb)
+    if pt is None:
+        is_scrolled_right = any(
+            bool(re.match(r"^[<＜‹«]", b.text.strip())) and b.rect.x <= 42.0
+            for b in tb
+        ) or (locate_per_chat_filter_tab(snap, layout, "files", tab_boxes=tb) is None)
+        if is_scrolled_right:
+            with target_window_context(pid, pwid), passive_click_context():
+                _wx_ax.click_screen_point(
+                    *snap.to_screen_point(18.0, layout.tab_bar.center[1])
+                )
+            time.sleep(0.28)
+            live = next(
+                (w for w in _wx_vis.list_wechat_windows(pid) if int(w["window_id"]) == pwid),
+                None,
+            )
+            if live is not None:
+                snap = _wx_vis.capture_window(live)
+                layout = detect_per_chat_history_layout(snap.image_1x)
+                pt = locate_per_chat_filter_tab(snap, layout, tab_key)
+    if pt is None:
+        raise SearchChatHistoryError(
+            "category_tab_not_found",
+            f"Could not locate filter tab {tab_key!r} in WeChat Search Chat History window",
+        )
+
+    pre_list_sig = compute_region_signature(
+        snap.image_1x, layout.list_area, grid_size=(64, 64), insets=(8, 6, 16, 6)
+    )
+    with target_window_context(pid, pwid), passive_click_context():
+        _wx_ax.click_screen_point(*snap.to_screen_point(pt[0], pt[1]))
+
+    settled_chip_r: list[float] = []
+    latest_snap = [snap]
+
+    def _probe_ready() -> WindowSnapshot | None:
+        live = next(
+            (w for w in _wx_vis.list_wechat_windows(pid) if int(w["window_id"]) == pwid),
+            None,
+        )
+        if live is None:
+            return None
+        cs = _wx_vis.capture_window(live)
+        latest_snap[0] = cs
+        cl = detect_per_chat_history_layout(cs.image_1x)
+        cr = _detect_search_bar_chip_right(cs, cl, tab_key)
+        if cr is None:
+            return None
+        settled_chip_r.append(cr)
+        new_sig = compute_region_signature(
+            cs.image_1x, cl.list_area, grid_size=(64, 64), insets=(8, 6, 16, 6)
+        )
+        if not signatures_match(new_sig, pre_list_sig) or len(settled_chip_r) >= 2:
+            return cs
+        return None
+
+    ready = _wx_ax.poll_until(_probe_ready, timeout=1.5, interval=0.14, sleep_first=True)
+    if ready is None and not settled_chip_r:
+        raise SearchChatHistoryError(
+            "category_tab_not_found",
+            f"Clicked filter tab {tab_key!r}, but WeChat did not activate the category filter chip",
+        )
+    time.sleep(0.10)
+    live2 = next(
+        (w for w in _wx_vis.list_wechat_windows(pid) if int(w["window_id"]) == pwid),
+        None,
+    )
+    final_s = _wx_vis.capture_window(live2) if live2 is not None else (ready or latest_snap[0])
+    final_l = detect_per_chat_history_layout(final_s.image_1x)
+    chip_r = settled_chip_r[-1] if settled_chip_r else 135.0
+    return (final_s, final_l, chip_r)
+
+
+def _read_calendar_year_month(
+    dsnap: WindowSnapshot,
+    dboxes: list[OCRTextBox] | None = None,
+) -> tuple[int | None, int | None]:
+    w, h = dsnap.image_1x.size
+    boxes = (
+        _wx_vis.ocr_region(dsnap, Rect(0.0, 58.0, float(w), min(64.0, float(h))))
+        if dboxes is None
+        else [b for b in dboxes if 56.0 <= b.rect.center[1] <= 116.0]
+    )
+    cur_y: int | None = None
+    cur_m: int | None = None
+    for b in sorted(boxes, key=lambda item: item.rect.x):
+        for m_num in re.finditer(r"\d{1,4}", b.text):
+            val = int(m_num.group(0))
+            if 1998 <= val <= 2100 and cur_y is None:
+                cur_y = val
+            elif (
+                1 <= val <= 12
+                and (
+                    b.rect.x >= w * 0.42
+                    or (cur_y is not None and b.rect.right >= w * 0.45)
+                )
+                and cur_m is None
+            ):
+                cur_m = val
+    return (cur_y, cur_m)
+
+
+def _select_calendar_dropdown_number(
+    pid: int,
+    dpop_info: dict[str, Any],
+    dsnap: WindowSnapshot,
+    *,
+    is_year: bool,
+    target_val: int,
+    clamp_to_min_year: bool = False,
+) -> tuple[int | None, bool]:
+    """
+    Open the Year or Month combo-box dropdown inside `Select send date` via key-focused
+    routed click, scroll if needed, and click `target_val` (or the minimum available year
+    when `clamp_to_min_year=True` and `target_val < min_year`).
+
+    Returns `(selected_value_or_none, menu_opened)`.
+    """
+    dpop_wid = int(dpop_info["window_id"])
+    dpop_layer = int(dpop_info.get("layer", 3))
+    w, h = dsnap.image_1x.size
+    click_lx = (96.0 if is_year else 212.0) * (w / 328.0)
+    click_ly = 88.0 * (h / 408.0)
+
+    pre_ids = {int(x["window_id"]) for x in _list_all_pid_cgwindows(pid)}
+    with target_window_context(pid, dpop_wid):
+        _wx_ax.click_screen_point(*dsnap.to_screen_point(click_lx, click_ly))
+
+    def _find_menu() -> dict[str, Any] | None:
+        wins = [
+            x
+            for x in _list_all_pid_cgwindows(pid, min_width=32.0, min_height=24.0)
+            if int(x["window_id"]) not in pre_ids and int(x["layer"]) >= dpop_layer
+        ]
+        return wins[0] if wins else None
+
+    menu_win = _wx_ax.poll_until(_find_menu, timeout=1.1, interval=0.08, sleep_first=True)
+    if menu_win is None:
+        return (None, False)
+    mwid = int(menu_win["window_id"])
+    up_sign: int | None = _wx_ax._CACHED_UPWARD_SCROLL_SIGN
+
+    try:
+        for _ in range(10):
+            check_cancelled()
+            live_m = next(
+                (
+                    x
+                    for x in _list_all_pid_cgwindows(pid, min_width=32.0, min_height=24.0)
+                    if int(x["window_id"]) == mwid
+                ),
+                menu_win,
+            )
+            msnap = _wx_vis.capture_window(live_m)
+            mboxes = _wx_vis.ocr_region(msnap)
+            num_boxes: list[tuple[int, OCRTextBox]] = []
+            for b in mboxes:
+                m_d = re.search(r"\d{1,4}", b.text.strip())
+                if m_d is not None:
+                    val = int(m_d.group(0))
+                    if (is_year and 1998 <= val <= 2100) or (not is_year and 1 <= val <= 12):
+                        num_boxes.append((val, b))
+            if not num_boxes:
+                break
+            num_boxes.sort(key=lambda pair: pair[1].rect.center[1])
+            exact = next((b for v, b in num_boxes if v == target_val), None)
+            if exact is not None:
+                with target_window_context(pid, mwid), passive_click_context():
+                    _wx_ax.click_screen_point(*msnap.rect_to_screen_center(exact.rect))
+                time.sleep(0.20)
+                return (target_val, True)
+
+            vals = [v for v, _ in num_boxes]
+            min_v, max_v = min(vals), max(vals)
+            if min_v < target_val < max_v:
+                if is_year and clamp_to_min_year:
+                    next_val, next_box = min(
+                        (pair for pair in num_boxes if pair[0] >= target_val),
+                        key=lambda pair: pair[0],
+                    )
+                    with target_window_context(pid, mwid), passive_click_context():
+                        _wx_ax.click_screen_point(*msnap.rect_to_screen_center(next_box.rect))
+                    time.sleep(0.20)
+                    return (next_val, True)
+                break
+            is_ascending = len(num_boxes) < 2 or num_boxes[-1][0] >= num_boxes[0][0]
+            want_up = (target_val < min_v) if is_ascending else (target_val > max_v)
+            menu_area = Rect(0.0, 0.0, float(msnap.image_1x.width), float(msnap.image_1x.height))
+            if up_sign is None:
+                up_sign = _get_calibrated_upward_sign(pid, mwid, msnap, menu_area)
+            prev_sig = compute_region_signature(
+                msnap.image_1x,
+                menu_area,
+                grid_size=(24, 32),
+            )
+            scroll_dir = up_sign if want_up else -up_sign
+            with target_window_context(pid, mwid):
+                _wx_ax.post_scroll(
+                    msnap.to_screen_point(
+                        msnap.bounds.width * 0.5, msnap.bounds.height * 0.5
+                    ),
+                    scroll_dir * 8,
+                )
+            time.sleep(0.18)
+            live_m2 = next(
+                (
+                    x
+                    for x in _list_all_pid_cgwindows(pid, min_width=32.0, min_height=24.0)
+                    if int(x["window_id"]) == mwid
+                ),
+                None,
+            )
+            if live_m2 is None:
+                break
+            msnap2 = _wx_vis.capture_window(live_m2)
+            new_sig = compute_region_signature(
+                msnap2.image_1x,
+                Rect(0.0, 0.0, float(msnap2.image_1x.width), float(msnap2.image_1x.height)),
+                grid_size=(24, 32),
+            )
+            if signatures_match(prev_sig, new_sig):
+                if is_year and clamp_to_min_year and target_val < min_v:
+                    min_box = min(num_boxes, key=lambda pair: pair[0])[1]
+                    with target_window_context(pid, mwid), passive_click_context():
+                        _wx_ax.click_screen_point(*msnap.rect_to_screen_center(min_box.rect))
+                    time.sleep(0.20)
+                    return (min_v, True)
+                break
+    finally:
+        still_open = any(
+            int(x["window_id"]) == mwid
+            for x in _list_all_pid_cgwindows(pid, min_width=32.0, min_height=24.0)
+        )
+        if still_open:
+            with target_window_context(pid, dpop_wid):
+                _wx_ax.press_escape()
+            time.sleep(0.14)
+    return (None, True)
+
+
+def _calibrate_calendar_grid(
+    dsnap: WindowSnapshot,
+    dboxes: list[OCRTextBox],
+    year: int,
+    month: int,
+) -> tuple[int, list[float], list[float]]:
+    """
+    Calibrate `(firstweekday, col_xs[7], row_ys[6])` for `Select send date`,
+    restricting OCR day samples strictly to `140 <= cy <= 336` so header month `'12'`
+    at `y ~ 84` never pollutes grid regression.
+    """
+    w, h = dsnap.image_1x.size
+    sx_scale = w / 328.0
+    sy_scale = h / 408.0
+    default_cols = [(61.0 + c * 31.7) * sx_scale for c in range(7)]
+    default_rows = [(155.0 + r * 31.7) * sy_scale for r in range(6)]
+
+    max_day = calendar.monthrange(year, month)[1]
+    day_samples: list[tuple[int, float, float]] = []
+    for b in dboxes:
+        cx, cy = b.rect.center
+        if not (138.0 * sy_scale <= cy <= 336.0 * sy_scale):
+            continue
+        txt = b.text.strip()
+        if re.fullmatch(r"\d{1,2}", txt) and b.rect.width <= 38.0 * sx_scale:
+            d_val = int(txt)
+            if 1 <= d_val <= max_day:
+                day_samples.append((d_val, cx, cy))
+
+    best_fw = 0
+    best_err = float("inf")
+    for fw in (0, 6):
+        weeks = calendar.Calendar(firstweekday=fw).monthdayscalendar(year, month)
+        pos_map = {
+            d: (r_i, c_i)
+            for r_i, wk in enumerate(weeks)
+            for c_i, d in enumerate(wk)
+            if d > 0
+        }
+        err = 0.0
+        matched = 0
+        for d_val, cx, cy in day_samples:
+            rc = pos_map.get(d_val)
+            if rc is not None and rc[0] < 6:
+                err += abs(cx - default_cols[rc[1]]) + abs(cy - default_rows[rc[0]])
+                matched += 1
+        if matched > 0:
+            avg_err = err / float(matched)
+            if avg_err < best_err:
+                best_err = avg_err
+                best_fw = fw
+
+    weeks_best = calendar.Calendar(firstweekday=best_fw).monthdayscalendar(year, month)
+    pos_best = {
+        d: (r_i, c_i)
+        for r_i, wk in enumerate(weeks_best)
+        for c_i, d in enumerate(wk)
+        if d > 0
+    }
+    col_offsets: list[float] = []
+    row_offsets: list[float] = []
+    for d_val, cx, cy in day_samples:
+        rc = pos_best.get(d_val)
+        if rc is not None and rc[0] < 6:
+            dx = cx - default_cols[rc[1]]
+            dy = cy - default_rows[rc[0]]
+            if abs(dx) <= 14.0 and abs(dy) <= 14.0:
+                col_offsets.append(dx)
+                row_offsets.append(dy)
+    med_dx = sorted(col_offsets)[len(col_offsets) // 2] if col_offsets else 0.0
+    med_dy = sorted(row_offsets)[len(row_offsets) // 2] if row_offsets else 0.0
+    cols = [x + med_dx for x in default_cols]
+    rows = [y + med_dy for y in default_rows]
+    return (best_fw, cols, rows)
+
+
+def _select_earliest_active_date_in_range(
+    pid: int,
+    pwid: int,
+    snap: WindowSnapshot,
+    layout: PerChatHistoryLayout,
+    date_from: date,
+    eff_to: date,
+) -> bool:
+    """
+    Open `Select send date`, locate the earliest active bright day in `[date_from, eff_to]`,
+    click it + `OK`, and return `True` (or close the modal and return `False` when 0 active days exist).
+    """
+    pt = locate_per_chat_filter_tab(snap, layout, "date")
+    if pt is None:
+        raise SearchChatHistoryError(
+            "date_picker_unavailable",
+            "Could not locate 'Date' filter tab in Search Chat History window",
+        )
+
+    pre_ids = {int(x["window_id"]) for x in _list_all_pid_cgwindows(pid)}
+    with target_window_context(pid, pwid), passive_click_context():
+        _wx_ax.click_screen_point(*snap.to_screen_point(pt[0], pt[1]))
+
+    def _find_dpop() -> dict[str, Any] | None:
+        cands = [
+            x
+            for x in _list_all_pid_cgwindows(pid, min_width=220.0, min_height=260.0)
+            if int(x["window_id"]) not in pre_ids
+            and int(x["window_id"]) != pwid
+            and int(x["layer"]) >= 1
+        ]
+        return cands[0] if cands else None
+
+    dpop = _wx_ax.poll_until(_find_dpop, timeout=1.5, interval=0.10, sleep_first=True)
+    if dpop is None:
+        raise SearchChatHistoryError(
+            "date_picker_unavailable",
+            "Clicked 'Date' tab, but WeChat's 'Select send date' dialog did not appear",
+        )
+    dpop_wid = int(dpop["window_id"])
+
+    def _refresh_dpop() -> tuple[dict[str, Any], WindowSnapshot, list[OCRTextBox]]:
+        live = next(
+            (
+                x
+                for x in _list_all_pid_cgwindows(pid, min_width=220.0, min_height=260.0)
+                if int(x["window_id"]) == dpop_wid
+            ),
+            dpop,
+        )
+        ds = _wx_vis.capture_window(live)
+        return (live, ds, _wx_vis.ocr_region(ds))
+
+    def _dismiss_dpop(ds: WindowSnapshot, dboxes: list[OCRTextBox]) -> None:
+        cancel_b = next(
+            (b for b in dboxes if b.text.strip().casefold() in _CANCEL_LABELS),
+            None,
+        )
+        with target_window_context(pid, dpop_wid), passive_click_context():
+            if cancel_b is not None:
+                _wx_ax.click_screen_point(*ds.rect_to_screen_center(cancel_b.rect))
+            else:
+                _wx_ax.press_escape()
+        time.sleep(0.20)
+
+    dpop, dsnap, dboxes = _refresh_dpop()
+    cur_y, cur_m = _read_calendar_year_month(dsnap, dboxes)
+    if cur_y is None or cur_m is None:
+        _dismiss_dpop(dsnap, dboxes)
+        raise SearchChatHistoryError(
+            "date_picker_unavailable",
+            "Could not parse Year/Month header in 'Select send date' dialog",
+        )
+
+    start_y, start_m = date_from.year, date_from.month
+    if start_y < cur_y:
+        chosen_y, opened_y = _select_calendar_dropdown_number(
+            pid,
+            dpop,
+            dsnap,
+            is_year=True,
+            target_val=start_y,
+            clamp_to_min_year=True,
+        )
+        dpop, dsnap, dboxes = _refresh_dpop()
+        if not opened_y:
+            _dismiss_dpop(dsnap, dboxes)
+            raise SearchChatHistoryError(
+                "date_picker_unavailable",
+                "Could not open Year selector dropdown in 'Select send date' dialog",
+            )
+        ry, rm = _read_calendar_year_month(dsnap, dboxes)
+        if ry is not None:
+            cur_y = ry
+        if rm is not None:
+            cur_m = rm
+        if chosen_y is not None:
+            if cur_y != chosen_y:
+                _dismiss_dpop(dsnap, dboxes)
+                raise SearchChatHistoryError(
+                    "date_picker_unavailable",
+                    f"Year selector did not switch to {chosen_y} in 'Select send date' dialog",
+                )
+            if chosen_y > eff_to.year:
+                _dismiss_dpop(dsnap, dboxes)
+                return False
+            if chosen_y > start_y:
+                start_y, start_m = chosen_y, 1
+
+    end_y, end_m = eff_to.year, eff_to.month
+    if (start_y, start_m) > (end_y, end_m):
+        _dismiss_dpop(dsnap, dboxes)
+        return False
+
+    total_months = (end_y - start_y) * 12 + (end_m - start_m) + 1
+    if total_months > MAX_CALENDAR_MONTHS_SCAN:
+        _dismiss_dpop(dsnap, dboxes)
+        raise SearchChatHistoryError(
+            "date_range_too_wide",
+            (
+                f"Date range spans {total_months} months (max {MAX_CALENDAR_MONTHS_SCAN}); "
+                "narrow `date_from` / `date_to` or specify a `query` keyword."
+            ),
+        )
+
+    y_it, m_it = start_y, start_m
+    scanned_m = 0
+    while (y_it, m_it) <= (end_y, end_m):
+        check_cancelled()
+        scanned_m += 1
+        report_progress(
+            float(scanned_m),
+            float(total_months),
+            f"Scanning calendar {y_it:04d}-{m_it:02d} for active chat dates...",
+        )
+        if cur_y != y_it:
+            chosen_yi, opened_yi = _select_calendar_dropdown_number(
+                pid, dpop, dsnap, is_year=True, target_val=y_it
+            )
+            dpop, dsnap, dboxes = _refresh_dpop()
+            if not opened_yi:
+                _dismiss_dpop(dsnap, dboxes)
+                raise SearchChatHistoryError(
+                    "date_picker_unavailable",
+                    "Could not open Year selector dropdown in 'Select send date' dialog",
+                )
+            ry, rm = _read_calendar_year_month(dsnap, dboxes)
+            if ry is not None:
+                cur_y = ry
+            if rm is not None:
+                cur_m = rm
+            if chosen_yi is None:
+                y_it += 1
+                m_it = 1
+                continue
+            if cur_y != y_it:
+                _dismiss_dpop(dsnap, dboxes)
+                raise SearchChatHistoryError(
+                    "date_picker_unavailable",
+                    f"Year selector did not switch to {y_it} in 'Select send date' dialog",
+                )
+        if cur_m != m_it:
+            chosen_mi, opened_mi = _select_calendar_dropdown_number(
+                pid, dpop, dsnap, is_year=False, target_val=m_it
+            )
+            dpop, dsnap, dboxes = _refresh_dpop()
+            if not opened_mi:
+                _dismiss_dpop(dsnap, dboxes)
+                raise SearchChatHistoryError(
+                    "date_picker_unavailable",
+                    "Could not open Month selector dropdown in 'Select send date' dialog",
+                )
+            ry, rm = _read_calendar_year_month(dsnap, dboxes)
+            if ry is not None:
+                cur_y = ry
+            if rm is not None:
+                cur_m = rm
+            if chosen_mi is None:
+                if m_it == 12:
+                    y_it += 1
+                    m_it = 1
+                else:
+                    m_it += 1
+                continue
+            if cur_m != m_it or cur_y != y_it:
+                _dismiss_dpop(dsnap, dboxes)
+                raise SearchChatHistoryError(
+                    "date_picker_unavailable",
+                    f"Month selector did not switch to {y_it:04d}-{m_it:02d} in 'Select send date' dialog",
+                )
+
+        fw, cols, rows = _calibrate_calendar_grid(dsnap, dboxes, y_it, m_it)
+        weeks = calendar.Calendar(firstweekday=fw).monthdayscalendar(y_it, m_it)
+        for r_idx, wk in enumerate(weeks):
+            if r_idx >= len(rows):
+                break
+            for c_idx, d_val in enumerate(wk):
+                if d_val <= 0:
+                    continue
+                cand_dt = date(y_it, m_it, d_val)
+                if not (date_from <= cand_dt <= eff_to):
+                    continue
+                cell_rect = Rect(
+                    cols[c_idx] - 11.0,
+                    rows[r_idx] - 9.0,
+                    22.0,
+                    18.0,
+                )
+                if is_primary_or_highlight_text_box(
+                    dsnap.image_1x,
+                    cell_rect,
+                    dark_min_bright=155,
+                    light_max_dark=135,
+                ):
+                    with target_window_context(pid, dpop_wid), passive_click_context():
+                        _wx_ax.click_screen_point(
+                            *dsnap.to_screen_point(cols[c_idx], rows[r_idx])
+                        )
+                    time.sleep(0.20)
+                    dpop2, dsnap2, dboxes2 = _refresh_dpop()
+                    ok_b = next(
+                        (
+                            b
+                            for b in dboxes2
+                            if b.text.strip().casefold() in _OK_LABELS
+                            and b.rect.y >= dsnap2.image_1x.height * 0.72
+                        ),
+                        None,
+                    )
+                    w2, h2 = dsnap2.image_1x.size
+                    ok_pt = (
+                        dsnap2.rect_to_screen_center(ok_b.rect)
+                        if ok_b is not None
+                        else dsnap2.to_screen_point(
+                            204.0 * (w2 / 328.0), 339.0 * (h2 / 408.0)
+                        )
+                    )
+                    with target_window_context(pid, dpop_wid), passive_click_context():
+                        _wx_ax.click_screen_point(*ok_pt)
+                    _wx_ax.poll_until(
+                        lambda: (
+                            True
+                            if not any(
+                                int(x["window_id"]) == dpop_wid
+                                for x in _list_all_pid_cgwindows(pid)
+                            )
+                            else None
+                        ),
+                        timeout=1.2,
+                        interval=0.08,
+                        sleep_first=True,
+                    )
+                    time.sleep(0.28)
+                    return True
+
+        if m_it == 12:
+            y_it += 1
+            m_it = 1
+        else:
+            m_it += 1
+
+    _dismiss_dpop(dsnap, dboxes)
+    return False
+
+
+def _collect_date_timeline_oldest_first(
+    *,
+    pid: int,
+    pwid: int,
+    initial_snap: WindowSnapshot,
+    layout: PerChatHistoryLayout,
+    chat_label: str,
+    date_from: date,
+    eff_to: date,
+    today: date,
+    needed_count: int,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Scan `Date` jump timeline (`oldest_first`), tracking left-aligned `YYYY-MM-DD` banners."""
+    snap = initial_snap
+    cur_layout = layout
+    up_sign: int | None = _wx_ax._CACHED_UPWARD_SCROLL_SIGN
+
+    collected_subs: list[ForwardedSubMessage] = []
+    active_banner: date = date_from
+    last_sig: bytes | None = None
+    last_sender = "UNKNOWN"
+    moved_any = False
+    unchanged = 0
+    scrolls = 0
+    hit_end = False
+
+    while True:
+        check_cancelled()
+        list_area = cur_layout.list_area
+        # Exclude top 38pt sticky `YYYY-MM-DD` banner from scroll-change signature.
+        sig_area = Rect(
+            list_area.x,
+            min(list_area.bottom - 20.0, list_area.y + 38.0),
+            list_area.width,
+            max(20.0, list_area.height - 38.0),
+        )
+        cur_sig = compute_region_signature(
+            snap.image_1x, sig_area, grid_size=(72, 72), insets=(6, 6, 18, 6)
+        )
+        same_frame = signatures_match(cur_sig, last_sig)
+        if same_frame:
+            unchanged += 1
+        else:
+            unchanged = 0
+            if last_sig is not None:
+                moved_any = True
+
+        at_bottom = same_frame and (not moved_any or unchanged >= 2)
+        at_top = scrolls == 0 and not moved_any
+
+        if last_sig is None or not same_frame or at_bottom:
+            raw_boxes = _wx_vis.ocr_region(snap, list_area)
+            if _is_history_empty_boxes(raw_boxes) and not collected_subs:
+                return ([], False)
+
+            banners: list[tuple[float, date]] = []
+            content_boxes: list[OCRTextBox] = []
+            for b in raw_boxes:
+                b_dt = (
+                    parse_history_date_banner(b.text)
+                    if b.rect.x <= list_area.x + 54.0
+                    else None
+                )
+                if b_dt is not None:
+                    banners.append((b.rect.center[1], b_dt))
+                else:
+                    content_boxes.append(b)
+            banners.sort(key=lambda pair: pair[0])
+
+            frame_start_banner = active_banner
+            if banners and banners[0][0] <= list_area.y + 42.0:
+                frame_start_banner = banners[0][1]
+
+            parse_area = (
+                Rect(
+                    list_area.x,
+                    list_area.y + 34.0,
+                    list_area.width,
+                    max(30.0, list_area.height - 34.0),
+                )
+                if (banners and banners[0][0] <= list_area.y + 42.0)
+                else list_area
+            )
+            _, entries, _, _ = parse_search_detail_entries(
+                snap.image_1x,
+                parse_area,
+                content_boxes,
+                initial_sender=last_sender,
+                at_top=at_top,
+                at_bottom=at_bottom,
+            )
+
+            passed_upper = False
+            frame_valid: list[ForwardedSubMessage] = []
+            for e in entries:
+                e_banner = frame_start_banner
+                for by, bdt in banners:
+                    if by <= e.header_y + 4.0:
+                        e_banner = bdt
+                eff_dt, _ = resolve_wechat_date_with_year_flag(
+                    e.time, today=today, banner_date=e_banner
+                )
+                resolved_dt = eff_dt or e_banner
+                if resolved_dt > eff_to:
+                    passed_upper = True
+                    break
+                if resolved_dt >= date_from:
+                    frame_valid.append(
+                        ForwardedSubMessage(
+                            sender=e.sender,
+                            time=e.time,
+                            text=e.text,
+                            forwarded_title=resolved_dt.isoformat(),
+                        )
+                    )
+                last_sender = e.sender
+
+            if any(bdt > eff_to for _, bdt in banners):
+                passed_upper = True
+
+            if frame_valid:
+                collected_subs, _ = merge_newer_forwarded_messages(
+                    collected_subs, frame_valid
+                )
+
+            if collected_subs and collected_subs[-1].forwarded_title:
+                active_banner = date.fromisoformat(collected_subs[-1].forwarded_title)
+            elif banners:
+                active_banner = banners[0][1]
+
+            if passed_upper:
+                hit_end = True
+                break
+
+        if len(collected_subs) >= needed_count:
+            break
+        if same_frame and (not moved_any or unchanged >= 2):
+            hit_end = True
+            break
+        if scrolls >= MAX_HISTORY_SCROLLS:
+            break
+
+        last_sig = cur_sig
+        if up_sign is None:
+            up_sign = _get_calibrated_upward_sign(pid, pwid, snap, list_area)
+        down_sign = -up_sign
+        step_units = _wx_ax.compute_scroll_lines(
+            max(120.0, list_area.height * 0.58), min_lines=3, max_lines=48
+        )
+        scroll_pt = snap.to_screen_point(
+            list_area.x + list_area.width * 0.42, list_area.center[1]
+        )
+        with target_window_context(pid, pwid):
+            _wx_ax.post_scroll(scroll_pt, down_sign * step_units)
+        time.sleep(0.18)
+        scrolls += 1
+        report_progress(
+            float(min(len(collected_subs), needed_count)),
+            float(needed_count),
+            f"Scanning {chat_label!r} history by date ({len(collected_subs)}/{needed_count} messages, {scrolls} screens)...",
+        )
+        live = next(
+            (w for w in _wx_vis.list_wechat_windows(pid) if int(w["window_id"]) == pwid),
+            None,
+        )
+        if live is None:
+            break
+        snap = _wx_vis.capture_window(live)
+        if snap.image_1x.size != cur_layout.window_size:
+            cur_layout = detect_per_chat_history_layout(snap.image_1x)
+
+    items = [
+        {
+            "chat_name": chat_label,
+            "sender": sub.sender,
+            "time": sub.time,
+            "date": sub.forwarded_title or date_from.isoformat(),
+            "text": sub.text,
+        }
+        for sub in collected_subs
+    ]
+    return (items, hit_end)
+
+
+def _collect_all_messages_newest_first(
+    *,
+    pid: int,
+    win_id: int,
+    initial_snap: WindowSnapshot,
+    detail_area_fn: Any,
+    chat_label: str,
+    date_from: date | None,
+    date_to: date | None,
+    today: date,
+    needed_count: int,
+) -> tuple[list[dict[str, Any]], bool, bool, str | None]:
+    """Scan an `all` / `SearchMsgDetailView` pane (`newest_first`) with optional date bounds."""
+    snap = initial_snap
+    up_sign: int | None = _wx_ax._CACHED_UPWARD_SCROLL_SIGN
+
+    raw_subs: list[ForwardedSubMessage] = []
+    last_sig: bytes | None = None
+    last_sender = "UNKNOWN"
+    moved_any = False
+    unchanged = 0
+    scrolls = 0
+    hit_bottom = False
+    reached_before_from = False
+    explicit_year_ceil: int | None = None
+    oldest_seen: date | None = None
+    has_date_bounds = date_from is not None or date_to is not None
+
+    def _filter_ready() -> tuple[list[dict[str, Any]], int, bool]:
+        nonlocal explicit_year_ceil, oldest_seen
+        kept: list[dict[str, Any]] = []
+        consec_older = 0
+        stop_early = False
+        cur_ceil: int | None = None
+        last_known_dt: date | None = None
+        for sub in raw_subs:
+            dt, had_y = resolve_wechat_date_with_year_flag(
+                sub.time, today=today, explicit_year_ceiling=cur_ceil
+            )
+            if dt is not None:
+                last_known_dt = dt
+                if had_y:
+                    cur_ceil = dt.year if cur_ceil is None else min(cur_ceil, dt.year)
+                oldest_seen = dt if oldest_seen is None else min(oldest_seen, dt)
+            eff_dt = dt if dt is not None else last_known_dt
+            if has_date_bounds and eff_dt is None:
+                continue
+            if date_to is not None and eff_dt is not None and eff_dt > date_to:
+                consec_older = 0
+                continue
+            if date_from is not None and eff_dt is not None and eff_dt < date_from:
+                consec_older += 1
+                if consec_older >= 2 or had_y:
+                    stop_early = True
+                    break
+                continue
+            consec_older = 0
+            kept.append(
+                {
+                    "chat_name": chat_label,
+                    "sender": sub.sender,
+                    "time": sub.time,
+                    "date": eff_dt.isoformat() if eff_dt is not None else None,
+                    "text": sub.text,
+                }
+            )
+        explicit_year_ceil = cur_ceil
+        return (kept, consec_older, stop_early)
+
+    kept_items: list[dict[str, Any]] = []
+    while True:
+        check_cancelled()
+        detail_area: Rect = detail_area_fn(snap)
+        cur_sig = compute_region_signature(
+            snap.image_1x, detail_area, grid_size=(80, 80), insets=(10, 6, 24, 6)
+        )
+        same_frame = signatures_match(cur_sig, last_sig)
+        if same_frame:
+            unchanged += 1
+        else:
+            unchanged = 0
+            if last_sig is not None:
+                moved_any = True
+
+        at_bottom = same_frame and (not moved_any or unchanged >= 2)
+        at_top = scrolls == 0 and not moved_any
+
+        if last_sig is None or not same_frame or at_bottom:
+            boxes = _wx_vis.ocr_region(snap, detail_area)
+            if _is_history_empty_boxes(boxes) and not raw_subs:
+                return ([], True, False, None)
+            _, entries, _, is_emp = parse_search_detail_entries(
+                snap.image_1x,
+                detail_area,
+                boxes,
+                initial_sender=last_sender,
+                at_top=at_top,
+                at_bottom=at_bottom,
+            )
+            if is_emp and not raw_subs:
+                return ([], True, False, None)
+            if entries:
+                raw_subs, _ = merge_newer_forwarded_messages(
+                    raw_subs,
+                    [
+                        ForwardedSubMessage(sender=e.sender, time=e.time, text=e.text)
+                        for e in entries
+                    ],
+                )
+                last_sender = entries[-1].sender
+            kept_items, _, stop_early = _filter_ready()
+            if stop_early:
+                reached_before_from = True
+                break
+
+        if len(kept_items) >= needed_count:
+            break
+        if same_frame and (not moved_any or unchanged >= 2):
+            hit_bottom = True
+            break
+        max_sc = (
+            MAX_FASTFORWARD_SCROLLS
+            if (date_to is not None and not kept_items)
+            else MAX_HISTORY_SCROLLS
+        )
+        if scrolls >= max_sc:
+            break
+
+        last_sig = cur_sig
+        if up_sign is None:
+            up_sign = _get_calibrated_upward_sign(pid, win_id, snap, detail_area)
+        down_sign = -up_sign
+        step_units = _wx_ax.compute_scroll_lines(
+            max(120.0, detail_area.height * 0.60), min_lines=3, max_lines=52
+        )
+        scroll_pt = snap.to_screen_point(
+            detail_area.x + min(max(48.0, detail_area.width * 0.42), detail_area.width - 64.0),
+            detail_area.center[1],
+        )
+        with target_window_context(pid, win_id):
+            _wx_ax.post_scroll(scroll_pt, down_sign * step_units)
+        time.sleep(0.18)
+        scrolls += 1
+        report_progress(
+            float(min(len(kept_items), needed_count)),
+            float(needed_count),
+            f"Scanning {chat_label!r} messages ({len(kept_items)}/{needed_count} matched, {scrolls} screens)...",
+        )
+        live = next(
+            (w for w in _wx_vis.list_wechat_windows(pid) if int(w["window_id"]) == win_id),
+            None,
+        )
+        if live is None:
+            break
+        snap = _wx_vis.capture_window(live)
+
+    exhausted = hit_bottom or reached_before_from
+    truncated = (
+        not exhausted
+        and len(kept_items) < needed_count
+        and (date_from is not None or date_to is not None)
+    )
+    return (
+        kept_items,
+        exhausted,
+        truncated,
+        oldest_seen.isoformat() if oldest_seen is not None else None,
+    )
+
+
+def parse_category_card_rows(
+    image_1x: Image.Image,
+    list_area: Rect,
+    ocr_boxes: list[OCRTextBox],
+    *,
+    category: str,
+    chat_label: str,
+    at_top: bool = True,
+    at_bottom: bool = False,
+) -> tuple[list[dict[str, Any]], bool]:
+    """
+    Parse 2-line structured rows for `files` and `links`/`music`/`mini_programs`/`channels`,
+    anchoring each ~71pt card by its right-aligned timestamp while excluding left thumbnails.
+    """
+    if _is_history_empty_boxes(ocr_boxes):
+        return ([], True)
+
+    left_cut_x = list_area.x + 66.0
+    right_col_x = list_area.x + max(320.0, list_area.width * 0.72)
+    right_edge_min = list_area.right - 72.0
+
+    in_boxes = [
+        b
+        for b in ocr_boxes
+        if list_area.y + 1.0 <= b.rect.center[1] <= list_area.bottom - 1.0
+        and b.rect.right > left_cut_x
+        and b.text.strip()
+    ]
+    if not in_boxes:
+        return ([], False)
+
+    def _is_right_ts_box(b: OCRTextBox) -> bool:
+        t = " ".join(b.text.strip().split())
+        return (
+            b.rect.x >= right_col_x
+            and b.rect.right >= right_edge_min
+            and bool(_DETAIL_TIMESTAMP_RE.match(t) or _wx_ax._TIME_LIKE_RE.match(t))
+            and not is_primary_or_highlight_text_box(
+                image_1x, b.rect, dark_min_bright=195, light_max_dark=95
+            )
+        )
+
+    def _is_right_size_box(b: OCRTextBox) -> bool:
+        if category != "files":
+            return False
+        t = " ".join(b.text.strip().split())
+        return (
+            b.rect.x >= right_col_x - 16.0
+            and b.rect.right >= right_edge_min
+            and parse_wechat_size_to_bytes(t)[0] is not None
+            and not is_primary_or_highlight_text_box(
+                image_1x, b.rect, dark_min_bright=195, light_max_dark=95
+            )
+        )
+
+    def _is_right_meta(b: OCRTextBox) -> bool:
+        return _is_right_ts_box(b) or _is_right_size_box(b)
+
+    lines = _wx_ax._cluster_and_merge_lines(
+        in_boxes,
+        cy_tolerance=6.5,
+        max_gap=16.0,
+        can_merge=lambda l_b, r_b, _g: not (
+            _is_right_meta(l_b) or _is_right_meta(r_b)
+        ),
+    )
+
+    ts_anchors: list[tuple[float, str, OCRTextBox]] = []
+    other_lines: list[OCRTextBox] = []
+    for ln in lines:
+        txt = " ".join(ln.text.strip().split())
+        if _is_right_ts_box(ln):
+            if not at_top and ln.rect.y <= list_area.y + 8.0:
+                continue
+            if not at_bottom and ln.rect.bottom >= list_area.bottom - 10.0:
+                continue
+            ts_anchors.append((ln.rect.center[1], _normalize_search_timestamp(txt), ln))
+        elif ln.rect.x >= left_cut_x - 8.0:
+            other_lines.append(ln)
+
+    ts_anchors.sort(key=lambda item: item[0])
+    if not ts_anchors:
+        return ([], False)
+
+    cards: list[dict[str, Any]] = []
+    n_ts = len(ts_anchors)
+    min_bottom_margin = 42.0 if category == "files" else 26.0
+    for idx, (t_cy, ts_str, ts_box) in enumerate(ts_anchors):
+        if category == "files":
+            band_y0 = (
+                max(list_area.y, t_cy - 18.0)
+                if idx == 0
+                else max((ts_anchors[idx - 1][0] + t_cy) * 0.5 + 8.0, t_cy - 18.0)
+            )
+            band_y1 = (
+                min(list_area.bottom, t_cy + 42.0)
+                if idx + 1 == n_ts
+                else min((t_cy + ts_anchors[idx + 1][0]) * 0.5 + 8.0, t_cy + 42.0)
+            )
+        else:
+            band_y0 = (
+                max(list_area.y, t_cy - 30.0)
+                if idx == 0
+                else (ts_anchors[idx - 1][0] + t_cy) * 0.5
+            )
+            band_y1 = (
+                min(list_area.bottom, t_cy + 34.0)
+                if idx + 1 == n_ts
+                else (t_cy + ts_anchors[idx + 1][0]) * 0.5
+            )
+        if (
+            not at_bottom
+            and idx + 1 == n_ts
+            and (list_area.bottom - ts_box.rect.y) < min_bottom_margin
+        ):
+            continue
+
+        band_boxes = [
+            b for b in other_lines if band_y0 <= b.rect.center[1] < band_y1
+        ]
+        band_boxes.sort(key=lambda b: (b.rect.y, b.rect.x))
+
+        if category == "files":
+            file_size: str | None = None
+            size_bytes: int | None = None
+            left_texts: list[tuple[float, str, bool]] = []
+            for b in band_boxes:
+                btxt = " ".join(b.text.strip().split())
+                if _is_right_size_box(b):
+                    sz_lbl, sz_b = parse_wechat_size_to_bytes(btxt)
+                    if sz_lbl is not None:
+                        file_size, size_bytes = sz_lbl, sz_b
+                        continue
+                is_prim = is_primary_or_highlight_text_box(
+                    image_1x, b.rect, dark_min_bright=160, light_max_dark=130
+                )
+                left_texts.append((b.rect.y, btxt, is_prim))
+            if not left_texts:
+                continue
+            filename = left_texts[0][1]
+            sender: str | None = left_texts[1][1] if len(left_texts) >= 2 else None
+            summary = (
+                f"[File] {filename} ({file_size})" if file_size else f"[File] {filename}"
+            )
+            cards.append(
+                {
+                    "chat_name": chat_label,
+                    "category": "files",
+                    "filename": filename,
+                    "sender": sender,
+                    "time": ts_str,
+                    "file_size": file_size,
+                    "size_bytes": size_bytes,
+                    "text": summary,
+                }
+            )
+        else:
+            left_lines: list[tuple[str, bool]] = [
+                (
+                    " ".join(b.text.strip().split()),
+                    is_primary_or_highlight_text_box(
+                        image_1x, b.rect, dark_min_bright=165, light_max_dark=125
+                    ),
+                )
+                for b in band_boxes
+                if not _is_right_meta(b)
+            ]
+            if not left_lines:
+                continue
+            title: str | None = None
+            source: str | None = None
+            sender = None
+            if len(left_lines) == 1:
+                only_txt, is_p = left_lines[0]
+                if not is_p and _PIPE_SPLIT_RE.search(only_txt):
+                    parts = _PIPE_SPLIT_RE.split(only_txt)
+                    source = " | ".join(parts[:-1]).strip() or None
+                    sender = parts[-1].strip() or None
+                    title = source
+                else:
+                    title = only_txt
+            else:
+                meta_txt = left_lines[-1][0]
+                title = " ".join(t for t, _ in left_lines[:-1]).strip() or None
+                if _PIPE_SPLIT_RE.search(meta_txt):
+                    parts = _PIPE_SPLIT_RE.split(meta_txt)
+                    source = " | ".join(parts[:-1]).strip() or None
+                    sender = parts[-1].strip() or None
+                else:
+                    sender = meta_txt.strip() or None
+            tag = category.replace("_", " ").title()
+            disp = title or source or f"[{tag}]"
+            src_suffix = f" ({source})" if source and source != disp else ""
+            cards.append(
+                {
+                    "chat_name": chat_label,
+                    "category": category,
+                    "title": title,
+                    "source": source,
+                    "sender": sender,
+                    "time": ts_str,
+                    "text": f"[{tag}] {disp}{src_suffix}",
+                }
+            )
+
+    return (cards, False)
+
+
+def _collect_category_cards_newest_first(
+    *,
+    pid: int,
+    pwid: int,
+    initial_snap: WindowSnapshot,
+    layout: PerChatHistoryLayout,
+    category: str,
+    chat_label: str,
+    date_from: date | None,
+    date_to: date | None,
+    today: date,
+    needed_count: int,
+) -> tuple[list[dict[str, Any]], bool, bool, str | None]:
+    snap = initial_snap
+    cur_layout = layout
+    up_sign: int | None = _wx_ax._CACHED_UPWARD_SCROLL_SIGN
+
+    all_raw: list[dict[str, Any]] = []
+    last_sig: bytes | None = None
+    moved_any = False
+    unchanged = 0
+    scrolls = 0
+    hit_bottom = False
+    reached_before_from = False
+    oldest_seen: date | None = None
+    has_date_bounds = date_from is not None or date_to is not None
+
+    def _card_key(c: dict[str, Any]) -> tuple[str, str, str]:
+        main = str(c.get("filename") or c.get("title") or c.get("text") or "").strip().casefold()
+        snd = str(c.get("sender") or "").strip().casefold()
+        tm = str(c.get("time") or "").strip().casefold()
+        return (main, snd, tm)
+
+    def _merge_cards(existing: list[dict[str, Any]], incoming: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not existing:
+            return list(incoming)
+        if not incoming:
+            return existing
+        ex_keys = [_card_key(c) for c in existing]
+        in_keys = [_card_key(c) for c in incoming]
+        max_ov = min(len(existing), len(incoming))
+        best_ov = 0
+        for ov in range(max_ov, 0, -1):
+            if ex_keys[-ov:] == in_keys[:ov]:
+                best_ov = ov
+                break
+        if best_ov > 0:
+            return existing + incoming[best_ov:]
+        tail_set = set(ex_keys[-12:])
+        out = list(existing)
+        for c, k in zip(incoming, in_keys):
+            if k not in tail_set:
+                out.append(c)
+        return out
+
+    def _filter_cards() -> tuple[list[dict[str, Any]], bool]:
+        nonlocal oldest_seen
+        kept: list[dict[str, Any]] = []
+        consec_older = 0
+        cur_ceil: int | None = None
+        last_known_dt: date | None = None
+        for c in all_raw:
+            dt, had_y = resolve_wechat_date_with_year_flag(
+                c.get("time"), today=today, explicit_year_ceiling=cur_ceil
+            )
+            if dt is not None:
+                last_known_dt = dt
+                if had_y:
+                    cur_ceil = dt.year if cur_ceil is None else min(cur_ceil, dt.year)
+                oldest_seen = dt if oldest_seen is None else min(oldest_seen, dt)
+            eff_dt = dt if dt is not None else last_known_dt
+            if has_date_bounds and eff_dt is None:
+                continue
+            if date_to is not None and eff_dt is not None and eff_dt > date_to:
+                consec_older = 0
+                continue
+            if date_from is not None and eff_dt is not None and eff_dt < date_from:
+                consec_older += 1
+                if consec_older >= 2 or had_y:
+                    return (kept, True)
+                continue
+            consec_older = 0
+            item = dict(c)
+            item["date"] = eff_dt.isoformat() if eff_dt is not None else None
+            kept.append(item)
+        return (kept, False)
+
+    kept_items: list[dict[str, Any]] = []
+    while True:
+        check_cancelled()
+        la = cur_layout.list_area
+        cur_sig = compute_region_signature(
+            snap.image_1x, la, grid_size=(72, 72), insets=(8, 6, 18, 6)
+        )
+        same_frame = signatures_match(cur_sig, last_sig)
+        if same_frame:
+            unchanged += 1
+        else:
+            unchanged = 0
+            if last_sig is not None:
+                moved_any = True
+
+        at_bottom = same_frame and (not moved_any or unchanged >= 2)
+        at_top = scrolls == 0 and not moved_any
+
+        if last_sig is None or not same_frame or at_bottom:
+            boxes = _wx_vis.ocr_region(snap, la)
+            frame_cards, is_emp = parse_category_card_rows(
+                snap.image_1x,
+                la,
+                boxes,
+                category=category,
+                chat_label=chat_label,
+                at_top=at_top,
+                at_bottom=at_bottom,
+            )
+            if is_emp and not all_raw:
+                return ([], True, False, None)
+            all_raw = _merge_cards(all_raw, frame_cards)
+            kept_items, stop_early = _filter_cards()
+            if stop_early:
+                reached_before_from = True
+                break
+
+        if len(kept_items) >= needed_count:
+            break
+        if same_frame and (not moved_any or unchanged >= 2):
+            hit_bottom = True
+            break
+        max_sc = (
+            MAX_FASTFORWARD_SCROLLS
+            if (date_to is not None and not kept_items)
+            else MAX_HISTORY_SCROLLS
+        )
+        if scrolls >= max_sc:
+            break
+
+        last_sig = cur_sig
+        if up_sign is None:
+            up_sign = _get_calibrated_upward_sign(pid, pwid, snap, la)
+        down_sign = -up_sign
+        step_units = _wx_ax.compute_scroll_lines(
+            max(120.0, la.height * 0.58), min_lines=3, max_lines=48
+        )
+        scroll_pt = snap.to_screen_point(la.x + la.width * 0.45, la.center[1])
+        with target_window_context(pid, pwid):
+            _wx_ax.post_scroll(scroll_pt, down_sign * step_units)
+        time.sleep(0.18)
+        scrolls += 1
+        report_progress(
+            float(min(len(kept_items), needed_count)),
+            float(needed_count),
+            f"Scanning {chat_label!r} {category} ({len(kept_items)}/{needed_count} items, {scrolls} screens)...",
+        )
+        live = next(
+            (w for w in _wx_vis.list_wechat_windows(pid) if int(w["window_id"]) == pwid),
+            None,
+        )
+        if live is None:
+            break
+        snap = _wx_vis.capture_window(live)
+        if snap.image_1x.size != cur_layout.window_size:
+            cur_layout = detect_per_chat_history_layout(snap.image_1x)
+
+    exhausted = hit_bottom or reached_before_from
+    truncated = (
+        not exhausted
+        and len(kept_items) < needed_count
+        and (date_from is not None or date_to is not None)
+    )
+    return (
+        kept_items,
+        exhausted,
+        truncated,
+        oldest_seen.isoformat() if oldest_seen is not None else None,
+    )
+
+
+def _tile_is_occupied(
+    rgb: Image.Image,
+    tile_rect: Rect,
+    bg_rgb: tuple[int, int, int],
+) -> bool:
+    """Detect an occupied `Media` thumbnail (including uniform white/black or dark table screenshots)."""
+    w, h = rgb.size
+    clamped = tile_rect.clamp(float(w), float(h))
+    x0 = max(0, int(clamped.x) + 4)
+    y0 = max(0, int(clamped.y) + 4)
+    x1 = min(w, int(clamped.right) - 4)
+    y1 = min(h, int(clamped.bottom) - 4)
+    if x1 - x0 < 16 or y1 - y0 < 16:
+        return False
+    crop = rgb.crop((x0, y0, x1, y1))
+    stat = ImageStat.Stat(crop)
+    if max(stat.stddev) >= 2.5:
+        return True
+    raw = crop.tobytes()
+    bg_r, bg_g, bg_b = bg_rgb
+    diff_px = 0
+    total_px = 0
+    for off in range(0, len(raw), 12):
+        total_px += 1
+        if (
+            max(
+                abs(raw[off] - bg_r),
+                abs(raw[off + 1] - bg_g),
+                abs(raw[off + 2] - bg_b),
+            )
+            >= 8
+        ):
+            diff_px += 1
+    return total_px > 0 and (diff_px / total_px) >= 0.02
+
+
+def parse_media_grid_frame(
+    image_1x: Image.Image,
+    list_area: Rect,
+    ocr_boxes: list[OCRTextBox],
+    *,
+    today: date,
+    active_bucket: tuple[str, tuple[date, date] | None],
+    at_bottom: bool,
+) -> tuple[
+    list[tuple[bytes, list[dict[str, Any]], tuple[date, date] | None]],
+    tuple[str, tuple[date, date] | None],
+    bool,
+]:
+    """
+    Parse one frame of the `Media` thumbnail grid into row-level tile lists
+    `[(row_signature, tile_items, bucket_range), ...]` for overlap-safe scrolling.
+    """
+    if _is_history_empty_boxes(ocr_boxes):
+        return ([], active_bucket, True)
+
+    rgb = image_1x if image_1x.mode == "RGB" else image_1x.convert("RGB")
+    w, h = rgb.size
+    px = rgb.load()
+    if px is None or w < 160 or h < 120:
+        return ([], active_bucket, False)
+
+    # Sample outer left gutter (`x in [6..22]`) for clean window background RGB.
+    grs: list[int] = []
+    ggs: list[int] = []
+    gbs: list[int] = []
+    for sy in range(int(list_area.y) + 8, min(h - 4, int(list_area.bottom) - 8), 16):
+        for sx in (8, 14, 20):
+            if sx < w:
+                r, g, b = px[sx, sy]
+                grs.append(r)
+                ggs.append(g)
+                gbs.append(b)
+    if not grs:
+        return ([], active_bucket, False)
+    mid = len(grs) // 2
+    bg_rgb = (sorted(grs)[mid], sorted(ggs)[mid], sorted(gbs)[mid])
+
+    headers: list[tuple[float, float, str, tuple[date, date] | None]] = []
+    durations: list[tuple[float, float, str]] = []
+    for b in ocr_boxes:
+        if not (list_area.y <= b.rect.center[1] <= list_area.bottom):
+            continue
+        txt = " ".join(b.text.strip().split())
+        if not txt:
+            continue
+        if _VIDEO_DURATION_RE.match(txt):
+            durations.append((b.rect.center[0], b.rect.center[1], txt))
+            continue
+        if b.rect.x <= list_area.x + 64.0:
+            br = resolve_media_bucket_range(txt, today=today)
+            if br is not None:
+                headers.append((b.rect.y, b.rect.bottom, txt, br))
+    headers.sort(key=lambda item: item[0])
+
+    grid_x0 = 33.5
+    usable_w = max(240.0, float(w) - 67.0)
+    n_cols = max(4, int(round((usable_w + 3.0) / 125.0)))
+    gap = 3.0
+    tile_s = (usable_w - gap * (n_cols - 1)) / float(n_cols)
+
+    # Scan vertical scanlines across column 0 to locate horizontal tile bands (`height ~ tile_s`).
+    col0_x0 = max(0, int(grid_x0 + 8))
+    col0_x1 = min(w, int(grid_x0 + tile_s - 8))
+    y_min = max(0, int(list_area.y) + 2)
+    y_max = min(h, int(list_area.bottom) - 2)
+
+    active_ys: list[bool] = []
+    bg_r, bg_g, bg_b = bg_rgb
+    for y in range(y_min, y_max):
+        if any((hy0 - 4.0) <= y <= (hy1 + 6.0) for hy0, hy1, _, _ in headers):
+            active_ys.append(False)
+            continue
+        hits = 0
+        checked = 0
+        for x in range(col0_x0, col0_x1, 4):
+            checked += 1
+            r, g, b = px[x, y]
+            if max(abs(r - bg_r), abs(g - bg_g), abs(b - bg_b)) >= 8:
+                hits += 1
+        active_ys.append(checked > 0 and (hits / checked) >= 0.08)
+
+    row_bands: list[tuple[float, float]] = []
+    i = 0
+    ny = len(active_ys)
+    while i < ny:
+        if not active_ys[i]:
+            i += 1
+            continue
+        s_i = i
+        e_i = i
+        j = i + 1
+        while j < ny:
+            if active_ys[j]:
+                e_i = j
+                j += 1
+            elif any(active_ys[k] for k in range(j + 1, min(ny, j + 3))):
+                j += 1
+            else:
+                break
+        band_h = float(e_i - s_i + 1)
+        n_stacked = max(1, int(round((band_h + gap) / (tile_s + gap))))
+        if band_h >= tile_s * 0.45:
+            for st_i in range(n_stacked):
+                ry0 = float(y_min + s_i) + st_i * (tile_s + gap)
+                ry1 = min(float(y_min + e_i + 1), ry0 + tile_s)
+                if ry1 - ry0 >= tile_s * 0.85 or (at_bottom and ry1 - ry0 >= tile_s * 0.45):
+                    # Skip top-clipped partial row after scrolling.
+                    if ry0 <= list_area.y + 4.0 and (ry1 - ry0) < tile_s * 0.88:
+                        continue
+                    row_bands.append((ry0, ry1))
+        i = e_i + 1
+
+    cur_b_lbl, cur_b_rng = active_bucket
+    parsed_rows: list[tuple[bytes, list[dict[str, Any]], tuple[date, date] | None]] = []
+    for ry0, ry1 in row_bands:
+        for hy0, _, h_lbl, h_rng in headers:
+            if hy0 <= ry0:
+                cur_b_lbl, cur_b_rng = h_lbl, h_rng
+        row_items: list[dict[str, Any]] = []
+        for c_i in range(n_cols):
+            tx0 = grid_x0 + c_i * (tile_s + gap)
+            t_rect = Rect(tx0, ry0, tile_s, ry1 - ry0)
+            if not _tile_is_occupied(rgb, t_rect, bg_rgb):
+                break
+            dur = next(
+                (
+                    d_txt
+                    for dcx, dcy, d_txt in durations
+                    if t_rect.x <= dcx <= t_rect.right and t_rect.y <= dcy <= t_rect.bottom + 4.0
+                ),
+                None,
+            )
+            mkind = "video" if dur is not None else "image"
+            item: dict[str, Any] = {
+                "category": "media",
+                "time_bucket": cur_b_lbl,
+                "bucket_date_range": (
+                    [cur_b_rng[0].isoformat(), cur_b_rng[1].isoformat()]
+                    if cur_b_rng is not None
+                    else None
+                ),
+                "media_kind": mkind,
+                "text": (
+                    f"[Video {dur}] ({cur_b_lbl})"
+                    if dur
+                    else f"[Image] ({cur_b_lbl})"
+                ),
+            }
+            if dur is not None:
+                item["duration"] = dur
+            row_items.append(item)
+        if row_items:
+            row_sig = compute_region_signature(
+                rgb,
+                Rect(grid_x0, ry0, usable_w, ry1 - ry0),
+                grid_size=(32, 8),
+            )
+            parsed_rows.append((row_sig, row_items, cur_b_rng))
+
+    # Carry forward the bucket of the last parsed row (never an uncommitted bottom header
+    # whose rows have not scrolled into view yet).
+    if not parsed_rows and headers:
+        cur_b_lbl, cur_b_rng = headers[0][2], headers[0][3]
+    return (parsed_rows, (cur_b_lbl, cur_b_rng), False)
+
+
+def _collect_media_items_newest_first(
+    *,
+    pid: int,
+    pwid: int,
+    initial_snap: WindowSnapshot,
+    layout: PerChatHistoryLayout,
+    chat_label: str,
+    date_from: date | None,
+    date_to: date | None,
+    today: date,
+    needed_count: int,
+) -> tuple[list[dict[str, Any]], bool]:
+    snap = initial_snap
+    cur_layout = layout
+    up_sign: int | None = _wx_ax._CACHED_UPWARD_SCROLL_SIGN
+
+    acc_rows: list[tuple[bytes, list[dict[str, Any]], tuple[date, date] | None]] = []
+    active_bucket: tuple[str, tuple[date, date] | None] = ("Recent", None)
+    last_sig: bytes | None = None
+    moved_any = False
+    unchanged = 0
+    scrolls = 0
+    hit_end = False
+
+    def _filtered_items() -> tuple[list[dict[str, Any]], bool]:
+        out: list[dict[str, Any]] = []
+        for _, r_items, b_rng in acc_rows:
+            if date_to is not None and b_rng is not None and b_rng[0] > date_to:
+                continue
+            if date_from is not None and b_rng is not None and b_rng[1] < date_from:
+                return (out, True)
+            for it in r_items:
+                enriched = {"chat_name": chat_label, **it}
+                out.append(enriched)
+        return (out, False)
+
+    kept: list[dict[str, Any]] = []
+    while True:
+        check_cancelled()
+        la = cur_layout.list_area
+        cur_sig = compute_region_signature(
+            snap.image_1x, la, grid_size=(72, 72), insets=(8, 6, 18, 6)
+        )
+        same_frame = signatures_match(cur_sig, last_sig)
+        if same_frame:
+            unchanged += 1
+        else:
+            unchanged = 0
+            if last_sig is not None:
+                moved_any = True
+
+        at_bottom = same_frame and (not moved_any or unchanged >= 2)
+        if last_sig is None or not same_frame or at_bottom:
+            boxes = _wx_vis.ocr_region(snap, la)
+            f_rows, active_bucket, is_emp = parse_media_grid_frame(
+                snap.image_1x,
+                la,
+                boxes,
+                today=today,
+                active_bucket=active_bucket,
+                at_bottom=at_bottom,
+            )
+            if is_emp and not acc_rows:
+                return ([], True)
+            if f_rows:
+                max_ov = min(len(acc_rows), len(f_rows))
+                best_ov = 0
+                for ov in range(max_ov, 0, -1):
+                    if all(
+                        signatures_match(acc_rows[-ov + k][0], f_rows[k][0])
+                        for k in range(ov)
+                    ):
+                        best_ov = ov
+                        break
+                for k in range(best_ov):
+                    if len(f_rows[k][1]) > len(acc_rows[-best_ov + k][1]):
+                        acc_rows[-best_ov + k] = f_rows[k]
+                acc_rows.extend(f_rows[best_ov:])
+            kept, stop_early = _filtered_items()
+            if stop_early:
+                hit_end = True
+                break
+
+        if len(kept) >= needed_count:
+            break
+        if same_frame and (not moved_any or unchanged >= 2):
+            hit_end = True
+            break
+        if scrolls >= MAX_HISTORY_SCROLLS:
+            break
+
+        last_sig = cur_sig
+        if up_sign is None:
+            up_sign = _get_calibrated_upward_sign(pid, pwid, snap, la)
+        down_sign = -up_sign
+        step_units = _wx_ax.compute_scroll_lines(
+            max(130.0, la.height * 0.56), min_lines=3, max_lines=48
+        )
+        scroll_pt = snap.to_screen_point(la.center[0], la.center[1])
+        with target_window_context(pid, pwid):
+            _wx_ax.post_scroll(scroll_pt, down_sign * step_units)
+        time.sleep(0.18)
+        scrolls += 1
+        report_progress(
+            float(min(len(kept), needed_count)),
+            float(needed_count),
+            f"Scanning {chat_label!r} media thumbnails ({len(kept)}/{needed_count} items, {scrolls} screens)...",
+        )
+        live = next(
+            (w for w in _wx_vis.list_wechat_windows(pid) if int(w["window_id"]) == pwid),
+            None,
+        )
+        if live is None:
+            break
+        snap = _wx_vis.capture_window(live)
+        if snap.image_1x.size != cur_layout.window_size:
+            cur_layout = detect_per_chat_history_layout(snap.image_1x)
+
+    return (kept, hit_end)
+
+
+def _try_zero_switch_global_keyword_fast_path(
+    *,
+    pid: int,
+    main_wid: int,
+    main_bounds: Rect,
+    main_title: str,
+    target_chat: str,
+    cleaned_query: str,
+    date_from: date | None,
+    date_to: date | None,
+    today: date,
+    limit: int,
+    offset: int,
+) -> dict[str, Any] | None:
+    """
+    Zero-chat-switch, unread-safe fast path via standalone `SearchMsgWindow` when
+    `category == "all"` and `query` is non-empty. Returns `None` only when a fallback
+    to per-chat `UniqueChatSearchMsgWindow` is required (e.g. left-pane cap not exhausted).
+    """
+    pre_wins = _wx_vis.list_wechat_windows(pid)
+    pre_wids = {int(w["window_id"]) for w in pre_wins}
+    main_was_front = bool(pre_wins and int(pre_wins[0]["window_id"]) == main_wid)
+    pre_main_z = next(
+        (i for i, w in enumerate(pre_wins) if int(w["window_id"]) == main_wid),
+        len(pre_wins),
+    )
+    pre_search_state: dict[int, tuple[int, bytes]] = {}
+    for z_i, w in enumerate(pre_wins):
+        wid = int(w["window_id"])
+        wt = str(w.get("title") or "").strip()
+        if (
+            wid != main_wid
+            and not is_per_chat_search_window_title(wt)
+            and _wx_vis.is_search_msg_window_title(wt)
+        ):
+            try:
+                ws = _wx_vis.capture_window(w)
+                sig = compute_region_signature(
+                    ws.image_1x,
+                    Rect(0.0, 0.0, float(ws.image_1x.width), float(ws.image_1x.height)),
+                    grid_size=(48, 48),
+                )
+            except Exception as exc:  # noqa: BLE001
+                if find_wechat_operation_error(exc) is not None:
+                    raise
+                sig = b""
+            pre_search_state[wid] = (z_i, sig)
+
+    search_wid: int | None = None
+    owned = False
+    triggered = False
+    need_verify_zero_hits = False
+
+    try:
+        swin: dict[str, Any] | None = None
+        ssnap: WindowSnapshot | None = None
+        with require_foreground_session(
+            pid,
+            reason="search_chat_history_fast_path",
+            extra={"chat_name": target_chat, "query": cleaned_query},
+        ):
+            ensure_main_window_frontmost(pid, main_wid, main_bounds, main_title)
+            _wx_ax.focus_and_type_search(cleaned_query)
+            live_m = _wx_vis.find_main_wechat_window(pid)
+            triggered = _locate_and_click_chat_history_in_popup(
+                pid, live_m["bounds"], preferred_chat_name=target_chat
+            )
+            if not triggered:
+                _wx_ax.dismiss_search_popup_if_open()
+                need_verify_zero_hits = True
+            else:
+                try:
+                    swin, ssnap, owned = _wait_for_search_msg_window(
+                        pid=pid,
+                        main_wid=main_wid,
+                        pre_wids=pre_wids,
+                        pre_search_state=pre_search_state,
+                        pre_main_z=pre_main_z,
+                    )
+                except SearchChatMessagesError:
+                    return None
+
+        if triggered and swin is not None and ssnap is not None:
+            search_wid = int(swin["window_id"])
+            slay = detect_search_msg_window_layout(ssnap.image_1x)
+            clicker = _LeftPaneSingleClicker()
+            max_left = (
+                20
+                if target_chat.casefold() in BUILTIN_NO_DRAWER_CHAT_NAMES
+                else MAX_SEARCH_LEFT_SCROLLS
+            )
+            matched_row = None
+            scrolled_left = False
+            steps_taken = 0
+            cur_page = 0
+            hit_left_bottom = False
+            seen_fuzzy: tuple[int, Any, tuple[Any, ...], float] | None = None
+
+            with target_window_context(pid, search_wid):
+                for page_i in range(max_left + 1):
+                    check_cancelled()
+                    cur_page = page_i
+                    lboxes = _wx_vis.ocr_region(ssnap, slay.left_list)
+                    lrows = parse_search_msg_left_rows(
+                        ssnap.image_1x, slay.left_list, lboxes
+                    )
+                    matched_row = next(
+                        (
+                            r
+                            for r in lrows
+                            if is_matching_search_chat_name(
+                                r.chat_name,
+                                target_chat,
+                                allow_elided_prefix=False,
+                                row_edges=r.emoji_edges,
+                            )
+                        ),
+                        None,
+                    )
+                    if matched_row is not None:
+                        break
+                    fuzzy = [
+                        r
+                        for r in lrows
+                        if is_matching_search_chat_name(
+                            r.chat_name,
+                            target_chat,
+                            allow_elided_prefix=True,
+                            row_edges=r.emoji_edges,
+                        )
+                    ]
+                    if len(fuzzy) >= 2:
+                        raise SearchChatHistoryError(
+                            "ambiguous_chat_match",
+                            f"Multiple chats match {target_chat!r} in search list.",
+                            {"chat_name": target_chat},
+                        )
+                    if len(fuzzy) == 1:
+                        c = fuzzy[0]
+                        csig = (
+                            _wx_ax._normalize_chat_title(c.chat_name) or c.chat_name,
+                            c.match_count,
+                            c.time,
+                            c.preview,
+                        )
+                        if seen_fuzzy is None:
+                            seen_fuzzy = (page_i, c, csig, c.title_rect.y)
+                        else:
+                            p_pg, p_row, p_sig, p_y = seen_fuzzy
+                            bottom_revealed_meta = (
+                                p_y >= slay.left_list.bottom - 48.0
+                                and (p_sig[1] is None or p_sig[1] == csig[1])
+                                and (p_sig[2] is None or p_sig[2] == csig[2])
+                                and (p_sig[3] is None or p_sig[3] == csig[3])
+                            )
+                            same_shift = (
+                                page_i == p_pg + 1
+                                and c.title_rect.y < p_y - 8.0
+                                and (p_sig[1:] == csig[1:] or bottom_revealed_meta)
+                                and (
+                                    p_sig[0] == csig[0]
+                                    or _wx_ax.is_same_chat_name(
+                                        csig[0],
+                                        p_sig[0],
+                                        current_edges=c.emoji_edges,
+                                    )
+                                    or _wx_ax.is_same_chat_name(
+                                        p_sig[0],
+                                        csig[0],
+                                        current_edges=p_row.emoji_edges,
+                                    )
+                                )
+                            )
+                            if not same_shift:
+                                raise SearchChatHistoryError(
+                                    "ambiguous_chat_match",
+                                    f"Multiple chats match {target_chat!r} in search list.",
+                                    {"chat_name": target_chat},
+                                )
+                            seen_fuzzy = (page_i, c, csig, c.title_rect.y)
+
+                    if page_i >= max_left:
+                        break
+                    ssnap, slay, moved = _scroll_left_pane(
+                        pid,
+                        search_wid,
+                        ssnap,
+                        slay,
+                        direction="down",
+                        allow_polarity_probe=(not scrolled_left),
+                    )
+                    if not moved:
+                        hit_left_bottom = True
+                        break
+                    scrolled_left = True
+                    steps_taken += 1
+
+                if matched_row is None and seen_fuzzy is not None:
+                    f_pg, f_row, _, _ = seen_fuzzy
+                    if not scrolled_left or f_pg == cur_page:
+                        matched_row = f_row
+                    else:
+                        for _ in range(steps_taken + 3):
+                            ssnap, slay, mv_up = _scroll_left_pane(
+                                pid,
+                                search_wid,
+                                ssnap,
+                                slay,
+                                direction="up",
+                                allow_polarity_probe=False,
+                            )
+                            lrows = parse_search_msg_left_rows(
+                                ssnap.image_1x,
+                                slay.left_list,
+                                _wx_vis.ocr_region(ssnap, slay.left_list),
+                            )
+                            f_now = [
+                                r
+                                for r in lrows
+                                if is_matching_search_chat_name(
+                                    r.chat_name,
+                                    target_chat,
+                                    allow_elided_prefix=True,
+                                    row_edges=r.emoji_edges,
+                                )
+                            ]
+                            if len(f_now) == 1:
+                                matched_row = f_now[0]
+                                break
+                            if not mv_up:
+                                break
+
+                if matched_row is None:
+                    if not hit_left_bottom and target_chat.casefold() not in BUILTIN_NO_DRAWER_CHAT_NAMES:
+                        return None
+                    need_verify_zero_hits = True
+                else:
+                    row_norm = (
+                        _wx_ax._normalize_chat_title(matched_row.chat_name)
+                        or matched_row.chat_name
+                    )
+                    resolved_name = (
+                        target_chat
+                        if (
+                            _wx_ax.split_elided_chat_prefix(row_norm)[1]
+                            and not _wx_ax.split_elided_chat_prefix(target_chat)[1]
+                        )
+                        else (
+                            canonicalize_chat_title(
+                                row_norm,
+                                requested_name=target_chat,
+                                edges=matched_row.emoji_edges,
+                            )
+                            or row_norm
+                        )
+                    )
+                    ssnap, slay = _select_left_row_and_wait_detail(
+                        pid,
+                        search_wid,
+                        ssnap,
+                        slay,
+                        matched_row,
+                        clicker,
+                        allow_skip_if_selected=(not scrolled_left),
+                    )
+                    needed = offset + limit + 1
+                    items_all, exhausted, truncated, oldest_dt = (
+                        _collect_all_messages_newest_first(
+                            pid=pid,
+                            win_id=search_wid,
+                            initial_snap=ssnap,
+                            detail_area_fn=lambda sn: detect_search_msg_window_layout(
+                                sn.image_1x
+                            ).right_list,
+                            chat_label=resolved_name,
+                            date_from=date_from,
+                            date_to=date_to,
+                            today=today,
+                            needed_count=needed,
+                        )
+                    )
+                    page = items_all[offset : offset + limit]
+                    has_more = (len(items_all) > offset + limit) or (
+                        bool(page) and (not exhausted or truncated)
+                    )
+                    payload: dict[str, Any] = {
+                        "ok": True,
+                        "chat_name": resolved_name,
+                        "category": "all",
+                        "query": cleaned_query,
+                        "date_from": date_from.isoformat() if date_from else None,
+                        "date_to": date_to.isoformat() if date_to else None,
+                        "order": "newest_first",
+                        "items": page,
+                        "returned_count": len(page),
+                        "offset": offset,
+                        "limit": limit,
+                        "has_more": has_more,
+                        "next_offset": (offset + len(page)) if has_more else None,
+                    }
+                    if truncated:
+                        payload["scan_truncated"] = True
+                        if oldest_dt is not None:
+                            payload["oldest_scanned_date"] = oldest_dt
+                    return payload
+    finally:
+        with uninterruptible_cleanup():
+            try:
+                _wx_ax.dismiss_search_popup_if_open()
+            except Exception:  # noqa: BLE001
+                pass
+            if search_wid is not None and owned and search_wid != main_wid:
+                try:
+                    close_owned_search_msg_window(pid, search_wid, main_wid)
+                except Exception:  # noqa: BLE001
+                    pass
+            if owned or main_was_front or need_verify_zero_hits:
+                try:
+                    ensure_main_window_frontmost(pid, main_wid, main_bounds, main_title)
+                except Exception:  # noqa: BLE001
+                    pass
+            _wx_ax.invalidate_main_window_cache()
+
+    if need_verify_zero_hits:
+        try:
+            resolved_c, cands = verify_chat_exists_zero_click(target_chat)
+        except SearchChatMessagesError as s_exc:
+            raise SearchChatHistoryError(
+                s_exc.error_code, s_exc.message, s_exc.extra
+            ) from s_exc
+        if resolved_c is None:
+            raise SearchChatHistoryError(
+                "chat_not_found",
+                f"No exact chat match for {target_chat!r}. Select an exact display name from `candidates` and retry.",
+                {"chat_name": target_chat, "candidates": cands},
+            )
+        return {
+            "ok": True,
+            "chat_name": resolved_c,
+            "category": "all",
+            "query": cleaned_query,
+            "date_from": date_from.isoformat() if date_from else None,
+            "date_to": date_to.isoformat() if date_to else None,
+            "order": "newest_first",
+            "items": [],
+            "returned_count": 0,
+            "offset": offset,
+            "limit": limit,
+            "has_more": False,
+            "next_offset": None,
+        }
+    return None
+
+
+def _open_per_chat_history_window_from_open_chat(
+    pid: int,
+    main_wid: int,
+    resolved_chat: str,
+) -> tuple[dict[str, Any], WindowSnapshot, bool, str]:
+    """
+    Open `<chat>`'s `Chat Info` (`...`) drawer, click `'Search Chat History'` (strictly
+    rejecting `'Clear Chat History'`), close the drawer immediately, and return
+    `(per_chat_window, snapshot, owned_by_us, canonical_unicode_chat_name)`.
+    """
+    existing = _find_existing_per_chat_window(pid, main_wid, resolved_chat)
+    if existing is not None:
+        ewin, etitle = existing
+        esnap = _wx_vis.capture_window(ewin)
+        elayout = detect_per_chat_history_layout(esnap.image_1x)
+        esnap = _reset_reused_per_chat_window(
+            pid, int(ewin["window_id"]), esnap, elayout
+        )
+        return (ewin, esnap, False, etitle)
+
+    _wx_ax.invalidate_main_window_cache()
+    _, msnap, mlay = _wx_ax.get_or_capture_main_window(post_activate_sleep=0.08)
+    if mlay.chat_header is None:
+        raise SearchChatHistoryError(
+            "no_active_chat",
+            "No chat pane is open in WeChat.",
+        )
+
+    if resolved_chat.casefold() in BUILTIN_NO_DRAWER_CHAT_NAMES:
+        raise SearchChatHistoryError(
+            "history_window_unsupported",
+            (
+                f"Built-in session {resolved_chat!r} has no Chat Info drawer or category/date "
+                "history window; pass a `query` keyword with `category='all'` instead."
+            ),
+            {"chat_name": resolved_chat},
+        )
+
+    hdr_title, hdr_cnt = _wx_ax.extract_chat_title_and_count_from_header(
+        msnap, mlay.chat_header
+    )
+    detected_more = _wx_ax.detect_chat_header_more_button(
+        msnap.image_1x, mlay.chat_header
+    )
+    if detected_more is None and hdr_cnt is None:
+        raise SearchChatHistoryError(
+            "history_window_unsupported",
+            f"Session {resolved_chat!r} does not expose a Chat Info ('...') drawer.",
+            {"chat_name": resolved_chat},
+        )
+
+    more_lx, more_ly = (
+        detected_more
+        if detected_more is not None
+        else _wx_ax.locate_chat_header_more_button(msnap.image_1x, mlay.chat_header)
+    )
+    more_pt = msnap.to_screen_point(more_lx, more_ly)
+    pre_pane_x = float(mlay.chat_pane.x)
+    base_ov = _snapshot_overlay_ids(pid, min_width=120.0, min_height=80.0)
+    pre_wids = {int(w["window_id"]) for w in _wx_vis.list_wechat_windows(pid)}
+
+    opened_drawer: OpenedDrawer | None = None
+    found_p: tuple[dict[str, Any], bool] | None = None
+    try:
+        with target_window_context(pid, main_wid), passive_click_context():
+            _wx_ax.click_screen_point(more_pt[0], more_pt[1])
+        opened_drawer = _wx_ax.poll_until(
+            lambda: _capture_open_drawer(
+                pid, pre_overlay_ids=base_ov, chat_pane_x=pre_pane_x
+            ),
+            timeout=1.8,
+            interval=0.15,
+            sleep_first=True,
+        )
+        if opened_drawer is None:
+            raise SearchChatHistoryError(
+                "history_window_unavailable",
+                "Clicked Chat Info ('...') button, but the drawer did not appear.",
+                {"chat_name": resolved_chat},
+            )
+
+        sch_box: OCRTextBox | None = None
+        cur_dr: OpenedDrawer | None = opened_drawer
+        for step in range(5):
+            if cur_dr is None:
+                break
+            ds, dr_rect, dboxes, is_ov = cur_dr
+            merged = _wx_ax._cluster_and_merge_lines(
+                dboxes, cy_tolerance=6.5, max_gap=14.0
+            )
+            for ln in merged:
+                cleaned_lbl = _clean_label_text(
+                    re.sub(r"\s*[>＞›»]\s*$", "", ln.text.strip())
+                )
+                if cleaned_lbl in _DRAWER_FORBIDDEN_CLEAR_LABELS:
+                    continue
+                if (
+                    cleaned_lbl in _DRAWER_SEARCH_HISTORY_LABELS
+                    and dr_rect.y + 42.0 <= ln.rect.center[1] <= dr_rect.bottom - 10.0
+                ):
+                    sch_box = ln
+                    opened_drawer = cur_dr
+                    break
+            if sch_box is not None or step >= 4:
+                break
+            win_info = (
+                {"window_id": ds.window_id, "title": ds.title, "bounds": ds.bounds}
+                if is_ov
+                else _wx_vis.find_main_wechat_window(pid)
+            )
+            up_sign = _wx_ax.get_upward_scroll_sign(win_info, dr_rect)
+            units = _wx_ax.compute_scroll_lines(
+                max(90.0, (dr_rect.height - 52.0) * 0.48), min_lines=2, max_lines=22
+            )
+            with target_window_context(pid, ds.window_id):
+                _wx_ax.post_scroll(
+                    ds.to_screen_point(
+                        dr_rect.center[0], dr_rect.y + dr_rect.height * 0.62
+                    ),
+                    -up_sign * units,
+                )
+            time.sleep(0.22)
+            cur_dr = _capture_open_drawer(
+                pid, pre_overlay_ids=base_ov, chat_pane_x=pre_pane_x
+            )
+
+        if sch_box is None or opened_drawer is None:
+            raise SearchChatHistoryError(
+                "history_window_unsupported",
+                f"Could not locate 'Search Chat History' entry in Chat Info drawer for {resolved_chat!r}.",
+                {"chat_name": resolved_chat},
+            )
+
+        ds_click = opened_drawer[0]
+        sx, sy = ds_click.rect_to_screen_center(sch_box.rect)
+        with target_window_context(pid, ds_click.window_id), passive_click_context():
+            _wx_ax.click_screen_point(sx, sy)
+
+        def _probe_pwin() -> tuple[dict[str, Any], bool] | None:
+            for w in _wx_vis.list_wechat_windows(pid):
+                wid = int(w["window_id"])
+                if wid == main_wid:
+                    continue
+                wt = str(w.get("title") or "")
+                if wid not in pre_wids and (
+                    is_per_chat_search_window_title(wt)
+                    or (w["bounds"].width >= 420.0 and w["bounds"].height >= 420.0)
+                ):
+                    return (w, True)
+                parsed = parse_per_chat_search_window_title(wt)
+                if parsed is not None and (
+                    _wx_ax.is_same_chat_name(parsed[0], hdr_title or resolved_chat)
+                    or _wx_ax.is_same_chat_name(parsed[0], resolved_chat)
+                    or _wx_ax._row_matches_elided_request(
+                        parsed[0], hdr_title or resolved_chat
+                    )
+                ):
+                    return (w, wid not in pre_wids)
+            return None
+
+        found_p = _wx_ax.poll_until(
+            _probe_pwin, timeout=2.2, interval=0.10, sleep_first=True
+        )
+        if found_p is None:
+            raise SearchChatHistoryError(
+                "history_window_unavailable",
+                "Timed out waiting for WeChat 'Search Chat History' window to open.",
+                {"chat_name": resolved_chat},
+            )
+    finally:
+        with uninterruptible_cleanup():
+            try:
+                excl_ov = (
+                    base_ov | {int(found_p[0]["window_id"])}
+                    if found_p is not None
+                    else base_ov
+                )
+                _close_drawer_and_overlays(
+                    pid,
+                    excl_ov,
+                    more_pt,
+                    known_open_drawer=None,
+                    chat_pane_x=pre_pane_x,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            _wx_ax.invalidate_main_window_cache()
+
+    pwin, owned_by_us = found_p
+    time.sleep(0.10)
+    refreshed = next(
+        (
+            w
+            for w in _wx_vis.list_wechat_windows(pid)
+            if int(w["window_id"]) == int(pwin["window_id"])
+        ),
+        pwin,
+    )
+    psnap = _wx_vis.capture_window(refreshed)
+    parsed_t = parse_per_chat_search_window_title(str(refreshed.get("title") or ""))
+    canon_name = (
+        parsed_t[0]
+        if parsed_t is not None
+        else canonicalize_chat_title(hdr_title or resolved_chat, requested_name=resolved_chat)
+    )
+    if not owned_by_us:
+        play = detect_per_chat_history_layout(psnap.image_1x)
+        psnap = _reset_reused_per_chat_window(
+            pid, int(refreshed["window_id"]), psnap, play
+        )
+    return (refreshed, psnap, owned_by_us, canon_name or resolved_chat)
+
+
+def search_chat_history_workflow(
+    chat_name: str | None = None,
+    category: HistoryCategory = "all",
+    query: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    limit: int = 20,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """
+    Drive WeChat 4.2's `Search Chat History` category tabs (`files`, `media`, `links`,
+    `music`, `mini_programs`, `channels`), `Select send date` calendar picker, and
+    keyword combinations in strictly read-only background mode.
+    """
+    (
+        cleaned_chat,
+        norm_cat,
+        cleaned_query,
+        parsed_from,
+        parsed_to,
+        norm_limit,
+        norm_offset,
+    ) = validate_search_chat_history_arguments(
+        chat_name=chat_name,
+        category=category,
+        query=query,
+        date_from=date_from,
+        date_to=date_to,
+        limit=limit,
+        offset=offset,
+    )
+    today = date.today()
+
+    try:
+        pid = _wx_ax.activate_wechat()
+        main_win = _wx_vis.find_main_wechat_window(pid)
+    except Exception as exc:
+        raise SearchChatHistoryError(
+            "history_window_unavailable",
+            f"WeChat main window is unavailable: {exc}",
+        ) from exc
+
+    main_wid = int(main_win["window_id"])
+    main_bounds: Rect = main_win["bounds"]
+    main_title = str(main_win.get("title") or "Weixin")
+
+    check_cancelled()
+    report_progress(
+        0.0,
+        None,
+        f"Opening WeChat chat history search (category={norm_cat!r}, chat={cleaned_chat!r})...",
+        force=True,
+    )
+
+    # 1. Check if the target chat's per-chat history window is already open (0 chat switch!).
+    active_chat_for_reuse = cleaned_chat or _wx_ax.get_current_chat_name()
+    pre_existing = (
+        _find_existing_per_chat_window(pid, main_wid, active_chat_for_reuse)
+        if active_chat_for_reuse
+        else None
+    )
+
+    # 2. Zero-chat-switch global SearchMsgWindow fast path when `category == "all"` and `query` is set.
+    if pre_existing is None and norm_cat == "all" and cleaned_query is not None:
+        fast_target = active_chat_for_reuse
+        if fast_target is None:
+            raise SearchChatHistoryError(
+                "no_active_chat",
+                "No chat is currently open in WeChat. Pass `chat_name` or call `list_recent_chats` first.",
+            )
+        if parsed_from is not None and parsed_from > today:
+            try:
+                res_c, cands = verify_chat_exists_zero_click(fast_target)
+            except SearchChatMessagesError as s_exc:
+                raise SearchChatHistoryError(
+                    s_exc.error_code, s_exc.message, s_exc.extra
+                ) from s_exc
+            if res_c is None:
+                raise SearchChatHistoryError(
+                    "chat_not_found",
+                    f"No exact chat match for {fast_target!r}.",
+                    {"chat_name": fast_target, "candidates": cands},
+                )
+            return {
+                "ok": True,
+                "chat_name": res_c,
+                "category": "all",
+                "query": cleaned_query,
+                "date_from": parsed_from.isoformat(),
+                "date_to": parsed_to.isoformat() if parsed_to else None,
+                "order": "newest_first",
+                "items": [],
+                "returned_count": 0,
+                "offset": norm_offset,
+                "limit": norm_limit,
+                "has_more": False,
+                "next_offset": None,
+            }
+        fast_res = _try_zero_switch_global_keyword_fast_path(
+            pid=pid,
+            main_wid=main_wid,
+            main_bounds=main_bounds,
+            main_title=main_title,
+            target_chat=fast_target,
+            cleaned_query=cleaned_query,
+            date_from=parsed_from,
+            date_to=parsed_to,
+            today=today,
+            limit=norm_limit,
+            offset=norm_offset,
+        )
+        if fast_res is not None:
+            return fast_res
+
+    # 3. Resolve/open target chat in main window (unless pre_existing matched directly).
+    if pre_existing is not None:
+        resolved_chat = pre_existing[1]
+    elif cleaned_chat is None:
+        resolved_chat_opt = _wx_ax.get_current_chat_name()
+        if resolved_chat_opt is None:
+            raise SearchChatHistoryError(
+                "no_active_chat",
+                "No chat is currently open in WeChat. Pass `chat_name` or call `list_recent_chats` first.",
+            )
+        resolved_chat = resolved_chat_opt
+    else:
+        _, nav_snap, _ = _wx_ax.get_or_capture_main_window()
+        nav_slots = _detect_nav_rail_icon_slots(nav_snap.image_1x)
+        if len(nav_slots) >= 2 and not nav_slots[0][2]:
+            with target_window_context(pid, main_wid), passive_click_context():
+                _wx_ax.click_screen_point(
+                    *nav_snap.to_screen_point(nav_slots[0][0], nav_slots[0][1])
+                )
+            time.sleep(0.32)
+            _wx_ax.invalidate_main_window_cache()
+
+        ok_reuse, reused = _wx_ax.can_reuse_open_chat(cleaned_chat)
+        if ok_reuse and reused:
+            resolved_chat = reused
+        else:
+            open_res = _wx_ax.open_chat_for_contact(cleaned_chat)
+            if isinstance(open_res, dict) and open_res.get("error"):
+                err_code = str(open_res.get("error_code") or "chat_not_found")
+                err_msg = (
+                    str(open_res.get("error"))
+                    if err_code == "ambiguous_chat_match"
+                    else (
+                        f"No exact chat match for {cleaned_chat!r}. "
+                        "Select an exact display name from `candidates` and retry."
+                    )
+                )
+                raise SearchChatHistoryError(
+                    err_code,
+                    err_msg,
+                    {
+                        "chat_name": cleaned_chat,
+                        "candidates": open_res.get(
+                            "candidates", {"contacts": [], "group_chats": []}
+                        ),
+                    },
+                )
+            resolved_chat = (
+                str(open_res["chat_name"])
+                if isinstance(open_res, dict) and open_res.get("chat_name")
+                else (_wx_ax.get_current_chat_name() or cleaned_chat)
+            )
+
+    use_date_jump = (
+        norm_cat == "all" and cleaned_query is None and parsed_from is not None
+    )
+    order: str = "oldest_first" if use_date_jump else "newest_first"
+
+    if parsed_from is not None and parsed_from > today:
+        if resolved_chat.casefold() in BUILTIN_NO_DRAWER_CHAT_NAMES:
+            raise SearchChatHistoryError(
+                "history_window_unsupported",
+                f"Built-in session {resolved_chat!r} has no Chat Info drawer or category/date history window.",
+                {"chat_name": resolved_chat},
+            )
+        return {
+            "ok": True,
+            "chat_name": resolved_chat,
+            "category": norm_cat,
+            "query": cleaned_query,
+            "date_from": parsed_from.isoformat(),
+            "date_to": parsed_to.isoformat() if parsed_to else None,
+            "order": order,
+            "items": [],
+            "returned_count": 0,
+            "offset": norm_offset,
+            "limit": norm_limit,
+            "has_more": False,
+            "next_offset": None,
+        }
+
+    pwid: int | None = None
+    owned_by_us = False
+    pre_turn_all_wids = {int(x["window_id"]) for x in _list_all_pid_cgwindows(pid)}
+
+    try:
+        pwin, psnap, owned_by_us, resolved_chat = (
+            _open_per_chat_history_window_from_open_chat(pid, main_wid, resolved_chat)
+        )
+        pwid = int(pwin["window_id"])
+        playout = detect_per_chat_history_layout(psnap.image_1x)
+        needed = norm_offset + norm_limit + 1
+
+        if use_date_jump:
+            assert parsed_from is not None
+            eff_to = min(parsed_to, today) if parsed_to is not None else today
+            # Fast O(1) top-screen check before opening the calendar modal:
+            top_boxes = _wx_vis.ocr_region(psnap, playout.list_area)
+            if _is_history_empty_boxes(top_boxes):
+                all_items: list[dict[str, Any]] = []
+                exhausted = True
+                truncated = False
+                oldest_dt: str | None = None
+            else:
+                _, top_entries, _, _ = parse_search_detail_entries(
+                    psnap.image_1x,
+                    playout.list_area,
+                    top_boxes,
+                    at_top=True,
+                    at_bottom=False,
+                )
+                newest_dt = (
+                    resolve_wechat_date_with_year_flag(
+                        top_entries[0].time, today=today
+                    )[0]
+                    if top_entries
+                    else None
+                )
+                if newest_dt is not None and newest_dt < parsed_from:
+                    all_items = []
+                    exhausted = True
+                    truncated = False
+                    oldest_dt = None
+                else:
+                    picked = _select_earliest_active_date_in_range(
+                        pid, pwid, psnap, playout, parsed_from, eff_to
+                    )
+                    if not picked:
+                        all_items = []
+                        exhausted = True
+                        truncated = False
+                        oldest_dt = None
+                    else:
+                        live_p = next(
+                            (
+                                w
+                                for w in _wx_vis.list_wechat_windows(pid)
+                                if int(w["window_id"]) == pwid
+                            ),
+                            pwin,
+                        )
+                        psnap_d = _wx_vis.capture_window(live_p)
+                        playout_d = detect_per_chat_history_layout(psnap_d.image_1x)
+                        all_items, exhausted = _collect_date_timeline_oldest_first(
+                            pid=pid,
+                            pwid=pwid,
+                            initial_snap=psnap_d,
+                            layout=playout_d,
+                            chat_label=resolved_chat,
+                            date_from=parsed_from,
+                            eff_to=eff_to,
+                            today=today,
+                            needed_count=needed,
+                        )
+                        truncated = False
+                        oldest_dt = None
+
+        elif norm_cat == "all":
+            if cleaned_query is not None:
+                with target_window_context(pid, pwid):
+                    _wx_ax.click_screen_point(
+                        *psnap.to_screen_point(120.0, playout.search_bar.center[1])
+                    )
+                    time.sleep(0.06)
+                    _wx_ax.paste_text(cleaned_query, select_all=True)
+                time.sleep(0.38)
+                live_p = next(
+                    (
+                        w
+                        for w in _wx_vis.list_wechat_windows(pid)
+                        if int(w["window_id"]) == pwid
+                    ),
+                    pwin,
+                )
+                psnap = _wx_vis.capture_window(live_p)
+            all_items, exhausted, truncated, oldest_dt = (
+                _collect_all_messages_newest_first(
+                    pid=pid,
+                    win_id=pwid,
+                    initial_snap=psnap,
+                    detail_area_fn=lambda sn: detect_per_chat_history_layout(
+                        sn.image_1x
+                    ).list_area,
+                    chat_label=resolved_chat,
+                    date_from=parsed_from,
+                    date_to=parsed_to,
+                    today=today,
+                    needed_count=needed,
+                )
+            )
+
+        elif norm_cat == "media":
+            psnap, playout, chip_r = _activate_category_tab(
+                pid, pwid, psnap, playout, "media"
+            )
+            if cleaned_query is not None:
+                qx = min(
+                    float(playout.window_size[0]) - 64.0,
+                    max(215.0, chip_r + 22.0),
+                )
+                with target_window_context(pid, pwid):
+                    _wx_ax.click_screen_point(
+                        *psnap.to_screen_point(qx, playout.search_bar.center[1])
+                    )
+                time.sleep(0.08)
+                _type_text_without_select_all(pid, pwid, cleaned_query)
+                time.sleep(0.40)
+                live_p = next(
+                    (
+                        w
+                        for w in _wx_vis.list_wechat_windows(pid)
+                        if int(w["window_id"]) == pwid
+                    ),
+                    pwin,
+                )
+                psnap = _wx_vis.capture_window(live_p)
+                playout = detect_per_chat_history_layout(psnap.image_1x)
+            all_items, exhausted = _collect_media_items_newest_first(
+                pid=pid,
+                pwid=pwid,
+                initial_snap=psnap,
+                layout=playout,
+                chat_label=resolved_chat,
+                date_from=parsed_from,
+                date_to=parsed_to,
+                today=today,
+                needed_count=needed,
+            )
+            truncated = False
+            oldest_dt = None
+
+        else:
+            psnap, playout, chip_r = _activate_category_tab(
+                pid, pwid, psnap, playout, norm_cat
+            )
+            if cleaned_query is not None:
+                qx = min(
+                    float(playout.window_size[0]) - 64.0,
+                    max(215.0, chip_r + 22.0),
+                )
+                with target_window_context(pid, pwid):
+                    _wx_ax.click_screen_point(
+                        *psnap.to_screen_point(qx, playout.search_bar.center[1])
+                    )
+                time.sleep(0.08)
+                _type_text_without_select_all(pid, pwid, cleaned_query)
+                time.sleep(0.38)
+                live_p = next(
+                    (
+                        w
+                        for w in _wx_vis.list_wechat_windows(pid)
+                        if int(w["window_id"]) == pwid
+                    ),
+                    pwin,
+                )
+                psnap = _wx_vis.capture_window(live_p)
+                playout = detect_per_chat_history_layout(psnap.image_1x)
+            all_items, exhausted, truncated, oldest_dt = (
+                _collect_category_cards_newest_first(
+                    pid=pid,
+                    pwid=pwid,
+                    initial_snap=psnap,
+                    layout=playout,
+                    category=norm_cat,
+                    chat_label=resolved_chat,
+                    date_from=parsed_from,
+                    date_to=parsed_to,
+                    today=today,
+                    needed_count=needed,
+                )
+            )
+
+        page_items = all_items[norm_offset : norm_offset + norm_limit]
+        has_more = (len(all_items) > norm_offset + norm_limit) or (
+            bool(page_items) and (not exhausted or truncated)
+        )
+        result: dict[str, Any] = {
+            "ok": True,
+            "chat_name": resolved_chat,
+            "category": norm_cat,
+            "query": cleaned_query,
+            "date_from": parsed_from.isoformat() if parsed_from else None,
+            "date_to": parsed_to.isoformat() if parsed_to else None,
+            "order": order,
+            "items": page_items,
+            "returned_count": len(page_items),
+            "offset": norm_offset,
+            "limit": norm_limit,
+            "has_more": has_more,
+            "next_offset": (norm_offset + len(page_items)) if has_more else None,
+        }
+        if norm_cat == "media" and (parsed_from is not None or parsed_to is not None):
+            result["date_filter_granularity"] = "bucket"
+        if truncated:
+            result["scan_truncated"] = True
+            if oldest_dt is not None:
+                result["oldest_scanned_date"] = oldest_dt
+        return result
+    finally:
+        with uninterruptible_cleanup():
+            # 1. Dismiss any lingering layer>=1 date popup / combo-box menu opened during this turn.
+            try:
+                lingering_popups = [
+                    x
+                    for x in _list_all_pid_cgwindows(pid)
+                    if int(x["window_id"]) not in pre_turn_all_wids
+                    and int(x["window_id"]) != (pwid or -1)
+                    and int(x["layer"]) >= 1
+                ]
+                for lp in sorted(
+                    lingering_popups, key=lambda item: int(item["layer"]), reverse=True
+                ):
+                    with target_window_context(pid, int(lp["window_id"])):
+                        _wx_ax.press_escape()
+                    time.sleep(0.08)
+            except Exception:  # noqa: BLE001
+                pass
+
+            # 2. Close newly opened per-chat history window (`owned_by_us=True` only).
+            if pwid is not None and owned_by_us and pwid != main_wid:
+                try:
+                    _close_per_chat_history_window(pid, pwid, main_wid)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Cleanup close_per_chat_history_window failed: %s", exc)
+
+            _wx_ax.invalidate_main_window_cache()

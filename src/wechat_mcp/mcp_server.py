@@ -61,6 +61,12 @@ from .reply_to_messages_by_chat_utils import (
     send_quoted_messages,
     validate_reply_file_paths,
 )
+from .search_chat_history_utils import (
+    HistoryCategory,
+    SearchChatHistoryError,
+    search_chat_history_workflow,
+    validate_search_chat_history_arguments,
+)
 from .search_chat_messages_utils import (
     SearchChatMessagesError,
     search_chat_messages_workflow,
@@ -68,6 +74,7 @@ from .search_chat_messages_utils import (
 )
 from .tasks_extension import WeChatTasksExtension, build_tasks_lifespan
 from .wechat_accessibility import (
+    can_reuse_open_chat,
     get_current_chat_name,
     inspect_recent_chats,
     is_same_chat_name,
@@ -90,8 +97,11 @@ _SERVER_INSTRUCTIONS = (
     "or when you need the active chat title or visible recent sessions. "
     "(2) Call search_chat_messages(query, chat_name=..., limit=..., offset=0, max_chats=...) to search "
     "WeChat's local full-text chat history across all chats or within one chat without switching the main "
-    "chat pane or clearing unread badges; note that search results are ordered `newest_first` (reverse "
-    "chronological), unlike fetch_messages_by_chat which returns `oldest -> newest`. "
+    "chat pane or clearing unread badges (`newest_first`), and call search_chat_history(chat_name=..., "
+    "category='all' | 'files' | 'media' | 'links' | 'music' | 'mini_programs' | 'channels', query=..., "
+    "date_from='YYYY-MM-DD', date_to='YYYY-MM-DD', limit=..., offset=0) when filtering a chat's history "
+    "by date range (including single-day message digests without a keyword, ordered `oldest_first`) or "
+    "by content category (`files`, `media`, `links`, `music`, `mini_programs`, `channels`, ordered `newest_first`). "
     "(3) Call fetch_messages_by_chat(chat_name, limit=..., offset=0) before replying or when surrounding "
     "chronological context is needed (messages preceded by a canvas timestamp divider carry sparse `time`, "
     "group OTHER messages carry sparse `sender_name` when group nicknames "
@@ -306,7 +316,7 @@ def _run_chat_info_edit(
 
 def _resolve_or_open_chat(target_name: str) -> tuple[str | None, dict[str, Any] | None]:
     """
-    Ensure `target_name` is open in WeChat (reusing the active chat case-insensitively),
+    Ensure `target_name` is open in WeChat (reusing the active chat when unambiguous),
     returning `(resolved_chat_name, error_payload)`.
     """
     cleaned = target_name.strip()
@@ -317,8 +327,9 @@ def _resolve_or_open_chat(target_name: str) -> tuple[str | None, dict[str, Any] 
             chat_name=target_name,
         )
 
-    current_chat = get_current_chat_name()
-    same_chat = is_same_chat_name(current_chat, cleaned)
+    same_chat, current_chat = can_reuse_open_chat(
+        cleaned, get_current_fn=get_current_chat_name
+    )
     logger.info(
         "Current chat title=%r, target=%r, same_chat=%s",
         current_chat,
@@ -336,12 +347,18 @@ def _resolve_or_open_chat(target_name: str) -> tuple[str | None, dict[str, Any] 
     open_result = open_chat_for_contact(cleaned)
     if isinstance(open_result, dict) and open_result.get("error"):
         candidates = open_result.get("candidates", {"contacts": [], "group_chats": []})
-        return None, _error_payload(
-            "chat_not_found",
-            (
+        err_code = str(open_result.get("error_code") or "chat_not_found")
+        err_msg = (
+            str(open_result.get("error"))
+            if err_code == "ambiguous_chat_match"
+            else (
                 f"No exact chat match for {cleaned!r}. "
                 "Select an exact display name from `candidates` (or ask the user to clarify) and retry."
-            ),
+            )
+        )
+        return None, _error_payload(
+            err_code,
+            err_msg,
             chat_name=cleaned,
             candidates=candidates,
         )
@@ -635,6 +652,114 @@ def search_chat_messages(
                 "Unexpected error in search_chat_messages (query=%r, chat=%r): %s",
                 query,
                 chat_name,
+                exc,
+            )
+            extra = {"chat_name": chat_name} if chat_name is not None else {}
+            return _exception_error_payload(exc, **extra)
+
+
+@mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
+def search_chat_history(
+    chat_name: str | None = None,
+    category: HistoryCategory = "all",
+    query: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    limit: int = 20,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """
+    Browse or filter a WeChat conversation's full local history by date range (`YYYY-MM-DD`)
+    and/or content category (`all`, `files`, `media`, `links`, `music`, `mini_programs`,
+    `channels`) via WeChat's `Search Chat History` window without downloading attachments.
+
+    Read-only behavior:
+    - When `category == "all"` and `query` is non-empty, automatically uses WeChat's
+      global `Search chat history` window without switching the main window's active
+      chat or clearing unread red badges.
+    - When `category != "all"` or `query` is `None`, opens the target session's
+      `Chat Info (...) -> Search Chat History` window in background routed mode (zero
+      foreground focus steal; if `chat_name` is already the active chat or `None`, zero
+      session switch; switching to a non-active chat focuses that session in WeChat).
+
+    Args:
+    - `chat_name`: Exact display name of the contact or group. Omit or pass `None` to
+      inspect whichever chat is currently open in WeChat.
+    - `category`: Content filter tab: `"all"` (default), `"files"`, `"media"`, `"links"`,
+      `"music"`, `"mini_programs"`, or `"channels"`.
+    - `query`: Optional search keyword (`None` to list all items matching `date_from`/`date_to`
+      or `category`; with `category="media"`, searches text inside images).
+    - `date_from`: Optional inclusive start date `"YYYY-MM-DD"` (pass identical `date_from`
+      and `date_to` to inspect a single day).
+    - `date_to`: Optional inclusive end date `"YYYY-MM-DD"`.
+    - `limit`: Maximum number of items to return (`1..100`, default `20`).
+    - `offset`: Number of items to skip (`>= 0`, default `0`) for non-overlapping pagination.
+
+    Returns a dict with:
+    - `ok`, `chat_name` (true Unicode title when available), `category`, `query`,
+      `date_from`, `date_to`
+    - `order`: `"oldest_first"` when browsing a date timeline (`category == "all"`,
+      `query=None`, `date_from != None`), else `"newest_first"`
+    - `items`:
+      - `"all"`: `{"chat_name", "sender", "time", "date", "text"}`
+      - `"files"`: `{"chat_name", "category", "filename", "sender", "time", "date", "file_size", "size_bytes", "text"}`
+      - `"links" | "music" | "mini_programs" | "channels"`:
+        `{"chat_name", "category", "title", "source", "sender", "time", "date", "text"}`
+      - `"media"`: `{"chat_name", "category", "time_bucket", "bucket_date_range", "media_kind", "duration"?, "text"}`
+    - `returned_count`, `offset`, `limit`, `has_more`, `next_offset` (`int | None`)
+    """
+    try:
+        validate_search_chat_history_arguments(
+            chat_name=chat_name,
+            category=category,
+            query=query,
+            date_from=date_from,
+            date_to=date_to,
+            limit=limit,
+            offset=offset,
+        )
+    except SearchChatHistoryError as v_exc:
+        return _error_payload(v_exc.error_code, v_exc.message, **v_exc.extra)
+
+    with _run_serialized():
+        logger.info(
+            "Tool search_chat_history called (chat=%r, category=%r, query=%r, date_from=%r, date_to=%r, limit=%r, offset=%r)",
+            chat_name,
+            category,
+            query,
+            date_from,
+            date_to,
+            limit,
+            offset,
+        )
+        try:
+            return search_chat_history_workflow(
+                chat_name=chat_name,
+                category=category,
+                query=query,
+                date_from=date_from,
+                date_to=date_to,
+                limit=limit,
+                offset=offset,
+            )
+        except SearchChatHistoryError as h_exc:
+            op_err = find_wechat_operation_error(h_exc)
+            if op_err is not None:
+                extra = {"chat_name": chat_name} if chat_name is not None else {}
+                return _exception_error_payload(op_err, **extra)
+            logger.warning(
+                "search_chat_history failed (%s) for chat=%r category=%r: %s",
+                h_exc.error_code,
+                chat_name,
+                category,
+                h_exc.message,
+            )
+            return _error_payload(h_exc.error_code, h_exc.message, **h_exc.extra)
+        except Exception as exc:
+            logger.exception(
+                "Unexpected error in search_chat_history (chat=%r, category=%r): %s",
+                chat_name,
+                category,
                 exc,
             )
             extra = {"chat_name": chat_name} if chat_name is not None else {}

@@ -18,6 +18,7 @@ from ApplicationServices import (
 from PIL import Image
 
 from . import wechat_accessibility as _wx_ax
+from .chat_title_utils import EmojiEdgeFlags, detect_title_edge_emoji_pixels
 from .download_chat_media_utils import (
     MediaCandidate,
     _ADD_STICKER_LABELS,
@@ -370,6 +371,7 @@ class PickerLeftRow:
     rect: Rect
     section: str | None
     checkbox_checked: bool
+    emoji_edges: EmojiEdgeFlags = EmojiEdgeFlags()
 
 
 @dataclass(frozen=True)
@@ -1965,6 +1967,12 @@ def extract_picker_left_rows(
                 checkbox_checked=_is_row_checkbox_green(
                     picker_snap.image_1x, box.rect.center[1]
                 ),
+                emoji_edges=detect_title_edge_emoji_pixels(
+                    picker_snap.image_1x,
+                    box.rect,
+                    col_min_x=70.0,
+                    col_max_x=max(90.0, layout.split_x - 12.0),
+                ),
             )
         )
         last_card_y = box.rect.y
@@ -2102,11 +2110,21 @@ def _row_exact_match_tier(row: PickerLeftRow, target_name: str) -> int:
         return 0
     if r_clean == t_clean:
         return 3
-    if is_same_chat_name(r_clean, t_clean, allow_file_transfer_alias=True):
+    if is_same_chat_name(
+        r_clean,
+        t_clean,
+        allow_file_transfer_alias=True,
+        current_edges=row.emoji_edges,
+    ):
         return 2
     norm_r = _wx_ax._normalize_chat_title(r_clean)
     norm_t = _wx_ax._normalize_chat_title(t_clean)
-    if norm_r and norm_t and is_same_chat_name(norm_r, norm_t, allow_file_transfer_alias=False):
+    if norm_r and norm_t and is_same_chat_name(
+        norm_r,
+        norm_t,
+        allow_file_transfer_alias=False,
+        current_edges=row.emoji_edges,
+    ):
         return 1
     return 0
 
@@ -2148,15 +2166,20 @@ def _recipient_in_right_pane(right_state: PickerRightState, target_name: str, ro
 
 
 def _search_queries_for_recipient(target_name: str) -> tuple[str, ...]:
-    """Return ordered search queries to try for `target_name` (including WeChat File Transfer aliases)."""
+    """Return ordered search queries to try for `target_name` (including File Transfer aliases and emoji-OCR stripped stems)."""
     cleaned = target_name.strip()
-    if cleaned.casefold() not in FILE_TRANSFER_NAMES:
-        return (cleaned,)
-    queries: list[str] = [cleaned]
-    for alt in ("filehelper", "File", "文件传输助手"):
-        if alt.casefold() != cleaned.casefold() and alt not in queries:
-            queries.append(alt)
-    return tuple(queries)
+    if cleaned.casefold() in FILE_TRANSFER_NAMES:
+        queries: list[str] = [cleaned]
+        for alt in ("filehelper", "File", "文件传输助手"):
+            if alt.casefold() != cleaned.casefold() and alt not in queries:
+                queries.append(alt)
+        return tuple(queries)
+    from .chat_title_utils import build_search_queries_for_chat_name
+
+    built = [
+        q for q, _ in build_search_queries_for_chat_name(cleaned, zero_candidates_on_first=False)
+    ]
+    return tuple(built) if built else (cleaned,)
 
 
 def _search_and_select_single_recipient(

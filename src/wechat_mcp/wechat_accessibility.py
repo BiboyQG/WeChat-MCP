@@ -43,6 +43,23 @@ from Quartz import (
     kCGScrollEventUnitPixel,
 )
 
+from .chat_title_utils import (
+    EMOJI_ATOM_PATTERN as _EMOJI_ATOM_PATTERN,
+    EMOJI_CLUSTER_RE as _EMOJI_CLUSTER_RE,
+    EMOJI_GROUP_RE as _EMOJI_GROUP_RE,
+    EmojiEdgeFlags,
+    build_search_queries_for_chat_name,
+    canonicalize_chat_title,
+    detect_title_edge_emoji_pixels,
+    emoji_stem_collision_key,
+    has_meaningful_elided_prefix,
+    matches_elided_chat_prefix,
+    matches_emoji_ocr_chat_title,
+    matches_emoji_ocr_noise_stem,
+    normalize_chat_title as _normalize_chat_title,
+    split_elided_chat_prefix,
+    split_emoji_ocr_noise,
+)
 from .logging_config import logger
 from .wechat_errors import WeChatOperationError, find_wechat_operation_error
 from .wechat_input import (
@@ -66,6 +83,7 @@ from .wechat_vision import (
     OCRTextBox,
     Rect,
     WindowSnapshot,
+    _visual_text_units as _wx_vis_units,
     capture_window,
     compute_region_signature,
     compute_row_profile,
@@ -232,6 +250,7 @@ class ScreenTarget:
     screen_y: float
     local_rect: Rect
     text: str = ""
+    emoji_edges: EmojiEdgeFlags = EmojiEdgeFlags()
 
 
 _MAIN_WINDOW_CACHE_MAX_AGE_S = 0.25
@@ -370,203 +389,18 @@ def matches_menu_label(text: str, labels: frozenset[str]) -> bool:
     return bool(stripped_icon) and stripped_icon.casefold() in labels
 
 
-_EMOJI_ATOM_PATTERN = (
-    r"(?:[0-9#*]\ufe0f?\u20e3"
-    r"|[\U0001f1e6-\U0001f1ff]{2}"
-    r"|[\u231a-\u23f3\u2600-\u27bf\u2b05-\u2b07\u2b50\u2b55\u3297\u3299\U0001f000-\U0001faff]"
-    r"(?:[\ufe0e\ufe0f\U0001f3fb-\U0001f3ff]|\u200d[\u231a-\u23f3\u2600-\u27bf\u2b05-\u2b07\u2b50\u2b55\u3297\u3299\U0001f000-\U0001faff\ufe0e\ufe0f\U0001f3fb-\U0001f3ff]+)*)"
-)
-_EMOJI_CLUSTER_RE = re.compile(_EMOJI_ATOM_PATTERN)
-_EMOJI_GROUP_RE = re.compile(rf"{_EMOJI_ATOM_PATTERN}(?:\s*{_EMOJI_ATOM_PATTERN})*")
-_EMOJI_SUFFIX_SUB_RE = re.compile(
-    r"(?:\.{2,}|…|[(\[（［]\s*\d+\s*[)\]）］]|[-_－]\s*\d)"
-)
-_TRAILING_OCR_ELLIPSIS_RE = re.compile(
-    r"(?:[…⋯]+|(?:[.…•·⋯]\s*){2,})\s*$"
-)
-
-
-def split_elided_chat_prefix(title: str) -> tuple[str, bool]:
-    """
-    Split a WeChat sidebar / search row title into `(prefix_without_ellipsis, was_elided)`,
-    recognizing Unicode ellipses (`…`, `⋯`) and Vision OCR dot/bullet clusters (`...`, `.••`).
-    """
-    cleaned = title.strip()
-    if not cleaned:
-        return ("", False)
-    m = _TRAILING_OCR_ELLIPSIS_RE.search(cleaned)
-    if m is None or m.start() == 0:
-        return (cleaned, False)
-    return (cleaned[: m.start()].rstrip(), True)
-
-
-def has_meaningful_elided_prefix(prefix: str) -> bool:
-    """Require >=4 non-ASCII/CJK characters or >=6 non-space characters for safe prefix matching."""
-    compact = re.sub(r"\s+", "", prefix.strip())
-    if len(compact) >= 6:
-        return True
-    non_ascii_alnum = sum(1 for ch in compact if ord(ch) > 127 and ch.isalnum())
-    return non_ascii_alnum >= 4
-
-
-def matches_elided_chat_prefix(full_title: str, elided_prefix: str) -> bool:
-    """
-    Return True when `full_title` starts with `elided_prefix` (case- and space-insensitively,
-    or via emoji-OCR lookalike alignment on the leading prefix).
-    """
-    if not has_meaningful_elided_prefix(elided_prefix):
-        return False
-    norm_full = _normalize_chat_title(full_title)
-    norm_pref = _normalize_chat_title(elided_prefix)
-    full_compact = re.sub(r"\s+", "", norm_full).casefold()
-    pref_compact = re.sub(r"\s+", "", norm_pref).casefold()
-    if not full_compact or not pref_compact:
-        return False
-    if full_compact.startswith(pref_compact):
-        return True
-    if _EMOJI_CLUSTER_RE.search(norm_full):
-        max_len = min(len(norm_full), len(norm_pref) + 8)
-        min_len = max(3, len(norm_pref) - 4)
-        for cut in range(min_len, max_len + 1):
-            if matches_emoji_ocr_chat_title(norm_pref, norm_full[:cut]):
-                return True
-    return False
-
-
-def _is_emoji_word_char(ch: str) -> bool:
-    cat = unicodedata.category(ch)
-    return cat.startswith("L") or cat == "Nd"
-
-
-def _normalize_emoji_cluster(cluster: str) -> str:
-    return cluster.replace("\ufe0f", "").replace("\ufe0e", "")
-
-
-def _compile_emoji_literal_seg(seg: str, *, is_tail: bool) -> re.Pattern[str]:
-    if not seg:
-        return re.compile(r"")
-    tokens = [re.escape(tok) for tok in seg.split() if tok]
-    if not tokens:
-        return re.compile(r"\s*")
-    prefix_ws = r"\s*" if seg[0].isspace() else ""
-    suffix_ws = "" if is_tail else (r"\s*" if seg[-1].isspace() else "")
-    return re.compile(prefix_ws + r"\s+".join(tokens) + suffix_ws, re.IGNORECASE)
-
-
-def _is_valid_emoji_ocr_sub(
-    raw_sub: str,
-    n_clusters: int,
-    allowed_emojis: frozenset[str],
-    has_left_sp: bool,
-    has_right_sp: bool,
-) -> bool:
-    compact_sub = "".join(raw_sub.split())
-    if len(compact_sub) > min(6, 2 * n_clusters):
-        return False
-    if _EMOJI_SUFFIX_SUB_RE.search(raw_sub):
-        return False
-    for em in _EMOJI_CLUSTER_RE.findall(raw_sub):
-        if _normalize_emoji_cluster(em) not in allowed_emojis:
-            return False
-    if any(
-        _is_emoji_word_char(a) and _is_emoji_word_char(b)
-        for a, b in zip(raw_sub, raw_sub[1:])
-    ):
-        return False
-    wd_count = sum(1 for ch in compact_sub if _is_emoji_word_char(ch))
-    if wd_count > n_clusters:
-        return False
-    if wd_count > 0:
-        if not has_left_sp and raw_sub[:1].isspace():
-            return False
-        if not has_right_sp and raw_sub[-1:].isspace():
-            return False
-    return True
-
-
-def matches_emoji_ocr_chat_title(ocr_title: str, requested_name: str) -> bool:
-    """
-    Match a Vision-OCR chat title against an emoji-bearing `requested_name`.
-
-    Apple Vision (`VNRecognizeTextRequest`) cannot emit color emoji codepoints and
-    substitutes each emoji cluster with `0..2` visual lookalike glyphs (e.g.
-    `'♿FinNLP@ACL♿'` -> `'③FinNLP@ACL&'`, `'1️⃣产品需求群'` -> `'①产品需求群'`).
-    Strictly rejects unrequested ellipsis truncations, bracketed/hyphenated group
-    numbers, mismatched emoji, and multi-character word/number substitutions in O(N).
-    """
-    req = requested_name.strip()
-    cand = ocr_title.strip()
-    if not req or not cand or not _EMOJI_CLUSTER_RE.search(req):
-        return False
-    if cand.endswith(("..", "…")) and not req.endswith(("..", "…")):
-        return False
-    literal_core = re.sub(r"\s+", "", _EMOJI_GROUP_RE.sub("", req))
-    if len(literal_core) < 3:
-        return False
-
-    lit_res: list[re.Pattern[str]] = []
-    group_specs: list[tuple[int, frozenset[str], bool, bool]] = []
-    pos = 0
-    for m in _EMOJI_GROUP_RE.finditer(req):
-        lit_res.append(_compile_emoji_literal_seg(req[pos : m.start()], is_tail=False))
-        clusters = _EMOJI_CLUSTER_RE.findall(m.group(0))
-        n_clusters = max(1, len(clusters))
-        allowed = frozenset(_normalize_emoji_cluster(c) for c in clusters)
-        has_left_space = (m.start() > 0 and req[m.start() - 1].isspace()) or (
-            " " in m.group(0)
-        )
-        has_right_space = (m.end() < len(req) and req[m.end()].isspace()) or (
-            " " in m.group(0)
-        )
-        group_specs.append((n_clusters, allowed, has_left_space, has_right_space))
-        pos = m.end()
-    lit_res.append(_compile_emoji_literal_seg(req[pos:], is_tail=True))
-
-    m0 = lit_res[0].match(cand, 0)
-    if m0 is None:
-        return False
-
-    failed: set[tuple[int, int]] = set()
-
-    def _match_from(idx: int, cpos: int) -> bool:
-        if idx == len(group_specs):
-            return cpos == len(cand)
-        if (idx, cpos) in failed:
-            return False
-        n_cl, allowed_em, left_sp, right_sp = group_specs[idx]
-        max_end = min(len(cand), cpos + min(8, 2 * n_cl + 2))
-        next_lit = lit_res[idx + 1]
-        is_last = idx + 1 == len(group_specs)
-        for end_pos in range(cpos, max_end + 1):
-            if not _is_valid_emoji_ocr_sub(
-                cand[cpos:end_pos], n_cl, allowed_em, left_sp, right_sp
-            ):
-                continue
-            m_next = next_lit.match(cand, end_pos)
-            if m_next is None:
-                continue
-            if is_last:
-                if m_next.end() == len(cand):
-                    return True
-            elif _match_from(idx + 1, m_next.end()):
-                return True
-        failed.add((idx, cpos))
-        return False
-
-    return _match_from(0, m0.end())
-
-
 def is_same_chat_name(
     current_title: str | None,
     target_name: str,
     *,
     allow_file_transfer_alias: bool = True,
+    current_edges: EmojiEdgeFlags | None = None,
 ) -> bool:
     """
     Return True when `current_title` matches `target_name` case-insensitively
     (optionally treating `'File Transfer'` and `'文件传输助手'` as equivalent,
-    tolerating Vision OCR approximations of color emoji runs in `target_name`, and
-    matching a full open header `current_title` when `target_name` is an ellipsis-truncated
+    tolerating Vision OCR approximations/noise of color emoji runs, and matching
+    a full open header `current_title` when `target_name` is an ellipsis-truncated
     sidebar title `'prefix…'` of >=4 CJK / >=6 compact chars).
     """
     if current_title is None:
@@ -579,7 +413,11 @@ def is_same_chat_name(
     tgt_fold = tgt_clean.casefold()
     if cur_fold == tgt_fold:
         return True
-    if matches_emoji_ocr_chat_title(cur_clean, tgt_clean):
+    if matches_emoji_ocr_chat_title(cur_clean, tgt_clean) or matches_emoji_ocr_chat_title(
+        tgt_clean, cur_clean
+    ):
+        return True
+    if matches_emoji_ocr_noise_stem(cur_clean, tgt_clean, cand_edges=current_edges):
         return True
     tgt_pref, tgt_elided = split_elided_chat_prefix(tgt_clean)
     if tgt_elided and matches_elided_chat_prefix(cur_clean, tgt_pref):
@@ -771,16 +609,6 @@ def get_wechat_ax_app() -> Any:
     return AXUIElementCreateApplication(pid)
 
 
-def _normalize_chat_title(name: str) -> str:
-    """
-    Normalize a WeChat chat title by stripping trailing group member counts
-    such as "My Group (23)", "My Group(23)", or fullwidth "My Group（23）".
-    """
-    name = name.strip()
-    name = re.sub(r"\s*[（(]\d+[)）]$", "", name).strip()
-    return name
-
-
 def _join_adjacent_text(left_text: str, right_text: str, gap_pt: float) -> str:
     if not left_text:
         return right_text
@@ -799,12 +627,12 @@ _HEADER_TRAILING_COUNT_RE = re.compile(r"\s*[（(]\s*(\d+)\s*[)）]$")
 _STANDALONE_HEADER_COUNT_RE = re.compile(r"^[（(]\s*(\d+)\s*[)）]$")
 
 
-def extract_chat_title_and_count_from_header(
+def extract_chat_title_count_and_edges_from_header(
     snapshot: WindowSnapshot, chat_header: Rect
-) -> tuple[str | None, int | None]:
+) -> tuple[str | None, int | None, str | None, EmojiEdgeFlags]:
     """
-    Extract `(normalized_title, trailing_member_count)` from `chat_header` in a single
-    OCR pass while excluding right-aligned header action icons (`...`, call buttons).
+    Extract `(canonical_title, trailing_member_count, raw_normalized_title, emoji_edges)`
+    from `chat_header` in a single OCR pass while excluding right-aligned action icons.
     """
     right_pad = min(135.0, max(46.0, chat_header.width * 0.24))
     right_cutoff = max(chat_header.x + 40.0, chat_header.right - right_pad)
@@ -824,13 +652,16 @@ def extract_chat_title_and_count_from_header(
         and b.rect.x < right_cutoff
     ]
     if not bright_boxes:
-        return (None, None)
+        return (None, None, None, EmojiEdgeFlags())
 
     bright_boxes.sort(key=lambda b: b.rect.x)
     first = bright_boxes[0]
     base_cy = first.rect.center[1]
     combined_text = first.text
+    x0 = first.rect.x
+    y0 = first.rect.y
     prev_right = first.rect.right
+    y1 = first.rect.bottom
 
     for box in bright_boxes[1:]:
         cy = box.rect.center[1]
@@ -838,10 +669,14 @@ def extract_chat_title_and_count_from_header(
         if abs(cy - base_cy) > 12.0 or gap > 36.0:
             break
         combined_text = _join_adjacent_text(combined_text, box.text, gap)
+        x0 = min(x0, box.rect.x)
+        y0 = min(y0, box.rect.y)
         prev_right = max(prev_right, box.rect.right)
+        y1 = max(y1, box.rect.bottom)
 
     count: int | None = None
     matched_side_count = False
+    title_right = prev_right
     for box in sorted(boxes, key=lambda b: b.rect.x):
         if (
             box.rect.x >= right_cutoff
@@ -855,17 +690,45 @@ def extract_chat_title_and_count_from_header(
             matched_side_count = True
             break
 
+    raw_trimmed = combined_text.strip()
     if not matched_side_count:
-        m_cnt = _HEADER_TRAILING_COUNT_RE.search(combined_text.strip())
+        m_cnt = _HEADER_TRAILING_COUNT_RE.search(raw_trimmed)
         if m_cnt is not None:
             count = int(m_cnt.group(1))
+            if len(raw_trimmed) > 0:
+                frac = _wx_vis_units(raw_trimmed[: m_cnt.start()]) / max(
+                    1.0, _wx_vis_units(raw_trimmed)
+                )
+                title_right = max(x0 + 8.0, x0 + (prev_right - x0) * frac)
 
-    normalized = (
-        combined_text.strip()
-        if matched_side_count
-        else _normalize_chat_title(combined_text)
+    raw_normalized = (
+        raw_trimmed if matched_side_count else _normalize_chat_title(raw_trimmed)
     )
-    return (normalized or None, count)
+    if not raw_normalized:
+        return (None, count, None, EmojiEdgeFlags())
+
+    title_rect = Rect(x0, y0, max(8.0, title_right - x0), max(8.0, y1 - y0))
+    edges = detect_title_edge_emoji_pixels(
+        snapshot.image_1x,
+        title_rect,
+        col_min_x=chat_header.x + 6.0,
+        col_max_x=right_cutoff,
+    )
+    canonical = canonicalize_chat_title(raw_normalized, edges=edges)
+    return (canonical or raw_normalized, count, raw_normalized, edges)
+
+
+def extract_chat_title_and_count_from_header(
+    snapshot: WindowSnapshot, chat_header: Rect
+) -> tuple[str | None, int | None]:
+    """
+    Extract `(normalized_title, trailing_member_count)` from `chat_header` in a single
+    OCR pass while excluding right-aligned header action icons (`...`, call buttons).
+    """
+    title, count, _, _ = extract_chat_title_count_and_edges_from_header(
+        snapshot, chat_header
+    )
+    return (title, count)
 
 
 def extract_chat_title_from_header(
@@ -993,6 +856,96 @@ def get_current_chat_name() -> str | None:
     return title
 
 
+_ORIG_GET_CURRENT_CHAT_NAME = get_current_chat_name
+
+
+def can_reuse_open_chat(
+    target_name: str,
+    *,
+    allow_file_transfer_alias: bool = True,
+    get_current_fn: Callable[[], str | None] | None = None,
+) -> tuple[bool, str | None]:
+    """
+    Check whether the currently open chat matches `target_name` and is safe to reuse
+    without bypassing sibling-group disambiguation in the visible sidebar.
+    """
+    cleaned = target_name.strip()
+    if not cleaned:
+        return (False, None)
+    eff_get_cur = get_current_fn or get_current_chat_name
+    if eff_get_cur is not _ORIG_GET_CURRENT_CHAT_NAME:
+        cur = eff_get_cur()
+        if cur is not None and is_same_chat_name(
+            cur, cleaned, allow_file_transfer_alias=allow_file_transfer_alias
+        ):
+            return (True, canonicalize_chat_title(cur, requested_name=cleaned) or cur)
+        return (False, cur)
+
+    _, snapshot, layout = get_or_capture_main_window(post_activate_sleep=0.1)
+    if layout.chat_header is None:
+        return (False, None)
+    canon_hdr, _, raw_hdr, hdr_edges = extract_chat_title_count_and_edges_from_header(
+        snapshot, layout.chat_header
+    )
+    if raw_hdr is None and canon_hdr is None:
+        return (False, None)
+
+    eff_raw = raw_hdr or canon_hdr or ""
+    matched = is_same_chat_name(
+        eff_raw,
+        cleaned,
+        allow_file_transfer_alias=allow_file_transfer_alias,
+        current_edges=hdr_edges,
+    ) or (
+        canon_hdr is not None
+        and is_same_chat_name(
+            canon_hdr,
+            cleaned,
+            allow_file_transfer_alias=allow_file_transfer_alias,
+            current_edges=hdr_edges,
+        )
+    )
+    if not matched:
+        return (False, canon_hdr)
+
+    norm_req = _normalize_chat_title(cleaned) or cleaned
+    is_p1_exact = (
+        eff_raw.casefold() == norm_req.casefold()
+        or (
+            allow_file_transfer_alias
+            and eff_raw.casefold() in FILE_TRANSFER_NAMES
+            and norm_req.casefold() in FILE_TRANSFER_NAMES
+        )
+    )
+    if not is_p1_exact and layout.sidebar_list.width >= 110.0:
+        try:
+            from .list_recent_chats_utils import extract_sidebar_chat_rows
+
+            sb_rows = extract_sidebar_chat_rows(
+                snapshot, layout.sidebar_list, ocr_fn=ocr_region, detect_badges=False
+            )
+            sb_matches = [
+                r
+                for r in sb_rows
+                if is_same_chat_name(
+                    r.raw_ocr_title or r.chat_name,
+                    cleaned,
+                    allow_file_transfer_alias=allow_file_transfer_alias,
+                    current_edges=r.emoji_edges,
+                )
+                or _row_matches_elided_request(r.raw_ocr_title or r.chat_name, cleaned)
+            ]
+            if len(sb_matches) >= 2:
+                return (False, canon_hdr)
+        except Exception:  # noqa: BLE001
+            pass
+
+    resolved = canonicalize_chat_title(
+        eff_raw, requested_name=cleaned, edges=hdr_edges
+    )
+    return (True, resolved or canon_hdr)
+
+
 def _cluster_and_merge_lines(
     boxes: list[OCRTextBox],
     cy_tolerance: float = 8.0,
@@ -1082,20 +1035,42 @@ def search_query_for_chat_name(chat_name: str) -> str:
 def _targets_from_sidebar_rows(rows: Sequence[Any]) -> dict[str, ScreenTarget]:
     """
     Build a `chat_name -> ScreenTarget` map from `extract_sidebar_chat_rows` while
-    excluding duplicate elided stems (`'<prefix>…'`) that appear >=2 times on the
-    same sidebar frame so sibling groups sharing a truncated prefix never collide.
+    excluding duplicate elided stems, duplicate normalized titles, or colliding P3
+    emoji stems that appear >=2 times on the same sidebar frame so sibling groups
+    never silently overwrite each other.
     """
     elided_counts: dict[str, int] = {}
+    exact_counts: dict[str, int] = {}
+    p3_counts: dict[str, int] = {}
     for row in rows:
-        ekey = _elided_stem_key(row.chat_name)
+        raw_t = str(getattr(row, "raw_ocr_title", "") or row.chat_name)
+        edges = getattr(row, "emoji_edges", EmojiEdgeFlags())
+        ekey = _elided_stem_key(raw_t)
         if ekey is not None:
             elided_counts[ekey] = elided_counts.get(ekey, 0) + 1
+        else:
+            nkey = (_normalize_chat_title(raw_t) or raw_t).strip().casefold()
+            if nkey:
+                exact_counts[nkey] = exact_counts.get(nkey, 0) + 1
+            pkey = emoji_stem_collision_key(raw_t, edges=edges)
+            if pkey is not None:
+                p3_counts[pkey] = p3_counts.get(pkey, 0) + 1
 
     results: dict[str, ScreenTarget] = {}
     for row in rows:
-        ekey = _elided_stem_key(row.chat_name)
-        if ekey is not None and elided_counts.get(ekey, 0) > 1:
-            continue
+        raw_t = str(getattr(row, "raw_ocr_title", "") or row.chat_name)
+        edges = getattr(row, "emoji_edges", EmojiEdgeFlags())
+        ekey = _elided_stem_key(raw_t)
+        if ekey is not None:
+            if elided_counts.get(ekey, 0) > 1:
+                continue
+        else:
+            nkey = (_normalize_chat_title(raw_t) or raw_t).strip().casefold()
+            if nkey and exact_counts.get(nkey, 0) > 1:
+                continue
+            pkey = emoji_stem_collision_key(raw_t, edges=edges)
+            if pkey is not None and p3_counts.get(pkey, 0) > 1:
+                continue
         if row.chat_name not in results:
             results[row.chat_name] = row.screen_target
     return results
@@ -1200,7 +1175,7 @@ def find_chat_element_by_name(
     *,
     allow_elided: bool = True,
 ) -> ScreenTarget | None:
-    """Find a visible sidebar chat target matching chat_name (exact, case-insensitive, File Transfer alias, or unique elided prefix)."""
+    """Find a visible sidebar chat target matching chat_name (P1 exact/CI/alias, P2 compact/emoji, P3 unique emoji-OCR stem, P4 unique elided prefix)."""
     chat_elements = collect_chat_elements()
     cleaned = chat_name.strip()
     if not cleaned:
@@ -1240,12 +1215,24 @@ def find_chat_element_by_name(
             if not split_elided_chat_prefix(name)[1]
             and (
                 re.sub(r"\s+", "", name.strip().lower()) == target_compact
-                or matches_emoji_ocr_chat_title(name, cleaned)
+                or matches_emoji_ocr_chat_title(el.text or name, cleaned)
             )
         ]
         if len(ws_hits) == 1:
             return ws_hits[0]
         if allow_elided:
+            p3_hits = [
+                el
+                for name, el in chat_elements.items()
+                if not split_elided_chat_prefix(name)[1]
+                and matches_emoji_ocr_noise_stem(
+                    el.text or name, cleaned, cand_edges=el.emoji_edges
+                )
+            ]
+            if len(p3_hits) == 1:
+                return p3_hits[0]
+            if len(p3_hits) > 1:
+                return None
             elided_hits = [
                 el
                 for name, el in chat_elements.items()
@@ -1642,6 +1629,7 @@ class SearchEntry:
     is_header: bool = False
     is_view_all: bool = False
     is_multi_hit: bool = False
+    emoji_edges: EmojiEdgeFlags = EmojiEdgeFlags()
 
 
 _POPUP_RELATED_COUNT_RE = re.compile(
@@ -1775,11 +1763,18 @@ def extract_search_entries_from_popup(
             continue
 
         sx, sy = popup_snap.rect_to_screen_center(box.rect)
+        edges = detect_title_edge_emoji_pixels(
+            popup_snap.image_1x,
+            box.rect,
+            col_min_x=65.0,
+            col_max_x=max(75.0, popup_w - 88.0),
+        )
         entries.append(
             SearchEntry(
-                element=ScreenTarget(sx, sy, box.rect, txt),
+                element=ScreenTarget(sx, sy, box.rect, txt, emoji_edges=edges),
                 text=txt,
                 y=float(box.rect.y),
+                emoji_edges=edges,
             )
         )
         last_card_y = box.rect.y
@@ -1870,24 +1865,20 @@ def _classify_section(
     return section
 
 
-def _find_exact_match_in_entries(
+def _find_exact_match_in_entries_with_status(
     entries: list[SearchEntry],
     contact_name: str,
     default_section: str | None = None,
     expected_kind: Literal["contact", "group"] | None = None,
     allow_most_used_fallback: bool = True,
-) -> Any | None:
+    *,
+    allow_fuzzy_stems: bool = True,
+    require_emoji_evidence: bool = False,
+) -> tuple[Any | None, bool]:
     """
-    Look for an exact match (case-sensitive first, then case-insensitive) in the
-    current snapshot of search results, optionally restricted by `expected_kind`.
-
-    Preference order when `expected_kind is None`:
-    1. Exact match under "Contacts"
-    2. Exact match under "Group Chats"
-    3. Built-in "File Transfer" under "Features" when explicitly requested
-
-    Entries under "Chat History", "Official Accounts", "Service Accounts",
-    "Internet search results", or "More" are ignored.
+    Match `contact_name` across `entries` using strict 4-tier precedence
+    (P1 exact/CI -> P2 compact/real-emoji -> P3 emoji-OCR noise stem -> P4 elided prefix),
+    returning `(matched_target_or_none, is_ambiguous_stem_collision)`.
     """
     target = contact_name.strip()
     target_lower = target.lower()
@@ -1897,14 +1888,17 @@ def _find_exact_match_in_entries(
     contact_exact = None
     contact_ci = None
     contact_ws: list[ScreenTarget] = []
+    contact_p3: list[ScreenTarget] = []
     contact_elided: list[ScreenTarget] = []
     most_used_exact = None
     most_used_ci = None
     most_used_ws: list[ScreenTarget] = []
+    most_used_p3: list[ScreenTarget] = []
     most_used_elided: list[ScreenTarget] = []
     group_exact = None
     group_ci = None
     group_ws: list[ScreenTarget] = []
+    group_p3: list[ScreenTarget] = []
     group_elided: list[ScreenTarget] = []
     feature_match = None
 
@@ -1918,6 +1912,10 @@ def _find_exact_match_in_entries(
             continue
         section = _classify_section(entry, headers, default_section=default_section)
         entry_clean = entry.text.strip()
+        if require_emoji_evidence:
+            _, l_n, t_n = split_emoji_ocr_noise(entry_clean)
+            if not (entry.emoji_edges.any_emoji or l_n or t_n):
+                continue
         entry_pref, entry_is_elided = split_elided_chat_prefix(entry_clean)
         either_elided = target_meaningful_elided or (
             entry_is_elided and has_meaningful_elided_prefix(entry_pref)
@@ -1935,9 +1933,24 @@ def _find_exact_match_in_entries(
                 or matches_emoji_ocr_chat_title(entry_clean, target)
             )
         )
-        is_elided = not is_ci and not is_ws and (
-            _same_elided_literal(entry_clean, target)
-            or _row_matches_elided_request(entry_clean, target)
+        is_p3 = (
+            allow_fuzzy_stems
+            and not either_elided
+            and not is_ci
+            and not is_ws
+            and matches_emoji_ocr_noise_stem(
+                entry_clean, target, cand_edges=entry.emoji_edges
+            )
+        )
+        is_elided = (
+            allow_fuzzy_stems
+            and not is_ci
+            and not is_ws
+            and not is_p3
+            and (
+                _same_elided_literal(entry_clean, target)
+                or _row_matches_elided_request(entry_clean, target)
+            )
         )
         is_file_transfer_alias = (
             expected_kind is None
@@ -1945,7 +1958,7 @@ def _find_exact_match_in_entries(
             and target_lower in FILE_TRANSFER_NAMES
             and entry_clean.lower() in FILE_TRANSFER_NAMES
         )
-        if not (is_ci or is_ws or is_elided or is_file_transfer_alias):
+        if not (is_ci or is_ws or is_p3 or is_elided or is_file_transfer_alias):
             continue
 
         if section == "Contacts":
@@ -1955,17 +1968,21 @@ def _find_exact_match_in_entries(
                 contact_ci = entry.element
             elif is_ws:
                 contact_ws.append(entry.element)
+            elif is_p3:
+                contact_p3.append(entry.element)
             elif is_elided:
                 contact_elided.append(entry.element)
             elif is_file_transfer_alias and feature_match is None:
                 feature_match = entry.element
-        elif section == "Most used" and (is_ci or is_ws or is_elided):
+        elif section == "Most used" and (is_ci or is_ws or is_p3 or is_elided):
             if is_exact and most_used_exact is None:
                 most_used_exact = entry.element
             elif is_ci and most_used_ci is None:
                 most_used_ci = entry.element
             elif is_ws:
                 most_used_ws.append(entry.element)
+            elif is_p3:
+                most_used_p3.append(entry.element)
             elif is_elided:
                 most_used_elided.append(entry.element)
         elif section == "Group Chats":
@@ -1975,6 +1992,8 @@ def _find_exact_match_in_entries(
                 group_ci = entry.element
             elif is_ws:
                 group_ws.append(entry.element)
+            elif is_p3:
+                group_p3.append(entry.element)
             elif is_elided:
                 group_elided.append(entry.element)
         elif is_file_transfer_alias:
@@ -1984,6 +2003,9 @@ def _find_exact_match_in_entries(
     u_contact_ws = contact_ws[0] if len(contact_ws) == 1 else None
     u_most_ws = most_used_ws[0] if len(most_used_ws) == 1 else None
     u_group_ws = group_ws[0] if len(group_ws) == 1 else None
+    u_contact_p3 = contact_p3[0] if len(contact_p3) == 1 else None
+    u_most_p3 = most_used_p3[0] if len(most_used_p3) == 1 else None
+    u_group_p3 = group_p3[0] if len(group_p3) == 1 else None
     u_contact_elided = contact_elided[0] if len(contact_elided) == 1 else None
     u_most_elided = most_used_elided[0] if len(most_used_elided) == 1 else None
     u_group_elided = group_elided[0] if len(group_elided) == 1 else None
@@ -1993,15 +2015,34 @@ def _find_exact_match_in_entries(
             group_exact is None
             and group_ci is None
             and not group_ws
+            and not group_p3
             and not group_elided
         )
-        return (
+        p12 = (
             contact_exact
             or contact_ci
             or u_contact_ws
             or (
                 (most_used_exact or most_used_ci or u_most_ws)
                 if (allow_most_used_fallback and no_group_conflict)
+                else None
+            )
+        )
+        if p12 is not None:
+            return (p12, False)
+        if len(contact_ws) > 1 or len(contact_p3) > 1 or (
+            allow_most_used_fallback and no_group_conflict and len(most_used_p3) > 1
+        ):
+            return (None, True)
+        p34 = (
+            u_contact_p3
+            or (
+                u_most_p3
+                if (
+                    allow_most_used_fallback
+                    and no_group_conflict
+                    and len(contact_p3) == 0
+                )
                 else None
             )
             or u_contact_elided
@@ -2015,20 +2056,41 @@ def _find_exact_match_in_entries(
                 else None
             )
         )
+        return (p34, False)
+
     if expected_kind == "group":
         no_contact_conflict = (
             contact_exact is None
             and contact_ci is None
             and not contact_ws
+            and not contact_p3
             and not contact_elided
         )
-        return (
+        p12 = (
             group_exact
             or group_ci
             or u_group_ws
             or (
                 (most_used_exact or most_used_ci or u_most_ws)
                 if (allow_most_used_fallback and no_contact_conflict)
+                else None
+            )
+        )
+        if p12 is not None:
+            return (p12, False)
+        if len(group_ws) > 1 or len(group_p3) > 1 or (
+            allow_most_used_fallback and no_contact_conflict and len(most_used_p3) > 1
+        ):
+            return (None, True)
+        p34 = (
+            u_group_p3
+            or (
+                u_most_p3
+                if (
+                    allow_most_used_fallback
+                    and no_contact_conflict
+                    and len(group_p3) == 0
+                )
                 else None
             )
             or u_group_elided
@@ -2042,16 +2104,9 @@ def _find_exact_match_in_entries(
                 else None
             )
         )
+        return (p34, False)
 
-    elided_fallback = (
-        None
-        if (
-            (len(contact_elided) + len(group_elided)) > 1
-            or len(most_used_elided) > 1
-        )
-        else (u_contact_elided or u_group_elided or u_most_elided)
-    )
-    return (
+    p12_any = (
         contact_exact
         or contact_ci
         or u_contact_ws
@@ -2062,8 +2117,44 @@ def _find_exact_match_in_entries(
         or group_ci
         or u_group_ws
         or feature_match
-        or elided_fallback
     )
+    if p12_any is not None:
+        return (p12_any, False)
+
+    p3_ambig = (len(contact_p3) + len(group_p3)) > 1 or len(most_used_p3) > 1
+    ws_ambig = (len(contact_ws) + len(group_ws)) > 1 or len(most_used_ws) > 1
+    if p3_ambig or ws_ambig:
+        return (None, True)
+    p3_fallback = u_contact_p3 or u_group_p3 or u_most_p3
+    if p3_fallback is not None:
+        return (p3_fallback, False)
+
+    elided_fallback = (
+        None
+        if (
+            (len(contact_elided) + len(group_elided)) > 1
+            or len(most_used_elided) > 1
+        )
+        else (u_contact_elided or u_group_elided or u_most_elided)
+    )
+    return (elided_fallback, False)
+
+
+def _find_exact_match_in_entries(
+    entries: list[SearchEntry],
+    contact_name: str,
+    default_section: str | None = None,
+    expected_kind: Literal["contact", "group"] | None = None,
+    allow_most_used_fallback: bool = True,
+) -> Any | None:
+    matched, _ = _find_exact_match_in_entries_with_status(
+        entries,
+        contact_name,
+        default_section=default_section,
+        expected_kind=expected_kind,
+        allow_most_used_fallback=allow_most_used_fallback,
+    )
+    return matched
 
 
 def _summarize_search_candidates(
@@ -2183,6 +2274,7 @@ def scroll_popup_up(
 def _resolved_element_title(element: Any, fallback_name: str) -> str:
     cleaned_fallback = fallback_name.strip()
     raw = str(getattr(element, "text", "") or "").strip()
+    edges = getattr(element, "emoji_edges", None)
     if raw:
         norm = _normalize_chat_title(raw) or raw
         if (
@@ -2199,31 +2291,95 @@ def _resolved_element_title(element: Any, fallback_name: str) -> str:
             and _row_matches_elided_request(norm, cleaned_fallback)
         ):
             return cleaned_fallback
-        return norm
+        return canonicalize_chat_title(
+            norm, requested_name=cleaned_fallback, edges=edges
+        )
     return cleaned_fallback
 
 
-def _select_contact_from_search_results(
+def _merge_search_candidates_dedup(
+    entries: list[SearchEntry],
+    default_sec: str | None,
+    aggregated_contacts: list[str],
+    aggregated_groups: list[str],
+    seen_contact_stems: set[str],
+    seen_group_stems: set[str],
+) -> None:
+    """
+    Append candidate titles from `entries`, keeping distinct same-frame rows separate
+    while deduplicating cross-frame emoji-OCR drift variants of the same row.
+    """
+    headers = _build_section_headers(entries)
+    frame_contact_stems: dict[str, int] = {}
+    frame_group_stems: dict[str, int] = {}
+    for entry in entries:
+        if entry.is_header or entry.is_view_all:
+            continue
+        sec = _classify_section(entry, headers, default_section=default_sec)
+        skey = emoji_stem_collision_key(entry.text, edges=entry.emoji_edges)
+        if skey is None:
+            continue
+        if sec in ("Contacts", "Most used"):
+            frame_contact_stems[skey] = frame_contact_stems.get(skey, 0) + 1
+        elif sec == "Group Chats":
+            frame_group_stems[skey] = frame_group_stems.get(skey, 0) + 1
+
+    new_c_stems: set[str] = set()
+    new_g_stems: set[str] = set()
+    for entry in entries:
+        if entry.is_header or entry.is_view_all:
+            continue
+        sec = _classify_section(entry, headers, default_section=default_sec)
+        skey = emoji_stem_collision_key(entry.text, edges=entry.emoji_edges)
+        if sec in ("Contacts", "Most used"):
+            multi_same_frame = skey is not None and frame_contact_stems.get(skey, 0) > 1
+            if skey is not None and not multi_same_frame and skey in seen_contact_stems:
+                continue
+            disp = (
+                entry.text.strip()
+                if multi_same_frame
+                else (canonicalize_chat_title(entry.text, edges=entry.emoji_edges) or entry.text.strip())
+            )
+            if disp and disp not in aggregated_contacts:
+                aggregated_contacts.append(disp)
+            if skey is not None and not multi_same_frame:
+                new_c_stems.add(skey)
+        elif sec == "Group Chats":
+            multi_same_frame = skey is not None and frame_group_stems.get(skey, 0) > 1
+            if skey is not None and not multi_same_frame and skey in seen_group_stems:
+                continue
+            disp = (
+                entry.text.strip()
+                if multi_same_frame
+                else (canonicalize_chat_title(entry.text, edges=entry.emoji_edges) or entry.text.strip())
+            )
+            if disp and disp not in aggregated_groups:
+                aggregated_groups.append(disp)
+            if skey is not None and not multi_same_frame:
+                new_g_stems.add(skey)
+    seen_contact_stems.update(new_c_stems)
+    seen_group_stems.update(new_g_stems)
+
+
+def _select_contact_from_search_results_ex(
     contact_name: str,
     expected_kind: Literal["contact", "group"] | None = None,
-) -> tuple[str | None, dict[str, list[str]]]:
+    *,
+    require_emoji_evidence: bool = False,
+) -> tuple[str | None, dict[str, list[str]], bool]:
     """
-    Select an exact match from WeChat's global search popover, preferring Contacts
-    over Group Chats (or filtering by `expected_kind`) and preserving section context.
-
-    When `expected_kind` is specified, explicit `Contacts` / `Group Chats` sections
-    (including `View All(...)` expansion) are checked before falling back to an
-    unambiguous `Most used` / `最常使用` entry so same-named frequent groups/contacts
-    never preempt the explicitly requested chat kind.
-
-    Returns `(matched_chat_title_or_none, candidates)`.
+    Extended `_select_contact_from_search_results` returning
+    `(matched_chat_title_or_none, candidates, saw_ambiguous_collision)`.
     """
     search_list = get_search_list()
 
     aggregated_contacts: list[str] = []
     aggregated_groups: list[str] = []
+    seen_contact_stems: set[str] = set()
+    seen_group_stems: set[str] = set()
     explicit_opposite: set[str] = set()
     target_section_hits = 0
+    saw_ambiguous = False
     opposite_sec = "Group Chats" if expected_kind == "contact" else "Contacts"
     wanted_sec = "Contacts" if expected_kind == "contact" else "Group Chats"
     expanded_sections: set[str] = set()
@@ -2251,49 +2407,98 @@ def _select_contact_from_search_results(
                         explicit_opposite.add(e_txt)
                     elif e_sec == wanted_sec and (
                         is_same_chat_name(
-                            e_txt, contact_name, allow_file_transfer_alias=False
+                            e_txt,
+                            contact_name,
+                            allow_file_transfer_alias=False,
+                            current_edges=e.emoji_edges,
                         )
                         or _row_matches_elided_request(e_txt, contact_name)
                     ):
                         nonlocal target_section_hits
                         target_section_hits += 1
-        partial = _summarize_search_candidates(entries, default_section=default_sec)
-        for name in partial["contacts"]:
-            if name not in aggregated_contacts:
-                aggregated_contacts.append(name)
-        for name in partial["group_chats"]:
-            if name not in aggregated_groups:
-                aggregated_groups.append(name)
+        _merge_search_candidates_dedup(
+            entries,
+            default_sec,
+            aggregated_contacts,
+            aggregated_groups,
+            seen_contact_stems,
+            seen_group_stems,
+        )
+
+    def _has_unexpanded_view_all(
+        entries: list[SearchEntry], default_sec: str | None
+    ) -> bool:
+        hdrs = _build_section_headers(entries)
+        for e in entries:
+            if e.is_view_all:
+                sec = _classify_section(e, hdrs, default_section=default_sec)
+                if sec in target_sections and sec not in expanded_sections:
+                    return True
+        return False
 
     entries = _collect_search_entries(search_list)
     top_sec, bottom_sec = _resolve_frame_sections(entries, seen_sections, None)
     update_candidates(entries, top_sec)
-    element = _find_exact_match_in_entries(
+    # Try P1/P2 strict match immediately; defer P3/P4 if View All(...) can still reveal a 2nd sibling.
+    p12_el, _ = _find_exact_match_in_entries_with_status(
         entries,
         contact_name,
         default_section=top_sec,
         expected_kind=expected_kind,
         allow_most_used_fallback=not strict_section_first,
+        allow_fuzzy_stems=False,
+        require_emoji_evidence=require_emoji_evidence,
     )
-    if element is not None:
+    if p12_el is not None:
         logger.info("Found exact match for %s in initial search results", contact_name)
-        click_element_center(element)
-        return _resolved_element_title(element, contact_name), {
-            "contacts": aggregated_contacts[:15],
-            "group_chats": aggregated_groups[:15],
-        }
+        click_element_center(p12_el)
+        return (
+            _resolved_element_title(p12_el, contact_name),
+            {
+                "contacts": aggregated_contacts[:15],
+                "group_chats": aggregated_groups[:15],
+            },
+            False,
+        )
 
-    top_most_used_el = (
-        _find_exact_match_in_entries(
+    if not _has_unexpanded_view_all(entries, top_sec):
+        p34_el, amb0 = _find_exact_match_in_entries_with_status(
+            entries,
+            contact_name,
+            default_section=top_sec,
+            expected_kind=expected_kind,
+            allow_most_used_fallback=not strict_section_first,
+            allow_fuzzy_stems=True,
+            require_emoji_evidence=require_emoji_evidence,
+        )
+        if amb0:
+            saw_ambiguous = True
+        elif p34_el is not None:
+            logger.info("Found unique stem/elided match for %s in initial search results", contact_name)
+            click_element_center(p34_el)
+            return (
+                _resolved_element_title(p34_el, contact_name),
+                {
+                    "contacts": aggregated_contacts[:15],
+                    "group_chats": aggregated_groups[:15],
+                },
+                False,
+            )
+
+    top_most_used_el, top_mu_amb = (
+        _find_exact_match_in_entries_with_status(
             entries,
             contact_name,
             default_section=top_sec,
             expected_kind=expected_kind,
             allow_most_used_fallback=True,
+            require_emoji_evidence=require_emoji_evidence,
         )
         if strict_section_first
-        else None
+        else (None, False)
     )
+    if top_mu_amb:
+        saw_ambiguous = True
 
     # Anchor top-of-scroll default to the topmost known section in case expanding clips y=0.
     prev_bottom_section = seen_sections[0] if seen_sections else None
@@ -2310,24 +2515,31 @@ def _select_contact_from_search_results(
                 entries, seen_sections, prev_bottom_section
             )
             update_candidates(entries, top_sec)
-            element = _find_exact_match_in_entries(
+            element, amb_exp = _find_exact_match_in_entries_with_status(
                 entries,
                 contact_name,
                 default_section=top_sec,
                 expected_kind=expected_kind,
                 allow_most_used_fallback=not strict_section_first,
+                require_emoji_evidence=require_emoji_evidence,
             )
-            if element is not None:
+            if amb_exp:
+                saw_ambiguous = True
+            elif element is not None and not saw_ambiguous:
                 logger.info(
-                    "Found exact match for %s after expanding %s",
+                    "Found match for %s after expanding %s",
                     contact_name,
                     sec,
                 )
                 click_element_center(element)
-                return _resolved_element_title(element, contact_name), {
-                    "contacts": aggregated_contacts[:15],
-                    "group_chats": aggregated_groups[:15],
-                }
+                return (
+                    _resolved_element_title(element, contact_name),
+                    {
+                        "contacts": aggregated_contacts[:15],
+                        "group_chats": aggregated_groups[:15],
+                    },
+                    False,
+                )
 
     center = get_list_center(search_list)
     last_signature: tuple[tuple[str, float], ...] | None = None
@@ -2345,7 +2557,6 @@ def _select_contact_from_search_results(
             )
             update_candidates(entries, top_sec)
 
-            # If Group Chats (or Contacts) View All scrolled into view later, expand and refresh immediately.
             expanded_now = False
             for sec in target_sections:
                 if sec not in expanded_sections and _expand_section_in_entries(
@@ -2368,23 +2579,30 @@ def _select_contact_from_search_results(
                 last_signature = None
                 stable = 0
 
-            element = _find_exact_match_in_entries(
+            element, amb_sc = _find_exact_match_in_entries_with_status(
                 entries,
                 contact_name,
                 default_section=top_sec,
                 expected_kind=expected_kind,
                 allow_most_used_fallback=not strict_section_first,
+                require_emoji_evidence=require_emoji_evidence,
             )
-            if element is not None:
+            if amb_sc:
+                saw_ambiguous = True
+            elif element is not None and not saw_ambiguous:
                 logger.info(
-                    "Found exact match for %s while scrolling search results",
+                    "Found match for %s while scrolling search results",
                     contact_name,
                 )
                 click_element_center(element)
-                return _resolved_element_title(element, contact_name), {
-                    "contacts": aggregated_contacts[:15],
-                    "group_chats": aggregated_groups[:15],
-                }
+                return (
+                    _resolved_element_title(element, contact_name),
+                    {
+                        "contacts": aggregated_contacts[:15],
+                        "group_chats": aggregated_groups[:15],
+                    },
+                    False,
+                )
 
         if not entries:
             break
@@ -2403,14 +2621,18 @@ def _select_contact_from_search_results(
         scrolled_steps += 1
 
     if top_most_used_el is not None and expected_kind is not None:
-        if target_section_hits > 1 or any(
-            is_same_chat_name(opp, contact_name, allow_file_transfer_alias=False)
-            or _row_matches_elided_request(opp, contact_name)
-            for opp in explicit_opposite
+        if (
+            saw_ambiguous
+            or target_section_hits > 1
+            or any(
+                is_same_chat_name(opp, contact_name, allow_file_transfer_alias=False)
+                or _row_matches_elided_request(opp, contact_name)
+                for opp in explicit_opposite
+            )
         ):
             top_most_used_el = None
 
-    if top_most_used_el is not None:
+    if top_most_used_el is not None and not saw_ambiguous:
         live_most_used = top_most_used_el
         if scrolled_steps > 0:
             prev_top_sig: tuple[tuple[str, float], ...] | None = None
@@ -2424,13 +2646,17 @@ def _select_contact_from_search_results(
                     break
                 prev_top_sig = cur_top_sig
             top_entries = _collect_search_entries(search_list)
-            live_most_used = _find_exact_match_in_entries(
+            live_most_used, amb_top = _find_exact_match_in_entries_with_status(
                 top_entries,
                 contact_name,
                 default_section=None,
                 expected_kind=expected_kind,
                 allow_most_used_fallback=True,
+                require_emoji_evidence=require_emoji_evidence,
             )
+            if amb_top:
+                live_most_used = None
+                saw_ambiguous = True
         if live_most_used is not None:
             logger.info(
                 "Using unambiguous 'Most used' fallback for %s (expected_kind=%s)",
@@ -2438,21 +2664,39 @@ def _select_contact_from_search_results(
                 expected_kind,
             )
             click_element_center(live_most_used)
-            return _resolved_element_title(live_most_used, contact_name), {
-                "contacts": aggregated_contacts[:15],
-                "group_chats": aggregated_groups[:15],
-            }
+            return (
+                _resolved_element_title(live_most_used, contact_name),
+                {
+                    "contacts": aggregated_contacts[:15],
+                    "group_chats": aggregated_groups[:15],
+                },
+                False,
+            )
 
-    # Dismiss the search popover only if still open so active chat stays selected.
     dismiss_search_popup_if_open()
-    return None, {
-        "contacts": aggregated_contacts[:15],
-        "group_chats": aggregated_groups[:15],
-    }
+    return (
+        None,
+        {
+            "contacts": aggregated_contacts[:15],
+            "group_chats": aggregated_groups[:15],
+        },
+        saw_ambiguous,
+    )
+
+
+def _select_contact_from_search_results(
+    contact_name: str,
+    expected_kind: Literal["contact", "group"] | None = None,
+) -> tuple[str | None, dict[str, list[str]]]:
+    matched, cands, _ = _select_contact_from_search_results_ex(
+        contact_name, expected_kind=expected_kind
+    )
+    return (matched, cands)
 
 
 _ORIG_FIND_CHAT_ELEMENT_BY_NAME = find_chat_element_by_name
 _ORIG_COLLECT_CHAT_ELEMENTS = collect_chat_elements
+_ORIG_SELECT_CONTACT_FROM_SEARCH_RESULTS = _select_contact_from_search_results
 
 
 def _match_scrollable_sidebar_target(
@@ -2485,6 +2729,7 @@ def _match_scrollable_sidebar_target(
 
     target_low = cleaned.casefold()
     emoji_hits: list[tuple[str, ScreenTarget]] = []
+    p3_hits: list[tuple[str, ScreenTarget]] = []
     elided_hits: list[tuple[str, ScreenTarget]] = []
     for title, el in targets.items():
         t_low = title.strip().casefold()
@@ -2493,12 +2738,20 @@ def _match_scrollable_sidebar_target(
                 return title, el
             if target_low in FILE_TRANSFER_NAMES and t_low in FILE_TRANSFER_NAMES:
                 return title, el
-            if matches_emoji_ocr_chat_title(title, cleaned):
+            if matches_emoji_ocr_chat_title(el.text or title, cleaned):
                 emoji_hits.append((title, el))
+            elif allow_elided and matches_emoji_ocr_noise_stem(
+                el.text or title, cleaned, cand_edges=el.emoji_edges
+            ):
+                p3_hits.append((title, el))
         if allow_elided and _row_matches_elided_request(title, cleaned):
             elided_hits.append((title, el))
     if len(emoji_hits) == 1:
         return emoji_hits[0]
+    if len(p3_hits) == 1:
+        return p3_hits[0]
+    if len(p3_hits) > 1:
+        return None
     if len(elided_hits) == 1:
         return elided_hits[0]
     return None
@@ -2547,14 +2800,24 @@ def _click_and_verify_sidebar_target(
                         click_screen_point(element.screen_x, element.screen_y)
                 return None
             saw_open_pane = True
-            hdr = (extract_chat_title_from_header(s_chk, lay_chk.chat_header) or "").strip()
+            canon_hdr, _, raw_hdr, hdr_edges = (
+                extract_chat_title_count_and_edges_from_header(
+                    s_chk, lay_chk.chat_header
+                )
+            )
+            hdr = (canon_hdr or "").strip()
+            eff_raw_hdr = (raw_hdr or hdr).strip()
             last_seen_hdr = hdr
-            if not hdr:
+            if not eff_raw_hdr:
                 return resolved_sidebar
-            if is_same_chat_name(hdr, chat_name) or _row_matches_elided_request(
-                hdr, chat_name
+            if (
+                is_same_chat_name(eff_raw_hdr, chat_name, current_edges=hdr_edges)
+                or (hdr and is_same_chat_name(hdr, chat_name, current_edges=hdr_edges))
+                or _row_matches_elided_request(eff_raw_hdr, chat_name)
             ):
-                return hdr
+                return canonicalize_chat_title(
+                    eff_raw_hdr, requested_name=chat_name, edges=hdr_edges
+                ) or hdr
             if not retried_focus_click:
                 retried_focus_click = True
                 with target_window_context(target_ctx[0], target_ctx[1]):
@@ -2601,7 +2864,10 @@ def _open_chat_via_background_sidebar_scroll(
     top_elided_rows = [
         row
         for row in rows0
-        if _row_matches_elided_request(row.chat_name, chat_name)
+        if _row_matches_elided_request(row.raw_ocr_title or row.chat_name, chat_name)
+        or matches_emoji_ocr_noise_stem(
+            row.raw_ocr_title or row.chat_name, chat_name, cand_edges=row.emoji_edges
+        )
     ]
     if _is_sidebar_bottom_visible(snapshot.image_1x, sb, rows0):
         if len(top_elided_rows) == 1 and (
@@ -2695,7 +2961,14 @@ def _open_chat_via_background_sidebar_scroll(
                     frame_elided = [
                         row.screen_target
                         for row in frame_rows
-                        if _row_matches_elided_request(row.chat_name, chat_name)
+                        if _row_matches_elided_request(
+                            row.raw_ocr_title or row.chat_name, chat_name
+                        )
+                        or matches_emoji_ocr_noise_stem(
+                            row.raw_ocr_title or row.chat_name,
+                            chat_name,
+                            cand_edges=row.emoji_edges,
+                        )
                     ]
                     if len(frame_elided) > 1:
                         saw_ambiguous_elided = True
@@ -2825,25 +3098,64 @@ def open_chat_for_contact(
 
     logger.info("Chat %r not used from sidebar, using global search", chat_name)
     search_pid = _get_running_wechat_pid(required=False)
+    use_ex = (
+        _select_contact_from_search_results is _ORIG_SELECT_CONTACT_FROM_SEARCH_RESULTS
+    )
     with require_foreground_session(
         search_pid,
         reason="global_search_popup",
         extra={"chat_name": chat_name},
     ):
-        focus_and_type_search(search_query_for_chat_name(chat_name))
+        initial_queries = build_search_queries_for_chat_name(
+            chat_name, zero_candidates_on_first=False
+        )
+        first_q = initial_queries[0][0] if initial_queries else search_query_for_chat_name(chat_name)
+        focus_and_type_search(first_q)
 
         try:
-            matched_title, candidates = _select_contact_from_search_results(
-                chat_name, expected_kind=expected_kind
-            )
+            if use_ex:
+                matched_title, candidates, saw_amb = _select_contact_from_search_results_ex(
+                    chat_name, expected_kind=expected_kind, require_emoji_evidence=False
+                )
+            else:
+                matched_title, candidates = _select_contact_from_search_results(
+                    chat_name, expected_kind=expected_kind
+                )
+                saw_amb = False
+
+            if matched_title is None and not saw_amb and use_ex:
+                zero_first = not (
+                    candidates.get("contacts") or candidates.get("group_chats")
+                )
+                fb_queries = build_search_queries_for_chat_name(
+                    chat_name, zero_candidates_on_first=zero_first
+                )[1:]
+                for fb_q, req_ev in fb_queries:
+                    dismiss_search_popup_if_open()
+                    time.sleep(0.12)
+                    focus_and_type_search(fb_q)
+                    matched_title, fb_cands, fb_amb = _select_contact_from_search_results_ex(
+                        chat_name,
+                        expected_kind=expected_kind,
+                        require_emoji_evidence=req_ev,
+                    )
+                    for k_sec in ("contacts", "group_chats"):
+                        for c_item in fb_cands.get(k_sec, []):
+                            if c_item not in candidates[k_sec]:
+                                candidates[k_sec].append(c_item)
+                        candidates[k_sec] = candidates[k_sec][:15]
+                    if fb_amb:
+                        saw_amb = True
+                        break
+                    if matched_title is not None:
+                        break
+
             if (
                 matched_title is None
+                and not saw_amb
                 and expected_kind is None
                 and chat_name.strip().lower() in FILE_TRANSFER_NAMES
             ):
-                # In WeChat 4.2 global search, multi-word 'File Transfer' can omit the
-                # 'Features' section when group/history matches exist, and localized builds
-                # index either 'File' ('Features -> File Transfer') or '文件传输助手'.
                 for alt_query in ("File", "文件传输助手"):
                     if alt_query.lower() == chat_name.strip().lower():
                         continue
@@ -2853,20 +3165,36 @@ def open_chat_for_contact(
                     matched_title, _ = _select_contact_from_search_results(chat_name)
                     if matched_title is not None:
                         break
+
             if matched_title is not None:
                 logger.info("Opened chat for %s via search results", chat_name)
                 time.sleep(0.4)
-                if (
-                    split_elided_chat_prefix(matched_title)[1]
-                    and is_live_wechat_pid(search_pid)
-                ):
+                if is_live_wechat_pid(search_pid):
                     try:
                         live_hdr = get_current_chat_name()
                         if live_hdr:
-                            matched_title = live_hdr
+                            matched_title = canonicalize_chat_title(
+                                live_hdr, requested_name=chat_name
+                            ) or live_hdr
                     except Exception:  # noqa: BLE001
                         pass
                 return {"chat_name": matched_title}
+
+            if saw_amb:
+                amb_msg = (
+                    f"Multiple chats match {chat_name!r} after stripping emoji/OCR noise. "
+                    "Pass the full Unicode emoji name or set a distinct remark to disambiguate."
+                )
+                logger.warning(
+                    "open_chat_for_contact(%s) detected ambiguous sibling chats",
+                    chat_name,
+                )
+                return {
+                    "error": amb_msg,
+                    "error_code": "ambiguous_chat_match",
+                    "chat_name": chat_name,
+                    "candidates": candidates,
+                }
 
             error_msg = (
                 "Could not find an exact match for the requested chat name in "

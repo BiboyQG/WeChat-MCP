@@ -1337,16 +1337,28 @@ def _open_target_chat_with_kind(
         )
 
     pid = activate_wechat()
-    current = get_current_chat_name()
-    if current is not None and is_same_chat_name(current, cleaned):
-        return (pid, current)
+    from .wechat_accessibility import can_reuse_open_chat
+
+    ok_reuse, reused_title = can_reuse_open_chat(
+        cleaned, get_current_fn=get_current_chat_name
+    )
+    if ok_reuse and reused_title:
+        return (pid, reused_title)
 
     res = open_chat_for_contact(cleaned, expected_kind=expected_kind)
     if isinstance(res, dict) and res.get("error"):
+        err_code = str(res.get("error_code") or "chat_not_found")
+        err_msg = (
+            str(res.get("error"))
+            if err_code == "ambiguous_chat_match"
+            else (
+                f"No exact {expected_kind} match for {cleaned!r}. "
+                "Select an exact display name from `candidates` and retry."
+            )
+        )
         raise ChatInfoEditError(
-            "chat_not_found",
-            f"No exact {expected_kind} match for {cleaned!r}. "
-            "Select an exact display name from `candidates` and retry.",
+            err_code,
+            err_msg,
             extra={
                 "chat_name": cleaned,
                 "candidates": res.get("candidates", {"contacts": [], "group_chats": []}),

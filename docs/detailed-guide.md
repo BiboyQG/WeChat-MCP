@@ -123,7 +123,7 @@ Logging goes to two places:
 
 ## Tools
 
-The server exposes fourteen tools: six that read and eight that send, download, or edit.
+The server exposes fifteen tools: seven that read and eight that send, download, or edit.
 
 ### Conventions
 
@@ -154,7 +154,7 @@ with up to 15 candidates per category. Pick an exact display name from `candidat
 
 | Tools | `readOnlyHint` | `idempotentHint` | `openWorldHint` |
 | --- | --- | --- | --- |
-| `list_recent_chats`, `fetch_messages_by_chat`, `search_chat_messages`, `get_chat_info`, `read_moments` | true | true | false |
+| `list_recent_chats`, `fetch_messages_by_chat`, `search_chat_messages`, `search_chat_history`, `get_chat_info`, `read_moments` | true | true | false |
 | `read_chat_link` | true | true | true |
 | `download_chat_media` | false | false | false |
 | `edit_contact_info` | false | true | false |
@@ -309,6 +309,59 @@ Returns:
 ```
 
 `matches` are ordered newest to oldest within each session.
+
+### `search_chat_history`
+
+```text
+search_chat_history(chat_name: str | null = null,
+                    category: "all" | "files" | "media" | "links" | "music" | "mini_programs" | "channels" = "all",
+                    query: str | null = null,
+                    date_from: str | null = null, date_to: str | null = null,
+                    limit: int = 20, offset: int = 0) -> dict
+```
+
+Browses or filters a conversation's local history by date range (`YYYY-MM-DD`) and/or WeChat `Search Chat History` category tab (`files`, `media`, `links`, `music`, `mini_programs`, `channels`) without downloading attachments. Any search window or calendar popover it opens is closed in `finally`.
+
+Parameters:
+
+- `chat_name`: exact display name of the contact or group (emoji-bearing group titles and Vision OCR emoji lookalikes are matched and canonicalized to WeChat's true Unicode window title when available). Omit it to inspect whichever chat is currently open.
+- `category`: `"all"` (default), `"files"`, `"media"`, `"links"`, `"music"`, `"mini_programs"`, or `"channels"`.
+- `query`: optional search keyword. Omit it (`null`) to list all items matching `date_from`/`date_to` or `category`. With `category="media"`, searches text inside images (`"Search for Text in Images"`).
+- `date_from`, `date_to`: optional inclusive `"YYYY-MM-DD"` bounds. Pass identical `date_from` and `date_to` to inspect a single calendar day.
+- `limit` (`1..100`, default `20`), `offset` (`>= 0`, default `0`): non-overlapping pagination controls.
+
+Behavior:
+
+- **Zero-switch keyword fast path**: when `category == "all"` and `query` is non-empty, automatically uses WeChat's global `Search chat history` window without switching the main window's active chat or clearing unread badges (also supporting drawerless built-in sessions such as `"File Transfer"`).
+- **Per-chat category & date window**: when `category != "all"` or `query` is `null`, drives `<chat>`'s `Chat Info (...) -> Search Chat History` window (`UniqueChatSearchMsgWindow`) in background window-routed mode without stealing foreground focus. Opening a chat that is not currently active marks it read in WeChat.
+- **Native calendar jump (`"order": "oldest_first"`)**: when `category == "all"`, `query == null`, and `date_from` is set, drives WeChat's `Date` (`Select send date`) calendar picker to jump to the earliest active day in `[date_from, date_to]` (returning `items=[]` immediately when no day in range has messages) and scans forward chronologically (`oldest_first`) until passing `date_to`. All other modes scan in `"newest_first"` order.
+
+Returns:
+
+```text
+{
+  "ok": true,
+  "chat_name": str,               # true Unicode chat name when available
+  "category": "all" | "files" | "media" | "links" | "music" | "mini_programs" | "channels",
+  "query": str | null,
+  "date_from": str | null,
+  "date_to": str | null,
+  "order": "oldest_first" | "newest_first",
+  "items": [...],
+  "returned_count": int,
+  "offset": int,
+  "limit": int,
+  "has_more": bool,
+  "next_offset": int | null
+}
+```
+
+Item schemas by `category`:
+
+- `"all"`: `{"chat_name", "sender", "time", "date", "text"}`
+- `"files"`: `{"chat_name", "category": "files", "filename", "sender", "time", "date", "file_size", "size_bytes", "text"}`
+- `"links" | "music" | "mini_programs" | "channels"`: `{"chat_name", "category", "title", "source", "sender", "time", "date", "text"}`
+- `"media"`: `{"chat_name", "category": "media", "time_bucket", "bucket_date_range", "media_kind": "image" | "video", "duration"?, "text"}` (adds `"date_filter_granularity": "bucket"` on the top-level payload when `date_from` or `date_to` is active).
 
 ### `get_chat_info`
 

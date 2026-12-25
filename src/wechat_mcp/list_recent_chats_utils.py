@@ -11,6 +11,11 @@ from PIL import Image, ImageDraw
 import Quartz
 import Vision
 
+from .chat_title_utils import (
+    EmojiEdgeFlags,
+    canonicalize_chat_title,
+    detect_title_edge_emoji_pixels,
+)
 from .forwarded_messages_utils import ensure_main_window_frontmost
 from .logging_config import logger
 from .operation_monitor import (
@@ -98,6 +103,8 @@ class SidebarChatRow:
     has_draft: bool = False
     top_clipped: bool = False
     bottom_clipped: bool = False
+    raw_ocr_title: str = ""
+    emoji_edges: EmojiEdgeFlags = EmojiEdgeFlags()
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -1859,12 +1866,21 @@ def extract_sidebar_chat_rows(
         if not chat_name:
             continue
 
+        title_col_min = max(sidebar_list.x + 62.0, title_box.rect.x - 16.0)
+        title_col_max = min(sidebar_list.right - 10.0, title_box.rect.right + 24.0)
+        edges = detect_title_edge_emoji_pixels(
+            snapshot.image_1x,
+            title_box.rect,
+            col_min_x=title_col_min,
+            col_max_x=title_col_max,
+        )
         sx, sy = snapshot.rect_to_screen_center(title_box.rect)
         target = _wx_ax.ScreenTarget(
             screen_x=sx,
             screen_y=sy,
             local_rect=title_box.rect,
             text=chat_name,
+            emoji_edges=edges,
         )
         top_clipped = title_box.rect.y < sidebar_list.y + 12.0
         rows.append(
@@ -1874,6 +1890,8 @@ def extract_sidebar_chat_rows(
                 screen_target=target,
                 time=parsed_time,
                 top_clipped=top_clipped,
+                raw_ocr_title=chat_name,
+                emoji_edges=edges,
             )
         )
         row_preview_boxes.append([])
@@ -2402,6 +2420,22 @@ def inspect_recent_chats(
         usable = accumulated
     else:
         usable = [r for r in accumulated if not r.bottom_clipped] or accumulated
+
+    # Normalize unambiguous emoji-OCR noise on display titles after cross-frame stitching,
+    # keeping raw titles untouched if >=2 distinct rows in `usable` would collide.
+    cand_norm_titles = [
+        canonicalize_chat_title(r.chat_name, edges=r.emoji_edges) or r.chat_name
+        for r in usable
+    ]
+    norm_counts: dict[str, int] = {}
+    for nt in cand_norm_titles:
+        k = "".join(nt.split()).casefold()
+        if k:
+            norm_counts[k] = norm_counts.get(k, 0) + 1
+    for r, nt in zip(usable, cand_norm_titles):
+        k = "".join(nt.split()).casefold()
+        if nt != r.chat_name and norm_counts.get(k, 0) == 1:
+            r.chat_name = nt
 
     scanned_count = len(usable)
     filtered = [r for r in usable if r.unread] if unread_only else usable

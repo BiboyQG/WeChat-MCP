@@ -7,6 +7,11 @@ from typing import Any
 
 from PIL import Image
 
+from .chat_title_utils import (
+    EmojiEdgeFlags,
+    canonicalize_chat_title,
+    detect_title_edge_emoji_pixels,
+)
 from .edit_chat_info_utils import (
     ChatInfoEditError,
     OpenedDrawer,
@@ -783,6 +788,7 @@ def _collect_group_chat_info(
         "group_remark": [],
         "my_alias_in_group": [],
     }
+    group_name_edges = EmojiEdgeFlags()
     sec_seen: set[str] = set()
     sec_closed: set[str] = set()
     seen_order: list[str] = []
@@ -994,6 +1000,7 @@ def _collect_group_chat_info(
         top_clip_guard_y = (d_rect.y + 54.0) if has_top_hdr else (d_rect.y + 10.0)
 
         def _commit_chunks(is_bottom_frame: bool) -> None:
+            nonlocal group_name_edges
             for sec_key, items, closed_by_next in frame_chunks:
                 if sec_key in sec_closed:
                     continue
@@ -1012,6 +1019,13 @@ def _collect_group_chat_info(
                     ):
                         continue
                     filtered_texts.append(txt_item)
+                    if sec_key == "group_name" and not group_name_edges.any_emoji:
+                        group_name_edges = detect_title_edge_emoji_pixels(
+                            snap.image_1x,
+                            box_item.rect,
+                            col_min_x=d_rect.x + 12.0,
+                            col_max_x=d_rect.right - 16.0,
+                        )
                 _append_non_overlapping_lines(sec_lines[sec_key], filtered_texts)
                 if closed_by_next or is_bottom_frame:
                     sec_closed.add(sec_key)
@@ -1129,6 +1143,12 @@ def _collect_group_chat_info(
         else (sec_lines["group_name"][0] if sec_lines["group_name"] else None)
     )
     group_name = _clean_single_line_value(raw_gname, _GROUP_NAME_PLACEHOLDERS)
+    if group_name:
+        group_name = canonicalize_chat_title(
+            group_name,
+            requested_name=resolved_chat,
+            edges=group_name_edges,
+        ) or group_name
     group_notice = _clean_multiline_value(
         sec_lines["group_notice"], _GROUP_NOTICE_PLACEHOLDERS
     )
@@ -1728,6 +1748,10 @@ def get_chat_info_for_open_chat(
             )
 
     chat_title = hdr_title or (resolved_chat.strip() if resolved_chat else None)
+    if chat_title and resolved_chat:
+        chat_title = canonicalize_chat_title(
+            chat_title, requested_name=resolved_chat
+        ) or chat_title
     if not chat_title and existing is None:
         raise ChatInfoEditError(
             "no_active_chat",

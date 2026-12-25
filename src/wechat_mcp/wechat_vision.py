@@ -56,6 +56,13 @@ CHAT_HISTORY_WINDOW_TITLE_RE = re.compile(
     r"^(?:(?:Group\s+)?Chat\s+History(?:\s+for\s+.+)?|(?:.+的)?聊天[记記][录錄])$",
     re.IGNORECASE,
 )
+PER_CHAT_SEARCH_WINDOW_TITLE_RE = re.compile(
+    r"^(?:"
+    r"Chat\s+history\s+(?:of|with)\s+[\"“](?P<en_name>.+)[\"”]\s*(?:[（(]\s*(?P<en_cnt>\d+)\s*[)）])?"
+    r"|(?:[与與]\s*)?[\"“「『](?P<zh_name>.+)[\"”」』](?:\s*[（(]\s*(?P<zh_cnt1>\d+)\s*[)）])?\s*的\s*聊天[记記][录錄]\s*(?:[（(]\s*(?P<zh_cnt2>\d+)\s*[)）])?"
+    r")$",
+    re.IGNORECASE,
+)
 AUX_PREVIEW_WINDOW_TITLE_RE = re.compile(
     r"^(?:WeChat|Weixin|微信)\s*\((?:Window|窗口|視窗)\)$",
     re.IGNORECASE,
@@ -66,10 +73,43 @@ SESSION_PICKER_WINDOW_TITLE_RE = re.compile(
 )
 
 
+def parse_per_chat_search_window_title(title: str) -> tuple[str, int | None] | None:
+    """
+    Parse a WeChat per-chat `Search Chat History` (`UniqueChatSearchMsgWindow`) title
+    such as `'Chat history of "♿FinNLP@ACL♿"(5)'`, `'Chat history with "Leo"'`, or
+    `'“相亲相爱一家人☺️”的聊天记录'`, returning `(true_unicode_chat_name, member_count)`.
+    """
+    cleaned = title.strip()
+    if not cleaned:
+        return None
+    m = PER_CHAT_SEARCH_WINDOW_TITLE_RE.match(cleaned)
+    if m is None:
+        return None
+    raw_name = (m.group("en_name") or m.group("zh_name") or "").strip()
+    if not raw_name:
+        return None
+    cnt_raw = m.group("en_cnt") or m.group("zh_cnt1") or m.group("zh_cnt2")
+    cnt = int(cnt_raw) if cnt_raw is not None else None
+    return (raw_name, cnt)
+
+
+def is_per_chat_search_window_title(title: str) -> bool:
+    """Return True when `title` belongs to a per-chat `Search Chat History` window."""
+    cleaned = " ".join(title.strip().split())
+    if not cleaned:
+        return False
+    return (
+        cleaned in UNIQUE_CHAT_SEARCH_WINDOW_TITLES
+        or parse_per_chat_search_window_title(title) is not None
+    )
+
+
 def is_chat_history_window_title(title: str) -> bool:
     """Return True when `title` matches a WeChat forwarded `Chat History` / `Group Chat History` / `聊天记录` viewer window."""
     cleaned = title.strip()
-    return bool(cleaned) and bool(CHAT_HISTORY_WINDOW_TITLE_RE.match(cleaned))
+    if not cleaned or is_per_chat_search_window_title(cleaned):
+        return False
+    return bool(CHAT_HISTORY_WINDOW_TITLE_RE.match(cleaned))
 
 
 def is_aux_preview_window_title(title: str) -> bool:
@@ -87,7 +127,7 @@ def is_session_picker_window_title(title: str) -> bool:
 def is_search_msg_window_title(title: str, *, case_insensitive: bool = False) -> bool:
     """Return True when `title` matches WeChat's standalone `Search chat history` (`SearchMsgWindow`) title."""
     cleaned = " ".join(title.strip().split())
-    if not cleaned or cleaned in UNIQUE_CHAT_SEARCH_WINDOW_TITLES:
+    if not cleaned or is_per_chat_search_window_title(cleaned):
         return False
     if cleaned in SEARCH_MSG_WINDOW_TITLES:
         return True
@@ -102,6 +142,7 @@ def is_excluded_main_window_title(title: str) -> bool:
     cleaned = title.strip()
     return (
         cleaned in EXCLUDED_MAIN_WINDOW_TITLES
+        or is_per_chat_search_window_title(cleaned)
         or is_chat_history_window_title(cleaned)
         or is_aux_preview_window_title(cleaned)
         or is_search_msg_window_title(cleaned)

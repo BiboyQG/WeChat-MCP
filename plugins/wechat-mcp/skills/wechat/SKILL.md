@@ -3,8 +3,10 @@ name: wechat
 description: >-
   Automate WeChat 4.x on macOS via the wechat-mcp MCP tools: inspect active and
   recent chats, summarize or search chat history with non-overlapping offset
-  pagination, download chat or forwarded-bundle images and file attachments
-  locally for direct inspection, extract full URLs and rendered article text
+  pagination, filter chat history by date range or category (files, media,
+  links, music, mini programs, channels), download chat or forwarded-bundle
+  images and file attachments locally for direct inspection, extract full URLs
+  and rendered article text
   from rich link share cards, draft or send natural multi-bubble, quoted, or
   file/image IM replies, forward messages/media/cards to contacts or groups
   with dry-run confirmation, triage unread or priority chats, inspect or edit
@@ -28,6 +30,7 @@ Drive WeChat for Mac (`4.x+`, English or Simplified Chinese UI, Dark or Light Mo
 ## 2. Non-Overlapping Pagination, Search & Summarization
 
 - **Search local chat history without clearing unread badges**: Call `search_chat_messages(query="...", chat_name=None, limit=20, offset=0, max_chats=5)` whenever looking for a keyword, link, invoice, topic, or decision across all chats (`chat_name=None`) or inside a specific conversation (`chat_name="..."`). It drives WeChat's standalone `Search chat history` window in 100% read-only mode without switching the active chat or clearing unread red badges, returning `matched_chats` summaries plus `matches` (`[{"chat_name", "sender", "time", "text"}]`) with `"order": "newest_first"` (reverse chronological — opposite to `fetch_messages_by_chat`'s `oldest -> newest`!). Pass `max_chats=0` for a fast session-only index, or pass `chat_name="..."` with `offset=next_offset` to paginate deeper matches in one chat; only call `fetch_messages_by_chat` afterward if you need chronological messages surrounding a hit.
+- **Filter a chat's history by date range or category (`files`, `media`, `links`, `music`, `mini_programs`, `channels`)**: Call `search_chat_history(chat_name=..., category="all" | "files" | "media" | "links" | "music" | "mini_programs" | "channels", query=..., date_from="YYYY-MM-DD", date_to="YYYY-MM-DD", limit=20, offset=0)` to list all messages sent on a specific day or date range (`query=None`, returning `"order": "oldest_first"`) or to list shared files, media thumbnails, links, music, mini programs, or Channels cards (`"order": "newest_first"`, optionally combined with `query` or `date_from`/`date_to`) without downloading files upfront. Pair hits with `download_chat_media(query=filename)` or `read_chat_link(query=title)` when full content is needed.
 - **Never re-fetch newer messages**: Start with `fetch_messages_by_chat(chat_name=..., limit=50, offset=0)`. If `has_more` is `true` and older context is needed (for history search, action-item extraction, or relationship/topic summaries), call again with `offset=next_offset` (e.g., `limit=50, offset=50`, then `offset=100`) instead of increasing `limit`.
 - **Interpret visual records accurately**:
   - `sender` is `"ME"`, `"OTHER"`, or `"UNKNOWN"` (centered system cards or service-account notifications). In group chats where member nicknames are displayed above bubbles, `"OTHER"` messages also include sparse `"sender_name": str` (omitted in 1:1 chats, `"ME"` / `"UNKNOWN"` records, or when group nicknames are hidden). Messages preceded by a WeChat canvas timestamp divider (e.g., `"Yesterday 19:42"`, `"昨天 23:54"`, `"14:20"`) also include sparse `"time": str`.

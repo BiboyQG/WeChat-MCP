@@ -523,8 +523,15 @@ def _poll_opened_album_window(
             if wid == main_wid:
                 continue
             if wid not in pre_wids:
+                from .wechat_vision import (
+                    is_per_chat_search_window_title,
+                    is_search_msg_window_title,
+                )
+
                 if (
                     not is_chat_history_window_title(w["title"])
+                    and not is_per_chat_search_window_title(w["title"])
+                    and not is_search_msg_window_title(w["title"])
                     and w["title"] not in MAIN_WINDOW_TITLES
                     and w["bounds"].width >= 340.0
                     and w["bounds"].height >= 340.0
@@ -1141,12 +1148,18 @@ def open_moments_session(
                     f"{chat_name!r} matched a group chat; Moments albums are only available for individual contacts.",
                     extra={"chat_name": chat_name, "actual_chat_type": "group"},
                 )
-            raise MomentsError(
-                "chat_not_found",
-                (
+            err_code = str(open_res.get("error_code") or "chat_not_found")
+            err_msg = (
+                str(open_res.get("error"))
+                if err_code == "ambiguous_chat_match"
+                else (
                     f"No exact contact match for {chat_name!r}. "
                     "Select an exact 1-on-1 contact name from `candidates` and retry."
-                ),
+                )
+            )
+            raise MomentsError(
+                err_code,
+                err_msg,
                 extra={"chat_name": chat_name, "candidates": cands},
             )
 

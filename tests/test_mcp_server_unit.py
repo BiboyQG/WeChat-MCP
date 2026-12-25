@@ -323,6 +323,7 @@ def test_mcp_v2_tools_annotations_schemas_and_ergonomics(
                 "list_recent_chats",
                 "fetch_messages_by_chat",
                 "search_chat_messages",
+                "search_chat_history",
                 "get_chat_info",
                 "download_chat_media",
                 "read_chat_link",

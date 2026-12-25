@@ -22,6 +22,13 @@ import Quartz
 
 from . import wechat_accessibility as _wx_ax
 from . import wechat_vision as _wx_vis
+from .chat_title_utils import (
+    EmojiEdgeFlags,
+    build_search_queries_for_chat_name,
+    canonicalize_chat_title,
+    detect_title_edge_emoji_pixels,
+    matches_emoji_ocr_noise_stem,
+)
 from .fetch_messages_by_chat_utils import unwrap_bubble_lines
 from .forwarded_messages_utils import (
     ForwardedSubMessage,
@@ -60,6 +67,7 @@ from .wechat_vision import (
     compute_region_signature,
     compute_row_profile,
     estimate_vertical_shift,
+    is_per_chat_search_window_title,
     is_primary_text_box,
     is_search_msg_window_title,
     signatures_match,
@@ -188,6 +196,7 @@ class SearchLeftChatRow:
     time: str | None = None
     preview: str | None = None
     is_selected: bool = False
+    emoji_edges: EmojiEdgeFlags = EmojiEdgeFlags()
 
     def to_summary_dict(self, returned_count: int | None = None) -> dict[str, Any]:
         payload: dict[str, Any] = {"chat_name": self.chat_name}
@@ -273,11 +282,12 @@ def is_matching_search_chat_name(
     target_name: str,
     *,
     allow_elided_prefix: bool = False,
+    row_edges: EmojiEdgeFlags | None = None,
 ) -> bool:
     """
     Compare a left-pane or `Cmd+F` chat title against `target_name` case-insensitively,
     stripping optional trailing group member counts (`(12)`) and aliasing `File Transfer`
-    (plus optional narrow-pane elided-prefix matching when `allow_elided_prefix=True`).
+    (plus optional narrow-pane elided-prefix / emoji-OCR stem matching when `allow_elided_prefix=True`).
     """
     if not row_title:
         return False
@@ -288,7 +298,21 @@ def is_matching_search_chat_name(
     _, row_elided = _wx_ax.split_elided_chat_prefix(norm_row)
     _, tgt_elided = _wx_ax.split_elided_chat_prefix(norm_tgt)
     if not row_elided and not tgt_elided:
-        return _wx_ax.is_same_chat_name(norm_row, norm_tgt)
+        if (
+            norm_row.casefold() == norm_tgt.casefold()
+            or _wx_ax.matches_emoji_ocr_chat_title(norm_row, norm_tgt)
+            or _wx_ax.matches_emoji_ocr_chat_title(norm_tgt, norm_row)
+            or (
+                norm_row.casefold() in _wx_ax.FILE_TRANSFER_NAMES
+                and norm_tgt.casefold() in _wx_ax.FILE_TRANSFER_NAMES
+            )
+        ):
+            return True
+        if allow_elided_prefix and matches_emoji_ocr_noise_stem(
+            norm_row, norm_tgt, cand_edges=row_edges
+        ):
+            return True
+        return False
     if not allow_elided_prefix:
         return False
     if row_elided and tgt_elided and _wx_ax._same_elided_literal(norm_row, norm_tgt):
@@ -930,6 +954,12 @@ def parse_search_msg_left_rows(
             left_list.bottom - 12.0,
             max(left_list.y + 12.0, min(card_y0 + 26.0, line_rect.center[1] + 8.0)),
         )
+        row_edges = detect_title_edge_emoji_pixels(
+            image_1x,
+            line_rect,
+            col_min_x=text_x0,
+            col_max_x=max(text_x0 + 16.0, ts_min_x if ts_text else (left_list.right - 14.0)),
+        )
         rows.append(
             SearchLeftChatRow(
                 chat_name=line_text,
@@ -937,6 +967,7 @@ def parse_search_msg_left_rows(
                 click_point=(safe_x, safe_y),
                 time=ts_text,
                 is_selected=False,
+                emoji_edges=row_edges,
             )
         )
         row_deltas.append(sel_delta)
@@ -1498,7 +1529,7 @@ def _find_matching_search_ax_window(
             ax_title = str(_wx_ax.ax_get(ax_win, kAXTitleAttribute) or "").strip()
             if (
                 ax_title in MAIN_WINDOW_TITLES
-                or ax_title in UNIQUE_CHAT_SEARCH_WINDOW_TITLES
+                or is_per_chat_search_window_title(ax_title)
                 or (
                     ax_title
                     and not is_search_msg_window_title(ax_title, case_insensitive=True)
@@ -1888,9 +1919,9 @@ def verify_chat_exists_zero_click(
     if not cleaned:
         return None, empty_candidates
 
-    current_chat = _wx_ax.get_current_chat_name()
-    if _wx_ax.is_same_chat_name(current_chat, cleaned) and current_chat is not None:
-        return current_chat, empty_candidates
+    ok_reuse, reused_chat = _wx_ax.can_reuse_open_chat(cleaned)
+    if ok_reuse and reused_chat is not None:
+        return reused_chat, empty_candidates
 
     try:
         recent = _wx_ax.inspect_recent_chats(limit=None, unread_only=False)
@@ -1901,17 +1932,16 @@ def verify_chat_exists_zero_click(
         ]
         for r_name in recent_names:
             if is_matching_search_chat_name(r_name, cleaned, allow_elided_prefix=False):
-                return r_name, empty_candidates
-        if _wx_ax.split_elided_chat_prefix(cleaned)[1]:
-            elided_recent = [
-                r_name
-                for r_name in recent_names
-                if is_matching_search_chat_name(
-                    r_name, cleaned, allow_elided_prefix=True
-                )
-            ]
-            if len(elided_recent) == 1:
-                return elided_recent[0], empty_candidates
+                return canonicalize_chat_title(r_name, requested_name=cleaned) or r_name, empty_candidates
+        fuzzy_recent = [
+            r_name
+            for r_name in recent_names
+            if is_matching_search_chat_name(
+                r_name, cleaned, allow_elided_prefix=True
+            )
+        ]
+        if len(fuzzy_recent) == 1:
+            return canonicalize_chat_title(fuzzy_recent[0], requested_name=cleaned) or fuzzy_recent[0], empty_candidates
     except Exception as exc:
         if find_wechat_operation_error(exc) is not None:
             raise
@@ -1922,17 +1952,101 @@ def verify_chat_exists_zero_click(
 
     aggregated_contacts: list[str] = []
     aggregated_groups: list[str] = []
+    seen_c_stems: set[str] = set()
+    seen_g_stems: set[str] = set()
+    saw_ambiguous = False
 
     def _merge_candidates(
         entries: list[_wx_ax.SearchEntry], default_sec: str | None
     ) -> None:
-        partial = _wx_ax._summarize_search_candidates(entries, default_section=default_sec)
-        for c_name in partial["contacts"]:
-            if c_name not in aggregated_contacts:
-                aggregated_contacts.append(c_name)
-        for g_name in partial["group_chats"]:
-            if g_name not in aggregated_groups:
-                aggregated_groups.append(g_name)
+        _wx_ax._merge_search_candidates_dedup(
+            entries,
+            default_sec,
+            aggregated_contacts,
+            aggregated_groups,
+            seen_c_stems,
+            seen_g_stems,
+        )
+
+    def _scan_once(query_txt: str, req_ev: bool) -> str | None:
+        nonlocal saw_ambiguous
+        _wx_ax.focus_and_type_search(query_txt)
+        search_list = _wx_ax.get_search_list(timeout=2.0)
+        seen_sections: list[str] = []
+        prev_bottom_sec: str | None = None
+        expanded_sections: set[str] = set()
+        last_sig: tuple[tuple[str, float], ...] | None = None
+        stable = 0
+        center = _wx_ax.get_list_center(search_list)
+
+        for _ in range(16):
+            check_cancelled()
+            entries = _wx_ax._collect_search_entries(search_list)
+            if not entries:
+                break
+            top_sec, bottom_sec = _wx_ax._resolve_frame_sections(
+                entries, seen_sections, prev_bottom_sec
+            )
+            _merge_candidates(entries, top_sec)
+
+            p12_el, _ = _wx_ax._find_exact_match_in_entries_with_status(
+                entries,
+                cleaned,
+                default_section=top_sec,
+                expected_kind=None,
+                allow_most_used_fallback=True,
+                allow_fuzzy_stems=False,
+                require_emoji_evidence=req_ev,
+            )
+            if p12_el is not None:
+                return _wx_ax._resolved_element_title(p12_el, cleaned)
+
+            expanded_now = False
+            for sec in ("Contacts", "Group Chats"):
+                if sec not in expanded_sections and _wx_ax._expand_section_in_entries(
+                    entries, sec, default_section=top_sec
+                ):
+                    expanded_sections.add(sec)
+                    expanded_now = True
+                    search_list = _wx_ax.get_search_list(timeout=1.5)
+                    center = _wx_ax.get_list_center(search_list)
+                    break
+            if expanded_now:
+                last_sig = None
+                stable = 0
+                continue
+
+            matched_el, amb_now = _wx_ax._find_exact_match_in_entries_with_status(
+                entries,
+                cleaned,
+                default_section=top_sec,
+                expected_kind=None,
+                allow_most_used_fallback=True,
+                allow_fuzzy_stems=True,
+                require_emoji_evidence=req_ev,
+            )
+            if amb_now:
+                saw_ambiguous = True
+                return None
+            if matched_el is not None:
+                return _wx_ax._resolved_element_title(matched_el, cleaned)
+
+            headers = _wx_ax._build_section_headers(entries)
+            if "Chat History" in headers or "Internet search results" in headers:
+                break
+
+            sig = tuple((e.text, round(e.y, 0)) for e in entries[-4:])
+            if sig == last_sig:
+                stable += 1
+                if stable >= 2:
+                    break
+            else:
+                last_sig = sig
+                stable = 0
+
+            prev_bottom_sec = bottom_sec
+            _wx_ax.scroll_popup_down(search_list, center=center)
+        return None
 
     search_pid = _wx_ax._get_running_wechat_pid(required=False)
     with require_foreground_session(
@@ -1953,78 +2067,53 @@ def verify_chat_exists_zero_click(
                 except Exception as exc:
                     if find_wechat_operation_error(exc) is not None:
                         raise
-            _wx_ax.focus_and_type_search(
-                _wx_ax.search_query_for_chat_name(cleaned)
+            init_qs = build_search_queries_for_chat_name(
+                cleaned, zero_candidates_on_first=False
             )
-            search_list = _wx_ax.get_search_list(timeout=2.0)
-            seen_sections: list[str] = []
-            prev_bottom_sec: str | None = None
-            expanded_sections: set[str] = set()
-            last_sig: tuple[tuple[str, float], ...] | None = None
-            stable = 0
-            center = _wx_ax.get_list_center(search_list)
-
-            for step in range(16):
-                check_cancelled()
-                entries = _wx_ax._collect_search_entries(search_list)
-                if not entries:
-                    break
-                top_sec, bottom_sec = _wx_ax._resolve_frame_sections(
-                    entries, seen_sections, prev_bottom_sec
-                )
-                _merge_candidates(entries, top_sec)
-
-                # Read-only lookup: NEVER click `matched_el`!
-                matched_el = _wx_ax._find_exact_match_in_entries(
-                    entries,
-                    cleaned,
-                    default_section=top_sec,
-                    expected_kind=None,
-                    allow_most_used_fallback=True,
-                )
-                if matched_el is not None:
-                    return _wx_ax._resolved_element_title(matched_el, cleaned), {
-                        "contacts": aggregated_contacts[:15],
-                        "group_chats": aggregated_groups[:15],
-                    }
-
-                # Expanding 'View All' inside Cmd+F only unfolds popover rows and never opens a chat.
-                expanded_now = False
-                for sec in ("Contacts", "Group Chats"):
-                    if sec not in expanded_sections and _wx_ax._expand_section_in_entries(
-                        entries, sec, default_section=top_sec
-                    ):
-                        expanded_sections.add(sec)
-                        expanded_now = True
-                        search_list = _wx_ax.get_search_list(timeout=1.5)
-                        center = _wx_ax.get_list_center(search_list)
+            q0 = init_qs[0][0] if init_qs else _wx_ax.search_query_for_chat_name(cleaned)
+            found = _scan_once(q0, False)
+            if found is not None:
+                return found, {
+                    "contacts": aggregated_contacts[:15],
+                    "group_chats": aggregated_groups[:15],
+                }
+            if not saw_ambiguous:
+                zero_first = not (aggregated_contacts or aggregated_groups)
+                for fb_q, req_ev in build_search_queries_for_chat_name(
+                    cleaned, zero_candidates_on_first=zero_first
+                )[1:]:
+                    _wx_ax.dismiss_search_popup_if_open()
+                    time.sleep(0.10)
+                    found = _scan_once(fb_q, req_ev)
+                    if found is not None:
+                        return found, {
+                            "contacts": aggregated_contacts[:15],
+                            "group_chats": aggregated_groups[:15],
+                        }
+                    if saw_ambiguous:
                         break
-                if expanded_now:
-                    last_sig = None
-                    stable = 0
-                    continue
-
-                headers = _wx_ax._build_section_headers(entries)
-                if "Chat History" in headers or "Internet search results" in headers:
-                    break
-
-                sig = tuple((e.text, round(e.y, 0)) for e in entries[-4:])
-                if sig == last_sig:
-                    stable += 1
-                    if stable >= 2:
-                        break
-                else:
-                    last_sig = sig
-                    stable = 0
-
-                prev_bottom_sec = bottom_sec
-                _wx_ax.scroll_popup_down(search_list, center=center)
         except Exception as exc:
             if find_wechat_operation_error(exc) is not None:
                 raise
             logger.debug("Zero-click Cmd+F verification encountered error: %s", exc)
         finally:
             _wx_ax.dismiss_search_popup_if_open()
+
+    if saw_ambiguous:
+        raise SearchChatMessagesError(
+            "ambiguous_chat_match",
+            (
+                f"Multiple chats match {cleaned!r} after stripping emoji/OCR noise; "
+                "pass a more distinctive remark or full Unicode emoji name."
+            ),
+            {
+                "chat_name": cleaned,
+                "candidates": {
+                    "contacts": aggregated_contacts[:15],
+                    "group_chats": aggregated_groups[:15],
+                },
+            },
+        )
 
     return None, {
         "contacts": aggregated_contacts[:15],
@@ -2059,7 +2148,7 @@ def _wait_for_search_msg_window(
             if w["bounds"].width < 460.0 or w["bounds"].height < 320.0:
                 continue
             w_title = str(w.get("title") or "").strip()
-            if w_title in UNIQUE_CHAT_SEARCH_WINDOW_TITLES:
+            if is_per_chat_search_window_title(w_title):
                 continue
             try:
                 snap = _wx_vis.capture_window(w)
@@ -2643,7 +2732,7 @@ def search_chat_messages_workflow(
         w_title = str(w.get("title") or "").strip()
         if (
             wid == main_wid
-            or w_title in UNIQUE_CHAT_SEARCH_WINDOW_TITLES
+            or is_per_chat_search_window_title(w_title)
             or not is_search_msg_window_title(w_title)
         ):
             continue
@@ -2792,7 +2881,7 @@ def search_chat_messages_workflow(
                         if (
                             wid not in pre_wids
                             and wid != main_wid
-                            and w_title not in UNIQUE_CHAT_SEARCH_WINDOW_TITLES
+                            and not is_per_chat_search_window_title(w_title)
                             and is_search_msg_window_title(w_title)
                         ):
                             close_target_wid = wid
@@ -2904,7 +2993,10 @@ def _execute_single_chat_search(
                 r
                 for r in left_rows
                 if is_matching_search_chat_name(
-                    r.chat_name, cleaned_chat, allow_elided_prefix=False
+                    r.chat_name,
+                    cleaned_chat,
+                    allow_elided_prefix=False,
+                    row_edges=r.emoji_edges,
                 )
             ),
             None,
@@ -2916,7 +3008,10 @@ def _execute_single_chat_search(
             r
             for r in left_rows
             if is_matching_search_chat_name(
-                r.chat_name, cleaned_chat, allow_elided_prefix=True
+                r.chat_name,
+                cleaned_chat,
+                allow_elided_prefix=True,
+                row_edges=r.emoji_edges,
             )
         ]
         if len(elided_cands) >= 2:
@@ -3000,7 +3095,10 @@ def _execute_single_chat_search(
                     r
                     for r in left_rows
                     if is_matching_search_chat_name(
-                        r.chat_name, cleaned_chat, allow_elided_prefix=True
+                        r.chat_name,
+                        cleaned_chat,
+                        allow_elided_prefix=True,
+                        row_edges=r.emoji_edges,
                     )
                 ]
                 if len(elided_now) == 1:
@@ -3020,7 +3118,12 @@ def _execute_single_chat_search(
             _wx_ax.split_elided_chat_prefix(row_norm)[1]
             and not _wx_ax.split_elided_chat_prefix(req_norm)[1]
         )
-        else row_norm
+        else (
+            canonicalize_chat_title(
+                row_norm, requested_name=req_norm, edges=matched_row.emoji_edges
+            )
+            or row_norm
+        )
     )
     snap, layout = _select_left_row_and_wait_detail(
         pid,
