@@ -126,15 +126,81 @@ class QuoteReplyError(RuntimeError):
         return self.message
 
 
-def compute_composer_input_point(composer_area: Rect) -> tuple[float, float]:
+def _composer_has_top_toolbar(
+    image_1x: Image.Image,
+    composer_area: Rect,
+) -> bool:
     """
-    Compute a safe local click coordinate inside line 1 of the composer text entry box.
+    Detect WeChat 4.1.x layouts where composer action icons sit along the top
+    ~44pt strip instead of the bottom ~44pt strip (as in WeChat 4.2.x).
+    """
+    if composer_area.height < 96.0 or composer_area.width < 80.0:
+        return False
 
-    In WeChat 4.x, action icons sit along the bottom ~44pt strip while `QTextEdit`
-    starts at the top of `composer_area` right below the message divider (and any
-    attached quote preview pill sits immediately beneath `QTextEdit`).
+    w, h = image_1x.size
+    x0 = max(0, int(composer_area.x) + 8)
+    x1 = min(w, int(composer_area.right) - 8)
+    y0 = max(0, int(composer_area.y))
+    y1 = min(h, int(composer_area.bottom))
+    if x1 - x0 < 32 or y1 - y0 < 96:
+        return False
+
+    rgb = image_1x.convert("RGB") if image_1x.mode != "RGB" else image_1x
+    px = rgb.load()
+
+    # Estimate composer background luminance from the interior middle band.
+    mid_y0 = y0 + 52
+    mid_y1 = y1 - 44
+    if mid_y1 <= mid_y0:
+        return False
+    samples: list[float] = []
+    for yy in range(mid_y0, mid_y1, 4):
+        for xx in range(x0, x1, 8):
+            r, g, b = px[xx, yy]
+            samples.append((r + g + b) / 3.0)
+    if not samples:
+        return False
+    samples.sort()
+    bg_lum = samples[len(samples) // 2]
+
+    def _contrast_ratio(sy0: int, sy1: int) -> float:
+        total = 0
+        hits = 0
+        for yy in range(sy0, sy1):
+            for xx in range(x0, x1):
+                total += 1
+                r, g, b = px[xx, yy]
+                if abs(((r + g + b) / 3.0) - bg_lum) >= 28.0:
+                    hits += 1
+        return hits / total if total else 0.0
+
+    top_ratio = _contrast_ratio(y0 + 4, min(y1, y0 + 40))
+    bottom_ratio = _contrast_ratio(max(y0, y1 - 40), y1 - 4)
+    return top_ratio >= 0.015 and top_ratio > bottom_ratio * 2.5
+
+
+def compute_composer_input_point(
+    composer_area: Rect,
+    image_1x: Image.Image | None = None,
+) -> tuple[float, float]:
+    """
+    Compute a safe local click coordinate inside the composer text entry box.
+
+    When `image_1x` is supplied, automatically detects whether the ~44pt action
+    icon strip sits along the top edge (WeChat 4.1.x, where clicking `y + 20`
+    hits the Send File icon) or the bottom edge (WeChat 4.2.x).
     """
     local_x = composer_area.x + min(120.0, max(24.0, composer_area.width * 0.25))
+    if image_1x is not None and _composer_has_top_toolbar(image_1x, composer_area):
+        top_safe_y = composer_area.y + 46.0
+        bottom_safe_y = max(top_safe_y, composer_area.bottom - 18.0)
+        usable_text_height = max(12.0, bottom_safe_y - top_safe_y)
+        local_y = min(
+            bottom_safe_y,
+            top_safe_y + min(24.0, max(10.0, usable_text_height * 0.25)),
+        )
+        return (local_x, local_y)
+
     max_safe_y = max(composer_area.y + 6.0, composer_area.bottom - 46.0)
     usable_text_height = max(12.0, composer_area.height - 46.0)
     local_y = min(
@@ -1092,7 +1158,9 @@ def find_input_field() -> tuple[float, float]:
             "Could not detect an open WeChat chat composer area on screen"
         )
 
-    local_x, local_y = compute_composer_input_point(layout.composer_area)
+    local_x, local_y = compute_composer_input_point(
+        layout.composer_area, image_1x=snapshot.image_1x
+    )
     return snapshot.to_screen_point(local_x, local_y)
 
 

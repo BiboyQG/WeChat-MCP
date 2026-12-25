@@ -177,6 +177,32 @@ def test_compute_composer_input_point_avoids_bottom_toolbar(
     assert composer_rect.y + 12.0 <= ly <= composer_rect.bottom - 48.0
 
 
+def test_compute_composer_input_point_avoids_top_toolbar_4_1() -> None:
+    img = Image.new("RGB", (600, 400), (25, 25, 25))
+    # Draw crisp toolbar icons inside the top 40pt strip (y=108..134) as in WeChat 4.1.x.
+    for x0 in (20, 65, 110, 155, 200, 450, 495):
+        for x in range(x0, x0 + 22):
+            for y in range(110, 132):
+                img.putpixel((x, y), (180, 180, 180))
+    comp = Rect(0.0, 100.0, 560.0, 200.0)
+    lx, ly = compute_composer_input_point(comp, image_1x=img)
+    assert comp.x + 20.0 <= lx <= comp.right - 20.0
+    assert ly >= comp.y + 46.0
+    assert ly <= comp.bottom - 18.0
+
+
+def test_compute_composer_input_point_keeps_top_entry_for_bottom_toolbar() -> None:
+    img = Image.new("RGB", (600, 400), (25, 25, 25))
+    # Draw crisp toolbar icons inside the bottom 40pt strip (y=268..290) as in WeChat 4.2.x.
+    for x0 in (20, 65, 110, 155, 200, 450, 495):
+        for x in range(x0, x0 + 22):
+            for y in range(268, 290):
+                img.putpixel((x, y), (180, 180, 180))
+    comp = Rect(0.0, 100.0, 560.0, 200.0)
+    _, ly = compute_composer_input_point(comp, image_1x=img)
+    assert comp.y + 12.0 <= ly <= comp.bottom - 48.0
+
+
 def test_sidebar_filters_unread_badges_avatars_and_merges_jittered_words(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
