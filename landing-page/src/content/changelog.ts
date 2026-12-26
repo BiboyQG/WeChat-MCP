@@ -24,6 +24,53 @@ export const changelogCopy = {
 
 export const releases: Release[] = [
   {
+    version: '2026.12.26.1',
+    date: '2026-12-26',
+    title: {
+      en: 'Reliable `Select send date` calendar popup, cross-year/month `1x` OCR, and reused history filter-chip reset',
+      zh: '「选择发送日期」日历弹窗稳定性、跨年月 `1x` 窄弹窗 OCR 与复用历史窗筛选标签重置',
+    },
+    summary: {
+      en: 'Hardens `search_chat_history` date-range and category filtering on WeChat 4.2.1 across non-focused floating windows, `1x` external monitors, and macOS Stage Manager: handles `<50ms` immediate calendar popup auto-close on day click with zero stale `CGWindow` captures, borrows a Stage-Manager-aware foreground lease to open `Select send date` reliably when another app is frontmost, fixes cross-year/month dropdown selection and isolated single-digit month (`1..9` / `1月..9月`) OCR on `1x` displays, resolves per-row dates under single-sticky-banner multi-day viewports, and clears active filter chips on reused history windows via passive background clicks.',
+      zh: '全面加固 WeChat 4.2.1 在非焦点浮动窗口、`1x` 外接显示器及 macOS 台前调度（Stage Manager）下的 `search_chat_history` 日期区间与分类筛选：兼容点击活跃日期后 `<50ms` 瞬态自动关闭日历弹窗并彻底消除悬空 `CGWindow` 截图报错，按台前调度状态借用前台租约确保其他应用处于前台时稳定弹出「选择发送日期」，修复跨年月下拉菜单被动点击与 `1x` 屏幕下孤立个位数月份（`1..9` / `1月..9月`）OCR 漏识，解决单粘性顶栏跨日视口逐行日期归属，并支持在后台被动点击 `×` 清理复用历史窗口中的筛选 chip。',
+    },
+    install: 'pip install -U wechat-mcp-server',
+    groups: [
+      {
+        heading: {
+          en: 'Zero-stale-capture dual-mode calendar commit & Stage-Manager-aware foreground lease',
+          zh: '零悬空截图双态日历提交与台前调度感知前景租约',
+        },
+        items: [
+          {
+            en: 'Verifies live `WindowServer` presence before every transient `Select send date` (`layer=3`) and Year/Month dropdown (`layer=21`) capture (with TOCTOU race guards and layer-aware occlusion checks), cleanly handling both WeChat 4.2.1’s `<50ms` auto-commit close on active day click and persistent `OK`-button dialogs without `CGWindowListCreateImage` failures or click-through.',
+            zh: '在每次截取瞬态「选择发送日期」弹窗（`layer=3`）与年/月下拉菜单（`layer=21`）前实时校验 `WindowServer` 存活与层级遮挡（含并发关闭 TOCTOU 防护），同时兼容 WeChat 4.2.1 点击活跃日期 `<50ms` 自动提交销毁与常驻 `OK` 确认按钮两种形态，彻底消除已销毁窗口截图异常与穿透误点。',
+          },
+          {
+            en: 'Borrows a typing-pause-guarded `require_foreground_session` to open WeChat’s `Qt::Popup` `Select send date` dialog reliably when another app is frontmost: releases focus immediately after day selection when Stage Manager is off so timeline scrolling continues in the background, or holds the lease on `session_stack` until cleanup when Stage Manager (`com.apple.WindowManager` `GloballyEnabled`) is active so the history window is not re-shelved mid-scan.',
+            zh: '当其他应用位于前台时借用受输入停顿保护的 `require_foreground_session` 稳定打开微信 `Qt::Popup` 日历弹窗：台前调度关闭时选定日期后立即归还前台焦点并在后台滚动时间线；台前调度开启时将租约保持在 `session_stack` 直至收尾恢复主窗口，防止归还焦点瞬间历史窗口被重新折叠回侧栏缩略条。',
+          },
+        ],
+      },
+      {
+        heading: {
+          en: 'Cross-year/month `1x` dropdown OCR, sticky-banner multi-day viewports, and background chip reset',
+          zh: '跨年月 `1x` 下拉菜单 OCR、单粘性横幅跨日视口解析与后台筛选标签清理',
+        },
+        items: [
+          {
+            en: 'Opens Year/Month dropdowns via passive window-routed clicks (preserving parent window key focus), `2x`-upscales narrow `1x` popup captures (`<260×600 px`), adds row-anchored fallback OCR for isolated single-digit months (`1..9` / `1月..9月`), and handles single-active-year and single-active-month chats cleanly.',
+            zh: '改用被动窗口定向点击打开年/月下拉框（保留父窗口 key focus 防止 `Qt::Popup` 自动收起），对 `<260×600 px` 的 `1x` 窄弹窗自动 `2x` 放大，为孤立个位数月份（`1..9` / `1月..9月` 表头与下拉项）提供行锚定合并回退，并妥善处理单活跃年/单活跃月会话边界。',
+          },
+          {
+            en: 'Resolves per-row dates accurately when a bottom-clamped or multi-screen `Date` timeline viewport spans multiple calendar days under a single sticky `YYYY-MM-DD` header, and resets reused per-chat history windows by passively clicking `×` on active category/`Date` filter chips with bounded scroll-to-top convergence checks.',
+            zh: '修复 `Date` 视图在单粘性 `YYYY-MM-DD` 顶栏下跨日同屏（如底部视口夹紧或跨屏翻页）时的逐行日期解析，并在复用已打开历史窗口时通过后台被动点击 `×` 清除全部 7 类中英文筛选 chip 及校验有界回顶收敛状态。',
+          },
+        ],
+      },
+    ],
+  },
+  {
     version: '2026.12.26',
     date: '2026-12-26',
     title: {
