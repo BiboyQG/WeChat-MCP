@@ -549,6 +549,17 @@ def test_background_sidebar_scroll_open_and_rewind(
     assert scroll_pos["step"] == 0
     assert any(d < 0 for d in scroll_deltas) and any(d > 0 for d in scroll_deltas)
 
+    # Direct lookup must consider its first frame, even when the caller saw
+    # an older frame and any further wheel events would be stationary.
+    scroll_pos["step"] = 1
+    scroll_deltas.clear()
+    clicked_points.clear()
+    assert wx_ax._open_chat_via_background_sidebar_scroll(
+        "Target Team Alpha", max_scrolls=15
+    ) == {"chat_name": "Target Team Alpha"}
+    assert len(clicked_points) == 1
+    assert not scroll_deltas
+
 
 def test_auxiliary_window_raise_skipped_and_scroll_transport_reset(
     monkeypatch: pytest.MonkeyPatch,
@@ -967,3 +978,41 @@ def test_open_chat_first_screen_sidebar_turn_cache_and_fresh_thread(
     assert set(clicked_wids) == {11}
 
 
+
+
+def test_covered_sidebar_rechecks_header_after_raise_without_replaying_click(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import nullcontext
+
+    img = make_dark_wechat_window(900, 700, header_y=52, composer_y=540)
+    bounds = Rect(0, 0, 900, 700)
+    snap = WindowSnapshot(11, "Weixin", bounds, None, img)
+    layout = wx_ax.detect_main_window_layout(img)
+    rect = Rect(116, 96, 80, 16)
+    paint_text_box(img, rect, (235, 235, 240))
+    events = []
+    monkeypatch.setattr(wx_ax.time, "sleep", lambda _: None)
+    monkeypatch.setattr(wx_ax, "_get_running_wechat_pid", lambda **_: 123)
+    monkeypatch.setattr(wx_ax, "_resolve_routed_wechat_pid", lambda: 123)
+    monkeypatch.setattr(wx_ax, "is_live_wechat_pid", lambda _: True)
+    monkeypatch.setattr(wx_ax, "activate_wechat", lambda: 123)
+    monkeypatch.setattr(wx_ax, "capture_window", lambda _: snap)
+    monkeypatch.setattr(wx_ax, "detect_main_window_layout", lambda _: layout)
+    monkeypatch.setattr(
+        wx_ax, "find_main_wechat_window", lambda _: {"window_id": 11, "bounds": bounds}
+    )
+    monkeypatch.setattr(
+        wx_ax, "ocr_region", lambda *_: [OCRTextBox("Target", rect, 1.0)]
+    )
+    monkeypatch.setattr(
+        wx_ax, "extract_chat_title_count_and_edges_from_header",
+        lambda *_: ("Target" if "raise" in events else "Previous", None, None, wx_ax.EmojiEdgeFlags()),
+    )
+    monkeypatch.setattr(wx_ax, "click_screen_point", lambda *_: events.append("click"))
+    monkeypatch.setattr(wx_ax, "require_foreground_session", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(wx_ax, "_raise_main_for_search", lambda *_: events.append("raise"))
+    monkeypatch.setattr(wx_ax, "focus_and_type_search", lambda _: pytest.fail("unneeded Cmd+F"))
+    with wx_ax.wechat_turn_cache():
+        assert wx_ax.open_chat_for_contact("Target") == {"chat_name": "Target"}
+    assert events == ["click", "raise"]

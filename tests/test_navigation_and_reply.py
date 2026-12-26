@@ -1163,7 +1163,120 @@ def test_elided_group_name_resolution_active_header_reuse_and_sibling_disambigua
     assert wx_ax._find_exact_match_in_entries(entries_ambig, elided_sidebar) is None
 
 
+def test_search_waits_for_input_and_stops_on_focus_loss(monkeypatch: pytest.MonkeyPatch) -> None:
+    from conftest import make_dark_wechat_window
+
+    snap = make_snapshot(make_dark_wechat_window(900, 700))
+    main = {"window_id": 1, "bounds": snap.bounds}
+    popup = {"window_id": 2, "bounds": Rect(60, 52, 368, 504)}
+    clicks = []
+    typed = []
+    monkeypatch.setattr(wx_ax.time, "sleep", lambda _: None)
+    monkeypatch.setattr(wx_ax, "activate_wechat", lambda: 123)
+    monkeypatch.setattr(wx_ax, "find_main_wechat_window", lambda _: main)
+    monkeypatch.setattr(wx_ax, "capture_window", lambda _: snap)
+    monkeypatch.setattr(wx_ax, "send_key_with_modifiers", lambda *_: None)
+    monkeypatch.setattr(wx_ax, "click_screen_point", lambda x, y: clicks.append((x, y)))
+    monkeypatch.setattr(wx_ax, "paste_text", lambda text, **_: typed.append(text))
+    monkeypatch.setattr(
+        wx_ax, "find_search_popup_window", lambda *a, **kw: popup if clicks else None
+    )
+    wx_ax.focus_and_type_search("gemini")
+    assert len(clicks) == 1
+    assert typed == ["gemini"]  # No blind replacement in the composer before the click.
+
+    monkeypatch.setattr(wx_ax, "is_in_foreground_lease", lambda: True)
+    monkeypatch.setattr(wx_ax, "is_live_wechat_pid", lambda _: True)
+    monkeypatch.setattr(wx_ax, "_get_live_frontmost_pid", lambda: 456)
+    with pytest.raises(wx_ax.WeChatOperationError, match="lost focus"):
+        wx_ax._type_in_search_field(123, main, "gemini")
+    assert len(clicks) == 1
+    assert typed == ["gemini"]
 
 
+def test_search_revalidates_popup_before_capture_scroll_and_click(monkeypatch: pytest.MonkeyPatch) -> None:
+    main = {"window_id": 1, "bounds": Rect(0, 0, 900, 700)}
+    old = {"window_id": 2, "bounds": Rect(60, 52, 368, 504)}
+    new = {"window_id": 3, "bounds": Rect(60, 52, 368, 300)}
+    live = new
+    captured = []
+    scrolled = []
+    monkeypatch.setattr(wx_ax.time, "sleep", lambda _: None)
+    monkeypatch.setattr(wx_ax, "is_in_foreground_lease", lambda: True)
+    monkeypatch.setattr(wx_ax, "_get_running_wechat_pid", lambda **_: 123)
+    monkeypatch.setattr(wx_ax, "find_main_wechat_window", lambda _: main)
+    monkeypatch.setattr(wx_ax._wx_vis, "find_search_popup_window", lambda *a, **kw: live)
+    monkeypatch.setattr(wx_ax, "capture_window", lambda w: captured.append(w["window_id"]))
+    monkeypatch.setattr(wx_ax, "extract_search_entries_from_popup", lambda _: [])
+    monkeypatch.setattr(
+        wx_ax, "get_upward_scroll_sign",
+        lambda window_info, **_: captured.append(window_info["window_id"]) or 1,
+    )
+    monkeypatch.setattr(wx_ax, "post_scroll", lambda center, _: scrolled.append(center))
+    monkeypatch.setattr(wx_ax, "click_screen_point", lambda *_: pytest.fail("stale click"))
+    wx_ax._collect_search_entries(old)
+    wx_ax.scroll_popup_down(old, center=old["bounds"].center)
+    assert captured == [3, 3]
+    assert scrolled == [new["bounds"].center]
+    stale = wx_ax.ScreenTarget(160, 122, Rect(80, 60, 40, 20), search_popup_id=2)
+    with pytest.raises(wx_ax.WeChatOperationError, match="changed"):
+        wx_ax.click_element_center(stale)
+
+    live = None
+    for action in (wx_ax._collect_search_entries, wx_ax.scroll_popup_down):
+        with pytest.raises(wx_ax.WeChatOperationError) as exc:
+            action(old)
+        assert exc.value.error_code == "search_interrupted"
+    assert captured == [3, 3]
+    assert scrolled == [new["bounds"].center]
 
 
+def test_popup_capture_retries_only_a_replaced_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    bounds = Rect(60, 52, 368, 504)
+    first = {"window_id": 10, "bounds": bounds}
+    second = {"window_id": 11, "bounds": bounds}
+    windows = iter([first, second])
+    monkeypatch.setattr(wx_ax, "_live_search_popup", lambda *_: next(windows, second))
+
+    def capture(window):
+        if window is first:
+            raise RuntimeError("window closed during capture")
+        return window["window_id"]
+
+    assert wx_ax._read_search_popup(123, bounds, capture) == (second, 11)
+
+    def fail(_):
+        raise RuntimeError("capture failed on live window")
+
+    with pytest.raises(RuntimeError, match="capture failed on live window"):
+        wx_ax._read_search_popup(123, bounds, fail)
+
+
+def test_chat_lookup_ignores_history_and_web_suggestions_before_alias_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def entry(text: str, y: float, header: bool = False) -> wx_ax.SearchEntry:
+        target = wx_ax.ScreenTarget(100, y, Rect(80, y, 40, 14), text)
+        return wx_ax.SearchEntry(target, text, y, is_header=header)
+
+    frames = iter([
+        [
+            entry("Chat History", 20, True),
+            entry("Other", 56),
+            entry("Internet search results", 121, True),
+            entry("File Transfer", 152),
+        ],
+        [entry("Features", 20, True), entry("文件传输助手", 56)],
+    ])
+    clicks = []
+    monkeypatch.setattr(wx_ax.time, "sleep", lambda _: None)
+    monkeypatch.setattr(wx_ax, "_get_running_wechat_pid", lambda **_: None)
+    monkeypatch.setattr(wx_ax, "focus_and_type_search", lambda _: None)
+    monkeypatch.setattr(wx_ax, "get_search_list", lambda: {"bounds": Rect(60, 52, 368, 504)})
+    monkeypatch.setattr(wx_ax, "_collect_search_entries", lambda _: next(frames))
+    monkeypatch.setattr(wx_ax, "dismiss_search_popup_if_open", lambda: None)
+    monkeypatch.setattr(wx_ax, "scroll_popup_down", lambda *a, **kw: pytest.fail("unneeded scroll"))
+    monkeypatch.setattr(wx_ax, "click_element_center", lambda t: clicks.append(t.text))
+    result = wx_ax.open_chat_for_contact("File Transfer", force_search=True)
+    assert result and result.get("chat_name")
+    assert clicks == ["文件传输助手"]
