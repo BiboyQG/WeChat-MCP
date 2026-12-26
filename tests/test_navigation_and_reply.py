@@ -1280,3 +1280,429 @@ def test_chat_lookup_ignores_history_and_web_suggestions_before_alias_fallback(
     result = wx_ax.open_chat_for_contact("File Transfer", force_search=True)
     assert result and result.get("chat_name")
     assert clicks == ["文件传输助手"]
+
+
+def test_search_focus_zero_green_wide_vs_collapsed_and_stage1_no_results(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from conftest import make_dark_wechat_window
+
+    monkeypatch.setattr(wx_ax.time, "sleep", lambda _: None)
+    monkeypatch.setattr(wx_ax, "is_in_foreground_lease", lambda: True)
+    monkeypatch.setattr(wx_ax, "is_live_wechat_pid", lambda _: True)
+    monkeypatch.setattr(wx_ax, "_resolve_routed_wechat_pid", lambda: 123)
+    monkeypatch.setattr(wx_ax, "_raise_main_for_search", lambda *_: None)
+    monkeypatch.setattr(wx_ax, "send_key_with_modifiers", lambda *_: None)
+
+    # Transient -1 from _get_live_frontmost_pid must NOT falsely raise search_interrupted
+    monkeypatch.setattr(wx_ax, "_get_live_frontmost_pid", lambda: -1)
+    wx_ax._check_search_focus(123)
+    monkeypatch.setattr(wx_ax, "_get_live_frontmost_pid", lambda: 123)
+
+    # 1. Wide window (sb.width >= 110) with cleared Recent Searches (overlay=None) and 0 green pixels:
+    #    Stage 1 does not blind-paste; Stage 2 clicks search pill once and types without search_interrupted.
+    wide_snap = make_snapshot(make_dark_wechat_window(960, 720, nav_x=60, sidebar_x=300))
+    wide_main = {"window_id": 10, "bounds": wide_snap.bounds}
+    clicks: list[tuple[float, float]] = []
+    typed: list[str] = []
+    monkeypatch.setattr(wx_ax, "find_main_wechat_window", lambda _: wide_main)
+    monkeypatch.setattr(wx_ax, "capture_window", lambda _: wide_snap)
+    monkeypatch.setattr(wx_ax, "find_search_popup_window", lambda *_a, **_kw: None)
+    monkeypatch.setattr(wx_ax._wx_vis, "find_search_popup_window", lambda *_a, **_kw: None)
+    monkeypatch.setattr(wx_ax, "click_screen_point", lambda x, y: clicks.append((x, y)))
+    monkeypatch.setattr(wx_ax, "paste_text", lambda txt, **_: typed.append(txt))
+
+    wx_ax.focus_and_type_search("File Transfer")
+    assert len(clicks) == 1
+    assert typed == ["File Transfer"]
+
+    # 2. Stage 1 producing a <85pt "No results found" short popup returns immediately without Stage 2 re-click
+    clicks.clear()
+    typed.clear()
+    short_popup = {"window_id": 44, "bounds": Rect(60.0, 52.0, 320.0, 68.0)}
+    monkeypatch.setattr(
+        wx_ax, "find_search_popup_window", wx_ax._ORIG_FIND_SEARCH_POPUP_WINDOW
+    )
+    monkeypatch.setattr(
+        wx_ax._wx_vis,
+        "find_search_popup_window",
+        lambda _pid, _b, min_height=85.0: short_popup if min_height <= 70.0 else None,
+    )
+    monkeypatch.setattr(
+        wx_ax,
+        "ocr_region",
+        lambda *_a, **_kw: [OCRTextBox("No results found", Rect(24.0, 20.0, 140.0, 16.0), 0.99)],
+    )
+    wx_ax.focus_and_type_search("zzznomatch")
+    assert clicks == []
+    assert typed == ["zzznomatch"]
+
+    # 3. <550pt collapsed narrow window (sb.width == 76 < 110) where floating search bar never opens:
+    #    MUST fail-closed without ever pasting into main_wid composer!
+    narrow_snap = make_snapshot(
+        make_dark_wechat_window(500, 640, nav_x=60, sidebar_x=136, header_y=52, composer_y=500)
+    )
+    narrow_main = {"window_id": 11, "bounds": narrow_snap.bounds}
+    clicks.clear()
+    typed.clear()
+    monkeypatch.setattr(wx_ax, "find_main_wechat_window", lambda _: narrow_main)
+    monkeypatch.setattr(wx_ax, "capture_window", lambda _: narrow_snap)
+    monkeypatch.setattr(wx_ax._wx_vis, "find_search_popup_window", lambda *_a, **_kw: None)
+
+    with pytest.raises(wx_ax.WeChatOperationError) as exc_unavail:
+        wx_ax.focus_and_type_search("Alice")
+    assert exc_unavail.value.error_code == "search_window_unavailable"
+    assert len(clicks) == 1
+    assert typed == []  # Zero paste into chat composer!
+
+    # If focus was lost during collapsed search, error_code is search_interrupted
+    clicks.clear()
+    monkeypatch.setattr(
+        wx_ax,
+        "_get_live_frontmost_pid",
+        lambda: 999 if clicks else 123,
+    )
+    with pytest.raises(wx_ax.WeChatOperationError) as exc_lost:
+        wx_ax.focus_and_type_search("Alice")
+    assert exc_lost.value.error_code == "search_interrupted"
+    assert typed == []
+
+
+def test_get_search_list_three_states_post_click_header_verification_and_tolerance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import nullcontext
+    from conftest import make_dark_wechat_window
+
+    monkeypatch.setattr(wx_ax.time, "sleep", lambda _: None)
+    main_bounds = Rect(0.0, 0.0, 960.0, 720.0)
+    main_meta = {"window_id": 10, "bounds": main_bounds}
+    short_popup = {"window_id": 51, "bounds": Rect(60.0, 52.0, 340.0, 66.0)}
+    full_popup = {"window_id": 52, "bounds": Rect(60.0, 52.0, 340.0, 420.0)}
+
+    monkeypatch.setattr(wx_ax, "_get_running_wechat_pid", lambda **_: 321)
+    monkeypatch.setattr(wx_ax, "find_main_wechat_window", lambda _: main_meta)
+    monkeypatch.setattr(wx_ax._wx_vis, "find_main_wechat_window", lambda _: main_meta)
+    monkeypatch.setattr(wx_ax, "is_in_foreground_lease", lambda: True)
+    monkeypatch.setattr(wx_ax, "is_live_wechat_pid", lambda _: True)
+    monkeypatch.setattr(wx_ax, "_get_live_frontmost_pid", lambda: 321)
+
+    # 1. <85pt "No results found" short popup returns {..., "no_results": True} quickly (<6 polls)
+    poll_count = {"n": 0}
+
+    def fake_vis_popup(_pid: int, _b: Rect, min_height: float = 85.0):
+        if min_height >= 85.0:
+            poll_count["n"] += 1
+            return None
+        return short_popup
+
+    monkeypatch.setattr(wx_ax._wx_vis, "find_search_popup_window", fake_vis_popup)
+    monkeypatch.setattr(
+        wx_ax._wx_vis.Quartz,
+        "CGWindowListCopyWindowInfo",
+        lambda *_a: pytest.fail("leaked real Quartz window enumeration"),
+    )
+    short_img = Image.new("RGB", (340, 66), (42, 42, 44))
+    monkeypatch.setattr(
+        wx_ax,
+        "capture_window",
+        lambda w: make_snapshot(short_img, window_id=w["window_id"], bounds=w["bounds"]),
+    )
+    monkeypatch.setattr(
+        wx_ax,
+        "ocr_region",
+        lambda *_a, **_kw: [OCRTextBox("No results found", Rect(80.0, 22.0, 140.0, 16.0), 0.99)],
+    )
+    got_short = wx_ax.get_search_list(timeout=2.5)
+    assert got_short.get("no_results") is True
+    assert 1 <= poll_count["n"] <= 4
+    assert wx_ax._collect_search_entries(got_short) == []
+    # extract_search_entries_from_popup also strips "No results found" so candidates stay clean
+    assert (
+        wx_ax.extract_search_entries_from_popup(
+            make_snapshot(short_img, window_id=51, bounds=short_popup["bounds"])
+        )
+        == []
+    )
+
+    # Emoji-fallback query + chat_not_found contract preserved under <85pt "No results found"
+    typed_queries: list[str] = []
+    monkeypatch.setattr(wx_ax, "require_foreground_session", lambda *_a, **_kw: nullcontext())
+    monkeypatch.setattr(wx_ax, "focus_and_type_search", lambda q: typed_queries.append(q))
+    monkeypatch.setattr(wx_ax, "dismiss_search_popup_if_open", lambda: None)
+    not_found_res = wx_ax.open_chat_for_contact("相亲相爱一家人®", force_search=True)
+    assert typed_queries == ["相亲相爱一家人®", "相亲相爱一家人", "相亲相爱一家"]
+    assert not_found_res is not None and "error" in not_found_res
+    assert not_found_res["candidates"] == {"contacts": [], "group_chats": []}
+
+    # Truly missing >=40pt popup while still focused raises plain RuntimeError (not swallowed as chat_not_found)
+    monkeypatch.setattr(wx_ax._wx_vis, "find_search_popup_window", lambda *_a, **_kw: None)
+    with pytest.raises(RuntimeError, match="search results popup") as exc_rt:
+        wx_ax.open_chat_for_contact("Alice", force_search=True)
+    assert wx_ax.find_wechat_operation_error(exc_rt.value) is None
+
+    # 2. click_element_center tolerates <=1.5pt Retina float jitter and blocks >1.5pt movement
+    monkeypatch.setattr(wx_ax._wx_vis, "find_search_popup_window", lambda *_a, **_kw: full_popup)
+    clicked_pts: list[tuple[float, float]] = []
+    monkeypatch.setattr(
+        wx_ax, "click_screen_point", lambda x, y: clicked_pts.append((x, y))
+    )
+    jitter_target = wx_ax.ScreenTarget(
+        60.0 + 110.0 + 0.8,
+        52.0 + 70.0 - 0.9,
+        Rect(90.0, 62.0, 40.0, 16.0),
+        text="Alice",
+        search_popup_id=52,
+    )
+    wx_ax.click_element_center(jitter_target)
+    assert len(clicked_pts) == 1
+    shifted_target = wx_ax.ScreenTarget(
+        60.0 + 110.0 + 3.2,
+        52.0 + 70.0,
+        Rect(90.0, 62.0, 40.0, 16.0),
+        text="Alice",
+        search_popup_id=52,
+    )
+    with pytest.raises(wx_ax.WeChatOperationError) as exc_shift:
+        wx_ax.click_element_center(shifted_target)
+    assert exc_shift.value.error_code == "search_interrupted"
+
+    # 3. Post-click header verification: delayed render, built-in alias/composer-less, elided, and wrong-neighbor fail-closed
+    img_comp = make_dark_wechat_window(960, 720, nav_x=60, sidebar_x=300, header_y=52, composer_y=560)
+    img_no_comp = make_dark_wechat_window(960, 720, nav_x=60, sidebar_x=300, header_y=52, composer_y=None)
+    popup_open_state = {"open": False}
+    monkeypatch.setattr(
+        wx_ax._wx_vis,
+        "find_search_popup_window",
+        lambda *_a, **_kw: full_popup if popup_open_state["open"] else None,
+    )
+    hdr_seq: list[tuple[str | None, bool]] = []
+
+    def fake_select(name: str, **_kw):
+        return (name, {"contacts": [name], "group_chats": []}, False)
+
+    monkeypatch.setattr(wx_ax, "_select_contact_from_search_results_ex", fake_select)
+    monkeypatch.setattr(
+        wx_ax,
+        "get_or_capture_main_window",
+        lambda **_kw: (
+            321,
+            make_snapshot(
+                img_no_comp if (hdr_seq and not hdr_seq[0][1]) else img_comp,
+                window_id=10,
+                bounds=main_bounds,
+            ),
+            wx_ax.detect_main_window_layout(
+                img_no_comp if (hdr_seq and not hdr_seq[0][1]) else img_comp
+            ),
+        ),
+    )
+
+    def pop_hdr(*_a):
+        cur_txt, _has_comp = hdr_seq.pop(0) if len(hdr_seq) > 1 else hdr_seq[0]
+        return (cur_txt, None, cur_txt, wx_ax.EmojiEdgeFlags())
+
+    monkeypatch.setattr(wx_ax, "extract_chat_title_count_and_edges_from_header", pop_hdr)
+
+    # Delayed header render (polls 1-2 old chat, poll 3 target) + composer-less Subscriptions alias
+    hdr_seq[:] = [("OldChat", True), ("OldChat", True), ("订阅号消息", False)]
+    assert wx_ax.open_chat_for_contact("订阅号", force_search=True) == {
+        "chat_name": "订阅号消息"
+    }
+
+    # Narrow header ellipsis match
+    hdr_seq[:] = [("2026春季大模型系统研讨…", True)]
+    assert wx_ax.open_chat_for_contact("2026春季大模型系统研讨群", force_search=True) == {
+        "chat_name": "2026春季大模型系统研讨…"
+    }
+
+    # Wrong adjacent contact ("Alex" instead of "Alice") MUST fail-closed with search_interrupted!
+    hdr_seq[:] = [("Alex", True)]
+    with pytest.raises(wx_ax.WeChatOperationError) as exc_wrong:
+        wx_ax.open_chat_for_contact("Alice", force_search=True)
+    assert exc_wrong.value.error_code == "search_interrupted"
+
+    # Empty header ("") for alphanumeric target ("Alice") MUST fail-closed (never pass pure-emoji fallback)!
+    hdr_seq[:] = [(None, True)]
+    with pytest.raises(wx_ax.WeChatOperationError) as exc_empty_hdr:
+        wx_ax.open_chat_for_contact("Alice", force_search=True)
+    assert exc_empty_hdr.value.error_code == "search_interrupted"
+
+    # 1x-display "File Transter" OCR sf->st ligature matches File Transfer and normalizes output
+    ft_el = wx_ax.ScreenTarget(100.0, 160.0, Rect(80.0, 152.0, 90.0, 16.0), "File Transter")
+    assert (
+        wx_ax._find_exact_match_in_entries(
+            [
+                wx_ax.SearchEntry(None, "Features", 115.0, is_header=True),
+                wx_ax.SearchEntry(ft_el, "File Transter", 160.0),
+            ],
+            "File Transfer",
+        )
+        is ft_el
+    )
+    assert wx_ax._resolved_element_title(ft_el, "File Transfer") == "File Transfer"
+
+
+def test_collapsed_dual_search_overlays_slps_deactivation_and_popup_shrink_to_64pt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import wechat_mcp.wechat_input as wx_in
+    from conftest import make_dark_wechat_window
+
+    monkeypatch.setattr(wx_ax.time, "sleep", lambda _: None)
+    monkeypatch.setattr(wx_in.time, "sleep", lambda _: None)
+    monkeypatch.setattr(wx_in, "_FORCE_ROUTED_FOR_TESTS", True)
+    monkeypatch.setattr(wx_in, "_set_window_location", lambda *_a: None)
+    monkeypatch.setattr(wx_in, "_post_event_to_pid", lambda *_a: None)
+    monkeypatch.setattr(
+        wx_ax._wx_vis.Quartz,
+        "CGWindowListCopyWindowInfo",
+        lambda *_a: pytest.fail("leaked real Quartz window enumeration"),
+    )
+
+    main_bounds = Rect(100.0, 50.0, 500.0, 640.0)
+    narrow_img = make_dark_wechat_window(
+        500, 640, nav_x=60, sidebar_x=136, header_y=52, composer_y=500
+    )
+    narrow_snap = make_snapshot(narrow_img, bounds=main_bounds, window_id=10)
+    narrow_main = {"window_id": 10, "layer": 0, "title": "Weixin", "bounds": main_bounds}
+    # wid=13: 54pt collapsed top floating input bar (y=52 <= main_bounds.y + 14)
+    top_input_bar = {
+        "window_id": 13,
+        "layer": 3,
+        "title": "",
+        "bounds": Rect(160.0, 52.0, 368.0, 54.0),
+    }
+    # wid=12: larger 640pt Recent Searches / results dropdown (y=90 > main_bounds.y + 14)
+    dropdown_popup = {
+        "window_id": 12,
+        "layer": 3,
+        "title": "",
+        "bounds": Rect(160.0, 90.0, 368.0, 640.0),
+    }
+
+    active_overlays: list[dict[str, object]] = [dropdown_popup, top_input_bar]
+    monkeypatch.setattr(wx_ax, "is_in_foreground_lease", lambda: True)
+    monkeypatch.setattr(wx_ax, "is_live_wechat_pid", lambda _: True)
+    monkeypatch.setattr(wx_ax, "_get_live_frontmost_pid", lambda: 777)
+    monkeypatch.setattr(wx_ax, "_resolve_routed_wechat_pid", lambda: 777)
+    monkeypatch.setattr(wx_ax, "_get_running_wechat_pid", lambda **_: 777)
+    monkeypatch.setattr(wx_ax, "_raise_main_for_search", lambda *_: None)
+    monkeypatch.setattr(wx_ax, "find_main_wechat_window", lambda _: narrow_main)
+    monkeypatch.setattr(wx_ax._wx_vis, "find_main_wechat_window", lambda _: narrow_main)
+    monkeypatch.setattr(wx_ax, "capture_window", lambda w: make_snapshot(narrow_img, bounds=w["bounds"], window_id=w["window_id"]))
+    monkeypatch.setattr(
+        wx_ax._wx_vis,
+        "list_wechat_overlay_windows",
+        lambda _pid, min_width=60.0, min_height=32.0, **_kw: [
+            w
+            for w in active_overlays
+            if w["bounds"].width >= min_width and w["bounds"].height >= min_height
+        ],
+    )
+    monkeypatch.setattr(
+        wx_in,
+        "list_all_wechat_cgwindows",
+        lambda _pid, **_kw: [*active_overlays, narrow_main],
+    )
+    monkeypatch.setattr(
+        wx_in,
+        "find_wechat_window_by_id",
+        lambda _pid, wid: next(
+            (w for w in [*active_overlays, narrow_main] if w["window_id"] == wid),
+            None,
+        ),
+    )
+
+    slps_calls: list[tuple[int, int, bool]] = []
+    monkeypatch.setattr(
+        wx_in,
+        "_post_slps_focus",
+        lambda pid, wid, *, active: slps_calls.append((pid, wid, active)) or 0,
+    )
+    typed_targets: list[tuple[int | None, str]] = []
+    clicked_targets: list[int | None] = []
+    orig_click = wx_ax.click_screen_point
+
+    def spy_click(cx: float, cy: float) -> None:
+        pinned = getattr(wx_in._INPUT_STATE, "pinned_target", None)
+        clicked_targets.append(pinned[1] if pinned else None)
+        orig_click(cx, cy)
+
+    def spy_paste(txt: str, **_kw) -> None:
+        pinned = getattr(wx_in._INPUT_STATE, "pinned_target", None)
+        typed_targets.append((pinned[1] if pinned else None, txt))
+
+    monkeypatch.setattr(wx_ax, "click_screen_point", spy_click)
+    monkeypatch.setattr(wx_ax, "paste_text", spy_paste)
+    monkeypatch.setattr(wx_ax, "_is_empty_search_popup", lambda _p: False)
+
+    # 1. Dual overlays (wid=12 + wid=13): Stage 1 clicks & types into wid=13 (NEVER main_wid=10!)
+    #    and SLPS cleanly deactivates wid=10 before activating wid=13.
+    wx_in._INPUT_STATE.last_slps_active = None
+    wx_ax.focus_and_type_search("Alice")
+    assert clicked_targets == [13]
+    assert typed_targets == [(13, "Alice")]
+    assert (777, 10, False) in slps_calls and (777, 13, True) in slps_calls
+
+    # 2. dismiss_search_popup_if_open with dual overlays sends Escape to wid=13
+    esc_targets: list[int | None] = []
+    monkeypatch.setattr(
+        wx_ax,
+        "press_escape",
+        lambda: (
+            esc_targets.append(
+                getattr(wx_in._INPUT_STATE, "pinned_target", (0, None))[1]
+            ),
+            active_overlays.clear(),
+        )[-1],
+    )
+    active_overlays[:] = [dropdown_popup, top_input_bar]
+    wx_ax.dismiss_search_popup_if_open()
+    assert esc_targets == [13]
+
+    # 3. Dropdown wid=12 WITHOUT top_input_bar wid=13 in collapsed narrow mode MUST fail-closed (0 pastes into main_wid=10)
+    typed_targets.clear()
+    clicked_targets.clear()
+    active_overlays[:] = [dropdown_popup]
+    with pytest.raises(wx_ax.WeChatOperationError) as exc_no_top:
+        wx_ax.focus_and_type_search("Alice")
+    assert exc_no_top.value.error_code == "search_window_unavailable"
+    assert typed_targets == []
+
+    # 4. Standalone 54pt top_input_bar wid=13 during get_search_list triggers 0 OCR calls and raises plain RuntimeError
+    active_overlays[:] = [top_input_bar]
+    ocr_calls = {"n": 0}
+    monkeypatch.setattr(
+        wx_ax,
+        "ocr_region",
+        lambda *_a, **_kw: (ocr_calls.__setitem__("n", ocr_calls["n"] + 1) or []),
+    )
+    with pytest.raises(RuntimeError, match="search results popup") as exc_bar_only:
+        wx_ax.get_search_list(timeout=0.45)
+    assert wx_ax.find_wechat_operation_error(exc_bar_only.value) is None
+    assert ocr_calls["n"] == 0
+
+    # 5. >=85pt popup shrinking asynchronously to 64pt "No results found" dropdown (y=90 > 50+14)
+    #    before _collect_search_entries returns [] without raising search_interrupted
+    short_64_dropdown = {
+        "window_id": 14,
+        "layer": 3,
+        "title": "",
+        "bounds": Rect(160.0, 90.0, 368.0, 64.0),
+    }
+    active_overlays[:] = [top_input_bar, short_64_dropdown]
+    short_64_img = Image.new("RGB", (368, 64), (42, 42, 44))
+    monkeypatch.setattr(
+        wx_ax,
+        "capture_window",
+        lambda w: make_snapshot(short_64_img, bounds=w["bounds"], window_id=w["window_id"]),
+    )
+    monkeypatch.setattr(
+        wx_ax,
+        "ocr_region",
+        lambda *_a, **_kw: [
+            OCRTextBox("No results found", Rect(80.0, 20.0, 140.0, 16.0), 0.99)
+        ],
+    )
+    assert wx_ax._collect_search_entries(dropdown_popup) == []

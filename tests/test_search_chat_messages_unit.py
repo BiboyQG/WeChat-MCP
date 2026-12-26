@@ -1355,3 +1355,123 @@ def test_message_search_never_captures_a_dismissed_popup(monkeypatch: pytest.Mon
     with pytest.raises(wx_ax.WeChatOperationError) as exc:
         search_mod._locate_and_click_chat_history_in_popup(123, Rect(0, 0, 900, 700), None)
     assert exc.value.error_code == "search_interrupted"
+
+
+def test_ci_headless_lease_isolation_and_short_no_results_contracts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    import wechat_mcp.wechat_input as wx_in
+
+    monkeypatch.setattr(search_mod.time, "sleep", lambda _: None)
+    monkeypatch.setattr(wx_ax.time, "sleep", lambda _: None)
+
+    # 1. Simulate headless macos-latest CI (WeChat not running: runningApplications -> [])
+    #    inside require_foreground_session(999) WITHOUT mocking _get_running_wechat_pid:
+    #    click_element_center, _collect_search_entries, and scroll_popup_down must not raise wechat_not_running.
+    fake_ns_running = SimpleNamespace(
+        runningApplicationsWithBundleIdentifier_=lambda _bid: [],
+        runningApplicationWithProcessIdentifier_=lambda _pid: None,
+    )
+    monkeypatch.setattr(
+        wx_ax, "AppKit", SimpleNamespace(NSRunningApplication=fake_ns_running)
+    )
+    popup_bounds = Rect(60.0, 52.0, 340.0, 320.0)
+    popup_dict = {"window_id": 55, "bounds": popup_bounds}
+    popup_img = Image.new("RGB", (340, 320), (42, 42, 44))
+    clicked: list[tuple[float, float]] = []
+    scrolled: list[int] = []
+    monkeypatch.setattr(wx_ax, "click_screen_point", lambda x, y: clicked.append((x, y)))
+    monkeypatch.setattr(
+        wx_ax,
+        "capture_window",
+        lambda w: make_snapshot(popup_img, window_id=w["window_id"], bounds=w["bounds"]),
+    )
+    monkeypatch.setattr(wx_ax, "ocr_region", lambda *_a, **_kw: [])
+    monkeypatch.setattr(wx_ax, "get_upward_scroll_sign", lambda **_kw: 1)
+    monkeypatch.setattr(wx_ax, "post_scroll", lambda _pt, delta: scrolled.append(delta))
+
+    with wx_in.require_foreground_session(999, reason="ci_test"):
+        assert wx_in.is_in_foreground_lease() is True
+        target = wx_ax.ScreenTarget(
+            160.0, 120.0, Rect(100.0, 68.0, 40.0, 16.0), text="Row", search_popup_id=55
+        )
+        wx_ax.click_element_center(target)
+        assert wx_ax._collect_search_entries(popup_dict) == []
+        wx_ax.scroll_popup_down(popup_dict)
+    assert len(clicked) == 1
+    assert len(scrolled) == 1
+
+    # 2. verify_chat_exists_zero_click runs emoji fallback queries under <85pt "No results found" short popup
+    short_popup = {"window_id": 61, "bounds": Rect(60.0, 52.0, 340.0, 66.0)}
+    short_img = Image.new("RGB", (340, 66), (42, 42, 44))
+    queries: list[str] = []
+    monkeypatch.setattr(wx_ax, "_get_running_wechat_pid", lambda **_: 321)
+    monkeypatch.setattr(
+        wx_ax, "find_main_wechat_window", lambda _: {"window_id": 10, "bounds": Rect(0, 0, 900, 700)}
+    )
+    monkeypatch.setattr(wx_ax, "can_reuse_open_chat", lambda _c: (False, None))
+    monkeypatch.setattr(
+        wx_ax, "inspect_recent_chats", lambda **_kw: {"recent_chats": []}
+    )
+    monkeypatch.setattr(wx_ax, "focus_and_type_search", lambda q: queries.append(q))
+    monkeypatch.setattr(wx_ax, "dismiss_search_popup_if_open", lambda: None)
+    monkeypatch.setattr(
+        wx_ax._wx_vis,
+        "find_search_popup_window",
+        lambda _p, _b, min_height=85.0: short_popup if min_height <= 70.0 else None,
+    )
+    monkeypatch.setattr(
+        wx_ax,
+        "capture_window",
+        lambda w: make_snapshot(short_img, window_id=w["window_id"], bounds=w["bounds"]),
+    )
+    monkeypatch.setattr(
+        wx_ax,
+        "ocr_region",
+        lambda *_a, **_kw: [OCRTextBox("No results found", Rect(80.0, 22.0, 140.0, 16.0), 0.99)],
+    )
+    resolved, cands = search_mod.verify_chat_exists_zero_click("相亲相爱一家人®")
+    assert resolved is None
+    assert queries == ["相亲相爱一家人®", "相亲相爱一家人", "相亲相爱一家"]
+    assert cands == {"contacts": [], "group_chats": []}
+
+    # 3. _locate_and_click_chat_history_in_popup guards transient RuntimeError when short_popup closes mid-capture
+    monkeypatch.setattr(
+        search_mod._wx_vis,
+        "find_search_popup_window",
+        lambda _p, _b, min_height=85.0: short_popup if min_height <= 70.0 else None,
+    )
+    monkeypatch.setattr(
+        search_mod._wx_vis,
+        "capture_window",
+        lambda _w: (_ for _ in ()).throw(RuntimeError("CGWindowListCreateImage failed")),
+    )
+    with pytest.raises(SearchChatMessagesError) as exc_short:
+        search_mod._locate_and_click_chat_history_in_popup(321, Rect(0, 0, 900, 700), None)
+    assert exc_short.value.error_code == "search_window_unavailable"
+
+    # 4. >=85pt popup shrinking asynchronously to 64pt "No results found" dropdown before _read_search_popup
+    #    returns False (0 hits) instead of raising search_interrupted!
+    tall_initial = {"window_id": 62, "layer": 3, "bounds": Rect(60.0, 52.0, 340.0, 260.0)}
+    shrunk_no_res = {"window_id": 63, "layer": 3, "bounds": Rect(60.0, 52.0, 340.0, 64.0)}
+    seq = iter([tall_initial, shrunk_no_res, shrunk_no_res])
+    monkeypatch.setattr(
+        search_mod._wx_vis,
+        "find_search_popup_window",
+        lambda *_a, **_kw: next(seq, shrunk_no_res),
+    )
+    monkeypatch.setattr(
+        search_mod._wx_vis,
+        "capture_window",
+        lambda w: make_snapshot(short_img, window_id=w["window_id"], bounds=w["bounds"]),
+    )
+    monkeypatch.setattr(
+        search_mod._wx_vis,
+        "ocr_region",
+        lambda *_a, **_kw: [OCRTextBox("No results found", Rect(80.0, 22.0, 140.0, 16.0), 0.99)],
+    )
+    assert (
+        search_mod._locate_and_click_chat_history_in_popup(321, Rect(0, 0, 900, 700), None)
+        is False
+    )

@@ -82,17 +82,7 @@ _FIND_IN_CHAT_RE = re.compile(
     r"^(?:(?:Find|View|Show)\s+in\s+Chat|定位到聊天位置|在聊天(?:室)?中定位|查看上下文|檢視上下文)$",
     re.IGNORECASE,
 )
-_NO_RESULTS_RE = re.compile(
-    r"^(?:"
-    r"No\s+results?\s+found"
-    r"|No\s+chat\s+history\s+related\s+to\b.*"
-    r"|无结果|無結果|无相关结果|無相關結果|暂无相关结果|暫無相關結果"
-    r"|(?:未|没有|沒有)找到相[关關](?:结果|結果|聊天[记記][录錄])"
-    r"|找不到相[关關](?:結果|结果|聊天[记記][录錄])"
-    r"|(?:暂无|暫無)[与與].*相[关關]的聊天[记記][录錄]"
-    r")$",
-    re.IGNORECASE,
-)
+_NO_RESULTS_RE = _wx_ax._SEARCH_NO_RESULTS_RE
 _RELATED_MSG_COUNT_RE = re.compile(
     r"^(?:"
     r"(\d+)\s+related\s+mess[a-z()]*(?:\s+i[a-z]*)?(?:\s+t[a-z]*)?\s*(?:[.•·]{2,4}|…)?"
@@ -1757,23 +1747,31 @@ def _locate_and_click_chat_history_in_popup(
     clicked, or `False` when `query` has zero chat-history hits.
     """
     popup = _wx_ax.poll_until(
-        lambda: _wx_vis.find_search_popup_window(pid, main_bounds, min_height=85.0),
+        lambda: _wx_ax._find_search_results_popup(pid, main_bounds),
         timeout=2.2,
         interval=0.10,
     )
     if popup is None:
         _wx_ax._check_search_focus(pid)
         # Check whether a short "No results found" popover (<85pt) is open.
-        short_popup = _wx_vis.find_search_popup_window(pid, main_bounds, min_height=40.0)
+        short_popup = _wx_ax._find_search_results_popup(
+            pid, main_bounds, include_short_dropdown=True
+        )
         if short_popup is not None:
-            short_snap = _wx_vis.capture_window(short_popup)
-            short_boxes = _wx_vis.ocr_region(short_snap)
-            if any(
-                _NO_RESULTS_RE.match(" ".join(b.text.strip().split()))
-                for b in short_boxes
-                if b.text.strip()
-            ):
-                return False
+            try:
+                short_snap = _wx_vis.capture_window(short_popup)
+            except RuntimeError as exc:
+                if find_wechat_operation_error(exc) is not None:
+                    raise
+                _wx_ax._check_search_focus(pid)
+            else:
+                short_boxes = _wx_vis.ocr_region(short_snap)
+                if any(
+                    _NO_RESULTS_RE.match(" ".join(b.text.strip().split()))
+                    for b in short_boxes
+                    if b.text.strip()
+                ):
+                    return False
         raise SearchChatMessagesError(
             "search_window_unavailable",
             "Could not open WeChat global search popover (Cmd+F)",

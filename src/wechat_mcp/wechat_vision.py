@@ -2709,14 +2709,15 @@ def detect_main_window_layout(image_1x: Image.Image) -> MainWindowLayout:
             f"Could not detect WeChat left navigation rail divider in {width}x{height} window"
         )
 
-    # At minimum window width (500pt), WeChat collapses the session sidebar to a 76pt
-    # avatar-only strip (avatars at nav_x+10..nav_x+50, divider at nav_x+76 = 136);
-    # users can also drag `sidebar_x` arbitrarily wide while leaving >=160pt for `chat_pane`.
+    # At minimum window width (484-500pt in WeChat 4.2+), WeChat collapses the session
+    # sidebar to a 60-76pt avatar-only strip (avatars at nav_x+10..nav_x+50, divider at
+    # nav_x+60..76 = 120..136); users can also drag `sidebar_x` arbitrarily wide while
+    # leaving >=160pt for `chat_pane`.
     sidebar_max_x = max(nav_x + 80, width - 160)
     sidebar_x = _find_vertical_divider(
         raw,
         width,
-        x_min=nav_x + 64,
+        x_min=nav_x + 54,
         x_max=sidebar_max_x,
         y_samples=y_samples,
         min_edge_ratio=0.72,
@@ -2729,7 +2730,7 @@ def detect_main_window_layout(image_1x: Image.Image) -> MainWindowLayout:
         sidebar_x = _find_vertical_divider(
             raw,
             width,
-            x_min=nav_x + 64,
+            x_min=nav_x + 54,
             x_max=sidebar_max_x,
             y_samples=y_samples,
             min_edge_ratio=0.88,

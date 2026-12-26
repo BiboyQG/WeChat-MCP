@@ -353,6 +353,24 @@ def ensure_slps_key_window(pid: int, window_id: int) -> None:
         time.sleep(0.012)
 
 
+def invalidate_slps_focus(
+    pid: int | None = None, window_id: int | None = None
+) -> None:
+    """
+    Clear cached thread-local SLPS key-window state so the next focus/key action
+    re-emits SLPS. When `(pid, window_id)` is given, clears only a matching same-window
+    entry so cross-window switches still send `active=False` to the previous window.
+    """
+    if pid is not None and window_id is not None:
+        if getattr(_INPUT_STATE, "last_slps_active", None) == (
+            int(pid),
+            int(window_id),
+        ):
+            _INPUT_STATE.last_slps_active = None
+        return
+    _INPUT_STATE.last_slps_active = None
+
+
 def _is_pid_active(target_pid: int, app_obj: Any, ws: Any = None) -> bool:
     cur_front = _get_live_frontmost_pid(ws)
     if cur_front > 0:

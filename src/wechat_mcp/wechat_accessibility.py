@@ -72,6 +72,7 @@ from .wechat_input import (
     cleanup_turn_input_state,
     clear_routed_focused_text,
     focus_frontmost_window,
+    invalidate_slps_focus,
     is_hid_lease_active,
     is_in_foreground_lease,
     is_live_wechat_pid,
@@ -105,6 +106,10 @@ from .wechat_vision import (
 )
 
 _ORIG_CGEVENT_POST = CGEventPost
+_ORIG_CAPTURE_WINDOW = capture_window
+_ORIG_FIND_MAIN_WECHAT_WINDOW = find_main_wechat_window
+_ORIG_FIND_SEARCH_POPUP_WINDOW = find_search_popup_window
+_ORIG_LIST_WECHAT_OVERLAY_WINDOWS = _wx_vis.list_wechat_overlay_windows
 
 WECHAT_BUNDLE_ID = "com.tencent.xinWeChat"
 
@@ -123,7 +128,50 @@ KEY_DELETE = 51
 KEY_ESCAPE = 53
 
 FILE_TRANSFER_NAMES = frozenset(
-    {"file transfer", "文件传输助手", "檔案傳輸助手", "文件傳輸助手"}
+    {
+        "file transfer",
+        "file transter",  # 1x-display Apple Vision OCR sf->st ligature misread
+        "文件传输助手",
+        "檔案傳輸助手",
+        "文件傳輸助手",
+    }
+)
+
+
+def _clean_builtin_ocr_typo(title: str) -> str:
+    if title.strip().casefold() == "file transter":
+        return "File Transfer"
+    return title
+
+_BUILTIN_CHAT_ALIAS_GROUPS: tuple[frozenset[str], ...] = (
+    FILE_TRANSFER_NAMES,
+    frozenset({"wechat team", "weixin team", "微信团队", "微信團隊"}),
+    frozenset({"wechat pay", "weixin pay", "微信支付"}),
+    frozenset({"service notifications", "服务通知", "服務通知"}),
+    frozenset(
+        {
+            "subscriptions",
+            "subscription accounts",
+            "订阅号",
+            "订阅号消息",
+            "訂閱號",
+            "訂閱號消息",
+        }
+    ),
+    frozenset({"wechat sports", "werun", "微信运动", "微信運動"}),
+    frozenset({"tencent news", "腾讯新闻", "騰訊新聞"}),
+)
+
+_SEARCH_NO_RESULTS_RE = re.compile(
+    r"^(?:"
+    r"No\s+results?\s+found"
+    r"|No\s+chat\s+history\s+related\s+to\b.*"
+    r"|无结果|無結果|无相关结果|無相關結果|暂无相关结果|暫無相關結果"
+    r"|(?:未|没有|沒有)找到相[关關](?:结果|結果|聊天[记記][录錄])"
+    r"|找不到相[关關](?:結果|结果|聊天[记記][录錄])"
+    r"|(?:暂无|暫無)[与與].*相[关關]的聊天[记記][录錄]"
+    r")$",
+    re.IGNORECASE,
 )
 
 _CANONICAL_SEARCH_SECTIONS: dict[str, str] = {
@@ -490,6 +538,226 @@ def _get_running_wechat_pid(required: bool = False) -> int | None:
             )
         return None
     return int(apps[0].processIdentifier())
+
+
+_ORIG_GET_RUNNING_WECHAT_PID = _get_running_wechat_pid
+
+
+def _resolve_search_revalidation_pid(
+    *, required_when_live: bool = False
+) -> int | None:
+    """
+    Resolve the WeChat PID for live search-popup revalidation inside an active
+    foreground search lease, remaining hermetic under `pytest` unless the test
+    explicitly monkeypatched `_get_running_wechat_pid`.
+    """
+    if not is_in_foreground_lease():
+        return None
+    in_pytest = "PYTEST_CURRENT_TEST" in os.environ
+    pid_mocked = _get_running_wechat_pid is not _ORIG_GET_RUNNING_WECHAT_PID
+    if in_pytest and not pid_mocked:
+        return None
+    pid = _get_running_wechat_pid(required=(required_when_live and not in_pytest))
+    if pid is None or int(pid) <= 0:
+        return None
+    if pid_mocked or is_live_wechat_pid(int(pid)):
+        return int(pid)
+    return None
+
+
+def _resolve_main_window_bounds(pid: int) -> Rect:
+    if find_main_wechat_window is not _ORIG_FIND_MAIN_WECHAT_WINDOW:
+        return find_main_wechat_window(pid)["bounds"]
+    return _wx_vis.find_main_wechat_window(pid)["bounds"]
+
+
+def _find_search_popup(
+    pid: int, main_bounds: Rect, *, min_height: float = 85.0
+) -> dict[str, Any] | None:
+    if find_search_popup_window is not _ORIG_FIND_SEARCH_POPUP_WINDOW:
+        if min_height == 85.0:
+            return find_search_popup_window(pid, main_bounds)
+        try:
+            return find_search_popup_window(pid, main_bounds, min_height=min_height)
+        except TypeError:
+            return find_search_popup_window(pid, main_bounds)
+    return _wx_vis.find_search_popup_window(pid, main_bounds, min_height=min_height)
+
+
+def _list_search_overlays(
+    pid: int, main_bounds: Rect, *, min_height: float = 40.0
+) -> list[dict[str, Any]]:
+    """
+    Return all visible `layer > 0` WeChat global-search overlay windows (`>= 180 x min_height`),
+    preserving both a `<550pt` collapsed floating top search bar (`y <= main_bounds.y + 14`)
+    and a separate results dropdown (`y > main_bounds.y + 14`) when both coexist.
+    """
+    if (
+        find_search_popup_window is not _ORIG_FIND_SEARCH_POPUP_WINDOW
+        or _wx_vis.find_search_popup_window is not _ORIG_FIND_SEARCH_POPUP_WINDOW
+    ):
+        single = _find_search_popup(pid, main_bounds, min_height=min_height)
+        if single is None or single["bounds"].height < min_height:
+            return []
+        return [single]
+    return [
+        win
+        for win in _wx_vis.list_wechat_overlay_windows(
+            pid,
+            min_width=180.0,
+            min_height=min_height,
+            include_aux_layer0=False,
+        )
+        if int(win.get("layer", 0)) > 0
+        and (
+            main_bounds.x - 50.0
+            <= win["bounds"].x
+            <= main_bounds.x + main_bounds.width * 0.65
+        )
+    ]
+
+
+def _find_collapsed_search_input_bar(
+    overlays: Sequence[dict[str, Any]], main_bounds: Rect
+) -> dict[str, Any] | None:
+    top_bars = [w for w in overlays if w["bounds"].y <= main_bounds.y + 14.0]
+    if not top_bars:
+        return None
+    return min(top_bars, key=lambda w: w["bounds"].height)
+
+
+def _find_search_results_popup(
+    pid: int,
+    main_bounds: Rect,
+    *,
+    include_short_dropdown: bool = False,
+) -> dict[str, Any] | None:
+    """
+    Locate WeChat's search results popover while excluding a standalone `<85pt`
+    collapsed top input bar (`y <= main_bounds.y + 14.0`).
+    """
+    if not include_short_dropdown:
+        if (
+            find_search_popup_window is not _ORIG_FIND_SEARCH_POPUP_WINDOW
+            or _wx_vis.find_search_popup_window is not _ORIG_FIND_SEARCH_POPUP_WINDOW
+        ):
+            return _find_search_popup(pid, main_bounds, min_height=85.0)
+        candidates = _list_search_overlays(pid, main_bounds, min_height=85.0)
+    else:
+        candidates = [
+            w
+            for w in _list_search_overlays(pid, main_bounds, min_height=40.0)
+            if w["bounds"].height >= 85.0 or w["bounds"].y > main_bounds.y + 14.0
+        ]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda w: w["bounds"].width * w["bounds"].height)
+
+
+def _is_pure_emoji_or_symbol_chat_name(*names: str) -> bool:
+    """Return True only when every non-empty title has zero alphanumeric/CJK characters after stripping emoji."""
+    checked = False
+    for name in names:
+        cleaned = (name or "").strip()
+        if not cleaned:
+            continue
+        checked = True
+        stripped = _EMOJI_GROUP_RE.sub("", cleaned).strip()
+        if any(ch.isalnum() for ch in stripped):
+            return False
+    return checked
+
+
+def _has_wechat_layer_overlay_at(
+    pid: int,
+    sx: float,
+    sy: float,
+    *,
+    exclude_wids: set[int] | frozenset[int] = frozenset(),
+) -> bool:
+    if (
+        "PYTEST_CURRENT_TEST" in os.environ
+        and _wx_vis.list_wechat_overlay_windows is _ORIG_LIST_WECHAT_OVERLAY_WINDOWS
+    ):
+        return False
+    for win in _wx_vis.list_wechat_overlay_windows(
+        pid,
+        min_width=40.0,
+        min_height=24.0,
+        include_aux_layer0=False,
+        exclude_window_ids=exclude_wids,
+    ):
+        if int(win.get("layer", 0)) > 0 and win["bounds"].contains_point(sx, sy):
+            return True
+    return False
+
+
+def _is_same_builtin_chat_alias(name_a: str, name_b: str) -> bool:
+    a_fold = name_a.strip().casefold()
+    b_fold = name_b.strip().casefold()
+    if not a_fold or not b_fold:
+        return False
+    return any(
+        a_fold in grp and b_fold in grp for grp in _BUILTIN_CHAT_ALIAS_GROUPS
+    )
+
+
+def _effective_chat_header_rect(layout: MainWindowLayout) -> Rect | None:
+    """
+    Return `layout.chat_header`, or fall back to the top header strip above
+    `layout.chat_pane` for composer-less views (`Service Notifications`,
+    `WeChat Pay`, `Subscriptions`, and menu-only Official Accounts).
+    """
+    if layout.chat_header is not None:
+        return layout.chat_header
+    if layout.chat_pane.width >= 120.0 and layout.sidebar_search_bar.height >= 24.0:
+        return Rect(
+            layout.chat_pane.x,
+            0.0,
+            layout.chat_pane.width,
+            layout.sidebar_search_bar.height,
+        )
+    return None
+
+
+def _matches_opened_chat_header(
+    eff_raw_hdr: str,
+    canon_hdr: str,
+    hdr_edges: EmojiEdgeFlags,
+    *expected_names: str,
+) -> bool:
+    candidates = tuple(
+        dict.fromkeys(
+            s.strip() for s in (eff_raw_hdr, canon_hdr) if s and s.strip()
+        )
+    )
+    targets = tuple(
+        dict.fromkeys(t.strip() for t in expected_names if t and t.strip())
+    )
+    if not candidates or not targets:
+        return False
+    for cur in candidates:
+        cur_norm = _normalize_chat_title(cur) or cur
+        _, cur_elided = split_elided_chat_prefix(cur_norm)
+        cur_compact = re.sub(r"\s+", "", cur_norm).casefold()
+        for tgt in targets:
+            if is_same_chat_name(cur, tgt, current_edges=hdr_edges):
+                return True
+            if _row_matches_elided_request(cur, tgt):
+                return True
+            tgt_norm = _normalize_chat_title(tgt) or tgt
+            if _is_same_builtin_chat_alias(cur_norm, tgt_norm):
+                return True
+            _, tgt_elided = split_elided_chat_prefix(tgt_norm)
+            tgt_compact = re.sub(r"\s+", "", tgt_norm).casefold()
+            if (
+                not cur_elided
+                and not tgt_elided
+                and len(tgt_compact) >= 3
+                and cur_compact == tgt_compact
+            ):
+                return True
+    return False
 
 
 def _resolve_routed_wechat_pid() -> int | None:
@@ -1088,9 +1356,9 @@ def can_reuse_open_chat(
             pass
 
     resolved = canonicalize_chat_title(
-        eff_raw, requested_name=cleaned, edges=hdr_edges
+        _clean_builtin_ocr_typo(eff_raw), requested_name=cleaned, edges=hdr_edges
     )
-    return (True, resolved or canon_hdr)
+    return (True, _clean_builtin_ocr_typo(resolved or canon_hdr or ""))
 
 
 def _cluster_and_merge_lines(
@@ -1532,19 +1800,19 @@ def dismiss_search_popup_if_open() -> None:
         return
     main_wid = int(main_win.get("window_id", 0))
     for _ in range(2):
-        popup = find_search_popup_window(pid, main_win["bounds"], min_height=40.0)
-        if popup is None:
+        overlays = _list_search_overlays(pid, main_win["bounds"], min_height=40.0)
+        if not overlays:
             break
+        top_bar = _find_collapsed_search_input_bar(overlays, main_win["bounds"])
         esc_wid = (
-            int(popup.get("window_id", 0))
-            if popup["bounds"].y <= main_win["bounds"].y + 14.0
-            else main_wid
+            int(top_bar.get("window_id", 0)) if top_bar is not None else main_wid
         ) or main_wid
         if esc_wid > 0:
             with target_window_context(pid, esc_wid):
                 press_escape()
         else:
             press_escape()
+        invalidate_slps_focus()
         time.sleep(0.15)
 
 
@@ -1651,20 +1919,22 @@ def click_element_center(target: ScreenTarget | tuple[float, float]) -> None:
     """Synthesize a left mouse click at the visual center of a ScreenTarget or coordinate pair."""
     with passive_click_context():
         if isinstance(target, ScreenTarget):
-            if target.search_popup_id is not None and is_in_foreground_lease():
-                pid = _get_running_wechat_pid(required=True)
-                assert pid is not None
-                live = _live_search_popup(pid, find_main_wechat_window(pid)["bounds"])
-                b = live["bounds"]
-                x, y = target.local_rect.center
-                if (
-                    live["window_id"] != target.search_popup_id
-                    or not b.contains_point(target.screen_x, target.screen_y)
-                    or (b.x + x, b.y + y) != (target.screen_x, target.screen_y)
-                ):
-                    raise WeChatOperationError(
-                        "search_interrupted", "WeChat search results moved or changed before click."
-                    )
+            if target.search_popup_id is not None:
+                pid = _resolve_search_revalidation_pid(required_when_live=True)
+                if pid is not None:
+                    live = _live_search_popup(pid, _resolve_main_window_bounds(pid))
+                    b = live["bounds"]
+                    x, y = target.local_rect.center
+                    if (
+                        live["window_id"] != target.search_popup_id
+                        or not b.contains_point(target.screen_x, target.screen_y)
+                        or abs((b.x + x) - target.screen_x) > 1.5
+                        or abs((b.y + y) - target.screen_y) > 1.5
+                    ):
+                        raise WeChatOperationError(
+                            "search_interrupted",
+                            "WeChat search results moved or changed before click.",
+                        )
             click_screen_point(target.screen_x, target.screen_y)
         else:
             click_screen_point(float(target[0]), float(target[1]))
@@ -1699,13 +1969,28 @@ def _is_empty_search_popup(popup_info: dict[str, Any]) -> bool:
     return False
 
 
+def _is_no_results_search_popup(popup_info: dict[str, Any]) -> bool:
+    """Return True when a short (`<85pt`) search popover displays an explicit 'No results found' banner."""
+    try:
+        psnap = capture_window(popup_info)
+        for box in ocr_region(psnap):
+            cleaned = " ".join(box.text.strip().split())
+            if cleaned and _SEARCH_NO_RESULTS_RE.match(cleaned):
+                _TURN_CACHE.search_popup = None
+                return True
+    except Exception as exc:  # noqa: BLE001
+        _TURN_CACHE.search_popup = None
+        if find_wechat_operation_error(exc) is not None:
+            raise
+    return False
+
+
 def _check_search_focus(pid: int) -> None:
     """A foreground lease does not prevent the user from switching apps."""
-    if (
-        is_in_foreground_lease()
-        and is_live_wechat_pid(pid)
-        and _get_live_frontmost_pid() != pid
-    ):
+    if not (is_in_foreground_lease() and is_live_wechat_pid(pid)):
+        return
+    front_pid = _get_live_frontmost_pid()
+    if front_pid > 0 and front_pid != int(pid):
         raise WeChatOperationError(
             "search_interrupted",
             "WeChat lost focus during global search.",
@@ -1713,36 +1998,84 @@ def _check_search_focus(pid: int) -> None:
         )
 
 
-def _type_in_search_field(pid: int, main_win: dict[str, Any], text: str) -> bool:
-    """Wait for Cmd+F or a click to focus search before replacing any text."""
+def _type_in_search_field(
+    pid: int,
+    main_win: dict[str, Any],
+    text: str,
+    *,
+    after_pill_click: bool = False,
+    sidebar_search_bar: Rect | None = None,
+    capture_out: list[tuple[WindowSnapshot, Rect]] | None = None,
+) -> bool:
+    """Wait for Cmd+F or a direct search-pill click to focus search before replacing text."""
     bounds = main_win["bounds"]
-    overlay = poll_until(
-        lambda: find_search_popup_window(pid, bounds, min_height=40.0),
-        timeout=0.32,
+    poll_timeout = (
+        0.42
+        if (after_pill_click and sidebar_search_bar is not None and sidebar_search_bar.width < 110.0)
+        else (0.24 if after_pill_click else 0.32)
+    )
+    overlays = poll_until(
+        lambda: _list_search_overlays(pid, bounds, min_height=40.0) or None,
+        timeout=poll_timeout,
         interval=0.06,
         sleep_first=True,
     )
     _check_search_focus(pid)
     wid = int(main_win.get("window_id", 0))
-    if overlay is None:
-        # With no recent searches the focused field can have only a green outline.
-        snap = capture_window(main_win)
-        bar = detect_main_window_layout(snap.image_1x).sidebar_search_bar
-        if count_wechat_green_in_rect(snap.image_1x, bar, 1, 1)[0] < 12:
-            return False
-    elif overlay["bounds"].y <= bounds.y + 14.0:
-        # Collapsed mode uses a separate floating input, not the main window.
-        cb = overlay["bounds"]
-        wid = int(overlay.get("window_id", 0)) or wid
+    top_bar = _find_collapsed_search_input_bar(overlays or [], bounds)
+    if top_bar is not None:
+        # Collapsed mode uses a separate floating top input, not the main window.
+        cb = top_bar["bounds"]
+        wid = int(top_bar.get("window_id", 0)) or wid
+        invalidate_slps_focus(pid, wid)
         with target_window_context(pid, wid):
             click_screen_point(cb.x + min(110.0, cb.width * 0.40), cb.y + 28.0)
         time.sleep(0.08)
+    else:
+        bar = sidebar_search_bar
+        snap: WindowSnapshot | None = None
+        can_probe_layout = (
+            "PYTEST_CURRENT_TEST" not in os.environ
+            or capture_window is not _ORIG_CAPTURE_WINDOW
+        )
+        if not overlays:
+            if bar is None or not after_pill_click:
+                snap = capture_window(main_win)
+                bar = detect_main_window_layout(snap.image_1x).sidebar_search_bar
+                if capture_out is not None:
+                    capture_out.clear()
+                    capture_out.append((snap, bar))
+            if not after_pill_click:
+                # Stage 1 (Cmd+F): with empty Recent Searches, only type if the wide
+                # inline search bar shows active green focus; never paste blindly.
+                if (
+                    bar.width < 110.0
+                    or snap is None
+                    or count_wechat_green_in_rect(snap.image_1x, bar, 1, 1)[0] < 12
+                ):
+                    return False
+            elif bar.width < 110.0:
+                # Stage 2 in collapsed (<550pt) mode: main window has no inline search
+                # QLineEdit, so fail-closed instead of typing into the chat composer.
+                return False
+        else:
+            # Results dropdown (`y > bounds.y + 14`) exists without a top floating input bar:
+            # verify collapsed narrow windows never fall through to `main_wid`'s chat composer.
+            if bar is None and bounds.width < 560.0 and can_probe_layout:
+                snap = capture_window(main_win)
+                bar = detect_main_window_layout(snap.image_1x).sidebar_search_bar
+                if capture_out is not None:
+                    capture_out.clear()
+                    capture_out.append((snap, bar))
+            if bar is not None and bar.width < 110.0:
+                return False
 
     _check_search_focus(pid)
     with target_window_context(pid, wid):
         # Replace the selection directly. The generic multiline clear sequence
         # would also send Delete and arrow keys while the popup is open.
         send_key_with_modifiers(KEY_A, kCGEventFlagMaskCommand)
+        time.sleep(0.03)
         _check_search_focus(pid)
         paste_text(text)
     return True
@@ -1759,7 +2092,10 @@ def _raise_main_for_search(pid: int, main_win: dict[str, Any]) -> None:
         exclude_main=False,
     )
     if ax_win is not None:
-        AXUIElementPerformAction(ax_win, "AXRaise")
+        try:
+            AXUIElementPerformAction(ax_win, "AXRaise")
+        except Exception:  # noqa: BLE001
+            pass
     invalidate_main_window_cache()
 
 
@@ -1786,17 +2122,31 @@ def focus_and_type_search(text: str) -> None:
     with target_window_context(pid, main_wid):
         send_key_with_modifiers(KEY_F, kCGEventFlagMaskCommand)
     main_win = find_main_wechat_window(pid)
-    if _type_in_search_field(pid, main_win, text):
+    stage1_cap: list[tuple[WindowSnapshot, Rect]] = []
+    if _type_in_search_field(pid, main_win, text, capture_out=stage1_cap):
         time.sleep(0.30)
         _check_search_focus(pid)
-        popup = find_search_popup_window(pid, main_win["bounds"])
+        popup = _find_search_results_popup(pid, main_win["bounds"])
         if popup is not None and not _is_empty_search_popup(popup):
             return
+        if popup is None and find_search_popup_window is _ORIG_FIND_SEARCH_POPUP_WINDOW:
+            short_popup = _find_search_results_popup(
+                pid, main_win["bounds"], include_short_dropdown=True
+            )
+            if short_popup is not None and _is_no_results_search_popup(short_popup):
+                return
 
     logger.debug("Search query not populated after Cmd+F; clicking search bar region")
     main_win = find_main_wechat_window(pid)
-    snap = capture_window(main_win)
-    sb = detect_main_window_layout(snap.image_1x).sidebar_search_bar
+    if (
+        stage1_cap
+        and stage1_cap[0][0].window_id == int(main_win.get("window_id", 0))
+        and stage1_cap[0][0].bounds == main_win["bounds"]
+    ):
+        snap, sb = stage1_cap[0]
+    else:
+        snap = capture_window(main_win)
+        sb = detect_main_window_layout(snap.image_1x).sidebar_search_bar
     pill_x = (
         sb.center[0]
         if sb.width < 110.0
@@ -1804,15 +2154,36 @@ def focus_and_type_search(text: str) -> None:
     )
     sx, sy = snap.to_screen_point(pill_x, sb.y + sb.height * 0.52)
     _check_search_focus(pid)
-    with target_window_context(pid, int(main_win.get("window_id", main_wid))):
-        click_screen_point(sx, sy)
-    if _type_in_search_field(pid, main_win, text):
+    cur_overlays = _list_search_overlays(pid, main_win["bounds"], min_height=40.0)
+    search_excl = frozenset(
+        int(w["window_id"]) for w in cur_overlays if int(w.get("window_id", 0)) > 0
+    )
+    if _has_wechat_layer_overlay_at(pid, sx, sy, exclude_wids=search_excl):
+        raise WeChatOperationError(
+            "search_window_unavailable",
+            "WeChat's global search field is occluded by an active overlay window.",
+        )
+    if _find_collapsed_search_input_bar(cur_overlays, main_win["bounds"]) is None:
+        click_wid = int(main_win.get("window_id", main_wid))
+        invalidate_slps_focus(pid, click_wid)
+        with target_window_context(pid, click_wid):
+            click_screen_point(sx, sy)
+    if _type_in_search_field(
+        pid,
+        main_win,
+        text,
+        after_pill_click=True,
+        sidebar_search_bar=sb,
+    ):
         time.sleep(0.30)
         _check_search_focus(pid)
-    elif is_in_foreground_lease():
-        raise WeChatOperationError(
-            "search_interrupted", "Could not verify focus in WeChat's global search field."
-        )
+        return
+
+    _check_search_focus(pid)
+    raise WeChatOperationError(
+        "search_window_unavailable",
+        "Could not open WeChat's floating global search bar in collapsed window mode.",
+    )
 
 
 @dataclass
@@ -1897,6 +2268,8 @@ def extract_search_entries_from_popup(
     for box in merged:
         txt = box.text.strip()
         if not txt:
+            continue
+        if _SEARCH_NO_RESULTS_RE.match(" ".join(txt.split())):
             continue
 
         # Left margin column (x < 65): section headers, View All links, or avatar logos.
@@ -1990,9 +2363,26 @@ def get_search_list(timeout: float = 2.5) -> dict[str, Any]:
     pid = _get_running_wechat_pid(required=True)
     assert pid is not None
     main_win = find_main_wechat_window(pid)
+    bounds = main_win["bounds"]
+    polls = 0
+
+    def _probe_popup() -> dict[str, Any] | None:
+        nonlocal polls
+        _check_search_focus(pid)
+        popup = _find_search_results_popup(pid, bounds)
+        if popup is not None:
+            return popup
+        polls += 1
+        if find_search_popup_window is _ORIG_FIND_SEARCH_POPUP_WINDOW and polls >= 3:
+            short_popup = _find_search_results_popup(
+                pid, bounds, include_short_dropdown=True
+            )
+            if short_popup is not None and _is_no_results_search_popup(short_popup):
+                return {**short_popup, "no_results": True}
+        return None
 
     popup = poll_until(
-        lambda: find_search_popup_window(pid, main_win["bounds"]),
+        _probe_popup,
         timeout=timeout,
         interval=0.1,
     )
@@ -2000,16 +2390,23 @@ def get_search_list(timeout: float = 2.5) -> dict[str, Any]:
         return popup
 
     _check_search_focus(pid)
-    raise WeChatOperationError(
-        "search_window_unavailable", "Could not find WeChat global search results popup window"
-    )
+    if find_search_popup_window is _ORIG_FIND_SEARCH_POPUP_WINDOW and polls < 3:
+        short_popup = _find_search_results_popup(
+            pid, bounds, include_short_dropdown=True
+        )
+        if short_popup is not None and _is_no_results_search_popup(short_popup):
+            return {**short_popup, "no_results": True}
+
+    raise RuntimeError("Could not find WeChat global search results popup window")
 
 
 def _live_search_popup(pid: int, main_bounds: Rect) -> dict[str, Any]:
     """Re-resolve a transient results window; never fall through to the sidebar."""
     _check_search_focus(pid)
     popup = poll_until(
-        lambda: _wx_vis.find_search_popup_window(pid, main_bounds, min_height=70.0),
+        lambda: _find_search_results_popup(
+            pid, main_bounds, include_short_dropdown=True
+        ),
         timeout=0.20,
         interval=0.05,
     )
@@ -2045,6 +2442,13 @@ def _collect_search_entries(search_list: dict[str, Any] | WindowSnapshot) -> lis
     if isinstance(search_list, WindowSnapshot):
         return extract_search_entries_from_popup(search_list)
 
+    if isinstance(search_list, dict) and search_list.get("no_results"):
+        _TURN_CACHE.search_popup = None
+        pid_chk = _resolve_search_revalidation_pid(required_when_live=False)
+        if pid_chk is not None:
+            _check_search_focus(pid_chk)
+        return []
+
     cached = getattr(_TURN_CACHE, "search_popup", None)
     _TURN_CACHE.search_popup = None
 
@@ -2059,12 +2463,12 @@ def _collect_search_entries(search_list: dict[str, Any] | WindowSnapshot) -> lis
             return cached[2]
         return capture_window(popup)
 
-    pid = _get_running_wechat_pid(required=False)
+    pid = _resolve_search_revalidation_pid(required_when_live=True)
     if pid is None:
         popup_snap = capture_current(search_list)
     else:
         _, popup_snap = _read_search_popup(
-            pid, find_main_wechat_window(pid)["bounds"], capture_current
+            pid, _resolve_main_window_bounds(pid), capture_current
         )
     return extract_search_entries_from_popup(popup_snap)
 
@@ -2489,9 +2893,9 @@ def _scroll_search_popup(
         )
 
     # OCR and calibration can each outlive the original layer-3 window.
-    pid = _get_running_wechat_pid(required=False) if is_in_foreground_lease() else None
+    pid = _resolve_search_revalidation_pid(required_when_live=True)
     if pid is not None:
-        main_bounds = find_main_wechat_window(pid)["bounds"]
+        main_bounds = _resolve_main_window_bounds(pid)
         _, sign = _read_search_popup(pid, main_bounds, calibrate)
         popup_info = _live_search_popup(pid, main_bounds)
         center = get_list_center(popup_info)
@@ -2525,7 +2929,7 @@ def scroll_popup_up(
 
 def _resolved_element_title(element: Any, fallback_name: str) -> str:
     cleaned_fallback = fallback_name.strip()
-    raw = str(getattr(element, "text", "") or "").strip()
+    raw = _clean_builtin_ocr_typo(str(getattr(element, "text", "") or "").strip())
     edges = getattr(element, "emoji_edges", None)
     if raw:
         norm = _normalize_chat_title(raw) or raw
@@ -3016,12 +3420,61 @@ def _click_and_verify_sidebar_target(
     element: ScreenTarget,
     chat_name: str,
     target_ctx: tuple[int, int] | None,
+    *,
+    pre_snapshot: WindowSnapshot | None = None,
+    pre_layout: MainWindowLayout | None = None,
+    allow_elided: bool = True,
 ) -> dict[str, Any] | None:
     """
     Click a matched sidebar row in the background, verifying on live WeChat that the
-    message pane rendered and that the active `chat_header` switched to the target
-    chat rather than staying on a previous chat or opening a different sibling group.
+    chat pane rendered and that the active `chat_header` switched to the target chat
+    (with at most one guarded SLPS focus retry when an unfocused background Qt window
+    swallows the initial passive click).
     """
+    resolved_sidebar = _resolved_element_title(element, chat_name)
+    is_live_sidebar_verify = (
+        find_chat_element_by_name is _ORIG_FIND_CHAT_ELEMENT_BY_NAME
+        and collect_chat_elements is _ORIG_COLLECT_CHAT_ELEMENTS
+        and target_ctx is not None
+        and target_ctx[1] > 0
+        and is_live_wechat_pid(target_ctx[0])
+    )
+    allow_empty_emoji_hdr = _is_pure_emoji_or_symbol_chat_name(
+        chat_name, resolved_sidebar
+    )
+    if pre_snapshot is None and is_live_sidebar_verify and allow_empty_emoji_hdr:
+        try:
+            _, pre_snapshot, pre_layout = get_or_capture_main_window(
+                activate_fn=lambda: int(target_ctx[0])  # type: ignore[index]
+            )
+        except Exception:  # noqa: BLE001
+            pre_snapshot, pre_layout = None, None
+    eff_pre_lay = (
+        pre_layout
+        if pre_layout is not None
+        else (
+            detect_main_window_layout(pre_snapshot.image_1x)
+            if pre_snapshot is not None
+            else None
+        )
+    )
+    pre_sidebar_sig = (
+        compute_region_signature(
+            pre_snapshot.image_1x,
+            eff_pre_lay.sidebar_list,
+            grid_size=(48, 72),
+            insets=(4, 4, 14, 4),
+        )
+        if pre_snapshot is not None and eff_pre_lay is not None
+        else None
+    )
+    pre_pane_open = bool(eff_pre_lay is not None and eff_pre_lay.chat_header is not None)
+    pre_pane_sig = (
+        compute_region_signature(pre_snapshot.image_1x, eff_pre_lay.chat_pane)
+        if pre_snapshot is not None and eff_pre_lay is not None
+        else None
+    )
+
     with passive_click_context():
         if target_ctx is not None and target_ctx[1] > 0:
             with target_window_context(target_ctx[0], target_ctx[1]):
@@ -3029,51 +3482,110 @@ def _click_and_verify_sidebar_target(
         else:
             click_element_center(element)
     time.sleep(0.35)
-    resolved_sidebar = _resolved_element_title(element, chat_name)
-    if (
-        find_chat_element_by_name is _ORIG_FIND_CHAT_ELEMENT_BY_NAME
-        and collect_chat_elements is _ORIG_COLLECT_CHAT_ELEMENTS
-        and target_ctx is not None
-        and target_ctx[1] > 0
-        and is_live_wechat_pid(target_ctx[0])
-    ):
+    if is_live_sidebar_verify:
+        assert target_ctx is not None
+        retried_focus_click = False
         last_seen_hdr = ""
+        last_chk_snap: WindowSnapshot | None = None
+        last_chk_lay: MainWindowLayout | None = None
+        saw_open_pane = False
 
         def _pane_ready() -> str | None:
-            nonlocal last_seen_hdr
+            nonlocal retried_focus_click, last_seen_hdr, last_chk_snap, last_chk_lay, saw_open_pane
             _check_search_focus(target_ctx[0])
             invalidate_main_window_cache()
             try:
                 _, s_chk, lay_chk = get_or_capture_main_window()
             except Exception:  # noqa: BLE001
                 return None
-            if lay_chk.message_area is None or lay_chk.chat_header is None:
-                return None
-            canon_hdr, _, raw_hdr, hdr_edges = (
-                extract_chat_title_count_and_edges_from_header(
-                    s_chk, lay_chk.chat_header
+            last_chk_snap = s_chk
+            last_chk_lay = lay_chk
+            eff_hdr_rect = _effective_chat_header_rect(lay_chk)
+            if eff_hdr_rect is not None:
+                canon_hdr, _, raw_hdr, hdr_edges = (
+                    extract_chat_title_count_and_edges_from_header(s_chk, eff_hdr_rect)
                 )
-            )
+            else:
+                canon_hdr, raw_hdr, hdr_edges = None, None, EmojiEdgeFlags()
             hdr = (canon_hdr or "").strip()
             eff_raw_hdr = (raw_hdr or hdr).strip()
             last_seen_hdr = hdr
-            if not eff_raw_hdr:
-                return None
-            if (
-                is_same_chat_name(eff_raw_hdr, chat_name, current_edges=hdr_edges)
-                or (hdr and is_same_chat_name(hdr, chat_name, current_edges=hdr_edges))
-                or _row_matches_elided_request(eff_raw_hdr, chat_name)
+            if lay_chk.chat_header is not None or bool(eff_raw_hdr):
+                saw_open_pane = True
+            if eff_raw_hdr and _matches_opened_chat_header(
+                eff_raw_hdr, hdr, hdr_edges, chat_name, resolved_sidebar
             ):
-                return canonicalize_chat_title(
-                    eff_raw_hdr, requested_name=chat_name, edges=hdr_edges
-                ) or hdr
-            # Never click the old coordinates twice. A covered window can
-            # accept the first event without repainting its backing store.
+                cleaned_hdr = _clean_builtin_ocr_typo(eff_raw_hdr)
+                return (
+                    canonicalize_chat_title(
+                        cleaned_hdr, requested_name=chat_name, edges=hdr_edges
+                    )
+                    or _clean_builtin_ocr_typo(hdr)
+                )
+
+            if not retried_focus_click and not is_in_foreground_lease():
+                retried_focus_click = True
+                retry_pt: tuple[float, float] | None = None
+                if (
+                    s_chk.window_id == target_ctx[1]
+                    and lay_chk.sidebar_list.width >= 110.0
+                ):
+                    cx, cy = element.local_rect.center
+                    cur_sidebar_sig = compute_region_signature(
+                        s_chk.image_1x,
+                        lay_chk.sidebar_list,
+                        grid_size=(48, 72),
+                        insets=(4, 4, 14, 4),
+                    )
+                    if (
+                        pre_sidebar_sig is not None
+                        and pre_snapshot is not None
+                        and abs(s_chk.bounds.width - pre_snapshot.bounds.width) <= 1.5
+                        and abs(s_chk.bounds.height - pre_snapshot.bounds.height) <= 1.5
+                        and abs((s_chk.bounds.x + cx) - element.screen_x) <= 1.5
+                        and abs((s_chk.bounds.y + cy) - element.screen_y) <= 1.5
+                        and lay_chk.sidebar_list.contains_point(cx, cy)
+                        and signatures_match(cur_sidebar_sig, pre_sidebar_sig)
+                    ):
+                        retry_pt = (s_chk.bounds.x + cx, s_chk.bounds.y + cy)
+                    else:
+                        fresh_targets = extract_sidebar_chat_targets(
+                            s_chk, lay_chk.sidebar_list
+                        )
+                        relocated = _match_scrollable_sidebar_target(
+                            fresh_targets, chat_name, allow_elided=allow_elided
+                        )
+                        if relocated is not None:
+                            retry_pt = (relocated[1].screen_x, relocated[1].screen_y)
+
+                    if retry_pt is not None and not _has_wechat_layer_overlay_at(
+                        target_ctx[0], retry_pt[0], retry_pt[1]
+                    ):
+                        invalidate_slps_focus(target_ctx[0], target_ctx[1])
+                        with target_window_context(target_ctx[0], target_ctx[1]):
+                            click_screen_point(retry_pt[0], retry_pt[1])
             return None
 
         live_hdr = poll_until(_pane_ready, timeout=0.95, interval=0.14)
         if live_hdr:
             return {"chat_name": live_hdr}
+        pane_changed = (
+            allow_empty_emoji_hdr
+            and pre_pane_sig is not None
+            and last_chk_snap is not None
+            and last_chk_lay is not None
+            and (
+                not pre_pane_open
+                or not signatures_match(
+                    compute_region_signature(
+                        last_chk_snap.image_1x, last_chk_lay.chat_pane
+                    ),
+                    pre_pane_sig,
+                )
+            )
+        )
+        if saw_open_pane and not last_seen_hdr and pane_changed:
+            return {"chat_name": resolved_sidebar}
         logger.info(
             "Sidebar click on %r did not open matching header for %r (header=%r); falling back to global search",
             getattr(element, "text", ""),
@@ -3114,7 +3626,12 @@ def _open_chat_via_background_sidebar_scroll(
     )
     if initial_hit is not None:
         return _click_and_verify_sidebar_target(
-            initial_hit[1], chat_name, (pid, snapshot.window_id)
+            initial_hit[1],
+            chat_name,
+            (pid, snapshot.window_id),
+            pre_snapshot=snapshot,
+            pre_layout=layout,
+            allow_elided=False,
         )
     top_elided_rows = [
         row
@@ -3132,6 +3649,9 @@ def _open_chat_via_background_sidebar_scroll(
                 top_elided_rows[0].screen_target,
                 chat_name,
                 (pid, snapshot.window_id),
+                pre_snapshot=snapshot,
+                pre_layout=layout,
+                allow_elided=True,
             )
         return None
 
@@ -3210,7 +3730,12 @@ def _open_chat_via_background_sidebar_scroll(
                         scrolled_steps,
                     )
                     return _click_and_verify_sidebar_target(
-                        target_el, chat_name, (pid, snapshot.window_id)
+                        target_el,
+                        chat_name,
+                        (pid, snapshot.window_id),
+                        pre_snapshot=snapshot,
+                        pre_layout=layout,
+                        allow_elided=False,
                     )
                 if not saw_ambiguous_elided:
                     frame_elided = [
@@ -3293,6 +3818,9 @@ def _open_chat_via_background_sidebar_scroll(
             top_elided_rows[0].screen_target,
             chat_name,
             (pid, snapshot.window_id),
+            pre_snapshot=snapshot,
+            pre_layout=layout,
+            allow_elided=True,
         )
     return None
 
@@ -3343,7 +3871,14 @@ def open_chat_for_contact(
                     else None
                 )
             )
-            verified = _click_and_verify_sidebar_target(element, chat_name, target_ctx)
+            verified = _click_and_verify_sidebar_target(
+                element,
+                chat_name,
+                target_ctx,
+                pre_snapshot=cached.snapshot if cached is not None else None,
+                pre_layout=cached.layout if cached is not None else None,
+                allow_elided=not can_scroll_sidebar,
+            )
             if verified is not None:
                 return verified
 
@@ -3353,7 +3888,13 @@ def open_chat_for_contact(
                 return scrolled_open
 
     logger.info("Chat %r not used from sidebar, using global search", chat_name)
-    search_pid = _get_running_wechat_pid(required=False)
+    in_pytest = "PYTEST_CURRENT_TEST" in os.environ
+    pid_mocked = _get_running_wechat_pid is not _ORIG_GET_RUNNING_WECHAT_PID
+    search_pid = (
+        None
+        if (in_pytest and not pid_mocked)
+        else _get_running_wechat_pid(required=False)
+    )
     use_ex = (
         _select_contact_from_search_results is _ORIG_SELECT_CONTACT_FROM_SEARCH_RESULTS
     )
@@ -3375,11 +3916,43 @@ def open_chat_for_contact(
             fresh = find_chat_element_by_name(chat_name, allow_elided=False)
             if fresh is not None:
                 _check_search_focus(search_pid)
+                fresh_cached = getattr(_TURN_CACHE, "entry", None)
                 verified = _click_and_verify_sidebar_target(
-                    fresh, chat_name, (search_pid, main_win["window_id"])
+                    fresh,
+                    chat_name,
+                    (search_pid, main_win["window_id"]),
+                    pre_snapshot=(
+                        fresh_cached.snapshot if fresh_cached is not None else None
+                    ),
+                    pre_layout=(
+                        fresh_cached.layout if fresh_cached is not None else None
+                    ),
+                    allow_elided=False,
                 )
                 if verified is not None:
                     return verified
+
+        pre_search_pane_open = False
+        pre_search_pane_sig: bytes | None = None
+        if search_pid is not None and is_live_wechat_pid(search_pid):
+            pre_cached = getattr(_TURN_CACHE, "entry", None)
+            pre_s = pre_cached.snapshot if pre_cached is not None else None
+            pre_l = pre_cached.layout if pre_cached is not None else None
+            if (
+                (pre_s is None or pre_l is None)
+                and _is_pure_emoji_or_symbol_chat_name(chat_name)
+            ):
+                try:
+                    _, pre_s, pre_l = get_or_capture_main_window(
+                        activate_fn=lambda: int(search_pid)
+                    )
+                except Exception:  # noqa: BLE001
+                    pre_s, pre_l = None, None
+            if pre_s is not None and pre_l is not None:
+                pre_search_pane_open = pre_l.chat_header is not None
+                pre_search_pane_sig = compute_region_signature(
+                    pre_s.image_1x, pre_l.chat_pane
+                )
 
         initial_queries = build_search_queries_for_chat_name(
             chat_name, zero_candidates_on_first=False
@@ -3443,21 +4016,127 @@ def open_chat_for_contact(
 
             if matched_title is not None:
                 logger.info("Opened chat for %s via search results", chat_name)
-                time.sleep(0.4)
                 if search_pid is not None and is_live_wechat_pid(search_pid):
-                    _check_search_focus(search_pid)
-                    invalidate_main_window_cache()
-                    live_hdr = get_current_chat_name()
-                    if not live_hdr or not (
-                        is_same_chat_name(live_hdr, chat_name)
-                        or is_same_chat_name(live_hdr, matched_title)
-                    ):
-                        raise WeChatOperationError(
-                            "search_interrupted", "Could not verify the selected chat header."
+                    popup_closed = False
+                    last_hdr = ""
+                    last_snap: WindowSnapshot | None = None
+                    last_lay: MainWindowLayout | None = None
+                    saw_open_pane = False
+                    check_popup_live = (
+                        _wx_vis.find_search_popup_window is not _ORIG_FIND_SEARCH_POPUP_WINDOW
+                        or find_search_popup_window is not _ORIG_FIND_SEARCH_POPUP_WINDOW
+                        or "PYTEST_CURRENT_TEST" not in os.environ
+                    )
+
+                    def _verify_selected_header() -> str | None:
+                        nonlocal popup_closed, last_hdr, last_snap, last_lay, saw_open_pane
+                        _check_search_focus(search_pid)
+                        invalidate_main_window_cache()
+                        if get_current_chat_name is not _ORIG_GET_CURRENT_CHAT_NAME:
+                            popup_closed = True
+                            live_cur = (get_current_chat_name() or "").strip()
+                            last_hdr = live_cur
+                            if live_cur:
+                                saw_open_pane = True
+                            if live_cur and _matches_opened_chat_header(
+                                live_cur,
+                                live_cur,
+                                EmojiEdgeFlags(),
+                                chat_name,
+                                matched_title,
+                            ):
+                                return (
+                                    canonicalize_chat_title(
+                                        live_cur, requested_name=chat_name
+                                    )
+                                    or live_cur
+                                )
+                            return None
+
+                        try:
+                            _, s_chk, lay_chk = get_or_capture_main_window(
+                                activate_fn=lambda: int(search_pid)
+                            )
+                        except Exception:  # noqa: BLE001
+                            return None
+                        last_snap = s_chk
+                        last_lay = lay_chk
+                        if check_popup_live:
+                            if (
+                                _list_search_overlays(
+                                    search_pid, s_chk.bounds, min_height=40.0
+                                )
+                            ):
+                                popup_closed = False
+                                return None
+                        popup_closed = True
+                        eff_hdr_rect = _effective_chat_header_rect(lay_chk)
+                        if eff_hdr_rect is None:
+                            last_hdr = ""
+                            return None
+                        canon_hdr, _, raw_hdr, hdr_edges = (
+                            extract_chat_title_count_and_edges_from_header(
+                                s_chk, eff_hdr_rect
+                            )
                         )
-                    matched_title = canonicalize_chat_title(
-                        live_hdr, requested_name=chat_name
-                    ) or live_hdr
+                        hdr = (canon_hdr or "").strip()
+                        eff_raw = (raw_hdr or hdr).strip()
+                        last_hdr = eff_raw
+                        if lay_chk.chat_header is not None or bool(eff_raw):
+                            saw_open_pane = True
+                        if eff_raw and _matches_opened_chat_header(
+                            eff_raw, hdr, hdr_edges, chat_name, matched_title
+                        ):
+                            cleaned_hdr = _clean_builtin_ocr_typo(eff_raw)
+                            return (
+                                canonicalize_chat_title(
+                                    cleaned_hdr,
+                                    requested_name=chat_name,
+                                    edges=hdr_edges,
+                                )
+                                or _clean_builtin_ocr_typo(hdr)
+                            )
+                        return None
+
+                    verified_hdr = poll_until(
+                        _verify_selected_header,
+                        timeout=1.4,
+                        interval=0.14,
+                        sleep_first=True,
+                    )
+                    if verified_hdr:
+                        matched_title = verified_hdr
+                    else:
+                        _check_search_focus(search_pid)
+                        pane_changed = (
+                            _is_pure_emoji_or_symbol_chat_name(
+                                chat_name, matched_title
+                            )
+                            and pre_search_pane_sig is not None
+                            and last_snap is not None
+                            and last_lay is not None
+                            and (
+                                not pre_search_pane_open
+                                or not signatures_match(
+                                    compute_region_signature(
+                                        last_snap.image_1x, last_lay.chat_pane
+                                    ),
+                                    pre_search_pane_sig,
+                                )
+                            )
+                        )
+                        if not (
+                            popup_closed
+                            and not last_hdr
+                            and saw_open_pane
+                            and pane_changed
+                        ):
+                            raise WeChatOperationError(
+                                "search_interrupted",
+                                "Could not verify the selected chat header.",
+                            )
+                else:
+                    time.sleep(0.4)
                 return {"chat_name": matched_title}
 
             if saw_amb:

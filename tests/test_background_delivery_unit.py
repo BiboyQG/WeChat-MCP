@@ -992,6 +992,7 @@ def test_covered_sidebar_rechecks_header_after_raise_without_replaying_click(
     rect = Rect(116, 96, 80, 16)
     paint_text_box(img, rect, (235, 235, 240))
     events = []
+    ocr_calls = {"n": 0}
     monkeypatch.setattr(wx_ax.time, "sleep", lambda _: None)
     monkeypatch.setattr(wx_ax, "_get_running_wechat_pid", lambda **_: 123)
     monkeypatch.setattr(wx_ax, "_resolve_routed_wechat_pid", lambda: 123)
@@ -1003,7 +1004,9 @@ def test_covered_sidebar_rechecks_header_after_raise_without_replaying_click(
         wx_ax, "find_main_wechat_window", lambda _: {"window_id": 11, "bounds": bounds}
     )
     monkeypatch.setattr(
-        wx_ax, "ocr_region", lambda *_: [OCRTextBox("Target", rect, 1.0)]
+        wx_ax,
+        "ocr_region",
+        lambda *_: (ocr_calls.__setitem__("n", ocr_calls["n"] + 1) or [OCRTextBox("Target", rect, 1.0)]),
     )
     monkeypatch.setattr(
         wx_ax, "extract_chat_title_count_and_edges_from_header",
@@ -1015,4 +1018,284 @@ def test_covered_sidebar_rechecks_header_after_raise_without_replaying_click(
     monkeypatch.setattr(wx_ax, "focus_and_type_search", lambda _: pytest.fail("unneeded Cmd+F"))
     with wx_ax.wechat_turn_cache():
         assert wx_ax.open_chat_for_contact("Target") == {"chat_name": "Target"}
-    assert events == ["click", "raise"]
+    # 1 passive click + 1 zero-OCR SLPS retry click before raise, then 0 clicks after raise and 0 Cmd+F
+    assert events == ["click", "click", "raise"]
+    assert ocr_calls["n"] == 1
+
+
+def test_sidebar_post_escape_slps_retry_relocation_overlay_and_header_fallbacks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(wx_in, "_FORCE_ROUTED_FOR_TESTS", True)
+    monkeypatch.setattr(wx_in.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(wx_ax.time, "sleep", lambda _s: None)
+
+    bounds = Rect(0.0, 0.0, 920.0, 720.0)
+    win_meta = {"window_id": 11, "layer": 0, "title": "Weixin", "bounds": bounds}
+    img_base = make_dark_wechat_window(
+        920, 720, nav_x=60, sidebar_x=300, header_y=52, composer_y=560
+    )
+    row_rect_0 = Rect(116.0, 96.0, 120.0, 16.0)
+    paint_text_box(img_base, row_rect_0, (235, 235, 240))
+
+    monkeypatch.setattr(wx_in, "list_all_wechat_cgwindows", lambda _p, **_kw: [win_meta])
+    monkeypatch.setattr(
+        wx_in,
+        "find_wechat_window_by_id",
+        lambda _p, wid: win_meta if wid == 11 else None,
+    )
+    monkeypatch.setattr(wx_in, "find_main_wechat_window", lambda _p: win_meta)
+    monkeypatch.setattr(wx_in, "_set_window_location", lambda *_a: None)
+    monkeypatch.setattr(wx_in, "_post_event_to_pid", lambda *_a: None)
+
+    slps_activations: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        wx_in,
+        "_post_slps_focus",
+        lambda pid, wid, *, active: (
+            slps_activations.append((pid, wid)) if active else None
+        )
+        or 0,
+    )
+
+    monkeypatch.setattr(wx_ax, "activate_wechat", lambda: 555)
+    monkeypatch.setattr(wx_ax, "_get_running_wechat_pid", lambda required=False: 555)
+    monkeypatch.setattr(wx_ax, "_resolve_routed_wechat_pid", lambda: 555)
+    monkeypatch.setattr(wx_ax, "is_live_wechat_pid", lambda _pid: True)
+    monkeypatch.setattr(wx_ax, "find_main_wechat_window", lambda _p: win_meta)
+
+    # 1. dismiss_search_popup_if_open clears cached last_slps_active after Escape
+    popup_open = {"open": True}
+    monkeypatch.setattr(
+        wx_ax,
+        "find_search_popup_window",
+        lambda *_a, **_kw: (
+            {"window_id": 88, "layer": 3, "bounds": Rect(60.0, 52.0, 360.0, 320.0)}
+            if popup_open["open"]
+            else None
+        ),
+    )
+    orig_escape = wx_ax.press_escape
+
+    def fake_escape() -> None:
+        orig_escape()
+        popup_open["open"] = False
+
+    monkeypatch.setattr(wx_ax, "press_escape", fake_escape)
+    with wx_ax.wechat_turn_cache():
+        wx_ax.dismiss_search_popup_if_open()
+        assert getattr(wx_in._INPUT_STATE, "last_slps_active", None) is None
+
+        # Even if last_slps_active was cached as (555, 11), swallowed passive click
+        # triggers invalidate_slps_focus() + 1 background SLPS retry with 0 foreground lease!
+        wx_in._INPUT_STATE.last_slps_active = (555, 11)
+        slps_activations.clear()
+        clicks: list[tuple[float, float]] = []
+        orig_click = wx_ax.click_screen_point
+
+        def record_click(cx: float, cy: float) -> None:
+            clicks.append((round(cx, 1), round(cy, 1)))
+            orig_click(cx, cy)
+
+        monkeypatch.setattr(wx_ax, "click_screen_point", record_click)
+        monkeypatch.setattr(
+            wx_ax,
+            "capture_window",
+            lambda _w: WindowSnapshot(11, "Weixin", bounds, None, img_base),
+        )
+        monkeypatch.setattr(
+            wx_ax,
+            "ocr_region",
+            lambda *_a, **_kw: [OCRTextBox("Target", row_rect_0, 0.99)],
+        )
+        monkeypatch.setattr(
+            wx_ax,
+            "extract_chat_title_count_and_edges_from_header",
+            lambda *_a: (
+                ("Target", None, "Target", wx_ax.EmojiEdgeFlags())
+                if len(clicks) >= 2
+                else ("", None, "", wx_ax.EmojiEdgeFlags())
+            ),
+        )
+        monkeypatch.setattr(
+            wx_ax,
+            "require_foreground_session",
+            lambda *_a, **_kw: pytest.fail("must not borrow foreground focus"),
+        )
+        res = wx_ax.open_chat_for_contact("Target")
+        assert res == {"chat_name": "Target"}
+        assert len(clicks) == 2
+        assert slps_activations == [(555, 11)]
+
+    # 2. Sidebar shifted by incoming message -> retry re-OCRs and clicks NEW coordinates
+    img_shifted = make_dark_wechat_window(
+        920, 720, nav_x=60, sidebar_x=300, header_y=52, composer_y=560
+    )
+    new_top_rect = Rect(116.0, 96.0, 120.0, 16.0)
+    shifted_target_rect = Rect(116.0, 164.0, 120.0, 16.0)
+    paint_text_box(img_shifted, new_top_rect, (120, 220, 140))
+    paint_text_box(img_shifted, Rect(74.0, 152.0, 34.0, 34.0), (90, 150, 230))
+    paint_text_box(img_shifted, shifted_target_rect, (235, 235, 240))
+
+    clicks.clear()
+    phase = {"after_first_click": False}
+    monkeypatch.setattr(
+        wx_ax,
+        "click_screen_point",
+        lambda cx, cy: (
+            clicks.append((round(cx, 1), round(cy, 1))),
+            phase.__setitem__("after_first_click", True),
+        )[-1],
+    )
+    monkeypatch.setattr(
+        wx_ax,
+        "capture_window",
+        lambda _w: WindowSnapshot(
+            11,
+            "Weixin",
+            bounds,
+            None,
+            img_shifted if phase["after_first_click"] else img_base,
+        ),
+    )
+    monkeypatch.setattr(
+        wx_ax,
+        "ocr_region",
+        lambda *_a, **_kw: (
+            [
+                OCRTextBox("Incoming", new_top_rect, 0.99),
+                OCRTextBox("Target", shifted_target_rect, 0.99),
+            ]
+            if phase["after_first_click"]
+            else [OCRTextBox("Target", row_rect_0, 0.99)]
+        ),
+    )
+    monkeypatch.setattr(
+        wx_ax,
+        "extract_chat_title_count_and_edges_from_header",
+        lambda *_a: (
+            ("Target", None, "Target", wx_ax.EmojiEdgeFlags())
+            if len(clicks) >= 2
+            else ("Previous", None, "Previous", wx_ax.EmojiEdgeFlags())
+        ),
+    )
+    with wx_ax.wechat_turn_cache():
+        assert wx_ax.open_chat_for_contact("Target") == {"chat_name": "Target"}
+    assert len(clicks) == 2
+    assert clicks[0][1] == round(row_rect_0.center[1], 1)
+    assert clicks[1][1] == round(shifted_target_rect.center[1], 1)
+
+    # 3. WeChat layer > 0 overlay covering retry point aborts retry click
+    clicks.clear()
+    phase["after_first_click"] = False
+    monkeypatch.setattr(
+        wx_ax._wx_vis,
+        "list_wechat_overlay_windows",
+        lambda *_a, **_kw: [{"window_id": 701, "layer": 3, "bounds": Rect(60.0, 60.0, 260.0, 200.0)}],
+    )
+    monkeypatch.setattr(
+        wx_ax,
+        "capture_window",
+        lambda _w: WindowSnapshot(11, "Weixin", bounds, None, img_base),
+    )
+    monkeypatch.setattr(
+        wx_ax,
+        "ocr_region",
+        lambda *_a, **_kw: [OCRTextBox("Target", row_rect_0, 0.99)],
+    )
+    el = wx_ax.ScreenTarget(
+        row_rect_0.center[0], row_rect_0.center[1], row_rect_0, text="Target"
+    )
+    assert (
+        wx_ax._click_and_verify_sidebar_target(
+            el, "Target", (555, 11), pre_snapshot=WindowSnapshot(11, "Weixin", bounds, None, img_base)
+        )
+        is None
+    )
+    assert len(clicks) == 1  # retry aborted due to layer>0 overlay
+
+    # 4. Composer-less view (chat_header=None, e.g. Service Notifications) & pure-emoji changed-pane check
+    monkeypatch.setattr(wx_ax._wx_vis, "list_wechat_overlay_windows", lambda *_a, **_kw: [])
+    img_no_comp = make_dark_wechat_window(
+        920, 720, nav_x=60, sidebar_x=300, header_y=52, composer_y=None
+    )
+    lay_no_comp = wx_ax.detect_main_window_layout(img_no_comp)
+    assert lay_no_comp.chat_header is None
+    monkeypatch.setattr(
+        wx_ax,
+        "capture_window",
+        lambda _w: WindowSnapshot(11, "Weixin", bounds, None, img_no_comp),
+    )
+    monkeypatch.setattr(
+        wx_ax,
+        "extract_chat_title_count_and_edges_from_header",
+        lambda *_a: ("Service Notifications", None, "Service Notifications", wx_ax.EmojiEdgeFlags()),
+    )
+    sn_el = wx_ax.ScreenTarget(160.0, 104.0, row_rect_0, text="Service Notifications")
+    assert wx_ax._click_and_verify_sidebar_target(
+        sn_el, "Service Notifications", (555, 11)
+    ) == {"chat_name": "Service Notifications"}
+
+    # Pure-emoji empty header: frozen pane -> rejected (None); changed pane -> accepted
+    img_pane_a = make_dark_wechat_window(
+        920, 720, nav_x=60, sidebar_x=300, header_y=52, composer_y=560
+    )
+    img_pane_b = img_pane_a.copy()
+    paint_text_box(img_pane_b, Rect(360.0, 180.0, 260.0, 90.0), (65, 185, 95))
+    monkeypatch.setattr(
+        wx_ax,
+        "extract_chat_title_count_and_edges_from_header",
+        lambda *_a: (None, None, None, wx_ax.EmojiEdgeFlags()),
+    )
+    emoji_el = wx_ax.ScreenTarget(160.0, 104.0, row_rect_0, text="🎉")
+    monkeypatch.setattr(
+        wx_ax,
+        "capture_window",
+        lambda _w: WindowSnapshot(11, "Weixin", bounds, None, img_pane_a),
+    )
+    monkeypatch.setattr(wx_ax, "ocr_region", lambda *_a, **_kw: [])
+    assert (
+        wx_ax._click_and_verify_sidebar_target(
+            emoji_el,
+            "🎉",
+            (555, 11),
+            pre_snapshot=WindowSnapshot(11, "Weixin", bounds, None, img_pane_a),
+        )
+        is None
+    )
+    monkeypatch.setattr(
+        wx_ax,
+        "capture_window",
+        lambda _w: WindowSnapshot(11, "Weixin", bounds, None, img_pane_b),
+    )
+    assert wx_ax._click_and_verify_sidebar_target(
+        emoji_el,
+        "🎉",
+        (555, 11),
+        pre_snapshot=WindowSnapshot(11, "Weixin", bounds, None, img_pane_a),
+    ) == {"chat_name": "🎉"}
+
+    # Non-emoji target ("Alice") MUST NOT pass empty-header fallback even if chat_pane changed (e.g. misclicked "🎉")!
+    alice_el = wx_ax.ScreenTarget(160.0, 104.0, row_rect_0, text="Alice")
+    assert (
+        wx_ax._click_and_verify_sidebar_target(
+            alice_el,
+            "Alice",
+            (555, 11),
+            pre_snapshot=WindowSnapshot(11, "Weixin", bounds, None, img_pane_a),
+        )
+        is None
+    )
+
+    # Scoped invalidate_slps_focus(pid, wid) preserves different active window for active=False deactivation
+    slps_events: list[tuple[int, int, bool]] = []
+    monkeypatch.setattr(
+        wx_in,
+        "_post_slps_focus",
+        lambda pid, wid, *, active: slps_events.append((pid, wid, active)) or 0,
+    )
+    wx_in._INPUT_STATE.last_slps_active = (555, 99)
+    wx_in.invalidate_slps_focus(555, 11)
+    assert wx_in._INPUT_STATE.last_slps_active == (555, 99)
+    wx_in.ensure_slps_key_window(555, 11)
+    assert slps_events == [(555, 99, False), (555, 11, True)]

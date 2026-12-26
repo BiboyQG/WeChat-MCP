@@ -507,5 +507,67 @@ def test_add_contact_default_options_capture_and_ocr_friend_request_once(
     assert req_ocrs == 1
 
 
+def test_add_contact_preserves_search_entry_not_found_on_short_no_results_and_missing_popup(
+    monkeypatch,
+) -> None:
+    import pytest
+    import wechat_mcp.add_contact_by_wechat_id_utils as mod
+    import wechat_mcp.wechat_accessibility as wx_ax
+    from wechat_mcp.wechat_errors import WeChatOperationError
+
+    monkeypatch.setattr(mod, "activate_wechat", lambda: 2399)
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(wx_ax.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(mod, "focus_and_type_search", lambda _q: None)
+    monkeypatch.setattr(mod, "dismiss_search_popup_if_open", lambda: None)
+    monkeypatch.setattr(mod, "find_wechat_window_by_title", lambda *_a: None)
+    monkeypatch.setattr(wx_ax, "_get_running_wechat_pid", lambda **_: 2399)
+    monkeypatch.setattr(
+        wx_ax,
+        "find_main_wechat_window",
+        lambda _pid: {"window_id": 1, "bounds": Rect(0.0, 0.0, 900.0, 700.0)},
+    )
+
+    # 1. <85pt "No results found" short popup -> search_entry_not_found
+    short_popup = {"window_id": 71, "bounds": Rect(60.0, 52.0, 340.0, 64.0)}
+    short_img = Image.new("RGB", (340, 64), (42, 42, 44))
+    monkeypatch.setattr(
+        wx_ax._wx_vis,
+        "find_search_popup_window",
+        lambda _p, _b, min_height=85.0: short_popup if min_height <= 70.0 else None,
+    )
+    monkeypatch.setattr(
+        wx_ax,
+        "capture_window",
+        lambda w: WindowSnapshot(w["window_id"], "", w["bounds"], None, short_img),
+    )
+    monkeypatch.setattr(
+        wx_ax,
+        "ocr_region",
+        lambda *_a, **_kw: [OCRTextBox("No results found", Rect(80.0, 20.0, 140.0, 16.0), 0.99)],
+    )
+    res_short = add_contact_by_wechat_id("wxid_no_such_id")
+    assert res_short["ok"] is False
+    assert res_short["error_code"] == "search_entry_not_found"
+
+    # 2. Missing >=40pt popup while still focused (plain RuntimeError) -> search_entry_not_found
+    monkeypatch.setattr(wx_ax._wx_vis, "find_search_popup_window", lambda *_a, **_kw: None)
+    res_missing = add_contact_by_wechat_id("wxid_no_popup")
+    assert res_missing["ok"] is False
+    assert res_missing["error_code"] == "search_entry_not_found"
+
+    # 3. Focus loss (WeChatOperationError("search_interrupted")) surfaces search_interrupted, not search_entry_not_found
+    monkeypatch.setattr(
+        mod,
+        "get_search_list",
+        lambda: (_ for _ in ()).throw(
+            WeChatOperationError("search_interrupted", "lost focus")
+        ),
+    )
+    res_focus = add_contact_by_wechat_id("wxid_interrupted")
+    assert res_focus["ok"] is False
+    assert res_focus["error_code"] == "search_interrupted"
+
+
 
 

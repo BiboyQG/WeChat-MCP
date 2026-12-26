@@ -1543,6 +1543,29 @@ for w, h in ((1024, 1024), (1600, 1280)):
         assert int(Quartz.CGImageGetBytesPerRow(ext_crop)) == 48 * 4
 
 
+def test_detect_main_window_layout_supports_wechat42_484pt_collapsed_60pt_sidebar() -> None:
+    dark_img = make_dark_wechat_window(484, 680, nav_x=60, sidebar_x=120, header_y=52, composer_y=530)
+    light_img = Image.new("RGB", (484, 680), (237, 237, 237))
+    draw = ImageDraw.Draw(light_img)
+    draw.rectangle((0, 0, 59, 679), fill=(224, 224, 226))
+    draw.rectangle((60, 0, 119, 679), fill=(230, 230, 232))
+    draw.line((120, 0, 120, 679), fill=(216, 216, 218), width=1)
+    draw.line((120, 52, 483, 52), fill=(216, 216, 218), width=1)
+    draw.line((120, 530, 483, 530), fill=(216, 216, 218), width=1)
+    # 38px square avatar at x=71..109 inside the 60pt collapsed sidebar
+    draw.rectangle((71, 70, 108, 107), fill=(80, 130, 210))
+
+    for img in (dark_img, light_img):
+        lay = detect_main_window_layout(img)
+        assert lay.nav_rail == Rect(0.0, 0.0, 60.0, 680.0)
+        assert lay.sidebar_search_bar.x == 60.0
+        assert lay.sidebar_search_bar.width == 60.0
+        assert abs(lay.sidebar_search_bar.height - 52.0) <= 2.0
+        assert lay.sidebar_list.x == 60.0 and lay.sidebar_list.width == 60.0
+        assert lay.chat_header is not None
+        assert lay.chat_header.x == 120.0 and lay.chat_header.width == 364.0
+
+
 
 
 
