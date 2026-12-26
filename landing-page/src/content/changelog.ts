@@ -24,6 +24,53 @@ export const changelogCopy = {
 
 export const releases: Release[] = [
   {
+    version: '2026.12.26.2',
+    date: '2026-12-26',
+    title: {
+      en: 'Transient global search popup guards, collapsed `<550pt` search routing, and guarded background sidebar `SLPS` retry',
+      zh: '全局搜索瞬态弹窗存活校验、`<550pt` 折叠窄窗双浮层路由与后台侧栏 `SLPS` 守卫补点',
+    },
+    summary: {
+      en: 'Integrates and hardens community PR #48 across macOS 15–27 and WeChat 4.2.1: revalidates `hidesOnDeactivate` `layer=3` global search popovers across discovery, capture, scroll calibration, and selection clicks (`search_interrupted` on focus loss), cuts English `File Transfer` search lookup latency by ~2.9× by stopping downward scroll at `"Chat History"` / `"Internet search results"`, separates `<550pt` collapsed floating search input bars (down to WeChat 4.2.1’s `484pt` / `60pt` avatar sidebar) from results dropdowns so queries never leak into the chat composer, and restores a single guarded background `SLPS` retry click after `Escape` so routine sidebar switches stay 100% in the background.',
+      zh: '合入并全面加固社区 PR #48（覆盖 macOS 15–27 与 WeChat 4.2.1）：对 `hidesOnDeactivate` `layer=3` 全局搜索浮窗在发现、截屏、滚轮标定与点击全链路做存活与焦点重校验（中途失焦快速返回结构化 `search_interrupted`），在联系人/群聊查找遇到「聊天记录」或「网络查找」分区时提前终止下滚（英文界面 `File Transfer` 搜索耗时降低约 2.9×、零冗余滚屏），按几何位置隔离 `<550pt` 折叠顶部搜索输入条（支持 WeChat 4.2.1 `484pt` / `60pt` 折叠头像栏）与结果下拉框以严防搜索词误入聊天输入框，并在 `Escape` 关弹窗后提供单次守卫式后台 `SLPS` 补点使常规侧栏切窗全程留在后台。',
+    },
+    install: 'pip install -U wechat-mcp-server',
+    groups: [
+      {
+        heading: {
+          en: 'Transient `layer=3` search popover revalidation, three-state `get_search_list`, and fast section cutoff',
+          zh: '瞬态 `layer=3` 搜索浮窗重校验、`get_search_list` 三态分离与非会话分区快速截断',
+        },
+        items: [
+          {
+            en: 'Re-resolves transient global search popovers (`_live_search_popup` / `_read_search_popup` / `ScreenTarget.search_popup_id`) before capture, scroll calibration, and selection clicks, surfacing a structured `search_interrupted` error when focus shifts away instead of failing on an expired `CGWindowID`. Thanks to `@LeslieTheMagicStone` for contributing PR #48.',
+            zh: '在截屏、滚轮极性标定与点击结果前实时重解析全局搜索浮窗（`_live_search_popup` / `_read_search_popup` / `ScreenTarget.search_popup_id`），用户中途切走焦点时立即返回结构化 `search_interrupted` 而不再抛出悬空 `CGWindowID` 截屏异常（感谢 `@LeslieTheMagicStone` 贡献 PR #48）。',
+          },
+          {
+            en: 'Stops downward search-popover scrolling once `"Chat History"` or `"Internet search results"` headers appear, normalizes `1x`-display Apple Vision `sf→st` (`"File Transter"`) reads, and separates `get_search_list` across focus loss (`search_interrupted`), `<85pt` `"No results found"` short dropdowns (including asynchronous `>=85pt → 64–68pt` shrink, preserving emoji fallback queries, `chat_not_found`, and `search_entry_not_found` contracts), and missing popovers.',
+            zh: '在联系人与群聊搜索遇到「聊天记录」或「网络查找」表头时立即停止无效下滚，归一化 `1x` 外接屏 `"File Transfer"` 的 Vision `sf→st` 连字识别，并将 `get_search_list` 精确分离为失焦（`search_interrupted`）、`<85pt` 无结果短下拉框（含 `>=85pt → 64–68pt` 异步收缩兼容，完整保留 emoji 去噪回退、`chat_not_found` 与 `search_entry_not_found` 契约）及真无弹窗三态。',
+          },
+        ],
+      },
+      {
+        heading: {
+          en: 'Collapsed `<550pt` dual-overlay routing, zero-green wide focus, and guarded background sidebar `SLPS` retry',
+          zh: '`<550pt` 折叠窄窗双浮层路由、宽窗零绿框聚焦与后台侧栏 `SLPS` 守卫补点',
+        },
+        items: [
+          {
+            en: 'Separates collapsed floating top search input bars (`y <= main_bounds.y + 14`) from dropdown results popovers (`height >= 85` or `y > main_bounds.y + 14`), extends layout detection down to WeChat 4.2.1’s `484pt` (`60pt` avatar sidebar) minimum width, supports Stage-2 search-pill clicks on wide windows with empty Recent Searches (`0` green pixels), and fails closed (`search_window_unavailable`) in collapsed mode rather than typing into the chat composer.',
+            zh: '几何分离折叠顶部搜索输入浮条（`y <= main_bounds.y + 14`）与结果下拉浮层（`height >= 85` 或 `y > main_bounds.y + 14`），将主窗口布局检测下限扩展至 WeChat 4.2.1 的 `484pt`（`60pt` 折叠头像栏），兼容宽窗清空最近搜索后的 `0` 绿像素直点聚焦，并在折叠浮条缺失时严格失败关闭（`search_window_unavailable`），绝不误写聊天发送框。',
+          },
+          {
+            en: 'Adds target-scoped `invalidate_slps_focus(pid, window_id)` (preserving cross-window `active=False` deactivation) and restores a single guarded background `SLPS` retry click (zero extra OCR on stationary sidebars, OCR re-location when incoming messages shift rows, and `layer > 0` overlay occlusion guards), plus covered-window `AXRaise` header recheck and strict post-search `poll_until` header verification.',
+            zh: '新增同窗限定的 `invalidate_slps_focus(pid, window_id)`（保留异窗 `active=False` 退焦）与单次守卫式后台 `SLPS` 补点（静止侧栏零额外 OCR、新消息顶行自动重定位、`layer > 0` 浮层遮挡守卫），配合全遮挡窗口 `AXRaise` 顶栏复查与搜索点选后顶栏轮询严格核验（兼容无输入框内置会话与窄顶栏省略号，误点相邻会话严格失败关闭）。',
+          },
+        ],
+      },
+    ],
+  },
+  {
     version: '2026.12.26.1',
     date: '2026-12-26',
     title: {

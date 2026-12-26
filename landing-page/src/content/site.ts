@@ -1,6 +1,6 @@
 import type { L10n } from '../prefs'
 
-export const VERSION = '2026.12.26.1'
+export const VERSION = '2026.12.26.2'
 
 export const links = {
   github: 'https://github.com/BiboyQG/WeChat-MCP',
@@ -313,8 +313,8 @@ export const requirements = {
     title: { en: 'Supported setups', zh: '支持的环境' },
     items: [
       {
-        en: 'Any window size down to `500×444`, where the sidebar shows only avatars, and any position of the dividers between the chat list, the messages and the input box',
-        zh: '任意窗口尺寸（最小到侧栏只剩头像的 `500×444`），以及会话列表、消息区、输入框之间任意分栏比例',
+        en: 'Any window size down to `484×444`, where the sidebar shows only avatars, and any position of the dividers between the chat list, the messages and the input box',
+        zh: '任意窗口尺寸（最小到侧栏只剩头像的 `484×444`），以及会话列表、消息区、输入框之间任意分栏比例',
       },
       {
         en: 'Secondary displays, including negative screen coordinates',
