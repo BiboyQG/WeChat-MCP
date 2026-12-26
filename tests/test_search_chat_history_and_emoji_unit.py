@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import date
+import os
 from typing import Any
 from unittest.mock import patch
 
@@ -17,6 +19,7 @@ import wechat_mcp.get_chat_info_utils as gci_utils
 import wechat_mcp.list_recent_chats_utils as lrc_utils
 import wechat_mcp.search_chat_history_utils as sch_utils
 import wechat_mcp.wechat_accessibility as wx_ax
+from wechat_mcp.wechat_errors import WeChatOperationError
 import wechat_mcp.wechat_vision as wx_vis
 from wechat_mcp.wechat_vision import OCRTextBox, Rect, WindowSnapshot
 
@@ -1547,5 +1550,1239 @@ def test_issue45_coderev_round1_ax_ownership_origin_and_title_lag() -> None:
             anchor_bounds=Rect(100.0, 80.0, 900.0, 700.0),
         )
         assert norm_lag.window["title"] == '“相亲相爱一家人☺️”的聊天记录'
+
+
+# ---------------------------------------------------------------------------
+# Issue #47: Calendar auto-close, foreground lease modes & search-bar chips
+# ---------------------------------------------------------------------------
+
+
+def _make_synthetic_calendar_snapshot(
+    *,
+    window_id: int = 701,
+    year: int = 2026,
+    month: int = 12,
+    active_days: tuple[int, ...] = (24,),
+) -> tuple[dict[str, Any], Any, list[OCRTextBox]]:
+    """Build a synthetic `328x408` dark-mode `Select send date` popup snapshot + OCR boxes."""
+    img = Image.new("RGB", (328, 408), (38, 38, 40))
+    draw = ImageDraw.Draw(img)
+    default_cols = [61.0 + c * 31.7 for c in range(7)]
+    default_rows = [155.0 + r * 31.7 for r in range(6)]
+    weeks = sch_utils.calendar.Calendar(firstweekday=0).monthdayscalendar(year, month)
+
+    boxes: list[OCRTextBox] = [
+        _box(str(year), Rect(74.0, 78.0, 44.0, 18.0)),
+        _box(str(month), Rect(198.0, 78.0, 26.0, 18.0)),
+        _box("Cancel", Rect(96.0, 330.0, 56.0, 20.0)),
+        _box("OK", Rect(186.0, 330.0, 36.0, 20.0)),
+    ]
+    for r_i, wk in enumerate(weeks):
+        if r_i >= 6:
+            break
+        for c_i, d_val in enumerate(wk):
+            if d_val <= 0:
+                continue
+            cx = default_cols[c_i]
+            cy = default_rows[r_i]
+            fg = (238, 238, 240) if d_val in active_days else (92, 92, 95)
+            draw.rectangle(
+                (int(cx - 7), int(cy - 6), int(cx + 7), int(cy + 6)),
+                fill=fg,
+            )
+            boxes.append(_box(str(d_val), Rect(cx - 8.0, cy - 8.0, 16.0, 16.0)))
+
+    bounds = Rect(620.0, 220.0, 328.0, 408.0)
+    win_info = {
+        "window_id": window_id,
+        "title": "Select send date",
+        "bounds": bounds,
+        "layer": 3,
+    }
+    snap = make_snapshot(
+        img,
+        window_id=window_id,
+        title="Select send date",
+        x=bounds.x,
+        y=bounds.y,
+    )
+    return (win_info, snap, boxes)
+
+
+def test_issue47_is_stage_manager_enabled_parsing_and_pytest_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+
+    # 1. Default pytest environment (`PYTEST_CURRENT_TEST` present) always returns False:
+    assert "PYTEST_CURRENT_TEST" in os.environ
+    assert wx_ax.is_stage_manager_enabled() is False
+
+    # 2. Without `PYTEST_CURRENT_TEST`, synchronizes & parses CFPreferences types cleanly:
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    sync_domains: list[str] = []
+    pref_val: list[Any] = [None]
+    raise_err = [False]
+
+    fake_cf = types.ModuleType("CoreFoundation")
+
+    def _fake_sync(domain: str) -> bool:
+        sync_domains.append(domain)
+        if raise_err[0]:
+            raise RuntimeError("cfprefsd unavailable")
+        return True
+
+    def _fake_copy(key: str, domain: str) -> Any:
+        assert key == "GloballyEnabled"
+        assert domain == "com.apple.WindowManager"
+        return pref_val[0]
+
+    fake_cf.CFPreferencesAppSynchronize = _fake_sync  # type: ignore[attr-defined]
+    fake_cf.CFPreferencesCopyAppValue = _fake_copy  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "CoreFoundation", fake_cf)
+
+    for raw, expected in (
+        (None, False),
+        (False, False),
+        (True, True),
+        (0, False),
+        (1, True),
+        (0.0, False),
+        ("0", False),
+        ("false", False),
+        ("no", False),
+        ("1", True),
+        ("true", True),
+        ("YES", True),
+        (" on ", True),
+    ):
+        pref_val[0] = raw
+        assert wx_ax.is_stage_manager_enabled() is expected
+
+    assert len(sync_domains) == 13
+    assert all(d == "com.apple.WindowManager" for d in sync_domains)
+
+    raise_err[0] = True
+    assert wx_ax.is_stage_manager_enabled() is False
+
+
+def test_issue47_date_click_dual_mode_no_stale_capture_and_dropdown_safety() -> None:
+    # 1. `_capture_live_ephemeral_window` TOCTOU & error propagation:
+    pop_win, pop_snap, _ = _make_synthetic_calendar_snapshot(window_id=777)
+
+    # Absent before capture -> None (0 capture calls):
+    with (
+        patch.object(sch_utils, "_list_all_pid_cgwindows", return_value=[]),
+        patch.object(wx_vis, "capture_window") as cap_mock,
+    ):
+        assert sch_utils._capture_live_ephemeral_window(999, 777) is None
+        cap_mock.assert_not_called()
+
+    # Present on 1st check, vanishes concurrently while `capture_window` throws RuntimeError -> None:
+    list_seq = iter([[pop_win], []])
+    with (
+        patch.object(sch_utils, "_list_all_pid_cgwindows", side_effect=lambda *_a, **_kw: next(list_seq)),
+        patch.object(wx_vis, "capture_window", side_effect=RuntimeError("CGWindow 777 vanished")),
+    ):
+        assert sch_utils._capture_live_ephemeral_window(999, 777) is None
+
+    # `window_sharing_disabled` MUST still propagate immediately:
+    with (
+        patch.object(sch_utils, "_list_all_pid_cgwindows", return_value=[pop_win]),
+        patch.object(
+            wx_vis,
+            "capture_window",
+            side_effect=WeChatOperationError("window_sharing_disabled", "sharing=0"),
+        ),
+    ):
+        with pytest.raises(WeChatOperationError) as w_exc:
+            sch_utils._capture_live_ephemeral_window(999, 777)
+        assert w_exc.value.error_code == "window_sharing_disabled"
+
+    # Persistent capture failure while popup is STILL mapped -> `date_picker_unavailable`:
+    with (
+        patch.object(sch_utils, "_list_all_pid_cgwindows", return_value=[pop_win]),
+        patch.object(wx_vis, "capture_window", side_effect=RuntimeError("corrupt backing store")),
+    ):
+        with pytest.raises(sch_utils.SearchChatHistoryError) as s_exc:
+            sch_utils._capture_live_ephemeral_window(999, 777)
+        assert s_exc.value.error_code == "date_picker_unavailable"
+
+    # 2. `_select_calendar_dropdown_number`: `menu_win` disappearing mid-scroll breaks cleanly
+    #    without falling back to a stale `menu_win` capture:
+    menu_win = {
+        "window_id": 780,
+        "title": "",
+        "bounds": Rect(680.0, 310.0, 76.0, 140.0),
+        "layer": 4,
+    }
+    menu_snap = make_snapshot(
+        Image.new("RGB", (76, 140), (40, 40, 40)),
+        window_id=780,
+        title="",
+        x=680.0,
+        y=310.0,
+    )
+    menu_alive = [False]
+    menu_caps = [0]
+
+    def _list_for_menu(_pid: int, **_kw: Any) -> list[dict[str, Any]]:
+        out = [pop_win]
+        if menu_alive[0]:
+            out.append(menu_win)
+        return out
+
+    with (
+        patch.object(sch_utils, "_list_all_pid_cgwindows", side_effect=_list_for_menu),
+        patch.object(
+            wx_ax,
+            "click_screen_point",
+            side_effect=lambda *_pt: menu_alive.__setitem__(0, True),
+        ),
+        patch.object(
+            wx_vis,
+            "capture_window",
+            side_effect=lambda w: (
+                menu_caps.__setitem__(0, menu_caps[0] + 1),
+                menu_snap if int(w["window_id"]) == 780 else pop_snap,
+            )[-1],
+        ),
+        patch.object(
+            wx_vis,
+            "ocr_region",
+            return_value=[
+                _box("2025", Rect(10.0, 12.0, 44.0, 18.0)),
+                _box("2026", Rect(10.0, 42.0, 44.0, 18.0)),
+            ],
+        ),
+        patch.object(
+            wx_ax,
+            "post_scroll",
+            side_effect=lambda *_a, **_kw: menu_alive.__setitem__(0, False),
+        ),
+        patch.object(sch_utils, "_get_calibrated_upward_sign", return_value=1),
+    ):
+        sel_val, opened = sch_utils._select_calendar_dropdown_number(
+            999, pop_win, pop_snap, is_year=True, target_val=2023
+        )
+    assert (sel_val, opened) == (None, True)
+    assert menu_caps[0] == 1  # ZERO stale re-captures after `post_scroll` closed `780`!
+
+    # 3. `_select_earliest_active_date_in_range` State A (<50ms auto-close on day click):
+    p_img = Image.new("RGB", (560, 720), (25, 25, 25))
+    p_snap = make_snapshot(p_img, window_id=501, title='Chat history with "Leo"', x=500.0, y=140.0)
+    p_lay = sch_utils.detect_per_chat_history_layout(p_img)
+    dpop_a, dsnap_a, dboxes_a = _make_synthetic_calendar_snapshot(
+        window_id=701, year=2026, month=12, active_days=(24,)
+    )
+    dpop_a_open = [False]
+    dpop_a_captures = [0]
+    clicks_a: list[tuple[float, float]] = []
+
+    def _click_state_a(sx: float, sy: float) -> None:
+        clicks_a.append((sx, sy))
+        if len(clicks_a) == 1:
+            dpop_a_open[0] = True  # 'Date' tab click opens `701`
+        elif len(clicks_a) == 2:
+            dpop_a_open[0] = False  # WeChat 4.2.1 auto-destroys `701` immediately on day click!
+
+    with (
+        patch.object(sch_utils, "locate_per_chat_filter_tab", return_value=(430.0, 110.0)),
+        patch.object(
+            sch_utils,
+            "_list_all_pid_cgwindows",
+            side_effect=lambda *_a, **_kw: [dpop_a] if dpop_a_open[0] else [],
+        ),
+        patch.object(wx_ax, "click_screen_point", side_effect=_click_state_a),
+        patch.object(sch_utils, "is_in_foreground_lease", return_value=True),
+        patch.object(sch_utils, "focus_frontmost_window", return_value=True),
+        patch.object(
+            wx_vis,
+            "capture_window",
+            side_effect=lambda w: (
+                dpop_a_captures.__setitem__(0, dpop_a_captures[0] + 1),
+                dsnap_a,
+            )[-1]
+            if int(w["window_id"]) == 701
+            else p_snap,
+        ),
+        patch.object(wx_vis, "ocr_region", return_value=dboxes_a),
+    ):
+        picked_a = sch_utils._select_earliest_active_date_in_range(
+            999,
+            501,
+            p_snap,
+            p_lay,
+            date(2026, 12, 24),
+            date(2026, 12, 24),
+            capture_live_fn=lambda: p_snap,
+        )
+    assert picked_a is True
+    assert dpop_a_captures[0] == 1  # ZERO post-day-click captures on `701`!
+    assert len(clicks_a) == 2  # Only 'Date' tab + day cell (NO `'OK'` click!)
+
+    # 4. State B (persistent confirmation dialog): stays open after day click -> clicks `'OK'` -> closes:
+    dpop_b, dsnap_b, dboxes_b = _make_synthetic_calendar_snapshot(
+        window_id=702, year=2026, month=12, active_days=(24,)
+    )
+    dpop_b_open = [False]
+    clicks_b: list[tuple[float, float]] = []
+
+    def _click_state_b(sx: float, sy: float) -> None:
+        clicks_b.append((sx, sy))
+        if len(clicks_b) == 1:
+            dpop_b_open[0] = True
+        elif len(clicks_b) == 3:
+            dpop_b_open[0] = False  # 3rd click is `'OK'` -> closes `702`
+
+    with (
+        patch.object(sch_utils, "locate_per_chat_filter_tab", return_value=(430.0, 110.0)),
+        patch.object(
+            sch_utils,
+            "_list_all_pid_cgwindows",
+            side_effect=lambda *_a, **_kw: [dpop_b] if dpop_b_open[0] else [],
+        ),
+        patch.object(wx_ax, "click_screen_point", side_effect=_click_state_b),
+        patch.object(sch_utils, "is_in_foreground_lease", return_value=True),
+        patch.object(sch_utils, "focus_frontmost_window", return_value=True),
+        patch.object(wx_vis, "capture_window", return_value=dsnap_b),
+        patch.object(wx_vis, "ocr_region", return_value=dboxes_b),
+    ):
+        picked_b = sch_utils._select_earliest_active_date_in_range(
+            999, 501, p_snap, p_lay, date(2026, 12, 24), date(2026, 12, 24)
+        )
+    assert picked_b is True
+    assert len(clicks_b) == 3
+    ok_expected = dsnap_b.rect_to_screen_center(Rect(186.0, 330.0, 36.0, 20.0))
+    assert clicks_b[2] == ok_expected
+
+    # 5. State B occlusion guard: higher-layer popup covering `ok_pt` aborts without click-through:
+    covering_popup = {
+        "window_id": 799,
+        "title": "Menu",
+        "bounds": Rect(ok_expected[0] - 20.0, ok_expected[1] - 20.0, 60.0, 60.0),
+        "layer": 5,
+    }
+    dpop_c_open = [False]
+    clicks_c: list[tuple[float, float]] = []
+    occlude_ok = [False]
+
+    def _click_state_c(sx: float, sy: float) -> None:
+        clicks_c.append((sx, sy))
+        if len(clicks_c) == 1:
+            dpop_c_open[0] = True
+        elif len(clicks_c) == 2:
+            occlude_ok[0] = True
+
+    with (
+        patch.object(sch_utils, "locate_per_chat_filter_tab", return_value=(430.0, 110.0)),
+        patch.object(
+            sch_utils,
+            "_list_all_pid_cgwindows",
+            side_effect=lambda *_a, **_kw: (
+                ([dpop_b, covering_popup] if occlude_ok[0] else [dpop_b])
+                if dpop_c_open[0]
+                else []
+            ),
+        ),
+        patch.object(wx_ax, "click_screen_point", side_effect=_click_state_c),
+        patch.object(
+            wx_ax,
+            "press_escape",
+            side_effect=lambda: (dpop_c_open.__setitem__(0, False), occlude_ok.__setitem__(0, False))[-1],
+        ),
+        patch.object(sch_utils, "is_in_foreground_lease", return_value=True),
+        patch.object(sch_utils, "focus_frontmost_window", return_value=True),
+        patch.object(wx_vis, "capture_window", return_value=dsnap_b),
+        patch.object(wx_vis, "ocr_region", return_value=dboxes_b),
+    ):
+        with pytest.raises(sch_utils.SearchChatHistoryError) as occ_exc:
+            sch_utils._select_earliest_active_date_in_range(
+                999, 501, p_snap, p_lay, date(2026, 12, 24), date(2026, 12, 24)
+            )
+    assert occ_exc.value.error_code == "date_picker_unavailable"
+    assert ok_expected not in clicks_c
+
+
+def test_issue47_date_picker_foreground_lease_modes_and_single_pre_ids_retry() -> None:
+    p_img = Image.new("RGB", (560, 720), (25, 25, 25))
+    p_snap = make_snapshot(p_img, window_id=501, title='Chat history with "Leo"', x=500.0, y=140.0)
+    p_win = {"window_id": 501, "title": 'Chat history with "Leo"', "bounds": p_snap.bounds}
+    main_img = make_dark_wechat_window(900, 700, header_y=51, composer_y=560)
+    main_snap = make_snapshot(main_img, window_id=100, title="Weixin", x=100.0, y=80.0)
+    main_lay = wx_vis.detect_main_window_layout(main_img)
+    main_win = {"window_id": 100, "title": "Weixin", "bounds": main_snap.bounds}
+    dpop, dsnap, dboxes = _make_synthetic_calendar_snapshot(
+        window_id=710, year=2026, month=12, active_days=(24,)
+    )
+
+    # 1. Stage Manager OFF + no recovery -> local foreground lease exits BEFORE timeline scrolling,
+    #    AND inner `finally` dismisses popups BEFORE `local_lease` exits on failure:
+    events_off: list[str] = []
+    in_fg = [False]
+    dpop_open = [False]
+
+    @contextmanager
+    def _fake_fg_off(*_a: Any, **_kw: Any) -> Any:
+        events_off.append("enter_fg_lease")
+        in_fg[0] = True
+        try:
+            yield
+        finally:
+            in_fg[0] = False
+            events_off.append("exit_fg_lease")
+
+    def _click_off(_sx: float, _sy: float) -> None:
+        if not dpop_open[0]:
+            events_off.append("open_dpop")
+            dpop_open[0] = True
+        else:
+            events_off.append("auto_close_dpop")
+            dpop_open[0] = False
+
+    with (
+        patch.object(wx_ax, "activate_wechat", return_value=999),
+        patch.object(wx_vis, "find_main_wechat_window", return_value=main_win),
+        patch.object(wx_vis, "list_wechat_windows", return_value=[main_win]),
+        patch.object(wx_ax, "get_or_capture_main_window", return_value=(main_win, main_snap, main_lay)),
+        patch.object(wx_ax, "can_reuse_open_chat", return_value=(True, "Leo")),
+        patch.object(
+            sch_utils,
+            "_open_per_chat_history_window_from_open_chat",
+            return_value=(p_win, p_snap, True, "Leo"),
+        ),
+        patch.object(sch_utils, "_close_per_chat_history_window"),
+        patch.object(wx_ax, "is_stage_manager_enabled", return_value=False),
+        patch.object(
+            sch_utils, "is_in_foreground_lease", side_effect=lambda: in_fg[0]
+        ),
+        patch.object(sch_utils, "require_foreground_session", side_effect=_fake_fg_off),
+        patch.object(sch_utils, "focus_frontmost_window", return_value=True),
+        patch.object(sch_utils, "locate_per_chat_filter_tab", return_value=(430.0, 110.0)),
+        patch.object(
+            sch_utils,
+            "_list_all_pid_cgwindows",
+            side_effect=lambda *_a, **_kw: [dpop] if dpop_open[0] else [],
+        ),
+        patch.object(wx_ax, "click_screen_point", side_effect=_click_off),
+        patch.object(
+            wx_vis,
+            "capture_window",
+            side_effect=lambda w: dsnap if int(w["window_id"]) == 710 else p_snap,
+        ),
+        patch.object(
+            wx_vis,
+            "ocr_region",
+            side_effect=lambda sn, *_a, **_kw: (
+                dboxes
+                if sn.window_id == 710
+                else [_box("Leo", Rect(96.0, 170.0, 40.0, 18.0)), _box("14:20", Rect(490.0, 170.0, 48.0, 16.0))]
+            ),
+        ),
+        patch.object(
+            sch_utils,
+            "_collect_date_timeline_oldest_first",
+            side_effect=lambda **_kw: (
+                events_off.append(f"collect_timeline(in_fg={in_fg[0]})"),
+                ([{"sender": "Leo", "date": "2026-12-24", "text": "hi"}], True),
+            )[-1],
+        ),
+    ):
+        res_off = sch_utils.search_chat_history_workflow(
+            chat_name="Leo",
+            category="all",
+            date_from="2026-12-24",
+            date_to="2026-12-24",
+        )
+    assert res_off["ok"] is True
+    assert events_off == [
+        "enter_fg_lease",
+        "open_dpop",
+        "auto_close_dpop",
+        "exit_fg_lease",
+        "collect_timeline(in_fg=False)",
+    ]
+
+    # Verify popup dismissal happens BEFORE `exit_fg_lease` on error:
+    err_events: list[str] = []
+    dpop_err_open = [False]
+
+    @contextmanager
+    def _fake_fg_err(*_a: Any, **_kw: Any) -> Any:
+        err_events.append("enter_fg_lease")
+        try:
+            yield
+        finally:
+            err_events.append("exit_fg_lease")
+
+    with (
+        patch.object(wx_ax, "is_stage_manager_enabled", return_value=False),
+        patch.object(sch_utils, "is_in_foreground_lease", return_value=False),
+        patch.object(sch_utils, "require_foreground_session", side_effect=_fake_fg_err),
+        patch.object(sch_utils, "focus_frontmost_window", return_value=True),
+        patch.object(sch_utils, "locate_per_chat_filter_tab", return_value=(430.0, 110.0)),
+        patch.object(
+            sch_utils,
+            "_list_all_pid_cgwindows",
+            side_effect=lambda *_a, **_kw: [dpop] if dpop_err_open[0] else [],
+        ),
+        patch.object(
+            wx_ax,
+            "click_screen_point",
+            side_effect=lambda *_pt: dpop_err_open.__setitem__(0, True),
+        ),
+        patch.object(
+            wx_ax,
+            "press_escape",
+            side_effect=lambda: (
+                err_events.append("dismiss_dpop_escape"),
+                dpop_err_open.__setitem__(0, False),
+            )[-1],
+        ),
+        patch.object(wx_vis, "capture_window", return_value=dsnap),
+        patch.object(wx_vis, "ocr_region", return_value=[]),  # triggers header parse failure
+    ):
+        with pytest.raises(sch_utils.SearchChatHistoryError):
+            sch_utils._select_earliest_active_date_in_range(
+                999,
+                501,
+                p_snap,
+                sch_utils.detect_per_chat_history_layout(p_img),
+                date(2026, 12, 24),
+                date(2026, 12, 24),
+            )
+    assert err_events[0] == "enter_fg_lease"
+    assert "dismiss_dpop_escape" in err_events
+    assert err_events[-1] == "exit_fg_lease"
+
+    # 2. Stage Manager ON (`is_stage_manager_enabled=True`) -> lease stays on `session_stack`
+    #    throughout timeline scrolling and triggers `main_wid` restoration before lease exit:
+    events_on: list[str] = []
+    in_fg_on = [False]
+    dpop_on_open = [False]
+    main_shelved = [True]
+
+    @contextmanager
+    def _fake_fg_on(*_a: Any, **_kw: Any) -> Any:
+        events_on.append("enter_fg_lease")
+        in_fg_on[0] = True
+        try:
+            yield
+        finally:
+            in_fg_on[0] = False
+            events_on.append("exit_fg_lease")
+
+    with (
+        patch.object(wx_ax, "activate_wechat", return_value=999),
+        patch.object(wx_vis, "find_main_wechat_window", return_value=main_win),
+        patch.object(wx_vis, "list_wechat_windows", return_value=[main_win]),
+        patch.object(wx_ax, "get_or_capture_main_window", return_value=(main_win, main_snap, main_lay)),
+        patch.object(wx_ax, "can_reuse_open_chat", return_value=(True, "Leo")),
+        patch.object(
+            wx_vis,
+            "find_wechat_window_by_id",
+            side_effect=lambda _pid, wid: (
+                {
+                    "window_id": 100,
+                    "title": "Weixin",
+                    "bounds": Rect(1900.0, 500.0, 115.0, 147.0)
+                    if main_shelved[0]
+                    else main_win["bounds"],
+                }
+                if wid == 100
+                else p_win
+            ),
+        ),
+        patch.object(
+            sch_utils,
+            "_open_per_chat_history_window_from_open_chat",
+            return_value=(p_win, p_snap, True, "Leo"),
+        ),
+        patch.object(
+            sch_utils,
+            "_close_per_chat_history_window",
+            side_effect=lambda *_a: events_on.append("close_pwid"),
+        ),
+        patch.object(wx_ax, "is_stage_manager_enabled", return_value=True),
+        patch.object(
+            sch_utils, "is_in_foreground_lease", side_effect=lambda: in_fg_on[0]
+        ),
+        patch.object(sch_utils, "require_foreground_session", side_effect=_fake_fg_on),
+        patch.object(sch_utils, "focus_frontmost_window", return_value=True),
+        patch.object(wx_ax, "find_ax_window_by_id", return_value="ax_main_100"),
+        patch.object(
+            sch_utils,
+            "AXUIElementPerformAction",
+            side_effect=lambda _el, _act: (
+                events_on.append("restore_main_wid"),
+                main_shelved.__setitem__(0, False),
+                0,
+            )[-1],
+        ),
+        patch.object(sch_utils, "AXUIElementSetAttributeValue", return_value=0),
+        patch.object(sch_utils, "locate_per_chat_filter_tab", return_value=(430.0, 110.0)),
+        patch.object(
+            sch_utils,
+            "_list_all_pid_cgwindows",
+            side_effect=lambda *_a, **_kw: [dpop] if dpop_on_open[0] else [],
+        ),
+        patch.object(
+            wx_ax,
+            "click_screen_point",
+            side_effect=lambda *_pt: dpop_on_open.__setitem__(0, not dpop_on_open[0]),
+        ),
+        patch.object(
+            wx_vis,
+            "capture_window",
+            side_effect=lambda w: dsnap if int(w["window_id"]) == 710 else p_snap,
+        ),
+        patch.object(
+            wx_vis,
+            "ocr_region",
+            side_effect=lambda sn, *_a, **_kw: (
+                dboxes
+                if sn.window_id == 710
+                else [_box("Leo", Rect(96.0, 170.0, 40.0, 18.0)), _box("14:20", Rect(490.0, 170.0, 48.0, 16.0))]
+            ),
+        ),
+        patch.object(
+            sch_utils,
+            "_collect_date_timeline_oldest_first",
+            side_effect=lambda **_kw: (
+                events_on.append(f"collect_timeline(in_fg={in_fg_on[0]})"),
+                ([], True),
+            )[-1],
+        ),
+    ):
+        res_on = sch_utils.search_chat_history_workflow(
+            chat_name="Leo",
+            category="all",
+            date_from="2026-12-24",
+            date_to="2026-12-24",
+        )
+    assert res_on["ok"] is True
+    assert events_on == [
+        "enter_fg_lease",
+        "collect_timeline(in_fg=True)",
+        "close_pwid",
+        "restore_main_wid",
+        "exit_fg_lease",
+    ]
+
+    # 3. 1-retry `'Date'` click with single `pre_ids`:
+    #    (a) 1st click misses -> 2nd click opens `dpop` and commits;
+    #    (b) late `dpop` appearing right after 1st `poll_until` timeout is caught WITHOUT a 2nd `'Date'` click:
+    p_lay = sch_utils.detect_per_chat_history_layout(p_img)
+    retry_clicks: list[tuple[float, float]] = []
+    retry_dpop_open = [False]
+
+    def _click_retry(sx: float, sy: float) -> None:
+        retry_clicks.append((sx, sy))
+        if len(retry_clicks) == 2:
+            retry_dpop_open[0] = True  # 2nd `'Date'` click opens `dpop`
+        elif len(retry_clicks) == 3:
+            retry_dpop_open[0] = False  # day click auto-closes `dpop`
+
+    with (
+        patch.object(sch_utils, "is_in_foreground_lease", return_value=True),
+        patch.object(sch_utils, "focus_frontmost_window", return_value=True),
+        patch.object(sch_utils, "locate_per_chat_filter_tab", return_value=(430.0, 110.0)),
+        patch.object(
+            sch_utils,
+            "_list_all_pid_cgwindows",
+            side_effect=lambda *_a, **_kw: [dpop] if retry_dpop_open[0] else [],
+        ),
+        patch.object(wx_ax, "click_screen_point", side_effect=_click_retry),
+        patch.object(
+            wx_ax,
+            "poll_until",
+            side_effect=lambda fn, **_kw: fn(),
+        ),
+        patch.object(wx_vis, "capture_window", return_value=dsnap),
+        patch.object(wx_vis, "ocr_region", return_value=dboxes),
+    ):
+        assert (
+            sch_utils._select_earliest_active_date_in_range(
+                999,
+                501,
+                p_snap,
+                p_lay,
+                date(2026, 12, 24),
+                date(2026, 12, 24),
+                capture_live_fn=lambda: p_snap,
+            )
+            is True
+        )
+    assert len(retry_clicks) == 3  # 1st Date miss + 2nd Date hit + Day click
+
+    late_clicks: list[tuple[float, float]] = []
+    late_polls = [0]
+    late_open = [False]
+
+    def _poll_late(fn: Any, **_kw: Any) -> Any:
+        late_polls[0] += 1
+        if late_polls[0] == 1:
+            res = fn()  # returns None inside 1st poll
+            late_open[0] = True  # popup maps right as 1st poll times out!
+            return res
+        return fn()
+
+    with (
+        patch.object(sch_utils, "is_in_foreground_lease", return_value=True),
+        patch.object(sch_utils, "focus_frontmost_window", return_value=True),
+        patch.object(sch_utils, "locate_per_chat_filter_tab", return_value=(430.0, 110.0)),
+        patch.object(
+            sch_utils,
+            "_list_all_pid_cgwindows",
+            side_effect=lambda *_a, **_kw: [dpop] if late_open[0] else [],
+        ),
+        patch.object(
+            wx_ax,
+            "click_screen_point",
+            side_effect=lambda sx, sy: (
+                late_clicks.append((sx, sy)),
+                late_open.__setitem__(0, False) if len(late_clicks) == 2 else None,
+            )[-1],
+        ),
+        patch.object(wx_ax, "poll_until", side_effect=_poll_late),
+        patch.object(wx_vis, "capture_window", return_value=dsnap),
+        patch.object(wx_vis, "ocr_region", return_value=dboxes),
+    ):
+        assert (
+            sch_utils._select_earliest_active_date_in_range(
+                999, 501, p_snap, p_lay, date(2026, 12, 24), date(2026, 12, 24)
+            )
+            is True
+        )
+    assert len(late_clicks) == 2  # Only ONE `'Date'` click + ONE day click (never toggled closed!)
+
+
+def test_issue47_search_bar_chip_variants_reused_reset_and_shortcut_guards() -> None:
+    img = Image.new("RGB", (560, 720), (25, 25, 25))
+    snap = make_snapshot(img, window_id=501, title='Chat history with "Leo"')
+    layout = sch_utils.detect_per_chat_history_layout(img)
+
+    # 1. Positive chip detection across all 7 categories, EN/ZH, fused, split, standalone '×', omitted '×':
+    positive_cases: list[tuple[list[OCRTextBox], str]] = [
+        ([_box("品 Files ×", Rect(56.0, 62.0, 74.0, 18.0)), _box("Search", Rect(142.0, 62.0, 52.0, 18.0))], "files"),
+        ([_box("田 文件 ×", Rect(56.0, 62.0, 66.0, 18.0))], "files"),
+        ([_box("品 Files × |Search", Rect(56.0, 62.0, 140.0, 18.0))], "files"),
+        ([_box("品 Photos & Videos ×", Rect(56.0, 62.0, 134.0, 18.0))], "media"),
+        ([_box("Photos &", Rect(56.0, 62.0, 58.0, 18.0)), _box("Videos", Rect(118.0, 62.0, 44.0, 18.0)), _box("×", Rect(166.0, 62.0, 12.0, 18.0))], "media"),
+        ([_box("⊞ Links ×", Rect(56.0, 62.0, 72.0, 18.0))], "links"),
+        ([_box("品 Music & Audio ×", Rect(56.0, 62.0, 126.0, 18.0))], "music"),
+        ([_box("品 Mini", Rect(56.0, 62.0, 48.0, 18.0)), _box("Programs ×", Rect(108.0, 62.0, 76.0, 18.0))], "mini_programs"),
+        ([_box("口 视频号 ×", Rect(56.0, 62.0, 78.0, 18.0))], "channels"),
+        ([_box("品 Date ×", Rect(56.0, 62.0, 72.0, 18.0)), _box("Search", Rect(140.0, 62.0, 52.0, 18.0))], "date"),
+        ([_box("品 Date", Rect(56.0, 62.0, 56.0, 18.0)), _box("×", Rect(116.0, 62.0, 12.0, 18.0))], "date"),
+        ([_box("品 Date", Rect(56.0, 62.0, 56.0, 18.0)), _box("Search", Rect(138.0, 62.0, 52.0, 18.0))], "date"),
+        ([_box("日期 × 搜索", Rect(56.0, 62.0, 96.0, 18.0))], "date"),
+        ([_box("日期", Rect(56.0, 62.0, 38.0, 18.0)), _box("搜索", Rect(116.0, 62.0, 38.0, 18.0))], "date"),
+    ]
+    for boxes, expected_key in positive_cases:
+        hit = sch_utils._detect_any_search_bar_chip(snap, layout, sb_boxes=boxes)
+        assert hit is not None, f"Expected chip match for {[b.text for b in boxes]}"
+        assert hit.tab_key == expected_key
+        assert not sch_utils._is_per_chat_search_bar_unfiltered(snap, layout, sb_boxes=boxes)
+
+    # 2. Negative false-positive rejection on plain queries and unfiltered placeholders:
+    negative_query_cases: list[list[OCRTextBox]] = [
+        [_box("update", Rect(62.0, 62.0, 56.0, 18.0))],
+        [_box("files_v2.pdf", Rect(62.0, 62.0, 92.0, 18.0))],
+        [_box("release date", Rect(62.0, 62.0, 92.0, 18.0))],
+        [_box("项目文件", Rect(62.0, 62.0, 68.0, 18.0))],
+        [_box("看文件", Rect(62.0, 62.0, 52.0, 18.0))],
+        [_box("a file", Rect(62.0, 62.0, 48.0, 18.0))],
+    ]
+    for q_boxes in negative_query_cases:
+        assert sch_utils._detect_any_search_bar_chip(snap, layout, sb_boxes=q_boxes) is None
+        assert not sch_utils._is_per_chat_search_bar_unfiltered(snap, layout, sb_boxes=q_boxes)
+
+    for ph_boxes in (
+        [_box("Q Search", Rect(54.0, 62.0, 74.0, 18.0))],
+        [_box("Q", Rect(54.0, 62.0, 14.0, 18.0)), _box("Search", Rect(74.0, 62.0, 52.0, 18.0))],
+        [_box("搜索", Rect(74.0, 62.0, 36.0, 18.0))],
+    ):
+        assert sch_utils._detect_any_search_bar_chip(snap, layout, sb_boxes=ph_boxes) is None
+        assert sch_utils._is_per_chat_search_bar_unfiltered(snap, layout, sb_boxes=ph_boxes)
+
+    # 3. `_reset_reused_per_chat_window`:
+    #    - Phase A passively clicks `[品 Date ×]` close target (`chip_rect.right - 6`)
+    #    - Phase B skips `clear_focused_text` once bar becomes `['Q Search']`
+    #    - Phase C sets `reused_window_at_top = False` when 3 scroll bursts keep changing frames
+    chip_cleared = [False]
+    frame_idx = [0]
+    frames: list[Any] = []
+    for k in range(5):
+        f_img = Image.new("RGB", (560, 720), (25, 25, 25))
+        ImageDraw.Draw(f_img).rectangle((80, 180 + k * 55, 420, 210 + k * 55), fill=(220, 220, 220))
+        frames.append(make_snapshot(f_img, window_id=501, title='Chat history with "Leo"'))
+
+    chip_clicks: list[tuple[float, float]] = []
+
+    def _cap_changing() -> Any:
+        if not chip_cleared[0]:
+            return frames[0]
+        frame_idx[0] = min(len(frames) - 1, frame_idx[0] + 1)
+        return frames[frame_idx[0]]
+
+    with (
+        patch.object(
+            sch_utils,
+            "_search_bar_boxes_from_chrome",
+            side_effect=lambda *_a, **_kw: (
+                [_box("Q Search", Rect(54.0, 62.0, 74.0, 18.0))]
+                if chip_cleared[0]
+                else [
+                    _box("品 Date ×", Rect(56.0, 62.0, 72.0, 18.0)),
+                    _box("Search", Rect(140.0, 62.0, 52.0, 18.0)),
+                ]
+            ),
+        ),
+        patch.object(
+            wx_ax,
+            "click_screen_point",
+            side_effect=lambda sx, sy: (
+                chip_clicks.append((sx, sy)),
+                chip_cleared.__setitem__(0, True),
+            )[-1],
+        ),
+        patch.object(wx_ax, "clear_focused_text") as clear_txt_mock,
+        patch.object(wx_ax, "post_scroll"),
+        patch.object(sch_utils, "_get_calibrated_upward_sign", return_value=1),
+    ):
+        s_state = sch_utils._PerChatSessionState()
+        sch_utils._reset_reused_per_chat_window(
+            999,
+            501,
+            frames[0],
+            layout,
+            capture_live_fn=_cap_changing,
+            session_state=s_state,
+        )
+
+    assert len(chip_clicks) == 1
+    assert chip_clicks[0] == frames[0].to_screen_point(56.0 + 72.0 - 6.0, 62.0 + 9.0)
+    clear_txt_mock.assert_not_called()
+    assert s_state.reused_window_at_top is False
+
+    # 4. O(1) top-screen shortcut guard in `search_chat_history_workflow`:
+    #    When `reused_window_at_top=False` (or a `2026-12-12` date banner is visible), an older
+    #    visible timestamp (`24/12/12 < 2026-12-24`) MUST NOT short-circuit `[]` without opening Date picker!
+    p_win = {"window_id": 501, "title": 'Chat history with "Leo"', "bounds": frames[0].bounds}
+    main_win = {"window_id": 100, "title": "Weixin", "bounds": Rect(100.0, 80.0, 900.0, 700.0)}
+
+    def _fake_open_reused_mid_scroll(
+        _pid: int,
+        _mwid: int,
+        _chat: str | None,
+        *,
+        session_state: sch_utils._PerChatSessionState | None = None,
+        **_kw: Any,
+    ) -> tuple[dict[str, Any], Any, bool, str]:
+        assert session_state is not None
+        session_state.reused_window_at_top = False
+        return (p_win, frames[0], False, "Leo")
+
+    picker_called = [0]
+    with (
+        patch.object(wx_ax, "activate_wechat", return_value=999),
+        patch.object(wx_vis, "find_main_wechat_window", return_value=main_win),
+        patch.object(wx_vis, "list_wechat_windows", return_value=[main_win, p_win]),
+        patch.object(sch_utils, "_list_all_pid_cgwindows", return_value=[]),
+        patch.object(
+            sch_utils,
+            "_open_per_chat_history_window_from_open_chat",
+            side_effect=_fake_open_reused_mid_scroll,
+        ),
+        patch.object(
+            sch_utils,
+            "_is_per_chat_search_bar_unfiltered",
+            return_value=True,
+        ),
+        patch.object(
+            wx_vis,
+            "ocr_region",
+            return_value=[
+                _box("Leo", Rect(96.0, 170.0, 42.0, 18.0)),
+                _box("24/12/12", Rect(486.0, 170.0, 56.0, 16.0)),
+                _box("older message mid-scroll", Rect(96.0, 196.0, 190.0, 18.0)),
+            ],
+        ),
+        patch.object(
+            sch_utils,
+            "_select_earliest_active_date_in_range",
+            side_effect=lambda *_a, **_kw: (picker_called.__setitem__(0, picker_called[0] + 1), False)[-1],
+        ),
+    ):
+        out_mid = sch_utils.search_chat_history_workflow(
+            chat_name="Leo",
+            category="all",
+            date_from="2026-12-24",
+            date_to="2026-12-24",
+        )
+    assert out_mid["ok"] is True
+    assert picker_called[0] == 1  # Did NOT false-short-circuit on mid-scroll `24/12/12`!
+
+
+def test_issue47_sticky_banner_multiday_viewport_bullet_placeholder_and_small_menu_ocr() -> None:
+    import io
+    import Cocoa
+    import Quartz
+
+    # 1. `• Search` bullet lens placeholder is recognized as unfiltered:
+    img = Image.new("RGB", (560, 720), (25, 25, 25))
+    snap = make_snapshot(img, window_id=501, title='Chat history with "File Transfer"')
+    layout = sch_utils.detect_per_chat_history_layout(img)
+    bullet_sb = [_box("• Search", Rect(54.0, 62.0, 74.0, 18.0))]
+    assert sch_utils._detect_any_search_bar_chip(snap, layout, sb_boxes=bullet_sb) is None
+    assert sch_utils._is_per_chat_search_bar_unfiltered(snap, layout, sb_boxes=bullet_sb)
+
+    # 2. WeChat 4.2.1 bottom-clamped `Date` timeline viewport:
+    #    Top sticky banner says `2026-12-22` (`Tuesday 06:34`), while bottom half of the SAME
+    #    viewport has `2026-12-24` (`Thursday 15:12`) WITH NO inline `2026-12-24` banner!
+    #    - Querying `2026-12-24..2026-12-24` returns ONLY the two `Thursday 15:12` messages;
+    #    - Querying `2026-12-22..2026-12-22` stops at `Thursday 15:12` without leaking `2026-12-24`!
+    clamped_img = Image.new("RGB", (560, 720), (25, 25, 25))
+    d_cl = ImageDraw.Draw(clamped_img)
+    for y in (220, 244, 592, 614):
+        d_cl.rectangle((66, y, 300, y + 16), fill=(230, 230, 230))
+    clamped_snap = make_snapshot(clamped_img, window_id=501, title='Chat history with "File Transfer"')
+    clamped_lay = sch_utils.detect_per_chat_history_layout(clamped_img)
+    clamped_boxes = [
+        _box("2026-12-22", Rect(22.0, 154.0, 88.0, 18.0)),
+        _box("邦邦", Rect(68.0, 220.0, 40.0, 16.0)),
+        _box("Tuesday 06:34", Rect(448.0, 220.0, 92.0, 16.0)),
+        _box("Dec 22 tail message", Rect(68.0, 244.0, 160.0, 16.0)),
+        _box("邦邦", Rect(66.0, 592.0, 40.0, 16.0)),
+        _box("Thursday 15:12", Rect(446.0, 592.0, 96.0, 16.0)),
+        _box("接 WEEE", Rect(66.0, 614.0, 80.0, 16.0)),
+    ]
+    with (
+        patch.object(wx_vis, "ocr_region", return_value=clamped_boxes),
+        patch.object(wx_ax, "post_scroll"),
+        patch.object(sch_utils, "_get_calibrated_upward_sign", return_value=1),
+    ):
+        items_24, exh_24 = sch_utils._collect_date_timeline_oldest_first(
+            pid=999,
+            pwid=501,
+            initial_snap=clamped_snap,
+            layout=clamped_lay,
+            chat_label="File Transfer",
+            date_from=date(2026, 12, 24),
+            eff_to=date(2026, 12, 24),
+            today=date(2026, 12, 26),  # Saturday
+            needed_count=10,
+            capture_live_fn=lambda: clamped_snap,
+        )
+        items_22, exh_22 = sch_utils._collect_date_timeline_oldest_first(
+            pid=999,
+            pwid=501,
+            initial_snap=clamped_snap,
+            layout=clamped_lay,
+            chat_label="File Transfer",
+            date_from=date(2026, 12, 22),
+            eff_to=date(2026, 12, 22),
+            today=date(2026, 12, 26),
+            needed_count=10,
+            capture_live_fn=lambda: clamped_snap,
+        )
+    assert exh_24 is True
+    assert [(it["date"], it["text"]) for it in items_24] == [("2026-12-24", "接 WEEE")]
+    assert exh_22 is True
+    assert [(it["date"], it["text"]) for it in items_22] == [("2026-12-22", "Dec 22 tail message")]
+
+    # 3. `_upscale_small_cgimage_for_ocr` upscales `<260x260` `1x` dropdown `CGImage` by 2x
+    #    while leaving `>=260` images untouched:
+    small_pil = Image.new("RGB", (154, 159), (35, 35, 35))
+    buf = io.BytesIO()
+    small_pil.save(buf, format="PNG")
+    ns_data = Cocoa.NSData.dataWithBytes_length_(buf.getvalue(), len(buf.getvalue()))
+    src = Quartz.CGImageSourceCreateWithData(ns_data, None)
+    cg_1x = Quartz.CGImageSourceCreateImageAtIndex(src, 0, None)
+    cg_up = wx_vis._upscale_small_cgimage_for_ocr(cg_1x)
+    assert Quartz.CGImageGetWidth(cg_up) == 308
+    assert Quartz.CGImageGetHeight(cg_up) == 318
+    assert wx_vis._upscale_small_cgimage_for_ocr(cg_up) == cg_up
+
+    # 4. `_ocr_single_digit_dropdown_fallback` reads isolated single-digit Month rows (`5..8`)
+    #    at `154x220` `1x` resolution that bare Apple Vision drops:
+    from PIL import ImageFont
+
+    sd_img = Image.new("RGB", (154, 220), (40, 40, 40))
+    sd_draw = ImageDraw.Draw(sd_img)
+    sd_font = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 16)
+    for idx, digit_s in enumerate(("5", "6", "7", "8")):
+        sd_draw.text((38, 36 + idx * 34), digit_s, fill=(238, 238, 240), font=sd_font)
+    sd_buf = io.BytesIO()
+    sd_img.save(sd_buf, format="PNG")
+    sd_ns = Cocoa.NSData.dataWithBytes_length_(sd_buf.getvalue(), len(sd_buf.getvalue()))
+    sd_src = Quartz.CGImageSourceCreateWithData(sd_ns, None)
+    sd_cg = Quartz.CGImageSourceCreateImageAtIndex(sd_src, 0, None)
+    sd_snap = WindowSnapshot(
+        window_id=781,
+        title="",
+        bounds=Rect(600.0, 300.0, 154.0, 220.0),
+        cg_image=sd_cg,
+        image_1x=sd_img,
+    )
+    sd_boxes = sch_utils._ocr_single_digit_dropdown_fallback(sd_snap)
+    assert [b.text for b in sd_boxes] == ["5", "6", "7", "8"]
+
+    # 5. `_read_calendar_year_month` recovers single-digit Month header (`[2027] [1]`)
+    #    even when primary full-window `dboxes` missed the isolated `'1'` glyph:
+    jan_img = Image.new("RGB", (328, 408), (38, 38, 40))
+    jan_draw = ImageDraw.Draw(jan_img)
+    jan_draw.rectangle((166, 74, 250, 104), fill=(32, 32, 33))
+    jan_draw.text((180, 80), "1", fill=(238, 238, 240), font=sd_font)
+    jan_buf = io.BytesIO()
+    jan_img.save(jan_buf, format="PNG")
+    jan_ns = Cocoa.NSData.dataWithBytes_length_(jan_buf.getvalue(), len(jan_buf.getvalue()))
+    jan_cg = Quartz.CGImageSourceCreateImageAtIndex(
+        Quartz.CGImageSourceCreateWithData(jan_ns, None), 0, None
+    )
+    jan_snap = WindowSnapshot(
+        window_id=782,
+        title="",
+        bounds=Rect(600.0, 220.0, 328.0, 408.0),
+        cg_image=jan_cg,
+        image_1x=jan_img,
+    )
+    assert sch_utils._read_calendar_year_month(
+        jan_snap, [_box("2027", Rect(56.0, 84.0, 34.0, 12.0))]
+    ) == (2027, 1)
+
+
+def test_issue47_coderev_round1_regressions() -> None:
+    import io
+    import Cocoa
+    import Quartz
+    from PIL import ImageFont
+
+    # 1. Tall `1x` narrow dropdown (`154x308`, `h < 600`) upscales 2x, Chinese `'5月'..'7月'`
+    #    works without forced `en-US`, and partial primary OCR miss (`['1','2','4','5']`) merges
+    #    `'3'` from `_ocr_single_digit_dropdown_fallback` instead of mis-clamping `3 -> 4`:
+    tall_pil = Image.new("RGB", (154, 308), (38, 38, 40))
+    t_draw = ImageDraw.Draw(tall_pil)
+    zh_font = None
+    for cand_fp in (
+        "/System/Library/Fonts/STHeiti Light.ttc",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+    ):
+        if os.path.exists(cand_fp):
+            zh_font = ImageFont.truetype(cand_fp, 15)
+            break
+    assert zh_font is not None
+    for idx, label in enumerate(("5月", "6月", "7月")):
+        t_draw.text((34, 36 + idx * 36), label, fill=(238, 238, 240), font=zh_font)
+    t_buf = io.BytesIO()
+    tall_pil.save(t_buf, format="PNG")
+    t_ns = Cocoa.NSData.dataWithBytes_length_(t_buf.getvalue(), len(t_buf.getvalue()))
+    t_cg = Quartz.CGImageSourceCreateImageAtIndex(
+        Quartz.CGImageSourceCreateWithData(t_ns, None), 0, None
+    )
+    t_up = wx_vis._upscale_small_cgimage_for_ocr(t_cg)
+    assert (Quartz.CGImageGetWidth(t_up), Quartz.CGImageGetHeight(t_up)) == (308, 616)
+    zh_snap = WindowSnapshot(
+        window_id=790,
+        title="",
+        bounds=Rect(600.0, 300.0, 154.0, 308.0),
+        cg_image=t_cg,
+        image_1x=tall_pil,
+    )
+    zh_fb = sch_utils._ocr_single_digit_dropdown_fallback(zh_snap)
+    assert [b.text for b in zh_fb] == ["5", "6", "7"]
+
+    pop_win, pop_snap, _ = _make_synthetic_calendar_snapshot(window_id=791)
+    menu_win = {
+        "window_id": 792,
+        "title": "",
+        "bounds": Rect(680.0, 310.0, 154.0, 220.0),
+        "layer": 21,
+    }
+    menu_snap = make_snapshot(
+        Image.new("RGB", (154, 220), (40, 40, 40)),
+        window_id=792,
+        title="",
+        x=680.0,
+        y=310.0,
+    )
+    menu_open = [False]
+    clicked_pts: list[tuple[float, float]] = []
+
+    with (
+        patch.object(
+            sch_utils,
+            "_list_all_pid_cgwindows",
+            side_effect=lambda *_a, **_kw: [pop_win, menu_win] if menu_open[0] else [pop_win],
+        ),
+        patch.object(
+            wx_ax,
+            "click_screen_point",
+            side_effect=lambda sx, sy: (
+                clicked_pts.append((sx, sy)),
+                menu_open.__setitem__(0, not menu_open[0]),
+            )[-1],
+        ),
+        patch.object(wx_vis, "capture_window", return_value=menu_snap),
+        patch.object(
+            wx_vis,
+            "ocr_region",
+            return_value=[
+                _box("1", Rect(36.0, 24.0, 16.0, 16.0)),
+                _box("2", Rect(36.0, 56.0, 16.0, 16.0)),
+                _box("4", Rect(36.0, 120.0, 16.0, 16.0)),
+                _box("5", Rect(36.0, 152.0, 16.0, 16.0)),
+            ],
+        ),
+        patch.object(
+            sch_utils,
+            "_ocr_single_digit_dropdown_fallback",
+            return_value=[
+                _box("1", Rect(36.0, 24.0, 16.0, 16.0)),
+                _box("2", Rect(36.0, 56.0, 16.0, 16.0)),
+                _box("3", Rect(36.0, 88.0, 16.0, 16.0)),
+                _box("4", Rect(36.0, 120.0, 16.0, 16.0)),
+                _box("5", Rect(36.0, 152.0, 16.0, 16.0)),
+            ],
+        ),
+    ):
+        chosen_m, opened_m = sch_utils._select_calendar_dropdown_number(
+            999, pop_win, pop_snap, is_year=False, target_val=3, clamp_to_min=True
+        )
+    assert (chosen_m, opened_m) == (3, True)
+    assert clicked_pts[-1] == menu_snap.rect_to_screen_center(Rect(36.0, 88.0, 16.0, 16.0))
+
+    # 2. Cross-frame `saw_dated_row` persistence across scroll frames:
+    #    Frame 1 has sticky `2026-12-25` + `Yesterday 22:00`; Frame 2 still has sticky `2026-12-25`
+    #    at top, while its visible row is today's bare `09:10` -> MUST stop (`today > 2026-12-25`)!
+    f1_img = Image.new("RGB", (560, 720), (25, 25, 25))
+    ImageDraw.Draw(f1_img).rectangle((68, 220, 300, 260), fill=(230, 230, 230))
+    f2_img = Image.new("RGB", (560, 720), (25, 25, 25))
+    ImageDraw.Draw(f2_img).rectangle((68, 340, 320, 380), fill=(230, 230, 230))
+    f1_snap = make_snapshot(f1_img, window_id=501, title='Chat history with "Leo"')
+    f2_snap = make_snapshot(f2_img, window_id=501, title='Chat history with "Leo"')
+    f_lay = sch_utils.detect_per_chat_history_layout(f1_img)
+    ocr_seq = iter(
+        [
+            [
+                _box("2026-12-25", Rect(22.0, 154.0, 88.0, 18.0)),
+                _box("Leo", Rect(68.0, 220.0, 40.0, 16.0)),
+                _box("Yesterday 22:00", Rect(436.0, 220.0, 106.0, 16.0)),
+                _box("Dec 25 night msg", Rect(68.0, 244.0, 160.0, 16.0)),
+            ],
+            [
+                _box("2026-12-25", Rect(22.0, 154.0, 88.0, 18.0)),
+                _box("Leo", Rect(68.0, 340.0, 40.0, 16.0)),
+                _box("09:10", Rect(492.0, 340.0, 48.0, 16.0)),
+                _box("Today morning msg", Rect(68.0, 364.0, 160.0, 16.0)),
+            ],
+        ]
+    )
+    with (
+        patch.object(wx_vis, "ocr_region", side_effect=lambda *_a, **_kw: next(ocr_seq)),
+        patch.object(wx_ax, "post_scroll"),
+        patch.object(sch_utils, "_get_calibrated_upward_sign", return_value=1),
+    ):
+        items_xf, exh_xf = sch_utils._collect_date_timeline_oldest_first(
+            pid=999,
+            pwid=501,
+            initial_snap=f1_snap,
+            layout=f_lay,
+            chat_label="Leo",
+            date_from=date(2026, 12, 25),
+            eff_to=date(2026, 12, 25),
+            today=date(2026, 12, 26),
+            needed_count=10,
+            capture_live_fn=lambda: f2_snap,
+        )
+    assert exh_xf is True
+    assert [(it["date"], it["text"]) for it in items_xf] == [("2026-12-25", "Dec 25 night msg")]
+
+    # 3. `resolve_date_timeline_entry_date` keeps current-year (`today.year`) for yearless `M/D`
+    #    and `Mon D` rows even when top sticky `banner_date` is from an earlier year:
+    assert ch_dates.resolve_date_timeline_entry_date(
+        "5/15 14:00",
+        today=date(2026, 12, 26),
+        banner_date=date(2025, 3, 10),
+    ) == (date(2026, 5, 15), True)
+    assert ch_dates.resolve_date_timeline_entry_date(
+        "May 15 14:00",
+        today=date(2026, 12, 26),
+        banner_date=date(2024, 11, 5),
+    ) == (date(2026, 5, 15), True)
+
+    # 4. Single-active-month (`cur_m=5 < m_it=6`, `opened_mi=False`) and single-active-year
+    #    (`cur_y=2025 < y_it=2026`, `opened_yi=False`) return `False` cleanly without error:
+    dpop_single, dsnap_single, dboxes_single = _make_synthetic_calendar_snapshot(
+        window_id=795, year=2025, month=5, active_days=(10,)
+    )
+    dpop_s_open = [False]
+    with (
+        patch.object(sch_utils, "is_in_foreground_lease", return_value=True),
+        patch.object(sch_utils, "focus_frontmost_window", return_value=True),
+        patch.object(sch_utils, "locate_per_chat_filter_tab", return_value=(430.0, 110.0)),
+        patch.object(
+            sch_utils,
+            "_list_all_pid_cgwindows",
+            side_effect=lambda *_a, **_kw: [dpop_single] if dpop_s_open[0] else [],
+        ),
+        patch.object(
+            wx_ax,
+            "click_screen_point",
+            side_effect=lambda *_pt: dpop_s_open.__setitem__(0, True),
+        ),
+        patch.object(
+            wx_ax,
+            "press_escape",
+            side_effect=lambda: dpop_s_open.__setitem__(0, False),
+        ),
+        patch.object(
+            sch_utils,
+            "_select_calendar_dropdown_number",
+            return_value=(None, False),
+        ),
+        patch.object(wx_vis, "capture_window", return_value=dsnap_single),
+        patch.object(wx_vis, "ocr_region", return_value=dboxes_single),
+    ):
+        assert (
+            sch_utils._select_earliest_active_date_in_range(
+                999,
+                501,
+                f1_snap,
+                f_lay,
+                date(2025, 6, 1),
+                date(2026, 2, 1),
+            )
+            is False
+        )
+
+    # 5. `_detect_any_search_bar_chip` Vision glyph coverage (`• 品 Date ×`, glued `口 Filesx`,
+    #    katakana `コ Links` / `メ` close) + rejection of plain `datex` / `filesx`:
+    for sb_case, exp_tk in (
+        ([_box("• 品 Date ×", Rect(54.0, 62.0, 84.0, 18.0))], "date"),
+        ([_box("口 Filesx", Rect(56.0, 62.0, 68.0, 18.0)), _box("Search", Rect(136.0, 62.0, 52.0, 18.0))], "files"),
+        ([_box("■ Datex", Rect(56.0, 62.0, 64.0, 18.0)), _box("Search", Rect(132.0, 62.0, 52.0, 18.0))], "date"),
+        ([_box("コ Links", Rect(56.0, 62.0, 62.0, 18.0)), _box("Search", Rect(130.0, 62.0, 52.0, 18.0))], "links"),
+        ([_box("コ Photos & Videos", Rect(56.0, 62.0, 126.0, 18.0)), _box("Search", Rect(192.0, 62.0, 52.0, 18.0))], "media"),
+        ([_box("品 Date メ", Rect(56.0, 62.0, 72.0, 18.0))], "date"),
+        ([_box("■日期X 搜索", Rect(56.0, 62.0, 108.0, 18.0))], "date"),
+        ([_box("口文件x | 搜索", Rect(56.0, 62.0, 118.0, 18.0))], "files"),
+    ):
+        hit_r1 = sch_utils._detect_any_search_bar_chip(f1_snap, f_lay, sb_boxes=sb_case)
+        assert hit_r1 is not None and hit_r1.tab_key == exp_tk
+
+    for plain_q in (
+        [_box("datex", Rect(60.0, 62.0, 48.0, 18.0))],
+        [_box("filesx", Rect(60.0, 62.0, 52.0, 18.0))],
+        [_box("datex Search", Rect(60.0, 62.0, 104.0, 18.0))],
+    ):
+        assert sch_utils._detect_any_search_bar_chip(f1_snap, f_lay, sb_boxes=plain_q) is None
+
+
+
+
 
 

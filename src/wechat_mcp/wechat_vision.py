@@ -2203,6 +2203,39 @@ def _needs_english_ocr_refinement(boxes: list[OCRTextBox]) -> bool:
     )
 
 
+def _upscale_small_cgimage_for_ocr(cg_image: Any) -> Any:
+    """
+    Upscale small `< 260x260 px` `1x` popup/crop `CGImage`s by `2x` so Apple Vision
+    `VNRecognizeTextRequest` Accurate reliably detects short numeric menu rows (such as
+    `154x159` Year/Month dropdowns on non-Retina `1x` displays). Normalized `[0..1]`
+    Vision bounding boxes map back to `target_rect` unchanged.
+    """
+    try:
+        w = int(Quartz.CGImageGetWidth(cg_image))
+        h = int(Quartz.CGImageGetHeight(cg_image))
+        if not (0 < w < 260 and 0 < h < 600):
+            return cg_image
+        w2, h2 = w * 2, h * 2
+        cs = Quartz.CGColorSpaceCreateDeviceRGB()
+        ctx = Quartz.CGBitmapContextCreate(
+            None,
+            w2,
+            h2,
+            8,
+            w2 * 4,
+            cs,
+            Quartz.kCGImageAlphaPremultipliedLast,
+        )
+        if ctx is None:
+            return cg_image
+        Quartz.CGContextSetInterpolationQuality(ctx, Quartz.kCGInterpolationHigh)
+        Quartz.CGContextDrawImage(ctx, Quartz.CGRectMake(0.0, 0.0, float(w2), float(h2)), cg_image)
+        upscaled = Quartz.CGBitmapContextCreateImage(ctx)
+        return upscaled if upscaled is not None else cg_image
+    except Exception:  # noqa: BLE001
+        return cg_image
+
+
 def ocr_region(
     snapshot: WindowSnapshot,
     region: Rect | None = None,
@@ -2243,6 +2276,8 @@ def ocr_region(
         )
         if sub_cg is None:
             return []
+
+    sub_cg = _upscale_small_cgimage_for_ocr(sub_cg)
 
     request = Vision.VNRecognizeTextRequest.alloc().init()
     request.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)

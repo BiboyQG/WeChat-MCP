@@ -23,7 +23,7 @@ from ApplicationServices import (
     kAXTitleAttribute,
     kAXWindowsAttribute,
 )
-from PIL import Image, ImageStat
+from PIL import Image, ImageDraw, ImageFont, ImageStat
 import Quartz
 
 from . import wechat_accessibility as _wx_ax
@@ -31,6 +31,7 @@ from . import wechat_vision as _wx_vis
 from .chat_history_dates import (
     parse_history_date_banner,
     parse_iso_date_arg,
+    resolve_date_timeline_entry_date,
     resolve_media_bucket_range,
     resolve_wechat_date_with_year_flag,
 )
@@ -179,7 +180,7 @@ _ORDERED_TAB_KEYS: tuple[str, ...] = (
     "date",
 )
 _SEARCH_PLACEHOLDER_RE = re.compile(
-    r"^(?:[QqOo0🔍🔎]\s*)?(?:search(?:\s+for\s+text\s+in\s+images)?|搜索|搜尋)(?:\s*[🎤🎙])?$",
+    r"^(?:[QqOo0•·∙●🔍🔎]\s*)?(?:search(?:\s+for\s+text\s+in\s+images)?|搜索|搜尋)(?:\s*[🎤🎙])?$",
     re.IGNORECASE,
 )
 _PIPE_SPLIT_RE = re.compile(r"\s*[|｜丨¦]\s*")
@@ -377,6 +378,7 @@ class _PerChatSessionState:
     owned_by_us: bool = False
     clicked_open_trigger: bool = False
     closed: bool = False
+    reused_window_at_top: bool = True
     recovery: _wx_ax.WindowRecoveryState = field(
         default_factory=_wx_ax.WindowRecoveryState
     )
@@ -787,6 +789,282 @@ def _tab_bar_boxes_from_chrome(
     ]
 
 
+_STANDALONE_SEARCH_LENS_RE = re.compile(r"^[QqOo0•·∙●🔍🔎]$")
+_CHIP_CLOSE_TOKENS = ("×", "✕", "✖", "x", "X", "メ")
+_CHIP_TRAILING_CLOSE_RE = re.compile(
+    r"(?:\s*[×✕✖メ]|(?:\s+|(?<=[^\x00-\x7f]))[xX])$"
+)
+_CHIP_GLUED_ASCII_CLOSE_RE = re.compile(r"(?<=[A-Za-z])[xX]$")
+_FUSED_CHIP_AND_PLACEHOLDER_RE = re.compile(
+    r"^(?P<chip>.+?(?:\s*[×✕✖メ]|\s+[xX]|(?:(?<=[A-Za-z])|(?<=[^\x00-\x7f]))[xX]))\s*[|｜丨]?\s*"
+    r"(?P<ph>(?:search(?:\s+for\s+text\s+in\s+images)?|搜索|搜尋)(?:\s*[🎤🎙])?)$",
+    re.IGNORECASE,
+)
+_CHIP_ICON_STRONG_RE = re.compile(
+    r"^(?:[QqOo0•·∙●🔍🔎]\s+)?(?:[^\w\s]{1,3}\s*|[品⊞田口日目回器吕吅囗国白四山〇コロ冂匚凵ㅁㄷQ0O]\s*|[A-Za-z0-9]{1,2}\s+|[\u2e80-\u9fff\uf900-\ufaff]\s+)"
+)
+_CHIP_ICON_WEAK_RE = re.compile(
+    r"^(?:[QqOo0•·∙●🔍🔎]\s+)?(?:[^\w\s]{1,3}\s*|[品⊞田口日目回器吕吅囗国白四山〇コロ冂匚凵ㅁㄷ]\s*|[QOo0]\s*(?=[\u2e80-\u9fff\uf900-\ufaff])|(?![aAiI]\s)[A-Za-z0-9]\s+)"
+)
+
+
+@dataclass(frozen=True)
+class _SearchBarChipMatch:
+    """Detected active filter chip (`[ ⊞ <Category|Date> × ]`) inside `search_bar`."""
+
+    tab_key: str
+    chip_rect: Rect
+    close_pt: tuple[float, float]
+    alt_close_pt: tuple[float, float] | None
+
+
+def _match_chip_core_to_tab_key(
+    core_text: str,
+    *,
+    has_close: bool,
+    tab_keys: Sequence[str],
+    require_icon: bool = False,
+) -> str | None:
+    cleaned = " ".join(core_text.strip().split())
+    if not cleaned:
+        return None
+    low = cleaned.casefold()
+    # Step 1: exact alias match BEFORE icon stripping so `"日期"` never loses leading `'日'`.
+    if not require_icon:
+        for tk in tab_keys:
+            if any(low == al.casefold() for al in _TAB_ALIASES[tk]):
+                return tk
+    # Step 2: strip controlled leading chip-icon glyph and require exact full-string match.
+    icon_re = _CHIP_ICON_STRONG_RE if has_close else _CHIP_ICON_WEAK_RE
+    stripped = icon_re.sub("", cleaned, count=1).strip()
+    if not stripped or stripped == cleaned:
+        return None
+    s_low = stripped.casefold()
+    for tk in tab_keys:
+        if any(s_low == al.casefold() for al in _TAB_ALIASES[tk]):
+            return tk
+    return None
+
+
+def _detect_any_search_bar_chip(
+    snap: WindowSnapshot,
+    layout: PerChatHistoryLayout,
+    *,
+    sb_boxes: list[OCRTextBox] | None = None,
+    tab_keys: Sequence[str] = _ORDERED_TAB_KEYS,
+) -> _SearchBarChipMatch | None:
+    """
+    Detect an active category or `Date` filter chip at the left of `layout.search_bar`
+    and return its `(tab_key, chip_rect, close_pt, alt_close_pt)` across fused, split,
+    and pale-omitted `'×'` Vision OCR variants without false-matching plain search words.
+    """
+    boxes = (
+        _search_bar_boxes_from_chrome(snap, layout)
+        if sb_boxes is None
+        else sb_boxes
+    )
+    if not boxes:
+        return None
+    ordered = sorted(
+        (b for b in boxes if b.text and b.text.strip()),
+        key=lambda item: item.rect.x,
+    )
+    if not ordered:
+        return None
+
+    close_boxes = [
+        b
+        for b in ordered
+        if " ".join(b.text.strip().split()) in _CHIP_CLOSE_TOKENS
+    ]
+    has_placeholder = any(
+        _SEARCH_PLACEHOLDER_RE.match(" ".join(b.text.strip().split()))
+        for b in ordered
+    )
+
+    def _build_hit(
+        tk: str,
+        base_rect: Rect,
+        *,
+        inline_close: bool,
+        sep_cb: OCRTextBox | None,
+        right_neighbor_x: float | None,
+    ) -> _SearchBarChipMatch:
+        cy = base_rect.center[1]
+        in_x = max(base_rect.x + 4.0, base_rect.right - 6.0)
+        out_x = min(base_rect.right + 10.0, layout.search_bar.right - 8.0)
+        if right_neighbor_x is not None:
+            out_x = min(out_x, max(base_rect.right + 2.0, right_neighbor_x - 8.0))
+        if sep_cb is not None:
+            merged_r = max(base_rect.right, sep_cb.rect.right)
+            c_rect = Rect(
+                base_rect.x,
+                min(base_rect.y, sep_cb.rect.y),
+                max(8.0, merged_r - base_rect.x),
+                max(base_rect.bottom, sep_cb.rect.bottom)
+                - min(base_rect.y, sep_cb.rect.y),
+            )
+            return _SearchBarChipMatch(
+                tab_key=tk,
+                chip_rect=c_rect,
+                close_pt=sep_cb.rect.center,
+                alt_close_pt=(in_x, cy),
+            )
+        if inline_close:
+            return _SearchBarChipMatch(
+                tab_key=tk,
+                chip_rect=base_rect,
+                close_pt=(in_x, cy),
+                alt_close_pt=(out_x, cy),
+            )
+        return _SearchBarChipMatch(
+            tab_key=tk,
+            chip_rect=base_rect,
+            close_pt=(out_x, cy),
+            alt_close_pt=(in_x, cy),
+        )
+
+    candidates: list[tuple[str, Rect, float | None]] = []
+    for idx, b in enumerate(ordered):
+        txt = " ".join(b.text.strip().split())
+        if not txt or _SEARCH_PLACEHOLDER_RE.match(txt) or b.rect.x > 175.0:
+            continue
+        if txt in _CHIP_CLOSE_TOKENS:
+            continue
+        m_fused = _FUSED_CHIP_AND_PLACEHOLDER_RE.match(txt)
+        if m_fused is not None:
+            chip_part = m_fused.group("chip").strip()
+            tot_u = max(1.0, _visual_text_units(txt))
+            chip_u = _visual_text_units(chip_part)
+            est_w = max(24.0, b.rect.width * min(0.92, max(0.18, chip_u / tot_u)))
+            sub_r = Rect(b.rect.x, b.rect.y, est_w, b.rect.height)
+            candidates.append((chip_part, sub_r, sub_r.right + 10.0))
+            continue
+
+        nxt_x = next(
+            (
+                nb.rect.x
+                for nb in ordered[idx + 1 :]
+                if nb not in close_boxes and nb.rect.x > b.rect.right - 2.0
+            ),
+            None,
+        )
+        candidates.append((txt, b.rect, nxt_x))
+
+        # Multi-word chip split fallback (e.g. `['品 Mini', 'Programs ×']`)
+        if idx + 1 < len(ordered):
+            nb = ordered[idx + 1]
+            ntxt = " ".join(nb.text.strip().split())
+            gap = nb.rect.x - b.rect.right
+            if (
+                ntxt
+                and nb not in close_boxes
+                and not _SEARCH_PLACEHOLDER_RE.match(ntxt)
+                and abs(nb.rect.center[1] - b.rect.center[1]) <= 6.0
+                and -2.0 <= gap <= 14.0
+            ):
+                comb_r = Rect(
+                    b.rect.x,
+                    min(b.rect.y, nb.rect.y),
+                    max(12.0, nb.rect.right - b.rect.x),
+                    max(b.rect.bottom, nb.rect.bottom) - min(b.rect.y, nb.rect.y),
+                )
+                nxt_after = next(
+                    (
+                        xb.rect.x
+                        for xb in ordered[idx + 2 :]
+                        if xb not in close_boxes and xb.rect.x > nb.rect.right - 2.0
+                    ),
+                    None,
+                )
+                candidates.append((f"{txt} {ntxt}", comb_r, nxt_after))
+
+    for cand_txt, cand_rect, nxt_x in candidates:
+        sep_cb = next(
+            (
+                cb
+                for cb in close_boxes
+                if cand_rect.right - 6.0 <= cb.rect.x <= cand_rect.right + 34.0
+                and abs(cb.rect.center[1] - cand_rect.center[1]) <= 8.0
+            ),
+            None,
+        )
+        stripped_close = _CHIP_TRAILING_CLOSE_RE.sub("", cand_txt).strip()
+        inline_close = stripped_close != cand_txt
+        core = stripped_close if inline_close else cand_txt
+        matched_tk = _match_chip_core_to_tab_key(
+            core,
+            has_close=(inline_close or sep_cb is not None or has_placeholder),
+            tab_keys=tab_keys,
+        )
+        if (
+            matched_tk is None
+            and not inline_close
+            and _CHIP_GLUED_ASCII_CLOSE_RE.search(core) is not None
+        ):
+            glued_core = core[:-1].strip()
+            matched_tk = _match_chip_core_to_tab_key(
+                glued_core,
+                has_close=True,
+                tab_keys=tab_keys,
+                require_icon=True,
+            )
+            if matched_tk is not None:
+                inline_close = True
+        if matched_tk is not None:
+            return _build_hit(
+                matched_tk,
+                cand_rect,
+                inline_close=inline_close,
+                sep_cb=sep_cb,
+                right_neighbor_x=nxt_x,
+            )
+
+    return None
+
+
+def _are_search_bar_boxes_only_placeholder(sb_boxes: Sequence[OCRTextBox]) -> bool:
+    """Return True when `sb_boxes` represents an empty, unfiltered `'Q Search'` bar."""
+    non_empty = [
+        (b, " ".join(b.text.strip().split()))
+        for b in sb_boxes
+        if b.text and b.text.strip()
+    ]
+    if not non_empty:
+        return False
+    ph_boxes = [b for b, t in non_empty if _SEARCH_PLACEHOLDER_RE.match(t)]
+    if not ph_boxes:
+        return False
+    min_ph_x = min(b.rect.x for b in ph_boxes)
+    for b, t in non_empty:
+        if _SEARCH_PLACEHOLDER_RE.match(t):
+            continue
+        if _STANDALONE_SEARCH_LENS_RE.match(t) and b.rect.x <= min(56.0, min_ph_x + 4.0):
+            continue
+        return False
+    return True
+
+
+def _is_per_chat_search_bar_unfiltered(
+    snap: WindowSnapshot,
+    layout: PerChatHistoryLayout,
+    *,
+    sb_boxes: list[OCRTextBox] | None = None,
+) -> bool:
+    """Return True when `search_bar` has neither an active category/date chip nor query text."""
+    boxes = (
+        _search_bar_boxes_from_chrome(snap, layout)
+        if sb_boxes is None
+        else sb_boxes
+    )
+    non_empty = [b for b in boxes if b.text and b.text.strip()]
+    if not non_empty:
+        return True
+    if _detect_any_search_bar_chip(snap, layout, sb_boxes=non_empty) is not None:
+        return False
+    return _are_search_bar_boxes_only_placeholder(non_empty)
+
+
 def _reset_reused_per_chat_window(
     pid: int,
     pwid: int,
@@ -794,15 +1072,66 @@ def _reset_reused_per_chat_window(
     layout: PerChatHistoryLayout,
     *,
     capture_live_fn: Callable[[], WindowSnapshot | None] | None = None,
+    session_state: _PerChatSessionState | None = None,
 ) -> WindowSnapshot:
-    """Clear any stale filter chip / search text and scroll back to top when reusing an existing window."""
+    """
+    Clear any stale category/`Date` filter chip (via passive background click on its `'×'`)
+    and residual search text, then scroll back to top with bounded signature verification.
+    """
+    def _cap_now() -> WindowSnapshot | None:
+        if capture_live_fn is not None:
+            return capture_live_fn()
+        live_w = next(
+            (w for w in _wx_vis.list_wechat_windows(pid) if int(w["window_id"]) == pwid),
+            None,
+        )
+        return _wx_vis.capture_window(live_w) if live_w is not None else None
+
     sb_boxes = _search_bar_boxes_from_chrome(snap, layout)
-    only_placeholder = bool(sb_boxes) and all(
-        _SEARCH_PLACEHOLDER_RE.match(" ".join(b.text.strip().split()))
-        for b in sb_boxes
-        if b.text.strip()
-    )
-    if not only_placeholder and sb_boxes:
+
+    # Phase A: Passively click `'×'` on any active `[ ⊞ <Category|Date> × ]` chip (0 focus steal).
+    chip_hit = _detect_any_search_bar_chip(snap, layout, sb_boxes=sb_boxes)
+    if chip_hit is not None:
+        for attempt, click_pt in enumerate(
+            [pt for pt in (chip_hit.close_pt, chip_hit.alt_close_pt) if pt is not None]
+        ):
+            with target_window_context(pid, pwid), passive_click_context():
+                _wx_ax.click_screen_point(*snap.to_screen_point(click_pt[0], click_pt[1]))
+
+            latest_after_chip: list[WindowSnapshot] = []
+
+            def _probe_chip_cleared() -> WindowSnapshot | None:
+                cs = _cap_now()
+                if cs is None:
+                    return None
+                latest_after_chip.append(cs)
+                cl = detect_per_chat_history_layout(cs.image_1x)
+                if _detect_any_search_bar_chip(cs, cl) is None:
+                    return cs
+                return None
+
+            cleared_s = _wx_ax.poll_until(
+                _probe_chip_cleared,
+                timeout=0.55 if attempt == 0 else 0.45,
+                interval=0.10,
+                sleep_first=True,
+            )
+            if cleared_s is not None:
+                snap = cleared_s
+                layout = detect_per_chat_history_layout(snap.image_1x)
+                sb_boxes = _search_bar_boxes_from_chrome(snap, layout)
+                break
+            if latest_after_chip:
+                snap = latest_after_chip[-1]
+                layout = detect_per_chat_history_layout(snap.image_1x)
+                sb_boxes = _search_bar_boxes_from_chrome(snap, layout)
+            else:
+                time.sleep(0.18)
+                break
+
+    # Phase B: Clear any remaining non-placeholder keyword text in `search_bar`.
+    non_empty_sb = [b for b in sb_boxes if b.text and b.text.strip()]
+    if non_empty_sb and not _are_search_bar_boxes_only_placeholder(non_empty_sb):
         click_x = max(210.0, float(layout.window_size[0]) - 88.0)
         click_y = layout.search_bar.center[1]
         with target_window_context(pid, pwid):
@@ -812,25 +1141,45 @@ def _reset_reused_per_chat_window(
             for _ in range(3):
                 _wx_ax.send_key_with_modifiers(_wx_ax.KEY_DELETE, 0)
                 time.sleep(0.05)
-        time.sleep(0.28)
+        time.sleep(0.24)
+        after_txt = _cap_now()
+        if after_txt is not None:
+            snap = after_txt
+            layout = detect_per_chat_history_layout(snap.image_1x)
 
+    # Phase C: Bounded scroll-to-top convergence (1 burst when already at top or static mock).
     up_sign = _get_calibrated_upward_sign(pid, pwid, snap, layout.list_area)
-    center_pt = snap.to_screen_point(
-        layout.list_area.center[0], layout.list_area.center[1]
+    prev_sig = compute_region_signature(
+        snap.image_1x, layout.list_area, grid_size=(64, 64), insets=(8, 6, 18, 6)
     )
-    with target_window_context(pid, pwid):
-        for _ in range(4):
-            _wx_ax.post_scroll(center_pt, up_sign * 75)
-            time.sleep(0.04)
-    time.sleep(0.18)
-    if capture_live_fn is not None:
-        refreshed_snap = capture_live_fn()
-        return refreshed_snap if refreshed_snap is not None else snap
-    live = next(
-        (w for w in _wx_vis.list_wechat_windows(pid) if int(w["window_id"]) == pwid),
-        None,
-    )
-    return _wx_vis.capture_window(live) if live is not None else snap
+    at_top = False
+    for _ in range(3):
+        check_cancelled()
+        center_pt = snap.to_screen_point(
+            layout.list_area.center[0], layout.list_area.center[1]
+        )
+        with target_window_context(pid, pwid):
+            for _ in range(4):
+                _wx_ax.post_scroll(center_pt, up_sign * 75)
+                time.sleep(0.04)
+        time.sleep(0.18)
+        next_snap = _cap_now()
+        if next_snap is None:
+            at_top = False
+            break
+        snap = next_snap
+        layout = detect_per_chat_history_layout(snap.image_1x)
+        cur_sig = compute_region_signature(
+            snap.image_1x, layout.list_area, grid_size=(64, 64), insets=(8, 6, 18, 6)
+        )
+        if signatures_match(prev_sig, cur_sig):
+            at_top = True
+            break
+        prev_sig = cur_sig
+
+    if session_state is not None:
+        session_state.reused_window_at_top = at_top
+    return snap
 
 
 def _split_merged_box_valleys(
@@ -1031,26 +1380,8 @@ def _detect_search_bar_chip_right(
     tab_key: str,
 ) -> float | None:
     """Return the window-local right edge `x` of an active `[ ⊞ <Category> × ]` chip, or `None`."""
-    sb_boxes = _search_bar_boxes_from_chrome(snap, layout)
-    aliases = _TAB_ALIASES[tab_key]
-    alias_boxes: list[OCRTextBox] = []
-    close_boxes: list[OCRTextBox] = []
-    for b in sb_boxes:
-        txt = " ".join(b.text.strip().split())
-        if not txt or _SEARCH_PLACEHOLDER_RE.match(txt):
-            continue
-        low = txt.casefold()
-        if b.rect.x <= 175.0 and any(al.casefold() in low for al in aliases):
-            alias_boxes.append(b)
-        elif txt in ("×", "✕", "✖", "x", "X"):
-            close_boxes.append(b)
-    if not alias_boxes:
-        return None
-    max_r = max(b.rect.right for b in alias_boxes)
-    for cb in close_boxes:
-        if max_r - 6.0 <= cb.rect.x <= max_r + 34.0:
-            max_r = max(max_r, cb.rect.right)
-    return max_r
+    hit = _detect_any_search_bar_chip(snap, layout, tab_keys=(tab_key,))
+    return hit.chip_rect.right if hit is not None else None
 
 
 def _activate_category_tab(
@@ -1136,6 +1467,86 @@ def _activate_category_tab(
     return (final_s, final_l, chip_r)
 
 
+def _read_single_digit_month_header(dsnap: WindowSnapshot) -> int | None:
+    """
+    Fallback reader for single-digit Month headers (`[ 1 ]`..`[ 9 ]`) inside
+    `Select send date` when Apple Vision omits the isolated 1-digit token on `1x` frames.
+    """
+    if dsnap.cg_image is None:
+        return None
+    pil_1x = (
+        dsnap.image_1x
+        if dsnap.image_1x.mode == "RGB"
+        else dsnap.image_1x.convert("RGB")
+    )
+    w, h = pil_1x.size
+    if w < 220 or h < 260:
+        return None
+    sx, sy = w / 328.0, h / 408.0
+    crop = pil_1x.crop(
+        (int(166.0 * sx), int(74.0 * sy), int(250.0 * sx), int(104.0 * sy))
+    )
+    cw, ch = crop.size
+    if cw < 24 or ch < 14:
+        return None
+    px = crop.load()
+    if px is None:
+        return None
+    bg = px[max(0, cw - 6), ch // 2]
+    xs = [
+        x
+        for y in range(4, max(5, ch - 4))
+        for x in range(6, min(cw - 14, 56))
+        if max(
+            abs(px[x, y][0] - bg[0]),
+            abs(px[x, y][1] - bg[1]),
+            abs(px[x, y][2] - bg[2]),
+        )
+        >= 60
+    ]
+    if not xs:
+        return None
+    mx = max(xs)
+    up = crop.resize((cw * 2, ch * 2), Image.Resampling.BICUBIC)
+    fg = (240, 240, 240) if (bg[0] + bg[1] + bg[2]) < 384 else (25, 25, 25)
+    ImageDraw.Draw(up).text(
+        ((mx + 7) * 2, max(0, ch - 16)),
+        "item",
+        fill=fg,
+        font=_get_calendar_dropdown_anchor_font(),
+    )
+
+    import io
+    import Cocoa
+
+    buf = io.BytesIO()
+    up.save(buf, format="PNG")
+    ns_data = Cocoa.NSData.dataWithBytes_length_(buf.getvalue(), len(buf.getvalue()))
+    src = Quartz.CGImageSourceCreateWithData(ns_data, None)
+    if src is None:
+        return None
+    aug_cg = Quartz.CGImageSourceCreateImageAtIndex(src, 0, None)
+    if aug_cg is None:
+        return None
+    aug_snap = WindowSnapshot(
+        window_id=dsnap.window_id,
+        title=dsnap.title,
+        bounds=Rect(0.0, 0.0, float(cw), float(ch)),
+        cg_image=aug_cg,
+        image_1x=crop,
+    )
+    for b in _wx_vis.ocr_region(
+        aug_snap,
+        uses_language_correction=False,
+    ):
+        m_d = re.match(r"^(\d{1,2})(?!\d)", b.text.strip())
+        if m_d is not None:
+            val = int(m_d.group(1))
+            if 1 <= val <= 12:
+                return val
+    return None
+
+
 def _read_calendar_year_month(
     dsnap: WindowSnapshot,
     dboxes: list[OCRTextBox] | None = None,
@@ -1162,7 +1573,240 @@ def _read_calendar_year_month(
                 and cur_m is None
             ):
                 cur_m = val
+    if cur_m is None and cur_y is not None and dsnap.cg_image is not None:
+        cur_m = _read_single_digit_month_header(dsnap)
     return (cur_y, cur_m)
+
+
+def _find_live_ephemeral_window(
+    pid: int,
+    wid: int,
+    *,
+    min_width: float = 28.0,
+    min_height: float = 24.0,
+) -> dict[str, Any] | None:
+    """Locate a live transient `layer >= 1` popup/dropdown by `wid` without stale fallback."""
+    return next(
+        (
+            x
+            for x in _list_all_pid_cgwindows(
+                pid, min_width=min_width, min_height=min_height
+            )
+            if int(x["window_id"]) == int(wid)
+        ),
+        None,
+    )
+
+
+def _capture_live_ephemeral_window(
+    pid: int,
+    wid: int,
+    *,
+    min_width: float = 28.0,
+    min_height: float = 24.0,
+) -> tuple[dict[str, Any], WindowSnapshot] | None:
+    """
+    Capture a transient popup/dropdown only while it remains mapped in WindowServer,
+    returning `None` cleanly if it closes before or concurrently during capture.
+    """
+    live = _find_live_ephemeral_window(
+        pid, wid, min_width=min_width, min_height=min_height
+    )
+    if live is None:
+        return None
+    try:
+        return (live, _wx_vis.capture_window(live))
+    except Exception as exc:  # noqa: BLE001
+        if find_wechat_operation_error(exc) is not None:
+            raise
+        if (
+            _find_live_ephemeral_window(
+                pid, wid, min_width=min_width, min_height=min_height
+            )
+            is None
+        ):
+            return None
+        raise SearchChatHistoryError(
+            "date_picker_unavailable",
+            f"Failed to capture calendar popup window (wid={wid}): {exc}",
+        ) from exc
+
+
+def _is_ephemeral_point_targetable(
+    pid: int,
+    wid: int,
+    sx: float,
+    sy: float,
+    *,
+    min_width: float = 28.0,
+    min_height: float = 24.0,
+) -> bool:
+    """
+    Verify that transient popup `wid` is still alive, contains `(sx, sy)`, and is not
+    covered at `(sx, sy)` by any higher-layer WeChat window (`w.layer > wid.layer`).
+    """
+    all_wins = _list_all_pid_cgwindows(pid, min_width=16.0, min_height=16.0)
+    live = next(
+        (
+            w
+            for w in all_wins
+            if int(w["window_id"]) == int(wid)
+            and w["bounds"].width >= min_width
+            and w["bounds"].height >= min_height
+        ),
+        None,
+    )
+    if live is None or not live["bounds"].contains_point(sx, sy):
+        return False
+    live_layer = int(live.get("layer", 1))
+    return not any(
+        int(w["window_id"]) != int(wid)
+        and int(w.get("layer", 0)) > live_layer
+        and w["bounds"].contains_point(sx, sy)
+        for w in all_wins
+    )
+
+
+def _should_hold_date_lease_for_session(
+    session_stack: ExitStack | None,
+    recovery_state: _wx_ax.WindowRecoveryState | None,
+) -> bool:
+    """
+    Return True when a foreground lease acquired for `Select send date` should stay on
+    `session_stack` until workflow exit so macOS Stage Manager does not re-shelf `pwid`
+    mid-scan upon returning focus to another app.
+    """
+    if session_stack is None:
+        return False
+    if recovery_state is not None and (
+        recovery_state.attempted_recovery or recovery_state.used_foreground_lease
+    ):
+        return True
+    return _wx_ax.is_stage_manager_enabled()
+
+
+_CALENDAR_DROPDOWN_ANCHOR_FONT: Any = None
+
+
+def _get_calendar_dropdown_anchor_font() -> Any:
+    global _CALENDAR_DROPDOWN_ANCHOR_FONT
+    if _CALENDAR_DROPDOWN_ANCHOR_FONT is not None:
+        return _CALENDAR_DROPDOWN_ANCHOR_FONT
+    for font_path in (
+        "/System/Library/Fonts/Helvetica.ttc",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+    ):
+        try:
+            _CALENDAR_DROPDOWN_ANCHOR_FONT = ImageFont.truetype(font_path, 26)
+            return _CALENDAR_DROPDOWN_ANCHOR_FONT
+        except Exception:  # noqa: BLE001
+            continue
+    _CALENDAR_DROPDOWN_ANCHOR_FONT = ImageFont.load_default()
+    return _CALENDAR_DROPDOWN_ANCHOR_FONT
+
+
+def _ocr_single_digit_dropdown_fallback(
+    msnap: WindowSnapshot,
+) -> list[OCRTextBox]:
+    """
+    Fallback OCR for `Select send date` Month dropdown frames containing only isolated
+    single digits (`1..9`), which Apple `VNRecognizeTextRequest` drops when no 2+ char
+    word appears in the popup. Anchors each unclipped glyph row with a synthetic `'item'`
+    token at `2x` resolution so Vision reads `'5 item'` cleanly while preserving exact
+    1x row click coordinates.
+    """
+    if msnap.cg_image is None:
+        return []
+    pil_1x = msnap.image_1x if msnap.image_1x.mode == "RGB" else msnap.image_1x.convert("RGB")
+    w, h = pil_1x.size
+    if w < 32 or h < 28:
+        return []
+    px = pil_1x.load()
+    if px is None:
+        return []
+
+    active_rows: list[tuple[int, int]] = []
+    bg_x = min(w - 1, max(0, w - 28))
+    max_scan_x = min(w - 20, 112)
+    for y in range(12, max(13, h - 14)):
+        bg = px[bg_x, y]
+        xs = [
+            x
+            for x in range(16, max_scan_x)
+            if max(
+                abs(px[x, y][0] - bg[0]),
+                abs(px[x, y][1] - bg[1]),
+                abs(px[x, y][2] - bg[2]),
+            )
+            >= 60
+        ]
+        if xs:
+            active_rows.append((y, max(xs)))
+    if not active_rows:
+        return []
+
+    bands: list[tuple[int, int, int]] = []
+    for y, mx in active_rows:
+        if bands and y - bands[-1][1] <= 3:
+            bands[-1] = (bands[-1][0], y, max(bands[-1][2], mx))
+        else:
+            bands.append((y, y, mx))
+
+    up = pil_1x.resize((w * 2, h * 2), Image.Resampling.BICUBIC)
+    draw = ImageDraw.Draw(up)
+    font = _get_calendar_dropdown_anchor_font()
+    painted = 0
+    for y0, y1, mx in bands:
+        bh = y1 - y0 + 1
+        if 7 <= bh <= 24 and mx + 36 < w:
+            cy = (y0 + y1) // 2
+            bg = px[bg_x, cy]
+            fg = (240, 240, 240) if (bg[0] + bg[1] + bg[2]) < 384 else (25, 25, 25)
+            draw.text(((mx + 8) * 2, max(0, y0 * 2 - 4)), "item", fill=fg, font=font)
+            painted += 1
+    if painted == 0:
+        return []
+
+    import io
+    import Cocoa
+
+    buf = io.BytesIO()
+    up.save(buf, format="PNG")
+    ns_data = Cocoa.NSData.dataWithBytes_length_(buf.getvalue(), len(buf.getvalue()))
+    src = Quartz.CGImageSourceCreateWithData(ns_data, None)
+    if src is None:
+        return []
+    aug_cg = Quartz.CGImageSourceCreateImageAtIndex(src, 0, None)
+    if aug_cg is None:
+        return []
+    aug_snap = WindowSnapshot(
+        window_id=msnap.window_id,
+        title=msnap.title,
+        bounds=msnap.bounds,
+        cg_image=aug_cg,
+        image_1x=pil_1x,
+    )
+    raw_boxes = _wx_vis.ocr_region(
+        aug_snap,
+        uses_language_correction=False,
+    )
+    out: list[OCRTextBox] = []
+    for b in raw_boxes:
+        m_lead = re.match(r"^(\d{1,2})(?!\d)", b.text.strip())
+        if m_lead is not None:
+            out.append(
+                OCRTextBox(
+                    text=m_lead.group(1),
+                    rect=Rect(
+                        b.rect.x,
+                        b.rect.y,
+                        min(b.rect.width, 28.0),
+                        b.rect.height,
+                    ),
+                    confidence=b.confidence,
+                )
+            )
+    return out
 
 
 def _select_calendar_dropdown_number(
@@ -1173,14 +1817,17 @@ def _select_calendar_dropdown_number(
     is_year: bool,
     target_val: int,
     clamp_to_min_year: bool = False,
+    clamp_to_min: bool = False,
 ) -> tuple[int | None, bool]:
     """
-    Open the Year or Month combo-box dropdown inside `Select send date` via key-focused
-    routed click, scroll if needed, and click `target_val` (or the minimum available year
-    when `clamp_to_min_year=True` and `target_val < min_year`).
+    Open the Year or Month combo-box dropdown inside `Select send date` via passive
+    routed click (preserving `pwid` key-window focus so `Qt::Popup` `dpop_wid` never
+    auto-dismisses), scroll if needed, and click `target_val` (or the smallest available
+    option `>= target_val` when `clamp_to_min` / `clamp_to_min_year` is True).
 
     Returns `(selected_value_or_none, menu_opened)`.
     """
+    allow_clamp = clamp_to_min or (is_year and clamp_to_min_year)
     dpop_wid = int(dpop_info["window_id"])
     dpop_layer = int(dpop_info.get("layer", 3))
     w, h = dsnap.image_1x.size
@@ -1188,7 +1835,7 @@ def _select_calendar_dropdown_number(
     click_ly = 88.0 * (h / 408.0)
 
     pre_ids = {int(x["window_id"]) for x in _list_all_pid_cgwindows(pid)}
-    with target_window_context(pid, dpop_wid):
+    with target_window_context(pid, dpop_wid), passive_click_context():
         _wx_ax.click_screen_point(*dsnap.to_screen_point(click_lx, click_ly))
 
     def _find_menu() -> dict[str, Any] | None:
@@ -1208,16 +1855,16 @@ def _select_calendar_dropdown_number(
     try:
         for _ in range(10):
             check_cancelled()
-            live_m = next(
-                (
-                    x
-                    for x in _list_all_pid_cgwindows(pid, min_width=32.0, min_height=24.0)
-                    if int(x["window_id"]) == mwid
-                ),
-                menu_win,
+            cap_m = _capture_live_ephemeral_window(
+                pid, mwid, min_width=32.0, min_height=24.0
             )
-            msnap = _wx_vis.capture_window(live_m)
-            mboxes = _wx_vis.ocr_region(msnap)
+            if cap_m is None:
+                break
+            _, msnap = cap_m
+            mboxes = _wx_vis.ocr_region(
+                msnap,
+                uses_language_correction=False,
+            )
             num_boxes: list[tuple[int, OCRTextBox]] = []
             for b in mboxes:
                 m_d = re.search(r"\d{1,4}", b.text.strip())
@@ -1225,26 +1872,43 @@ def _select_calendar_dropdown_number(
                     val = int(m_d.group(0))
                     if (is_year and 1998 <= val <= 2100) or (not is_year and 1 <= val <= 12):
                         num_boxes.append((val, b))
+            if not is_year and not any(v == target_val for v, _ in num_boxes):
+                seen_vals = {v for v, _ in num_boxes}
+                for b in _ocr_single_digit_dropdown_fallback(msnap):
+                    val = int(b.text)
+                    if 1 <= val <= 12 and val not in seen_vals:
+                        num_boxes.append((val, b))
+                        seen_vals.add(val)
             if not num_boxes:
                 break
             num_boxes.sort(key=lambda pair: pair[1].rect.center[1])
             exact = next((b for v, b in num_boxes if v == target_val), None)
             if exact is not None:
+                opt_pt = msnap.rect_to_screen_center(exact.rect)
+                if not _is_ephemeral_point_targetable(
+                    pid, mwid, opt_pt[0], opt_pt[1], min_width=32.0, min_height=24.0
+                ):
+                    break
                 with target_window_context(pid, mwid), passive_click_context():
-                    _wx_ax.click_screen_point(*msnap.rect_to_screen_center(exact.rect))
+                    _wx_ax.click_screen_point(*opt_pt)
                 time.sleep(0.20)
                 return (target_val, True)
 
             vals = [v for v, _ in num_boxes]
             min_v, max_v = min(vals), max(vals)
             if min_v < target_val < max_v:
-                if is_year and clamp_to_min_year:
+                if allow_clamp:
                     next_val, next_box = min(
                         (pair for pair in num_boxes if pair[0] >= target_val),
                         key=lambda pair: pair[0],
                     )
+                    opt_pt = msnap.rect_to_screen_center(next_box.rect)
+                    if not _is_ephemeral_point_targetable(
+                        pid, mwid, opt_pt[0], opt_pt[1], min_width=32.0, min_height=24.0
+                    ):
+                        break
                     with target_window_context(pid, mwid), passive_click_context():
-                        _wx_ax.click_screen_point(*msnap.rect_to_screen_center(next_box.rect))
+                        _wx_ax.click_screen_point(*opt_pt)
                     time.sleep(0.20)
                     return (next_val, True)
                 break
@@ -1267,39 +1931,71 @@ def _select_calendar_dropdown_number(
                     scroll_dir * 8,
                 )
             time.sleep(0.18)
-            live_m2 = next(
-                (
-                    x
-                    for x in _list_all_pid_cgwindows(pid, min_width=32.0, min_height=24.0)
-                    if int(x["window_id"]) == mwid
-                ),
-                None,
+            cap_m2 = _capture_live_ephemeral_window(
+                pid, mwid, min_width=32.0, min_height=24.0
             )
-            if live_m2 is None:
+            if cap_m2 is None:
                 break
-            msnap2 = _wx_vis.capture_window(live_m2)
+            _, msnap2 = cap_m2
             new_sig = compute_region_signature(
                 msnap2.image_1x,
                 Rect(0.0, 0.0, float(msnap2.image_1x.width), float(msnap2.image_1x.height)),
                 grid_size=(24, 32),
             )
             if signatures_match(prev_sig, new_sig):
-                if is_year and clamp_to_min_year and target_val < min_v:
+                if allow_clamp and target_val < min_v:
                     min_box = min(num_boxes, key=lambda pair: pair[0])[1]
+                    opt_pt = msnap.rect_to_screen_center(min_box.rect)
+                    if not _is_ephemeral_point_targetable(
+                        pid, mwid, opt_pt[0], opt_pt[1], min_width=32.0, min_height=24.0
+                    ):
+                        break
                     with target_window_context(pid, mwid), passive_click_context():
-                        _wx_ax.click_screen_point(*msnap.rect_to_screen_center(min_box.rect))
+                        _wx_ax.click_screen_point(*opt_pt)
                     time.sleep(0.20)
                     return (min_v, True)
                 break
     finally:
-        still_open = any(
-            int(x["window_id"]) == mwid
-            for x in _list_all_pid_cgwindows(pid, min_width=32.0, min_height=24.0)
-        )
-        if still_open:
-            with target_window_context(pid, dpop_wid):
-                _wx_ax.press_escape()
-            time.sleep(0.14)
+        with uninterruptible_cleanup():
+            try:
+                if (
+                    _find_live_ephemeral_window(
+                        pid, mwid, min_width=32.0, min_height=24.0
+                    )
+                    is not None
+                ):
+                    # Click static title header inside `dpop_wid` so `mwid` closes WITHOUT dismissing `dpop_wid`!
+                    hdr_pt = dsnap.to_screen_point(
+                        64.0 * (w / 328.0), 48.0 * (h / 408.0)
+                    )
+                    if _is_ephemeral_point_targetable(
+                        pid,
+                        dpop_wid,
+                        hdr_pt[0],
+                        hdr_pt[1],
+                        min_width=220.0,
+                        min_height=260.0,
+                    ):
+                        with target_window_context(pid, dpop_wid), passive_click_context():
+                            _wx_ax.click_screen_point(*hdr_pt)
+                    else:
+                        with target_window_context(pid, mwid):
+                            _wx_ax.press_escape()
+                    _wx_ax.poll_until(
+                        lambda: (
+                            True
+                            if _find_live_ephemeral_window(
+                                pid, mwid, min_width=32.0, min_height=24.0
+                            )
+                            is None
+                            else None
+                        ),
+                        timeout=0.25,
+                        interval=0.05,
+                        sleep_first=True,
+                    )
+            except Exception:  # noqa: BLE001
+                pass
     return (None, True)
 
 
@@ -1386,262 +2082,591 @@ def _select_earliest_active_date_in_range(
     layout: PerChatHistoryLayout,
     date_from: date,
     eff_to: date,
+    *,
+    session_stack: ExitStack | None = None,
+    recovery_state: _wx_ax.WindowRecoveryState | None = None,
+    capture_live_fn: Callable[[], WindowSnapshot | None] | None = None,
 ) -> bool:
     """
-    Open `Select send date`, locate the earliest active bright day in `[date_from, eff_to]`,
-    click it + `OK`, and return `True` (or close the modal and return `False` when 0 active days exist).
+    Open `Select send date` inside a Stage-Manager-aware foreground lease, locate the
+    earliest active bright day in `[date_from, eff_to]`, click it (handling both WeChat
+    4.2.1's immediate `<50ms` auto-commit close and persistent `OK`-confirmation dialogs
+    without stale-window capture), and return `True` (`False` when 0 active days exist).
     """
-    pt = locate_per_chat_filter_tab(snap, layout, "date")
-    if pt is None:
+    cur_snap = snap
+    cur_layout = layout
+    pt = locate_per_chat_filter_tab(cur_snap, cur_layout, "date")
+    if pt is None and capture_live_fn is None:
         raise SearchChatHistoryError(
             "date_picker_unavailable",
             "Could not locate 'Date' filter tab in Search Chat History window",
         )
 
-    pre_ids = {int(x["window_id"]) for x in _list_all_pid_cgwindows(pid)}
-    with target_window_context(pid, pwid), passive_click_context():
-        _wx_ax.click_screen_point(*snap.to_screen_point(pt[0], pt[1]))
+    hold_for_session = _should_hold_date_lease_for_session(
+        session_stack, recovery_state
+    )
+    committed = False
+    pre_list_sig = compute_region_signature(
+        cur_snap.image_1x, cur_layout.list_area, grid_size=(64, 64), insets=(8, 6, 16, 6)
+    )
 
-    def _find_dpop() -> dict[str, Any] | None:
-        cands = [
-            x
-            for x in _list_all_pid_cgwindows(pid, min_width=220.0, min_height=260.0)
-            if int(x["window_id"]) not in pre_ids
-            and int(x["window_id"]) != pwid
-            and int(x["layer"]) >= 1
-        ]
-        return cands[0] if cands else None
+    with ExitStack() as local_lease:
+        if not is_in_foreground_lease():
+            target_stack = (
+                session_stack
+                if (hold_for_session and session_stack is not None)
+                else local_lease
+            )
+            with target_window_context(pid, pwid):
+                target_stack.enter_context(
+                    require_foreground_session(
+                        pid,
+                        reason="open_select_send_date_dialog",
+                        allow_hid_input=False,
+                        activate_on_enter=True,
+                        extra={"window_id": pwid},
+                    )
+                )
+            if (
+                target_stack is session_stack
+                and recovery_state is not None
+            ):
+                recovery_state.used_foreground_lease = True
 
-    dpop = _wx_ax.poll_until(_find_dpop, timeout=1.5, interval=0.10, sleep_first=True)
-    if dpop is None:
-        raise SearchChatHistoryError(
-            "date_picker_unavailable",
-            "Clicked 'Date' tab, but WeChat's 'Select send date' dialog did not appear",
-        )
-    dpop_wid = int(dpop["window_id"])
+        focus_frontmost_window(pid, pwid)
+        if _wx_ax.is_live_wechat_pid(pid):
+            time.sleep(0.06)
+            if capture_live_fn is not None:
+                live_pw = _wx_vis.find_wechat_window_by_id(pid, pwid)
+                moved = live_pw is not None and (
+                    abs(live_pw["bounds"].x - cur_snap.bounds.x) > 1.5
+                    or abs(live_pw["bounds"].y - cur_snap.bounds.y) > 1.5
+                    or abs(live_pw["bounds"].width - cur_snap.bounds.width) > 1.5
+                    or abs(live_pw["bounds"].height - cur_snap.bounds.height) > 1.5
+                )
+                if moved or pt is None:
+                    ref_s = capture_live_fn()
+                    if ref_s is not None:
+                        cur_snap = ref_s
+                        cur_layout = detect_per_chat_history_layout(cur_snap.image_1x)
+                        pt = locate_per_chat_filter_tab(cur_snap, cur_layout, "date")
+                        pre_list_sig = compute_region_signature(
+                            cur_snap.image_1x,
+                            cur_layout.list_area,
+                            grid_size=(64, 64),
+                            insets=(8, 6, 16, 6),
+                        )
 
-    def _refresh_dpop() -> tuple[dict[str, Any], WindowSnapshot, list[OCRTextBox]]:
-        live = next(
-            (
-                x
-                for x in _list_all_pid_cgwindows(pid, min_width=220.0, min_height=260.0)
-                if int(x["window_id"]) == dpop_wid
-            ),
-            dpop,
-        )
-        ds = _wx_vis.capture_window(live)
-        return (live, ds, _wx_vis.ocr_region(ds))
+        if pt is None and capture_live_fn is not None:
+            ref_s = capture_live_fn()
+            if ref_s is not None:
+                cur_snap = ref_s
+                cur_layout = detect_per_chat_history_layout(cur_snap.image_1x)
+                pt = locate_per_chat_filter_tab(cur_snap, cur_layout, "date")
 
-    def _dismiss_dpop(ds: WindowSnapshot, dboxes: list[OCRTextBox]) -> None:
-        cancel_b = next(
-            (b for b in dboxes if b.text.strip().casefold() in _CANCEL_LABELS),
-            None,
-        )
-        with target_window_context(pid, dpop_wid), passive_click_context():
-            if cancel_b is not None:
-                _wx_ax.click_screen_point(*ds.rect_to_screen_center(cancel_b.rect))
-            else:
-                _wx_ax.press_escape()
-        time.sleep(0.20)
-
-    dpop, dsnap, dboxes = _refresh_dpop()
-    cur_y, cur_m = _read_calendar_year_month(dsnap, dboxes)
-    if cur_y is None or cur_m is None:
-        _dismiss_dpop(dsnap, dboxes)
-        raise SearchChatHistoryError(
-            "date_picker_unavailable",
-            "Could not parse Year/Month header in 'Select send date' dialog",
-        )
-
-    start_y, start_m = date_from.year, date_from.month
-    if start_y < cur_y:
-        chosen_y, opened_y = _select_calendar_dropdown_number(
-            pid,
-            dpop,
-            dsnap,
-            is_year=True,
-            target_val=start_y,
-            clamp_to_min_year=True,
-        )
-        dpop, dsnap, dboxes = _refresh_dpop()
-        if not opened_y:
-            _dismiss_dpop(dsnap, dboxes)
+        if pt is None:
             raise SearchChatHistoryError(
                 "date_picker_unavailable",
-                "Could not open Year selector dropdown in 'Select send date' dialog",
+                "Could not locate 'Date' filter tab in Search Chat History window",
             )
-        ry, rm = _read_calendar_year_month(dsnap, dboxes)
-        if ry is not None:
-            cur_y = ry
-        if rm is not None:
-            cur_m = rm
-        if chosen_y is not None:
-            if cur_y != chosen_y:
-                _dismiss_dpop(dsnap, dboxes)
-                raise SearchChatHistoryError(
-                    "date_picker_unavailable",
-                    f"Year selector did not switch to {chosen_y} in 'Select send date' dialog",
-                )
-            if chosen_y > eff_to.year:
-                _dismiss_dpop(dsnap, dboxes)
-                return False
-            if chosen_y > start_y:
-                start_y, start_m = chosen_y, 1
 
-    end_y, end_m = eff_to.year, eff_to.month
-    if (start_y, start_m) > (end_y, end_m):
-        _dismiss_dpop(dsnap, dboxes)
-        return False
+        # Single baseline `pre_ids` — never reset across retry so a late popup is never toggled closed!
+        pre_ids = {int(x["window_id"]) for x in _list_all_pid_cgwindows(pid)}
+        dpop_wid: int | None = None
+        last_dsnap: WindowSnapshot | None = None
+        last_dboxes: list[OCRTextBox] | None = None
 
-    total_months = (end_y - start_y) * 12 + (end_m - start_m) + 1
-    if total_months > MAX_CALENDAR_MONTHS_SCAN:
-        _dismiss_dpop(dsnap, dboxes)
-        raise SearchChatHistoryError(
-            "date_range_too_wide",
-            (
-                f"Date range spans {total_months} months (max {MAX_CALENDAR_MONTHS_SCAN}); "
-                "narrow `date_from` / `date_to` or specify a `query` keyword."
-            ),
-        )
+        def _find_dpop() -> dict[str, Any] | None:
+            cands = [
+                x
+                for x in _list_all_pid_cgwindows(pid, min_width=220.0, min_height=260.0)
+                if int(x["window_id"]) not in pre_ids
+                and int(x["window_id"]) != pwid
+                and int(x["layer"]) >= 1
+            ]
+            return cands[0] if cands else None
 
-    y_it, m_it = start_y, start_m
-    scanned_m = 0
-    while (y_it, m_it) <= (end_y, end_m):
-        check_cancelled()
-        scanned_m += 1
-        report_progress(
-            float(scanned_m),
-            float(total_months),
-            f"Scanning calendar {y_it:04d}-{m_it:02d} for active chat dates...",
-        )
-        if cur_y != y_it:
-            chosen_yi, opened_yi = _select_calendar_dropdown_number(
-                pid, dpop, dsnap, is_year=True, target_val=y_it
+        def _try_refresh_dpop() -> tuple[dict[str, Any], WindowSnapshot, list[OCRTextBox]] | None:
+            nonlocal last_dsnap, last_dboxes
+            assert dpop_wid is not None
+            cap_d = _capture_live_ephemeral_window(
+                pid, dpop_wid, min_width=220.0, min_height=260.0
             )
-            dpop, dsnap, dboxes = _refresh_dpop()
-            if not opened_yi:
-                _dismiss_dpop(dsnap, dboxes)
-                raise SearchChatHistoryError(
-                    "date_picker_unavailable",
-                    "Could not open Year selector dropdown in 'Select send date' dialog",
-                )
-            ry, rm = _read_calendar_year_month(dsnap, dboxes)
-            if ry is not None:
-                cur_y = ry
-            if rm is not None:
-                cur_m = rm
-            if chosen_yi is None:
-                y_it += 1
-                m_it = 1
-                continue
-            if cur_y != y_it:
-                _dismiss_dpop(dsnap, dboxes)
-                raise SearchChatHistoryError(
-                    "date_picker_unavailable",
-                    f"Year selector did not switch to {y_it} in 'Select send date' dialog",
-                )
-        if cur_m != m_it:
-            chosen_mi, opened_mi = _select_calendar_dropdown_number(
-                pid, dpop, dsnap, is_year=False, target_val=m_it
-            )
-            dpop, dsnap, dboxes = _refresh_dpop()
-            if not opened_mi:
-                _dismiss_dpop(dsnap, dboxes)
-                raise SearchChatHistoryError(
-                    "date_picker_unavailable",
-                    "Could not open Month selector dropdown in 'Select send date' dialog",
-                )
-            ry, rm = _read_calendar_year_month(dsnap, dboxes)
-            if ry is not None:
-                cur_y = ry
-            if rm is not None:
-                cur_m = rm
-            if chosen_mi is None:
-                if m_it == 12:
-                    y_it += 1
-                    m_it = 1
-                else:
-                    m_it += 1
-                continue
-            if cur_m != m_it or cur_y != y_it:
-                _dismiss_dpop(dsnap, dboxes)
-                raise SearchChatHistoryError(
-                    "date_picker_unavailable",
-                    f"Month selector did not switch to {y_it:04d}-{m_it:02d} in 'Select send date' dialog",
-                )
+            if cap_d is None:
+                return None
+            live_d, ds = cap_d
+            d_boxes = _wx_vis.ocr_region(ds)
+            last_dsnap = ds
+            last_dboxes = d_boxes
+            return (live_d, ds, d_boxes)
 
-        fw, cols, rows = _calibrate_calendar_grid(dsnap, dboxes, y_it, m_it)
-        weeks = calendar.Calendar(firstweekday=fw).monthdayscalendar(y_it, m_it)
-        for r_idx, wk in enumerate(weeks):
-            if r_idx >= len(rows):
-                break
-            for c_idx, d_val in enumerate(wk):
-                if d_val <= 0:
-                    continue
-                cand_dt = date(y_it, m_it, d_val)
-                if not (date_from <= cand_dt <= eff_to):
-                    continue
-                cell_rect = Rect(
-                    cols[c_idx] - 11.0,
-                    rows[r_idx] - 9.0,
-                    22.0,
-                    18.0,
+        def _require_dpop(stage: str) -> tuple[dict[str, Any], WindowSnapshot, list[OCRTextBox]]:
+            ref = _try_refresh_dpop()
+            if ref is None:
+                raise SearchChatHistoryError(
+                    "date_picker_unavailable",
+                    f"WeChat 'Select send date' dialog closed unexpectedly ({stage})",
                 )
-                if is_primary_or_highlight_text_box(
-                    dsnap.image_1x,
-                    cell_rect,
-                    dark_min_bright=155,
-                    light_max_dark=135,
+            return ref
+
+        def _dismiss_dpop(
+            ds: WindowSnapshot | None = None,
+            dboxes: list[OCRTextBox] | None = None,
+        ) -> None:
+            if dpop_wid is None:
+                return
+            if (
+                _find_live_ephemeral_window(
+                    pid, dpop_wid, min_width=220.0, min_height=260.0
+                )
+                is None
+            ):
+                return
+            cancel_b = (
+                next(
+                    (b for b in dboxes if b.text.strip().casefold() in _CANCEL_LABELS),
+                    None,
+                )
+                if dboxes
+                else None
+            )
+            clicked_cancel = False
+            if ds is not None and cancel_b is not None:
+                c_pt = ds.rect_to_screen_center(cancel_b.rect)
+                if _is_ephemeral_point_targetable(
+                    pid,
+                    dpop_wid,
+                    c_pt[0],
+                    c_pt[1],
+                    min_width=220.0,
+                    min_height=260.0,
                 ):
                     with target_window_context(pid, dpop_wid), passive_click_context():
-                        _wx_ax.click_screen_point(
-                            *dsnap.to_screen_point(cols[c_idx], rows[r_idx])
-                        )
-                    time.sleep(0.20)
-                    dpop2, dsnap2, dboxes2 = _refresh_dpop()
-                    ok_b = next(
-                        (
-                            b
-                            for b in dboxes2
-                            if b.text.strip().casefold() in _OK_LABELS
-                            and b.rect.y >= dsnap2.image_1x.height * 0.72
-                        ),
-                        None,
+                        _wx_ax.click_screen_point(*c_pt)
+                    clicked_cancel = True
+            if not clicked_cancel:
+                with target_window_context(pid, dpop_wid):
+                    _wx_ax.press_escape()
+            closed_ok = _wx_ax.poll_until(
+                lambda: (
+                    True
+                    if _find_live_ephemeral_window(
+                        pid, dpop_wid, min_width=220.0, min_height=260.0
                     )
-                    w2, h2 = dsnap2.image_1x.size
-                    ok_pt = (
-                        dsnap2.rect_to_screen_center(ok_b.rect)
-                        if ok_b is not None
-                        else dsnap2.to_screen_point(
-                            204.0 * (w2 / 328.0), 339.0 * (h2 / 408.0)
-                        )
-                    )
-                    with target_window_context(pid, dpop_wid), passive_click_context():
-                        _wx_ax.click_screen_point(*ok_pt)
-                    _wx_ax.poll_until(
-                        lambda: (
-                            True
-                            if not any(
-                                int(x["window_id"]) == dpop_wid
-                                for x in _list_all_pid_cgwindows(pid)
+                    is None
+                    else None
+                ),
+                timeout=0.35,
+                interval=0.06,
+                sleep_first=True,
+            )
+            if (
+                not closed_ok
+                and _find_live_ephemeral_window(
+                    pid, dpop_wid, min_width=220.0, min_height=260.0
+                )
+                is not None
+            ):
+                with target_window_context(pid, dpop_wid):
+                    _wx_ax.press_escape()
+                time.sleep(0.12)
+
+        try:
+            # Key-focused click (no `passive_click_context`) so `pwid` holds Qt key-window focus.
+            with target_window_context(pid, pwid):
+                _wx_ax.click_screen_point(*cur_snap.to_screen_point(pt[0], pt[1]))
+            dpop = _wx_ax.poll_until(
+                _find_dpop, timeout=0.95, interval=0.08, sleep_first=True
+            )
+            if dpop is None:
+                dpop = _find_dpop()
+            if dpop is None:
+                check_cancelled()
+                focus_frontmost_window(pid, pwid)
+                if _wx_ax.is_live_wechat_pid(pid):
+                    ax_pw = _wx_ax.find_ax_window_by_id(pid, pwid, exclude_main=True)
+                    if ax_pw is not None:
+                        try:
+                            AXUIElementSetAttributeValue(ax_pw, kAXMainAttribute, True)
+                            AXUIElementPerformAction(ax_pw, kAXRaiseAction)
+                        except Exception:  # noqa: BLE001
+                            pass
+                    time.sleep(0.08)
+                dpop = _find_dpop()
+                if dpop is None:
+                    if capture_live_fn is not None:
+                        retry_s = capture_live_fn()
+                        if retry_s is not None:
+                            cur_snap = retry_s
+                            cur_layout = detect_per_chat_history_layout(cur_snap.image_1x)
+                            pt = locate_per_chat_filter_tab(cur_snap, cur_layout, "date")
+                    dpop = _find_dpop()
+                    if dpop is None:
+                        if pt is None:
+                            raise SearchChatHistoryError(
+                                "date_picker_unavailable",
+                                "Could not locate 'Date' filter tab in Search Chat History window",
                             )
-                            else None
-                        ),
-                        timeout=1.2,
-                        interval=0.08,
-                        sleep_first=True,
+                        with target_window_context(pid, pwid):
+                            _wx_ax.click_screen_point(
+                                *cur_snap.to_screen_point(pt[0], pt[1])
+                            )
+                        dpop = _wx_ax.poll_until(
+                            _find_dpop, timeout=1.20, interval=0.08, sleep_first=True
+                        )
+            if dpop is None:
+                raise SearchChatHistoryError(
+                    "date_picker_unavailable",
+                    "Clicked 'Date' tab, but WeChat's 'Select send date' dialog did not appear",
+                )
+            dpop_wid = int(dpop["window_id"])
+
+            dpop, dsnap, dboxes = _require_dpop("initial_open")
+            cur_y, cur_m = _read_calendar_year_month(dsnap, dboxes)
+            if cur_y is None or cur_m is None:
+                _dismiss_dpop(dsnap, dboxes)
+                raise SearchChatHistoryError(
+                    "date_picker_unavailable",
+                    "Could not parse Year/Month header in 'Select send date' dialog",
+                )
+
+            saw_multi_year_menu = False
+            start_y, start_m = date_from.year, date_from.month
+            if start_y < cur_y:
+                chosen_y, opened_y = _select_calendar_dropdown_number(
+                    pid,
+                    dpop,
+                    dsnap,
+                    is_year=True,
+                    target_val=start_y,
+                    clamp_to_min_year=True,
+                )
+                dpop, dsnap, dboxes = _require_dpop("initial_year_select")
+                if not opened_y:
+                    # Single-year chats (only `cur_y` has messages) do not open a multi-year dropdown.
+                    chosen_y = cur_y
+                else:
+                    saw_multi_year_menu = True
+                    ry, rm = _read_calendar_year_month(dsnap, dboxes)
+                    if ry is not None:
+                        cur_y = ry
+                    if rm is not None:
+                        cur_m = rm
+                if chosen_y is not None:
+                    if cur_y != chosen_y:
+                        _dismiss_dpop(dsnap, dboxes)
+                        raise SearchChatHistoryError(
+                            "date_picker_unavailable",
+                            f"Year selector did not switch to {chosen_y} in 'Select send date' dialog",
+                        )
+                    if chosen_y > eff_to.year:
+                        _dismiss_dpop(dsnap, dboxes)
+                        return False
+                    if chosen_y > start_y:
+                        start_y, start_m = chosen_y, 1
+
+            end_y, end_m = eff_to.year, eff_to.month
+            if (start_y, start_m) > (end_y, end_m):
+                _dismiss_dpop(dsnap, dboxes)
+                return False
+
+            total_months = (end_y - start_y) * 12 + (end_m - start_m) + 1
+            if total_months > MAX_CALENDAR_MONTHS_SCAN:
+                _dismiss_dpop(dsnap, dboxes)
+                raise SearchChatHistoryError(
+                    "date_range_too_wide",
+                    (
+                        f"Date range spans {total_months} months (max {MAX_CALENDAR_MONTHS_SCAN}); "
+                        "narrow `date_from` / `date_to` or specify a `query` keyword."
+                    ),
+                )
+
+            y_it, m_it = start_y, start_m
+            scanned_m = 0
+            while (y_it, m_it) <= (end_y, end_m) and not committed:
+                check_cancelled()
+                scanned_m += 1
+                report_progress(
+                    float(scanned_m),
+                    float(total_months),
+                    f"Scanning calendar {y_it:04d}-{m_it:02d} for active chat dates...",
+                )
+                if cur_y != y_it:
+                    chosen_yi, opened_yi = _select_calendar_dropdown_number(
+                        pid, dpop, dsnap, is_year=True, target_val=y_it
                     )
-                    time.sleep(0.28)
-                    return True
+                    dpop, dsnap, dboxes = _require_dpop("year_select")
+                    if not opened_yi:
+                        if not saw_multi_year_menu and cur_y < y_it:
+                            _dismiss_dpop(dsnap, dboxes)
+                            return False
+                        _dismiss_dpop(dsnap, dboxes)
+                        raise SearchChatHistoryError(
+                            "date_picker_unavailable",
+                            "Could not open Year selector dropdown in 'Select send date' dialog",
+                        )
+                    saw_multi_year_menu = True
+                    ry, rm = _read_calendar_year_month(dsnap, dboxes)
+                    if ry is not None:
+                        cur_y = ry
+                    if rm is not None:
+                        cur_m = rm
+                    if chosen_yi is None:
+                        y_it += 1
+                        m_it = 1
+                        continue
+                    if cur_y != y_it:
+                        _dismiss_dpop(dsnap, dboxes)
+                        raise SearchChatHistoryError(
+                            "date_picker_unavailable",
+                            f"Year selector did not switch to {y_it} in 'Select send date' dialog",
+                        )
+                if cur_m != m_it:
+                    chosen_mi, opened_mi = _select_calendar_dropdown_number(
+                        pid,
+                        dpop,
+                        dsnap,
+                        is_year=False,
+                        target_val=m_it,
+                        clamp_to_min=True,
+                    )
+                    dpop, dsnap, dboxes = _require_dpop("month_select")
+                    if not opened_mi:
+                        # Single-month chats in `cur_y` (only `cur_m` has messages) keep `cur_m` fixed.
+                        if cur_y == y_it and cur_m > m_it:
+                            if (y_it, cur_m) > (end_y, end_m):
+                                _dismiss_dpop(dsnap, dboxes)
+                                return False
+                            m_it = cur_m
+                        elif cur_y == y_it and cur_m < m_it:
+                            y_it += 1
+                            m_it = 1
+                            continue
+                        else:
+                            _dismiss_dpop(dsnap, dboxes)
+                            raise SearchChatHistoryError(
+                                "date_picker_unavailable",
+                                "Could not open Month selector dropdown in 'Select send date' dialog",
+                            )
+                    else:
+                        ry, rm = _read_calendar_year_month(dsnap, dboxes)
+                        if ry is not None:
+                            cur_y = ry
+                        if rm is not None:
+                            cur_m = rm
+                        if chosen_mi is None:
+                            if m_it == 12:
+                                y_it += 1
+                                m_it = 1
+                            else:
+                                m_it += 1
+                            continue
+                        if chosen_mi > m_it:
+                            if (y_it, chosen_mi) > (end_y, end_m):
+                                _dismiss_dpop(dsnap, dboxes)
+                                return False
+                            m_it = chosen_mi
+                        if cur_m != m_it or cur_y != y_it:
+                            _dismiss_dpop(dsnap, dboxes)
+                            raise SearchChatHistoryError(
+                                "date_picker_unavailable",
+                                f"Month selector did not switch to {y_it:04d}-{m_it:02d} in 'Select send date' dialog",
+                            )
 
-        if m_it == 12:
-            y_it += 1
-            m_it = 1
-        else:
-            m_it += 1
+                fw, cols, rows = _calibrate_calendar_grid(dsnap, dboxes, y_it, m_it)
+                weeks = calendar.Calendar(firstweekday=fw).monthdayscalendar(y_it, m_it)
+                for r_idx, wk in enumerate(weeks):
+                    if r_idx >= len(rows) or committed:
+                        break
+                    for c_idx, d_val in enumerate(wk):
+                        if d_val <= 0:
+                            continue
+                        cand_dt = date(y_it, m_it, d_val)
+                        if not (date_from <= cand_dt <= eff_to):
+                            continue
+                        cell_rect = Rect(
+                            cols[c_idx] - 11.0,
+                            rows[r_idx] - 9.0,
+                            22.0,
+                            18.0,
+                        )
+                        if is_primary_or_highlight_text_box(
+                            dsnap.image_1x,
+                            cell_rect,
+                            dark_min_bright=155,
+                            light_max_dark=135,
+                        ):
+                            day_pt = dsnap.to_screen_point(cols[c_idx], rows[r_idx])
+                            if not _is_ephemeral_point_targetable(
+                                pid,
+                                dpop_wid,
+                                day_pt[0],
+                                day_pt[1],
+                                min_width=220.0,
+                                min_height=260.0,
+                            ):
+                                raise SearchChatHistoryError(
+                                    "date_picker_unavailable",
+                                    "WeChat 'Select send date' dialog disappeared or became occluded before day click",
+                                )
+                            with target_window_context(pid, dpop_wid), passive_click_context():
+                                _wx_ax.click_screen_point(*day_pt)
 
-    _dismiss_dpop(dsnap, dboxes)
-    return False
+                            # State A (WeChat 4.2.1): clicking an active day immediately commits and destroys `dpop_wid` (<50ms).
+                            auto_closed = _wx_ax.poll_until(
+                                lambda: (
+                                    True
+                                    if _find_live_ephemeral_window(
+                                        pid,
+                                        dpop_wid,
+                                        min_width=220.0,
+                                        min_height=260.0,
+                                    )
+                                    is None
+                                    else None
+                                ),
+                                timeout=0.30,
+                                interval=0.05,
+                                sleep_first=True,
+                            )
+                            if auto_closed:
+                                committed = True
+                                break
+
+                            # State B (persistent confirmation variant): popup stayed open waiting for `'OK'`.
+                            ref2 = _try_refresh_dpop()
+                            if ref2 is None:
+                                committed = True
+                                break
+                            _, dsnap2, dboxes2 = ref2
+                            ok_b = next(
+                                (
+                                    b
+                                    for b in dboxes2
+                                    if b.text.strip().casefold() in _OK_LABELS
+                                    and b.rect.y >= dsnap2.image_1x.height * 0.72
+                                ),
+                                None,
+                            )
+                            w2, h2 = dsnap2.image_1x.size
+                            ok_pt = (
+                                dsnap2.rect_to_screen_center(ok_b.rect)
+                                if ok_b is not None
+                                else dsnap2.to_screen_point(
+                                    204.0 * (w2 / 328.0), 339.0 * (h2 / 408.0)
+                                )
+                            )
+                            if not _is_ephemeral_point_targetable(
+                                pid,
+                                dpop_wid,
+                                ok_pt[0],
+                                ok_pt[1],
+                                min_width=220.0,
+                                min_height=260.0,
+                            ):
+                                if (
+                                    _find_live_ephemeral_window(
+                                        pid,
+                                        dpop_wid,
+                                        min_width=220.0,
+                                        min_height=260.0,
+                                    )
+                                    is None
+                                ):
+                                    committed = True
+                                    break
+                                raise SearchChatHistoryError(
+                                    "date_picker_unavailable",
+                                    "WeChat 'Select send date' OK button is occluded or out of bounds",
+                                )
+                            with target_window_context(pid, dpop_wid), passive_click_context():
+                                _wx_ax.click_screen_point(*ok_pt)
+                            closed_after_ok = _wx_ax.poll_until(
+                                lambda: (
+                                    True
+                                    if _find_live_ephemeral_window(
+                                        pid,
+                                        dpop_wid,
+                                        min_width=220.0,
+                                        min_height=260.0,
+                                    )
+                                    is None
+                                    else None
+                                ),
+                                timeout=1.2,
+                                interval=0.08,
+                                sleep_first=True,
+                            )
+                            if not closed_after_ok:
+                                raise SearchChatHistoryError(
+                                    "date_picker_unavailable",
+                                    "Clicked 'OK' in 'Select send date', but the dialog did not close",
+                                )
+                            committed = True
+                            break
+
+                if not committed:
+                    if m_it == 12:
+                        y_it += 1
+                        m_it = 1
+                    else:
+                        m_it += 1
+
+            if not committed:
+                _dismiss_dpop(dsnap, dboxes)
+                return False
+        finally:
+            # Always clean up any remaining `mwid` / `dpop_wid` BEFORE `local_lease` exits!
+            with uninterruptible_cleanup():
+                try:
+                    if not committed:
+                        lingering = [
+                            x
+                            for x in _list_all_pid_cgwindows(
+                                pid, min_width=28.0, min_height=24.0
+                            )
+                            if int(x["window_id"]) not in pre_ids
+                            and int(x["window_id"]) != pwid
+                            and int(x["layer"]) >= 1
+                        ]
+                        for lp in sorted(
+                            lingering,
+                            key=lambda item: int(item["layer"]),
+                            reverse=True,
+                        ):
+                            lwid = int(lp["window_id"])
+                            if dpop_wid is not None and lwid == dpop_wid:
+                                _dismiss_dpop(last_dsnap, last_dboxes)
+                            else:
+                                with target_window_context(pid, lwid):
+                                    _wx_ax.press_escape()
+                                time.sleep(0.08)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    # Wait briefly outside `local_lease` for `pwid` to render the jumped date timeline.
+    if capture_live_fn is not None:
+        def _probe_date_applied() -> bool | None:
+            check_cancelled()
+            cs = capture_live_fn()
+            if cs is None:
+                return True
+            cl = detect_per_chat_history_layout(cs.image_1x)
+            if _detect_search_bar_chip_right(cs, cl, "date") is not None:
+                return True
+            new_sig = compute_region_signature(
+                cs.image_1x, cl.list_area, grid_size=(64, 64), insets=(8, 6, 16, 6)
+            )
+            if not signatures_match(new_sig, pre_list_sig):
+                return True
+            return None
+
+        _wx_ax.poll_until(
+            _probe_date_applied, timeout=0.55, interval=0.08, sleep_first=True
+        )
+    else:
+        time.sleep(0.25)
+    return True
 
 
 def _collect_date_timeline_oldest_first(
@@ -1664,6 +2689,7 @@ def _collect_date_timeline_oldest_first(
 
     collected_subs: list[ForwardedSubMessage] = []
     active_banner: date = date_from
+    saw_dated_row = False
     last_sig: bytes | None = None
     last_sender = "UNKNOWN"
     moved_any = False
@@ -1739,15 +2765,21 @@ def _collect_date_timeline_oldest_first(
 
             passed_upper = False
             frame_valid: list[ForwardedSubMessage] = []
+            cur_banner = frame_start_banner
             for e in entries:
-                e_banner = frame_start_banner
                 for by, bdt in banners:
-                    if by <= e.header_y + 4.0:
-                        e_banner = bdt
-                eff_dt, _ = resolve_wechat_date_with_year_flag(
-                    e.time, today=today, banner_date=e_banner
+                    if by <= e.header_y + 4.0 and bdt >= cur_banner:
+                        cur_banner = bdt
+                resolved_dt, had_day_signal = resolve_date_timeline_entry_date(
+                    e.time,
+                    today=today,
+                    banner_date=cur_banner,
+                    saw_dated_row=saw_dated_row,
                 )
-                resolved_dt = eff_dt or e_banner
+                if had_day_signal:
+                    saw_dated_row = True
+                    if resolved_dt > cur_banner:
+                        cur_banner = resolved_dt
                 if resolved_dt > eff_to:
                     passed_upper = True
                     break
@@ -3225,6 +4257,7 @@ def _open_per_chat_history_window_from_open_chat(
                         is not None
                         else None
                     ),
+                    session_state=state,
                 )
             return (live_w, snap_w, owned, canon_name or resolved_chat)
         except BaseException as exc:
@@ -3734,28 +4767,40 @@ def search_chat_history_workflow(
         if use_date_jump:
             assert parsed_from is not None
             eff_to = min(parsed_to, today) if parsed_to is not None else today
-            # Fast O(1) top-screen check before opening the calendar modal:
+            # Fast O(1) top-screen check ONLY when the window is unfiltered and at top:
             top_boxes = _wx_vis.ocr_region(psnap, playout.list_area)
-            if _is_history_empty_boxes(top_boxes):
+            is_unfiltered = _is_per_chat_search_bar_unfiltered(psnap, playout)
+            has_date_banner = any(
+                b.rect.x <= playout.list_area.x + 54.0
+                and parse_history_date_banner(b.text) is not None
+                for b in top_boxes
+            )
+            can_trust_empty = is_unfiltered and not has_date_banner
+            can_trust_top_newest = can_trust_empty and (
+                owned_by_us or session_state.reused_window_at_top
+            )
+            if can_trust_empty and _is_history_empty_boxes(top_boxes):
                 all_items: list[dict[str, Any]] = []
                 exhausted = True
                 truncated = False
                 oldest_dt: str | None = None
             else:
-                _, top_entries, _, _ = parse_search_detail_entries(
-                    psnap.image_1x,
-                    playout.list_area,
-                    top_boxes,
-                    at_top=True,
-                    at_bottom=False,
-                )
-                newest_dt = (
-                    resolve_wechat_date_with_year_flag(
-                        top_entries[0].time, today=today
-                    )[0]
-                    if top_entries
-                    else None
-                )
+                newest_dt: date | None = None
+                if can_trust_top_newest:
+                    _, top_entries, _, _ = parse_search_detail_entries(
+                        psnap.image_1x,
+                        playout.list_area,
+                        top_boxes,
+                        at_top=True,
+                        at_bottom=False,
+                    )
+                    newest_dt = (
+                        resolve_wechat_date_with_year_flag(
+                            top_entries[0].time, today=today
+                        )[0]
+                        if top_entries
+                        else None
+                    )
                 if newest_dt is not None and newest_dt < parsed_from:
                     all_items = []
                     exhausted = True
@@ -3763,7 +4808,15 @@ def search_chat_history_workflow(
                     oldest_dt = None
                 else:
                     picked = _select_earliest_active_date_in_range(
-                        pid, pwid, psnap, playout, parsed_from, eff_to
+                        pid,
+                        pwid,
+                        psnap,
+                        playout,
+                        parsed_from,
+                        eff_to,
+                        session_stack=session_stack,
+                        recovery_state=session_state.recovery,
+                        capture_live_fn=_refresh_pwin_snap,
                     )
                     if not picked:
                         all_items = []
@@ -4004,7 +5057,7 @@ def search_chat_history_workflow(
 
                 # 3. Restore `main_wid` if Stage Manager (`AppWindowGroupingBehavior=0`) shelved it.
                 if (
-                    rec.attempted_recovery
+                    (rec.attempted_recovery or rec.used_foreground_lease)
                     and main_bounds.width >= 450.0
                     and main_bounds.height >= 320.0
                     and (

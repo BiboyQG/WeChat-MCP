@@ -273,6 +273,36 @@ def resolve_wechat_date(
     return dt
 
 
+def resolve_date_timeline_entry_date(
+    raw_time: str | None,
+    *,
+    today: date,
+    banner_date: date,
+    saw_dated_row: bool = False,
+) -> tuple[date, bool]:
+    """
+    Resolve an individual message row's `(date, had_explicit_day_signal)` inside WeChat's
+    chronological `Date` jump timeline, where WeChat renders only one sticky `YYYY-MM-DD`
+    header at the top of `list_area` while lower rows in the same viewport carry their own
+    date/weekday/relative-day timestamps (e.g. `'Tuesday 06:33'` -> `'Thursday 15:12'`).
+    """
+    if not raw_time:
+        return (banner_date, False)
+    cleaned = " ".join(raw_time.replace("：", ":").strip().split())
+    if not cleaned:
+        return (banner_date, False)
+
+    if _TOD_RE.match(cleaned) or _JUST_NOW_RE.match(cleaned):
+        if saw_dated_row and today >= banner_date:
+            return (today, True)
+        return (banner_date, False)
+
+    row_dt, _ = resolve_wechat_date_with_year_flag(cleaned, today=today)
+    if row_dt is not None and row_dt >= banner_date:
+        return (row_dt, True)
+    return (banner_date, False)
+
+
 def resolve_media_bucket_range(
     label: str,
     *,

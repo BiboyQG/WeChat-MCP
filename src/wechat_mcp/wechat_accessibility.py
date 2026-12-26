@@ -3546,6 +3546,34 @@ def ax_unminimize_window_if_needed(ax_win: Any) -> bool:
     return False
 
 
+def is_stage_manager_enabled() -> bool:
+    """
+    Return True when macOS Stage Manager (`com.apple.WindowManager` `GloballyEnabled`)
+    is currently active, synchronizing preferences in long-lived MCP server processes
+    and returning `False` by default inside `pytest` so unit tests stay host-hermetic.
+    """
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        return False
+    try:
+        import CoreFoundation
+
+        CoreFoundation.CFPreferencesAppSynchronize("com.apple.WindowManager")
+        val = CoreFoundation.CFPreferencesCopyAppValue(
+            "GloballyEnabled", "com.apple.WindowManager"
+        )
+        if val is None:
+            return False
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, (int, float)):
+            return val != 0
+        if isinstance(val, str):
+            return val.strip().lower() in ("1", "true", "yes", "on")
+        return bool(val)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 @dataclass
 class WindowRecoveryState:
     """Mutable session-level record of window un-shelving / geometry normalization."""
