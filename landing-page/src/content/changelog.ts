@@ -24,6 +24,37 @@ export const changelogCopy = {
 
 export const releases: Release[] = [
   {
+    version: '2026.12.26',
+    date: '2026-12-26',
+    title: {
+      en: 'Stage Manager side-strip thumbnail and off-screen `Search Chat History` window recovery',
+      zh: '台前调度（Stage Manager）侧栏缩略态与离屏记忆「查找聊天内容」窗口自动恢复',
+    },
+    summary: {
+      en: 'Recovers `search_chat_history` when WeChat opens or reuses a per-chat `Chat history of "<chat>"(N)` window (`UniqueChatSearchMsgWindow`) that is shelved in a macOS Stage Manager side strip (`~62..80 × 99..124 pt`, e.g. `69×119` at negative `X`), minimized to the Dock, or parked at an off-screen position left behind by a disconnected monitor. Combines selective `32×32 pt` window discovery, 1-to-1 `_AXUIElementGetWindow` `CGWindowID <-> AXWindow` binding, and a two-tier expansion state machine (zero-focus-steal background display normalization + `AXRaise`, falling back to a session-scoped foreground lease when another app owns the single display’s Stage Manager stage).',
+      zh: '修复 `search_chat_history` 在单会话「查找聊天内容」窗口（`UniqueChatSearchMsgWindow`）被 macOS 台前调度（Stage Manager）收纳进侧栏缩略条（`~62..80 × 99..124 pt`，如负 X 处的 `69×119`）、最小化至程序坞或因拔除外接屏停留在屏幕外时超时报错 `history_window_unavailable` 的问题。结合 `32×32 pt` 定向窗口发现、`_AXUIElementGetWindow` 1 对 1 窗口绑定与两级展开状态机（优先后台零抢焦点移屏与 `AXRaise` 展开，单屏被其他前台应用独占台前时自动升级为会话期受控前景租约并在收尾归还焦点）。',
+    },
+    install: 'pip install -U wechat-mcp-server',
+    groups: [
+      {
+        heading: {
+          en: 'Selective `32×32 pt` discovery, 1-to-1 `AXWindow` binding, and two-tier Stage Manager / off-screen expansion',
+          zh: '`32×32 pt` 定向缩略窗发现、`AXWindow` 精确绑定与两级缩略/离屏展开状态机',
+        },
+        items: [
+          {
+            en: 'Exempts per-chat `Search Chat History` titles from `list_wechat_windows`’s `120×80 pt` generic threshold down to `32×32 pt` (with controlled `AXWindows` fallback discovery for Dock-minimized, off-Space, or `kCGWindowName`-lagging windows) and binds `CGWindowID` to `AXUIElement` 1-to-1 via PyObjC `_AXUIElementGetWindow` so header `[💬...]` clicks catch `69×119` thumbnails on the first poll without falling back to `Chat Info`.',
+            zh: '在 `list_wechat_windows` 中对单会话历史窗口标题豁免 `120×80 pt` 通用门槛至 `32×32 pt`（辅以受控 `AXWindows` 兜底识别程序坞最小化、跨桌面空间或 `kCGWindowName` 同步滞后的窗口），并通过 PyObjC `_AXUIElementGetWindow` 建立 `CGWindowID` 与 `AXUIElement` 的精确绑定，点击顶栏 `[💬...]` 后首轮即命中 `69×119` 缩略窗而不再误入「聊天信息」抽屉回退。',
+          },
+          {
+            en: 'Adds `ensure_window_capturable`: Stage 1 unminimizes, moves off-screen or cross-display `AXPosition` onto the main WeChat window’s active display, issues `AXRaise`, and waits for Stage Manager’s zoom animation to settle with zero focus steal; Stage 2 borrows a typing-pause-guarded `require_foreground_session` (`focus_frontmost_window` + `AXRaise`) when another app owns the single display’s stage, protects mid-scan refreshes against re-shelving, restores `Weixin` under `AppWindowGroupingBehavior=0`, and logs privacy-redacted window geometry diagnostics on failure.',
+            zh: '新增 `ensure_window_capturable` 两级恢复：Stage 1 在后台零抢焦点下取消最小化、将离屏或跨屏坐标移回主窗口所在活跃屏幕并执行 `AXRaise`、等待缩放动画收敛后截屏；单屏被其他前台应用占据台前时自动升级 Stage 2 受控前景租约（`focus_frontmost_window` + `AXRaise`），全流程防护扫描中途重折叠、在 `AppWindowGroupingBehavior=0` 下自动恢复主窗展开，并在失败时输出隐私脱敏的候选窗口几何诊断日志。',
+          },
+        ],
+      },
+    ],
+  },
+  {
     version: '2026.12.25.2',
     date: '2026-12-25',
     title: {
