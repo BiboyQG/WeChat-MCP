@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 import math
 from operator import sub
@@ -174,6 +174,15 @@ class Rect:
     def contains_point(self, px: float, py: float) -> bool:
         return self.x <= px <= self.right and self.y <= py <= self.bottom
 
+    def intersection_area(self, other: Rect) -> float:
+        ix0 = max(self.x, other.x)
+        iy0 = max(self.y, other.y)
+        ix1 = min(self.right, other.right)
+        iy1 = min(self.bottom, other.bottom)
+        if ix1 <= ix0 or iy1 <= iy0:
+            return 0.0
+        return (ix1 - ix0) * (iy1 - iy0)
+
     def iou(self, other: Rect) -> float:
         ix0 = max(self.x, other.x)
         iy0 = max(self.y, other.y)
@@ -320,17 +329,133 @@ def find_wechat_window_by_id(pid: int, window_id: int) -> dict[str, Any] | None:
 
 def list_wechat_windows(pid: int) -> list[dict[str, Any]]:
     """Return visible standard (layer-0) CGWindow dictionaries belonging to WeChat."""
-    return [
-        {
-            "window_id": win["window_id"],
-            "title": win["title"],
-            "bounds": win["bounds"],
-        }
-        for win in _iter_visible_wechat_cgwindows(pid)
-        if win["layer"] == 0
-        and win["bounds"].width >= 120.0
-        and win["bounds"].height >= 80.0
-    ]
+    out: list[dict[str, Any]] = []
+    for win in _iter_visible_wechat_cgwindows(pid):
+        if win["layer"] != 0:
+            continue
+        b: Rect = win["bounds"]
+        min_w, min_h = (
+            (32.0, 32.0)
+            if is_per_chat_search_window_title(win["title"])
+            else (120.0, 80.0)
+        )
+        if b.width >= min_w and b.height >= min_h:
+            out.append(
+                {
+                    "window_id": win["window_id"],
+                    "title": win["title"],
+                    "bounds": b,
+                }
+            )
+    return out
+
+
+def get_active_display_bounds() -> list[Rect]:
+    """Return logical Quartz bounds (`Rect`, top-left origin) of all active displays."""
+    try:
+        err, disp_ids, cnt = Quartz.CGGetActiveDisplayList(32, None, None)
+        if err != 0 or not disp_ids:
+            return []
+        rects: list[Rect] = []
+        for disp_id in list(disp_ids)[: int(cnt)]:
+            b = Quartz.CGDisplayBounds(disp_id)
+            w = float(b.size.width)
+            h = float(b.size.height)
+            if w > 0.0 and h > 0.0:
+                rects.append(Rect(float(b.origin.x), float(b.origin.y), w, h))
+        return rects
+    except Exception:  # noqa: BLE001
+        return []
+
+
+_ORIG_GET_ACTIVE_DISPLAY_BOUNDS = get_active_display_bounds
+
+
+def select_target_display(
+    anchor_bounds: Rect | None,
+    displays: Sequence[Rect],
+) -> Rect | None:
+    """Pick the active display hosting `anchor_bounds` (falling back to primary display)."""
+    if not displays:
+        return None
+    if anchor_bounds is not None:
+        best_disp = max(displays, key=lambda d: anchor_bounds.intersection_area(d))
+        if anchor_bounds.intersection_area(best_disp) > 0.0:
+            return best_disp
+        acx, acy = anchor_bounds.center
+        for d in displays:
+            if d.contains_point(acx, acy):
+                return d
+    for d in displays:
+        if d.x <= 0.0 < d.right and d.y <= 0.0 < d.bottom:
+            return d
+    return displays[0]
+
+
+def is_window_geometry_usable(
+    bounds: Rect,
+    displays: Sequence[Rect],
+    *,
+    min_width: float = 420.0,
+    min_height: float = 420.0,
+    min_visible_ratio: float = 0.60,
+    top_chrome_height: float = 160.0,
+) -> bool:
+    """
+    Return True when `bounds` is expanded (`>= min_width x min_height`) and its center
+    plus top search/tab chrome sit visibly on an active display (rejecting Stage Manager
+    side-strip thumbnails and off-screen frames left behind by disconnected monitors).
+    """
+    if bounds.width < min_width or bounds.height < min_height:
+        return False
+    if not displays:
+        return True
+    area = bounds.width * bounds.height
+    if area <= 0.0:
+        return False
+    vis_area = min(area, sum(bounds.intersection_area(d) for d in displays))
+    if (vis_area / area) < min_visible_ratio:
+        return False
+    cx, cy = bounds.center
+    center_disp = next((d for d in displays if d.contains_point(cx, cy)), None)
+    if center_disp is None or bounds.y < center_disp.y - 4.0:
+        return False
+    top_h = min(top_chrome_height, bounds.height)
+    top_r = Rect(bounds.x, bounds.y, bounds.width, top_h)
+    top_area = top_r.width * top_r.height
+    if top_area > 0.0:
+        top_vis = min(top_area, sum(top_r.intersection_area(d) for d in displays))
+        if (top_vis / top_area) < 0.85:
+            return False
+    return True
+
+
+def compute_target_window_origin(
+    target_size: tuple[float, float],
+    anchor_bounds: Rect | None,
+    displays: Sequence[Rect],
+) -> tuple[float, float] | None:
+    """Compute a notch- and margin-safe `(x, y)` origin for `target_size` on `anchor_bounds`'s display."""
+    disp = select_target_display(anchor_bounds, displays)
+    if disp is None:
+        return None
+    tw, th = float(target_size[0]), float(target_size[1])
+    top_margin = 44.0
+    side_margin = 16.0
+    bottom_margin = 16.0
+    if anchor_bounds is not None and anchor_bounds.intersection_area(disp) > 0.0:
+        raw_x = anchor_bounds.center[0] - tw * 0.5
+        raw_y = anchor_bounds.center[1] - th * 0.5
+    else:
+        raw_x = disp.center[0] - tw * 0.5
+        raw_y = disp.center[1] - th * 0.5
+    min_x = disp.x + side_margin
+    max_x = max(min_x, disp.right - side_margin - tw)
+    min_y = disp.y + top_margin
+    max_y = max(min_y, disp.bottom - bottom_margin - th)
+    dest_x = float(round(max(min_x, min(max_x, raw_x))))
+    dest_y = float(round(max(min_y, min(max_y, raw_y))))
+    return (dest_x, dest_y)
 
 
 def find_wechat_window_by_title(pid: int, title: str) -> dict[str, Any] | None:

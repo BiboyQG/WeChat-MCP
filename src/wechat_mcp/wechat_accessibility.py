@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -11,11 +11,15 @@ from typing import Any, Callable, Iterator, Literal, Sequence, TypeVar
 import unicodedata
 
 import AppKit
+import ApplicationServices as _AS_MOD
+import objc
 import Quartz
 from ApplicationServices import (
     AXUIElementCopyAttributeValue,
     AXUIElementCreateApplication,
     AXUIElementPerformAction,
+    AXUIElementSetAttributeValue,
+    AXValueCreate,
     AXValueGetType,
     AXValueGetValue,
     kAXValueCGPointType,
@@ -60,11 +64,13 @@ from .chat_title_utils import (
     split_elided_chat_prefix,
     split_emoji_ocr_noise,
 )
+from . import wechat_vision as _wx_vis
 from .logging_config import logger
 from .wechat_errors import WeChatOperationError, find_wechat_operation_error
 from .wechat_input import (
     cleanup_turn_input_state,
     clear_routed_focused_text,
+    focus_frontmost_window,
     is_hid_lease_active,
     is_in_foreground_lease,
     is_live_wechat_pid,
@@ -3379,6 +3385,411 @@ def axvalue_to_size(ax_value: Any) -> tuple[float, float] | None:
     if not ok:
         return None
     return float(cg_size.width), float(cg_size.height)
+
+
+_AX_GET_WINDOW_LOCK = threading.Lock()
+_AX_GET_WINDOW_LOADED = False
+_AX_GET_WINDOW_FN: Any = None
+_AXUIELEMENT_REF_TYPE: Any = getattr(_AS_MOD, "AXUIElementRef", None)
+
+
+def _get_ax_window_fn() -> Any:
+    global _AX_GET_WINDOW_LOADED, _AX_GET_WINDOW_FN
+    if _AX_GET_WINDOW_LOADED:
+        return _AX_GET_WINDOW_FN
+    with _AX_GET_WINDOW_LOCK:
+        if not _AX_GET_WINDOW_LOADED:
+            try:
+                ns: dict[str, Any] = {}
+                objc.loadBundleFunctions(
+                    _AS_MOD.__bundle__,
+                    ns,
+                    [("_AXUIElementGetWindow", b"i^{__AXUIElement=}o^I")],
+                )
+                _AX_GET_WINDOW_FN = ns.get("_AXUIElementGetWindow")
+            except Exception:  # noqa: BLE001
+                _AX_GET_WINDOW_FN = None
+            _AX_GET_WINDOW_LOADED = True
+    return _AX_GET_WINDOW_FN
+
+
+def get_ax_window_id(ax_win: Any) -> int | None:
+    """Return the exact `CGWindowID` backing an `AXUIElementRef`, or `None` on non-AX fakes."""
+    if ax_win is None:
+        return None
+    if _AXUIELEMENT_REF_TYPE is not None and type(ax_win) is not _AXUIELEMENT_REF_TYPE:
+        return None
+    fn = _get_ax_window_fn()
+    if fn is None:
+        return None
+    try:
+        err, wid = fn(ax_win, None)
+        if int(err) == 0 and int(wid) > 0:
+            return int(wid)
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+def find_ax_window_by_id(
+    pid: int,
+    window_id: int,
+    *,
+    expected_title: str = "",
+    expected_bounds: Rect | None = None,
+    exclude_main: bool = True,
+) -> Any | None:
+    """
+    Bind a WeChat `CGWindowID` to its live `AXWindow` `AXUIElement`:
+    - Tier 1: exact 1-to-1 `_AXUIElementGetWindow(ax_win) == window_id` (immune to
+      Stage Manager thumbnail `cg_bounds` vs logical `AXSize` divergence).
+    - Tier 2 fallback (unit-test fakes or unavailable private symbol): unique exact
+      `AXTitle` match (without `L1 <= 48` size filtering), falling back to `(pos, size)`
+      L1 proximity `<= 48pt`.
+    """
+    try:
+        app_ref = AXUIElementCreateApplication(int(pid))
+        ax_windows = list(ax_get(app_ref, "AXWindows") or [])
+    except Exception:  # noqa: BLE001
+        return None
+    if not ax_windows:
+        return None
+
+    target_wid = int(window_id)
+    unresolved: list[Any] = []
+    for ax_win in ax_windows:
+        awid = get_ax_window_id(ax_win)
+        if awid == target_wid:
+            return ax_win
+        if awid is None:
+            unresolved.append(ax_win)
+    if not unresolved:
+        return None
+
+    want_title = expected_title.strip()
+    eff_exclude_main = exclude_main and (want_title not in MAIN_WINDOW_TITLES)
+    filtered: list[tuple[str, Any]] = []
+    for ax_win in unresolved:
+        ax_t = str(ax_get(ax_win, "AXTitle") or "").strip()
+        if eff_exclude_main and ax_t in MAIN_WINDOW_TITLES:
+            continue
+        filtered.append((ax_t, ax_win))
+
+    if want_title:
+        exact_matches = [ax_w for ax_t, ax_w in filtered if ax_t == want_title]
+        if len(exact_matches) == 1:
+            return exact_matches[0]
+        pool = [(want_title, ax_w) for ax_w in exact_matches] if exact_matches else filtered
+    else:
+        pool = filtered
+
+    if expected_bounds is not None:
+        ranked: list[tuple[int, float, Any]] = []
+        for ax_t, ax_w in pool:
+            pos = axvalue_to_point(ax_get(ax_w, "AXPosition"))
+            sz = axvalue_to_size(ax_get(ax_w, "AXSize"))
+            if pos is None or sz is None:
+                continue
+            dist = (
+                abs(pos[0] - expected_bounds.x)
+                + abs(pos[1] - expected_bounds.y)
+                + abs(sz[0] - expected_bounds.width)
+                + abs(sz[1] - expected_bounds.height)
+            )
+            t_rank = 0 if (want_title and ax_t == want_title) else 1
+            if dist <= 48.0:
+                ranked.append((t_rank, dist, ax_w))
+        if ranked:
+            ranked.sort(key=lambda item: (item[0], item[1]))
+            return ranked[0][2]
+
+    return None
+
+
+def ax_set_window_position(ax_win: Any, x: float, y: float) -> bool:
+    """Set `kAXPositionAttribute` on `ax_win` in logical Quartz screen coordinates."""
+    if ax_win is None:
+        return False
+    try:
+        pt_val = AXValueCreate(kAXValueCGPointType, Quartz.CGPoint(float(x), float(y)))
+        if pt_val is None:
+            return False
+        return int(AXUIElementSetAttributeValue(ax_win, "AXPosition", pt_val)) == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def ax_set_window_size(ax_win: Any, width: float, height: float) -> bool:
+    """Set `kAXSizeAttribute` on `ax_win` in logical points."""
+    if ax_win is None:
+        return False
+    try:
+        sz_val = AXValueCreate(
+            kAXValueCGSizeType, Quartz.CGSize(float(width), float(height))
+        )
+        if sz_val is None:
+            return False
+        return int(AXUIElementSetAttributeValue(ax_win, "AXSize", sz_val)) == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def ax_unminimize_window_if_needed(ax_win: Any) -> bool:
+    """Clear `AXMinimized` on `ax_win` when minimized to the Dock."""
+    if ax_win is None:
+        return False
+    try:
+        if bool(ax_get(ax_win, "AXMinimized")):
+            return int(AXUIElementSetAttributeValue(ax_win, "AXMinimized", False)) == 0
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
+@dataclass
+class WindowRecoveryState:
+    """Mutable session-level record of window un-shelving / geometry normalization."""
+
+    attempted_recovery: bool = False
+    used_foreground_lease: bool = False
+    moved_position: bool = False
+    resized_window: bool = False
+    original_ax_position: tuple[float, float] | None = None
+    original_ax_size: tuple[float, float] | None = None
+    stage_reached: str = "fast_path"
+
+
+@dataclass(frozen=True)
+class NormalizedWindowSession:
+    """Validated, capturable window dictionary + initial `WindowSnapshot` + recovery metadata."""
+
+    window: dict[str, Any]
+    snapshot: WindowSnapshot
+    state: WindowRecoveryState
+
+
+def ensure_window_capturable(
+    pid: int,
+    window_info: dict[str, Any],
+    *,
+    anchor_bounds: Rect | None = None,
+    session_stack: ExitStack | None = None,
+    recovery_state: WindowRecoveryState | None = None,
+    min_width: float = 420.0,
+    min_height: float = 420.0,
+    default_size: tuple[float, float] = (560.0, 720.0),
+    reason: str = "expand_collapsed_window",
+) -> NormalizedWindowSession:
+    """
+    Ensure `window_info` is expanded, positioned on an active display, and capturable:
+    - Fast Path: healthy geometry captures directly with 0 extra `list_wechat_windows` / AX calls.
+    - Stage 1 (Background, 0 focus steal): normalizes `AXSize` / `AXPosition` onto
+      `anchor_bounds`'s display and issues `AXRaise`, recovering multi-display Stage Manager
+      thumbnails and off-screen windows left behind by disconnected monitors.
+    - Stage 2 (Scoped `require_foreground_session` fallback): promotes `(pid, wid)` onto
+      the active Stage Manager stage when another app owns the single display's stage,
+      holding the lease inside `session_stack` until the caller's `finally` cleanup.
+    """
+    state = recovery_state if recovery_state is not None else WindowRecoveryState()
+    wid = int(window_info["window_id"])
+    w_title = str(window_info.get("title") or "")
+    cur_bounds: Rect = window_info["bounds"]
+
+    check_displays = is_live_wechat_pid(pid) or (
+        _wx_vis.get_active_display_bounds is not _wx_vis._ORIG_GET_ACTIVE_DISPLAY_BOUNDS
+    )
+    displays = _wx_vis.get_active_display_bounds() if check_displays else []
+
+    last_err: Exception | None = None
+    if _wx_vis.is_window_geometry_usable(
+        cur_bounds, displays, min_width=min_width, min_height=min_height
+    ):
+        try:
+            snap0 = _wx_vis.capture_window(window_info)
+            return NormalizedWindowSession(
+                window=window_info, snapshot=snap0, state=state
+            )
+        except Exception as exc:  # noqa: BLE001
+            if find_wechat_operation_error(exc) is not None:
+                raise
+            last_err = exc
+
+    state.attempted_recovery = True
+    if state.stage_reached == "fast_path":
+        state.stage_reached = "stage1"
+
+    expected_final_size: list[tuple[float, float] | None] = [None]
+    prev_usable_bounds: list[Rect | None] = [None]
+
+    def _normalize_via_ax(ax_w: Any, *, set_main: bool) -> None:
+        if ax_w is None:
+            return
+        ax_unminimize_window_if_needed(ax_w)
+        cur_pos = axvalue_to_point(ax_get(ax_w, "AXPosition"))
+        cur_sz = axvalue_to_size(ax_get(ax_w, "AXSize"))
+        if state.original_ax_position is None and cur_pos is not None:
+            state.original_ax_position = cur_pos
+        if state.original_ax_size is None and cur_sz is not None:
+            state.original_ax_size = cur_sz
+
+        t_disp = _wx_vis.select_target_display(anchor_bounds, displays)
+        bw, bh = cur_sz if cur_sz is not None else default_size
+        max_w = (
+            max(min_width, t_disp.width - 32.0)
+            if t_disp is not None
+            else max(bw, default_size[0])
+        )
+        max_h = (
+            max(min_height, t_disp.height - 60.0)
+            if t_disp is not None
+            else max(bh, default_size[1])
+        )
+        need_resize = (
+            cur_sz is None
+            or bw < min_width
+            or bh < min_height
+            or (t_disp is not None and (bw > max_w or bh > max_h))
+        )
+        tw = min(max(bw, default_size[0]), max_w) if need_resize else bw
+        th = min(max(bh, default_size[1]), max_h) if need_resize else bh
+        expected_final_size[0] = (tw, th)
+        if need_resize and cur_sz != (tw, th):
+            if ax_set_window_size(ax_w, tw, th):
+                state.resized_window = True
+
+        if t_disp is not None:
+            ax_rect = (
+                Rect(cur_pos[0], cur_pos[1], tw, th) if cur_pos is not None else None
+            )
+            pos_ok = ax_rect is not None and _wx_vis.is_window_geometry_usable(
+                ax_rect, [t_disp], min_width=min_width, min_height=min_height
+            )
+            if not pos_ok:
+                dest = _wx_vis.compute_target_window_origin(
+                    (tw, th), anchor_bounds, [t_disp]
+                )
+                if dest is not None and ax_set_window_position(ax_w, dest[0], dest[1]):
+                    state.moved_position = True
+
+        try:
+            AXUIElementPerformAction(ax_w, "AXRaise")
+        except Exception:  # noqa: BLE001
+            pass
+        if set_main:
+            try:
+                AXUIElementSetAttributeValue(ax_w, "AXMain", True)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _find_live_usable() -> dict[str, Any] | None:
+        live = next(
+            (w for w in _wx_vis.list_wechat_windows(pid) if int(w["window_id"]) == wid),
+            None,
+        )
+        if live is None:
+            return None
+        b: Rect = live["bounds"]
+        if not _wx_vis.is_window_geometry_usable(
+            b, displays, min_width=min_width, min_height=min_height
+        ):
+            prev_usable_bounds[0] = None
+            return None
+        exp_sz = expected_final_size[0]
+        prev_b = prev_usable_bounds[0]
+        prev_usable_bounds[0] = b
+        if exp_sz is not None and (
+            b.width < exp_sz[0] - 6.0 or b.height < exp_sz[1] - 6.0
+        ):
+            # Still mid-flight in Stage Manager's ~0.25s zoom animation unless settled across 2 polls.
+            if prev_b is None or (
+                abs(b.width - prev_b.width) > 1.5
+                or abs(b.height - prev_b.height) > 1.5
+            ):
+                return None
+        if not live.get("title") and w_title:
+            return {**live, "title": w_title}
+        return live
+
+    # Stage 1: Background zero-focus-steal normalization + AXRaise
+    ax_win = find_ax_window_by_id(
+        pid,
+        wid,
+        expected_title=w_title,
+        expected_bounds=cur_bounds,
+        exclude_main=True,
+    )
+    _normalize_via_ax(ax_win, set_main=False)
+    live1 = poll_until(_find_live_usable, timeout=0.50, interval=0.06, sleep_first=True)
+    if live1 is not None:
+        if is_live_wechat_pid(pid):
+            time.sleep(0.08)
+        live1b = _find_live_usable() or live1
+        try:
+            snap1 = _wx_vis.capture_window(live1b)
+            return NormalizedWindowSession(
+                window=live1b, snapshot=snap1, state=state
+            )
+        except Exception as exc:  # noqa: BLE001
+            if find_wechat_operation_error(exc) is not None:
+                raise
+            last_err = exc
+
+    # Stage 2: Session-scoped foreground lease fallback (single-display Stage Manager)
+    state.stage_reached = "stage2"
+    local_stack = ExitStack()
+    active_stack = session_stack if session_stack is not None else local_stack
+    try:
+        with target_window_context(pid, wid):
+            if not is_in_foreground_lease():
+                active_stack.enter_context(
+                    require_foreground_session(
+                        pid,
+                        reason=reason,
+                        allow_hid_input=False,
+                        activate_on_enter=True,
+                        extra={"window_id": wid},
+                    )
+                )
+                state.used_foreground_lease = True
+            focus_frontmost_window(pid, wid)
+            ax_win2 = ax_win or find_ax_window_by_id(
+                pid,
+                wid,
+                expected_title=w_title,
+                expected_bounds=cur_bounds,
+                exclude_main=True,
+            )
+            _normalize_via_ax(ax_win2, set_main=True)
+
+        live2 = poll_until(
+            _find_live_usable, timeout=0.75, interval=0.06, sleep_first=True
+        )
+        if live2 is not None:
+            if is_live_wechat_pid(pid):
+                time.sleep(0.08)
+            live2b = _find_live_usable() or live2
+            try:
+                snap2 = _wx_vis.capture_window(live2b)
+                return NormalizedWindowSession(
+                    window=live2b, snapshot=snap2, state=state
+                )
+            except Exception as exc:  # noqa: BLE001
+                if find_wechat_operation_error(exc) is not None:
+                    raise
+                last_err = exc
+    finally:
+        local_stack.close()
+
+    if last_err is not None:
+        raise last_err
+    latest_win = next(
+        (w for w in _wx_vis.list_wechat_windows(pid) if int(w["window_id"]) == wid),
+        window_info,
+    )
+    raise RuntimeError(
+        f"WeChat window {wid} remained collapsed or off-screen ({latest_win['bounds']}) "
+        "after Stage 1/2 normalization."
+    )
 
 
 def get_list_center(target: dict[str, Any] | Rect) -> tuple[float, float]:

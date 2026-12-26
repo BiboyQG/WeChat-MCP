@@ -900,6 +900,22 @@ def _activate_process(pid: int, app_obj: Any, *, window_id: int = 0) -> None:
         app_obj.activateWithOptions_(AppKit.NSApplicationActivateIgnoringOtherApps)
 
 
+def focus_frontmost_window(pid: int, window_id: int) -> bool:
+    """
+    Promote `window_id` inside an already-active `require_foreground_session` lease
+    so macOS Stage Manager pulls a shelved auxiliary window onto the active stage
+    even when `pid` is already the frontmost application.
+    """
+    if (
+        not is_in_foreground_lease()
+        or not _use_live_slps_frontmost()
+        or pid <= 0
+        or window_id <= 0
+    ):
+        return False
+    return _NativeBindings.set_front_process(int(pid), window_id=int(window_id))
+
+
 @contextmanager
 def require_foreground_session(
     pid: int | None,

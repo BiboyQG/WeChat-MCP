@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import calendar
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from contextlib import ExitStack
+from dataclasses import dataclass, field
 from datetime import date
 import math
 import re
@@ -11,9 +13,12 @@ from typing import Any, Literal
 from ApplicationServices import (
     AXUIElementCreateApplication,
     AXUIElementPerformAction,
+    AXUIElementSetAttributeValue,
     kAXCloseButtonAttribute,
+    kAXMainAttribute,
     kAXPositionAttribute,
     kAXPressAction,
+    kAXRaiseAction,
     kAXSizeAttribute,
     kAXTitleAttribute,
     kAXWindowsAttribute,
@@ -74,6 +79,8 @@ from .search_chat_messages_utils import (
 )
 from .wechat_errors import find_wechat_operation_error
 from .wechat_input import (
+    focus_frontmost_window,
+    is_in_foreground_lease,
     passive_click_context,
     require_foreground_session,
     target_window_context,
@@ -89,11 +96,17 @@ from .wechat_vision import (
     compute_region_signature,
     compute_row_profile,
     estimate_vertical_shift,
+    is_aux_preview_window_title,
+    is_chat_history_window_title,
     is_per_chat_search_window_title,
     is_primary_text_box,
+    is_search_msg_window_title,
     parse_per_chat_search_window_title,
     signatures_match,
 )
+
+_ORIG_LIST_WECHAT_WINDOWS = _wx_vis.list_wechat_windows
+_ORIG_FIND_WECHAT_WINDOW_BY_ID = _wx_vis.find_wechat_window_by_id
 
 HistoryCategory = Literal[
     "all", "files", "media", "links", "music", "mini_programs", "channels"
@@ -356,8 +369,260 @@ def _list_all_pid_cgwindows(
     return out
 
 
+@dataclass
+class _PerChatSessionState:
+    """Tracks per-chat history window ownership & normalization state for `finally:` cleanup."""
+
+    pwid: int | None = None
+    owned_by_us: bool = False
+    clicked_open_trigger: bool = False
+    closed: bool = False
+    recovery: _wx_ax.WindowRecoveryState = field(
+        default_factory=_wx_ax.WindowRecoveryState
+    )
+
+
+def _should_use_ax_window_fallback(pid: int) -> bool:
+    """Return True when live `AXWindows` fallback discovery is allowed without bypassing unit-test mocks."""
+    if (
+        _probe_per_chat_window_via_ax
+        is not _ORIG_PROBE_PER_CHAT_WINDOW_VIA_AX
+    ):
+        return True
+    return (
+        _wx_ax.is_live_wechat_pid(pid)
+        and _wx_vis.list_wechat_windows is _ORIG_LIST_WECHAT_WINDOWS
+    )
+
+
+def _snapshot_live_ax_window_ids(pid: int) -> set[int] | None:
+    if not _wx_ax.is_live_wechat_pid(pid):
+        return None
+    wids: set[int] = set()
+    try:
+        app_ref = AXUIElementCreateApplication(pid)
+        for ax_win in _wx_ax.ax_get(app_ref, kAXWindowsAttribute) or []:
+            awid = _wx_ax.get_ax_window_id(ax_win)
+            if awid is not None and awid > 0:
+                wids.add(awid)
+    except Exception:  # noqa: BLE001
+        return None
+    return wids or None
+
+
+def _probe_per_chat_window_via_ax(
+    pid: int,
+    main_wid: int,
+    *,
+    target_chats: Sequence[str],
+    pre_ax_wids: set[int] | None = None,
+) -> tuple[dict[str, Any], str, bool] | None:
+    """
+    Controlled `AXWindows` fallback for live `UniqueChatSearchMsgWindow` discovery when
+    a window is minimized to the Dock, on another Space, or its `kCGWindowName` lags `AXTitle`.
+    Never uses `kCGWindowListOptionAll` (which exposes closed Qt zombie windows).
+    """
+    cleaned_targets = [t.strip() for t in target_chats if t and t.strip()]
+    try:
+        app_ref = AXUIElementCreateApplication(pid)
+        ax_windows = list(_wx_ax.ax_get(app_ref, kAXWindowsAttribute) or [])
+    except Exception:  # noqa: BLE001
+        return None
+    if not ax_windows:
+        return None
+
+    onscreen_by_id = {
+        int(w["window_id"]): w for w in _wx_vis.list_wechat_windows(pid)
+    }
+    matches: list[tuple[dict[str, Any], str, bool]] = []
+    for ax_win in ax_windows:
+        awid = _wx_ax.get_ax_window_id(ax_win)
+        if awid is None or awid <= 0 or awid == main_wid:
+            continue
+        ax_t = str(_wx_ax.ax_get(ax_win, kAXTitleAttribute) or "").strip()
+        if not ax_t or ax_t in MAIN_WINDOW_TITLES:
+            continue
+        is_new = bool(pre_ax_wids) and awid not in pre_ax_wids
+        parsed = parse_per_chat_search_window_title(ax_t)
+        matched_title: str | None = None
+        if parsed is not None:
+            true_t = parsed[0]
+            if any(
+                _wx_ax.is_same_chat_name(true_t, tc)
+                or _wx_ax._row_matches_elided_request(true_t, tc)
+                for tc in cleaned_targets
+            ):
+                matched_title = true_t
+        elif is_new and is_per_chat_search_window_title(ax_t):
+            matched_title = cleaned_targets[0] if cleaned_targets else ax_t
+
+        if matched_title is None:
+            continue
+
+        is_min = bool(_wx_ax.ax_get(ax_win, "AXMinimized"))
+        live_cg = onscreen_by_id.get(awid)
+        if live_cg is not None and not is_min:
+            win_dict = {
+                "window_id": awid,
+                "title": str(live_cg.get("title") or ax_t),
+                "bounds": live_cg["bounds"],
+            }
+        else:
+            pos = _wx_ax.axvalue_to_point(
+                _wx_ax.ax_get(ax_win, kAXPositionAttribute)
+            ) or (0.0, 0.0)
+            # Zero-size bounds ensures `ensure_window_capturable` enters Stage 1 unminimize/move/raise.
+            win_dict = {
+                "window_id": awid,
+                "title": ax_t,
+                "bounds": Rect(pos[0], pos[1], 0.0, 0.0),
+            }
+        matches.append((win_dict, matched_title, is_new))
+
+    if pre_ax_wids is not None:
+        new_matches = [m for m in matches if m[2]]
+        if new_matches:
+            return new_matches[0]
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
+_ORIG_PROBE_PER_CHAT_WINDOW_VIA_AX = _probe_per_chat_window_via_ax
+
+
+def _classify_window_title_tag(
+    title: str,
+    wid: int,
+    main_wid: int,
+    target_chats: Sequence[str],
+) -> str:
+    """Classify a WeChat window title into a privacy-safe diagnostic enum tag."""
+    cleaned = title.strip()
+    if wid == main_wid or cleaned in MAIN_WINDOW_TITLES:
+        return "main"
+    if not cleaned:
+        return "empty"
+    parsed = parse_per_chat_search_window_title(cleaned)
+    if parsed is not None:
+        if any(
+            _wx_ax.is_same_chat_name(parsed[0], tc)
+            or _wx_ax._row_matches_elided_request(parsed[0], tc)
+            for tc in target_chats
+            if tc
+        ):
+            return "per_chat_target"
+        return "per_chat_other"
+    if is_per_chat_search_window_title(cleaned):
+        return "per_chat_generic"
+    if is_search_msg_window_title(cleaned, case_insensitive=True):
+        return "search_msg"
+    if is_chat_history_window_title(cleaned):
+        return "chat_history_popup"
+    if is_aux_preview_window_title(cleaned):
+        return "aux_preview"
+    return "other"
+
+
+def _log_history_window_diagnostics(
+    pid: int,
+    main_wid: int,
+    main_bounds: Rect | None,
+    target_chats: Sequence[str],
+    reason: str,
+) -> None:
+    """Log privacy-redacted candidate WeChat window geometry when opening/expanding fails."""
+    try:
+        displays = (
+            _wx_vis.get_active_display_bounds()
+            if _wx_ax.is_live_wechat_pid(pid)
+            else []
+        )
+        ax_by_id: dict[int, tuple[tuple[float, float] | None, tuple[float, float] | None, str]] = {}
+        if _wx_ax.is_live_wechat_pid(pid):
+            try:
+                app_ref = AXUIElementCreateApplication(pid)
+                for ax_w in _wx_ax.ax_get(app_ref, kAXWindowsAttribute) or []:
+                    awid = _wx_ax.get_ax_window_id(ax_w)
+                    if awid is not None and awid > 0:
+                        ax_by_id[awid] = (
+                            _wx_ax.axvalue_to_point(
+                                _wx_ax.ax_get(ax_w, kAXPositionAttribute)
+                            ),
+                            _wx_ax.axvalue_to_size(
+                                _wx_ax.ax_get(ax_w, kAXSizeAttribute)
+                            ),
+                            str(_wx_ax.ax_get(ax_w, kAXTitleAttribute) or ""),
+                        )
+            except Exception:  # noqa: BLE001
+                pass
+
+        cands: list[str] = []
+        seen_ids: set[int] = set()
+        raw_cgs = (
+            list(_wx_vis._iter_visible_wechat_cgwindows(pid))
+            if _wx_ax.is_live_wechat_pid(pid)
+            else list(_wx_vis.list_wechat_windows(pid))
+        )
+        for w in raw_cgs[:12]:
+            wid = int(w["window_id"])
+            seen_ids.add(wid)
+            ax_info = ax_by_id.get(wid)
+            raw_t = str(w.get("title") or (ax_info[2] if ax_info else ""))
+            tag = _classify_window_title_tag(raw_t, wid, main_wid, target_chats)
+            cands.append(
+                f"(wid={wid}, layer={w.get('layer', 0)}, tag={tag}, cg={w['bounds']}, "
+                f"ax_pos={ax_info[0] if ax_info else None}, ax_size={ax_info[1] if ax_info else None}, "
+                f"sharing={w.get('sharing_state', 1)})"
+            )
+        for awid, (apos, asz, atitle) in list(ax_by_id.items())[:6]:
+            if awid in seen_ids:
+                continue
+            tag = _classify_window_title_tag(atitle, awid, main_wid, target_chats)
+            cands.append(
+                f"(wid={awid}, layer=ax_only, tag={tag}, ax_pos={apos}, ax_size={asz})"
+            )
+        logger.warning(
+            "Per-chat history window unavailable (reason=%s, main_wid=%d, main_bounds=%s, displays=%s, windows=[%s])",
+            reason,
+            main_wid,
+            main_bounds,
+            displays,
+            "; ".join(cands),
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Failed to collect history window diagnostics: %s", exc)
+
+
+def _capture_live_per_chat_window(
+    pid: int,
+    pwid: int,
+    fallback_win: dict[str, Any] | None = None,
+    *,
+    main_bounds: Rect | None = None,
+    session_stack: ExitStack | None = None,
+    recovery_state: _wx_ax.WindowRecoveryState | None = None,
+) -> tuple[dict[str, Any], WindowSnapshot] | None:
+    """Refresh `pwid` and capture it, automatically re-expanding if Stage Manager re-shelved it."""
+    live = next(
+        (w for w in _wx_vis.list_wechat_windows(pid) if int(w["window_id"]) == pwid),
+        fallback_win,
+    )
+    if live is None:
+        return None
+    norm = _wx_ax.ensure_window_capturable(
+        pid,
+        live,
+        anchor_bounds=main_bounds,
+        session_stack=session_stack,
+        recovery_state=recovery_state,
+        reason="expand_per_chat_history_window",
+    )
+    return (norm.window, norm.snapshot)
+
+
 def _close_per_chat_history_window(pid: int, target_wid: int, main_wid: int) -> None:
-    """Close an owned `UniqueChatSearchMsgWindow` via `AXCloseButton` -> title Escape -> red button."""
+    """Close an owned `UniqueChatSearchMsgWindow` via `AXCloseButton` -> safe expanded red button."""
     if target_wid == main_wid:
         return
 
@@ -368,39 +633,29 @@ def _close_per_chat_history_window(pid: int, target_wid: int, main_wid: int) -> 
         )
 
     def _gone() -> bool | None:
-        return True if _get_live() is None else None
+        if _get_live() is not None:
+            return None
+        if _wx_ax.is_live_wechat_pid(pid):
+            if _wx_ax.find_ax_window_by_id(pid, target_wid, exclude_main=True) is not None:
+                return None
+        return True
 
     live = _get_live()
-    if live is None:
+    if live is None and not _wx_ax.is_live_wechat_pid(pid):
         return
 
-    live_title = str(live.get("title") or "").strip()
+    live_title = str(live.get("title") or "").strip() if live is not None else ""
+    live_bounds: Rect | None = live["bounds"] if live is not None else None
     try:
-        app_ref = AXUIElementCreateApplication(pid)
-        ranked_ax: list[tuple[int, float, Any]] = []
-        for ax_win in _wx_ax.ax_get(app_ref, kAXWindowsAttribute) or []:
-            ax_t = str(_wx_ax.ax_get(ax_win, kAXTitleAttribute) or "").strip()
-            if ax_t in MAIN_WINDOW_TITLES:
-                continue
-            if live_title and ax_t and ax_t != live_title:
-                continue
-            pos = _wx_ax.axvalue_to_point(_wx_ax.ax_get(ax_win, kAXPositionAttribute))
-            sz = _wx_ax.axvalue_to_size(_wx_ax.ax_get(ax_win, kAXSizeAttribute))
-            title_rank = 0 if (live_title and ax_t == live_title) else 1
-            if pos is not None and sz is not None:
-                dist = (
-                    abs(pos[0] - live["bounds"].x)
-                    + abs(pos[1] - live["bounds"].y)
-                    + abs(sz[0] - live["bounds"].width)
-                    + abs(sz[1] - live["bounds"].height)
-                )
-                if dist <= 48.0 or title_rank == 0:
-                    ranked_ax.append((title_rank, dist, ax_win))
-            elif title_rank == 0 and is_per_chat_search_window_title(ax_t):
-                ranked_ax.append((0, 0.0, ax_win))
-        ranked_ax.sort(key=lambda item: (item[0], item[1]))
-        if ranked_ax:
-            cbtn = _wx_ax.ax_get(ranked_ax[0][2], kAXCloseButtonAttribute)
+        ax_target = _wx_ax.find_ax_window_by_id(
+            pid,
+            target_wid,
+            expected_title=live_title,
+            expected_bounds=live_bounds,
+            exclude_main=True,
+        )
+        if ax_target is not None:
+            cbtn = _wx_ax.ax_get(ax_target, kAXCloseButtonAttribute)
             if cbtn is not None:
                 AXUIElementPerformAction(cbtn, kAXPressAction)
                 if _wx_ax.poll_until(_gone, timeout=0.45, interval=0.06, sleep_first=True):
@@ -413,7 +668,12 @@ def _close_per_chat_history_window(pid: int, target_wid: int, main_wid: int) -> 
     if live is None:
         return
     b: Rect = live["bounds"]
-    if _is_point_unoccluded_for_window(wins, target_wid, b.x + 18.5, b.y + 19.0):
+    # Never click traffic-light coordinates on a tiny Stage Manager side-strip thumbnail!
+    if (
+        b.width >= 240.0
+        and b.height >= 200.0
+        and _is_point_unoccluded_for_window(wins, target_wid, b.x + 18.5, b.y + 19.0)
+    ):
         with target_window_context(pid, target_wid), passive_click_context():
             _wx_ax.click_screen_point(b.x + 18.5, b.y + 19.0)
         _wx_ax.poll_until(_gone, timeout=0.40, interval=0.06, sleep_first=True)
@@ -444,6 +704,12 @@ def _find_existing_per_chat_window(
             candidates.append((w, true_title))
     if len(candidates) == 1:
         return candidates[0]
+    if not candidates and _should_use_ax_window_fallback(pid):
+        ax_hit = _probe_per_chat_window_via_ax(
+            pid, main_wid, target_chats=(cleaned_target,)
+        )
+        if ax_hit is not None:
+            return (ax_hit[0], ax_hit[1])
     return None
 
 
@@ -526,6 +792,8 @@ def _reset_reused_per_chat_window(
     pwid: int,
     snap: WindowSnapshot,
     layout: PerChatHistoryLayout,
+    *,
+    capture_live_fn: Callable[[], WindowSnapshot | None] | None = None,
 ) -> WindowSnapshot:
     """Clear any stale filter chip / search text and scroll back to top when reusing an existing window."""
     sb_boxes = _search_bar_boxes_from_chrome(snap, layout)
@@ -555,6 +823,9 @@ def _reset_reused_per_chat_window(
             _wx_ax.post_scroll(center_pt, up_sign * 75)
             time.sleep(0.04)
     time.sleep(0.18)
+    if capture_live_fn is not None:
+        refreshed_snap = capture_live_fn()
+        return refreshed_snap if refreshed_snap is not None else snap
     live = next(
         (w for w in _wx_vis.list_wechat_windows(pid) if int(w["window_id"]) == pwid),
         None,
@@ -788,8 +1059,19 @@ def _activate_category_tab(
     snap: WindowSnapshot,
     layout: PerChatHistoryLayout,
     tab_key: str,
+    *,
+    capture_live_fn: Callable[[], WindowSnapshot | None] | None = None,
 ) -> tuple[WindowSnapshot, PerChatHistoryLayout, float]:
     """Click `tab_key`, verify the search-bar category chip & list refresh, and return `(snap, layout, chip_right)`."""
+    def _cap_now() -> WindowSnapshot | None:
+        if capture_live_fn is not None:
+            return capture_live_fn()
+        live_w = next(
+            (w for w in _wx_vis.list_wechat_windows(pid) if int(w["window_id"]) == pwid),
+            None,
+        )
+        return _wx_vis.capture_window(live_w) if live_w is not None else None
+
     tb = _tab_bar_boxes_from_chrome(snap, layout)
     pt = locate_per_chat_filter_tab(snap, layout, tab_key, tab_boxes=tb)
     if pt is None:
@@ -803,12 +1085,9 @@ def _activate_category_tab(
                     *snap.to_screen_point(18.0, layout.tab_bar.center[1])
                 )
             time.sleep(0.28)
-            live = next(
-                (w for w in _wx_vis.list_wechat_windows(pid) if int(w["window_id"]) == pwid),
-                None,
-            )
-            if live is not None:
-                snap = _wx_vis.capture_window(live)
+            scrolled_snap = _cap_now()
+            if scrolled_snap is not None:
+                snap = scrolled_snap
                 layout = detect_per_chat_history_layout(snap.image_1x)
                 pt = locate_per_chat_filter_tab(snap, layout, tab_key)
     if pt is None:
@@ -827,13 +1106,9 @@ def _activate_category_tab(
     latest_snap = [snap]
 
     def _probe_ready() -> WindowSnapshot | None:
-        live = next(
-            (w for w in _wx_vis.list_wechat_windows(pid) if int(w["window_id"]) == pwid),
-            None,
-        )
-        if live is None:
+        cs = _cap_now()
+        if cs is None:
             return None
-        cs = _wx_vis.capture_window(live)
         latest_snap[0] = cs
         cl = detect_per_chat_history_layout(cs.image_1x)
         cr = _detect_search_bar_chip_right(cs, cl, tab_key)
@@ -854,11 +1129,8 @@ def _activate_category_tab(
             f"Clicked filter tab {tab_key!r}, but WeChat did not activate the category filter chip",
         )
     time.sleep(0.10)
-    live2 = next(
-        (w for w in _wx_vis.list_wechat_windows(pid) if int(w["window_id"]) == pwid),
-        None,
-    )
-    final_s = _wx_vis.capture_window(live2) if live2 is not None else (ready or latest_snap[0])
+    final_live = _cap_now()
+    final_s = final_live if final_live is not None else (ready or latest_snap[0])
     final_l = detect_per_chat_history_layout(final_s.image_1x)
     chip_r = settled_chip_r[-1] if settled_chip_r else 135.0
     return (final_s, final_l, chip_r)
@@ -1383,6 +1655,7 @@ def _collect_date_timeline_oldest_first(
     eff_to: date,
     today: date,
     needed_count: int,
+    capture_live_fn: Callable[[], WindowSnapshot | None] | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
     """Scan `Date` jump timeline (`oldest_first`), tracking left-aligned `YYYY-MM-DD` banners."""
     snap = initial_snap
@@ -1533,13 +1806,19 @@ def _collect_date_timeline_oldest_first(
             float(needed_count),
             f"Scanning {chat_label!r} history by date ({len(collected_subs)}/{needed_count} messages, {scrolls} screens)...",
         )
-        live = next(
-            (w for w in _wx_vis.list_wechat_windows(pid) if int(w["window_id"]) == pwid),
-            None,
-        )
-        if live is None:
-            break
-        snap = _wx_vis.capture_window(live)
+        if capture_live_fn is not None:
+            next_s = capture_live_fn()
+            if next_s is None:
+                break
+            snap = next_s
+        else:
+            live = next(
+                (w for w in _wx_vis.list_wechat_windows(pid) if int(w["window_id"]) == pwid),
+                None,
+            )
+            if live is None:
+                break
+            snap = _wx_vis.capture_window(live)
         if snap.image_1x.size != cur_layout.window_size:
             cur_layout = detect_per_chat_history_layout(snap.image_1x)
 
@@ -1567,6 +1846,7 @@ def _collect_all_messages_newest_first(
     date_to: date | None,
     today: date,
     needed_count: int,
+    capture_live_fn: Callable[[], WindowSnapshot | None] | None = None,
 ) -> tuple[list[dict[str, Any]], bool, bool, str | None]:
     """Scan an `all` / `SearchMsgDetailView` pane (`newest_first`) with optional date bounds."""
     snap = initial_snap
@@ -1704,13 +1984,19 @@ def _collect_all_messages_newest_first(
             float(needed_count),
             f"Scanning {chat_label!r} messages ({len(kept_items)}/{needed_count} matched, {scrolls} screens)...",
         )
-        live = next(
-            (w for w in _wx_vis.list_wechat_windows(pid) if int(w["window_id"]) == win_id),
-            None,
-        )
-        if live is None:
-            break
-        snap = _wx_vis.capture_window(live)
+        if capture_live_fn is not None:
+            next_s = capture_live_fn()
+            if next_s is None:
+                break
+            snap = next_s
+        else:
+            live = next(
+                (w for w in _wx_vis.list_wechat_windows(pid) if int(w["window_id"]) == win_id),
+                None,
+            )
+            if live is None:
+                break
+            snap = _wx_vis.capture_window(live)
 
     exhausted = hit_bottom or reached_before_from
     truncated = (
@@ -1946,6 +2232,7 @@ def _collect_category_cards_newest_first(
     date_to: date | None,
     today: date,
     needed_count: int,
+    capture_live_fn: Callable[[], WindowSnapshot | None] | None = None,
 ) -> tuple[list[dict[str, Any]], bool, bool, str | None]:
     snap = initial_snap
     cur_layout = layout
@@ -2088,13 +2375,19 @@ def _collect_category_cards_newest_first(
             float(needed_count),
             f"Scanning {chat_label!r} {category} ({len(kept_items)}/{needed_count} items, {scrolls} screens)...",
         )
-        live = next(
-            (w for w in _wx_vis.list_wechat_windows(pid) if int(w["window_id"]) == pwid),
-            None,
-        )
-        if live is None:
-            break
-        snap = _wx_vis.capture_window(live)
+        if capture_live_fn is not None:
+            next_s = capture_live_fn()
+            if next_s is None:
+                break
+            snap = next_s
+        else:
+            live = next(
+                (w for w in _wx_vis.list_wechat_windows(pid) if int(w["window_id"]) == pwid),
+                None,
+            )
+            if live is None:
+                break
+            snap = _wx_vis.capture_window(live)
         if snap.image_1x.size != cur_layout.window_size:
             cur_layout = detect_per_chat_history_layout(snap.image_1x)
 
@@ -2330,6 +2623,7 @@ def _collect_media_items_newest_first(
     date_to: date | None,
     today: date,
     needed_count: int,
+    capture_live_fn: Callable[[], WindowSnapshot | None] | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
     snap = initial_snap
     cur_layout = layout
@@ -2427,13 +2721,19 @@ def _collect_media_items_newest_first(
             float(needed_count),
             f"Scanning {chat_label!r} media thumbnails ({len(kept)}/{needed_count} items, {scrolls} screens)...",
         )
-        live = next(
-            (w for w in _wx_vis.list_wechat_windows(pid) if int(w["window_id"]) == pwid),
-            None,
-        )
-        if live is None:
-            break
-        snap = _wx_vis.capture_window(live)
+        if capture_live_fn is not None:
+            next_s = capture_live_fn()
+            if next_s is None:
+                break
+            snap = next_s
+        else:
+            live = next(
+                (w for w in _wx_vis.list_wechat_windows(pid) if int(w["window_id"]) == pwid),
+                None,
+            )
+            if live is None:
+                break
+            snap = _wx_vis.capture_window(live)
         if snap.image_1x.size != cur_layout.window_size:
             cur_layout = detect_per_chat_history_layout(snap.image_1x)
 
@@ -2800,14 +3100,17 @@ def _probe_per_chat_history_window(
     pre_wids: set[int],
     hdr_title: str | None,
     resolved_chat: str,
+    *,
+    pre_ax_wids: set[int] | None = None,
 ) -> tuple[dict[str, Any], bool] | None:
     """Locate a newly opened or matching `UniqueChatSearchMsgWindow` for `resolved_chat`."""
+    known_pre = pre_wids | (pre_ax_wids or set())
     for w in _wx_vis.list_wechat_windows(pid):
         wid = int(w["window_id"])
         if wid == main_wid:
             continue
         wt = str(w.get("title") or "")
-        if wid not in pre_wids and (
+        if wid not in known_pre and (
             is_per_chat_search_window_title(wt)
             or (w["bounds"].width >= 420.0 and w["bounds"].height >= 420.0)
         ):
@@ -2820,7 +3123,20 @@ def _probe_per_chat_history_window(
                 parsed[0], hdr_title or resolved_chat
             )
         ):
-            return (w, wid not in pre_wids)
+            return (w, wid not in known_pre)
+
+    if _should_use_ax_window_fallback(pid):
+        targets = tuple(t for t in (hdr_title, resolved_chat) if t)
+        ax_hit = _probe_per_chat_window_via_ax(
+            pid,
+            main_wid,
+            target_chats=targets,
+            pre_ax_wids=pre_ax_wids,
+        )
+        if ax_hit is not None:
+            win_d, _, _ = ax_hit
+            owned = int(win_d["window_id"]) not in known_pre
+            return (win_d, owned)
     return None
 
 
@@ -2846,25 +3162,113 @@ def _open_per_chat_history_window_from_open_chat(
     pid: int,
     main_wid: int,
     resolved_chat: str,
+    *,
+    main_bounds: Rect | None = None,
+    session_stack: ExitStack | None = None,
+    session_state: _PerChatSessionState | None = None,
 ) -> tuple[dict[str, Any], WindowSnapshot, bool, str]:
     """
     Open `<chat>`'s standalone `Search Chat History` (`UniqueChatSearchMsgWindow`) directly
     via WeChat 4.x's top-right `[💬...]` chat-header button (supporting built-in sessions
     such as `File Transfer` with zero drawer round-trip), falling back to `<chat>`'s
-    `Chat Info` (`...`) drawer -> `'Search Chat History'` when the header icon is absent.
+    `Chat Info` (`...`) drawer -> `'Search Chat History'` when the header icon is absent,
+    and normalizing Stage Manager side-strip thumbnails or off-screen frames before capture.
     """
+    state = session_state if session_state is not None else _PerChatSessionState()
+
+    def _prepare_opened_window(
+        win_dict: dict[str, Any],
+        owned: bool,
+        fallback_title: str,
+    ) -> tuple[dict[str, Any], WindowSnapshot, bool, str]:
+        cand_wid = int(win_dict["window_id"])
+        state.pwid = cand_wid
+        state.owned_by_us = owned
+        try:
+            norm = _wx_ax.ensure_window_capturable(
+                pid,
+                win_dict,
+                anchor_bounds=main_bounds,
+                session_stack=session_stack,
+                recovery_state=state.recovery,
+                reason="expand_per_chat_history_window",
+            )
+            live_w = norm.window
+            snap_w = norm.snapshot
+            parsed_t = parse_per_chat_search_window_title(
+                str(live_w.get("title") or win_dict.get("title") or "")
+            )
+            canon_name = (
+                parsed_t[0]
+                if parsed_t is not None
+                else canonicalize_chat_title(fallback_title, requested_name=resolved_chat)
+            )
+            if not owned:
+                lay_w = detect_per_chat_history_layout(snap_w.image_1x)
+                snap_w = _reset_reused_per_chat_window(
+                    pid,
+                    cand_wid,
+                    snap_w,
+                    lay_w,
+                    capture_live_fn=lambda: (
+                        res[1]
+                        if (
+                            res := _capture_live_per_chat_window(
+                                pid,
+                                cand_wid,
+                                live_w,
+                                main_bounds=main_bounds,
+                                session_stack=session_stack,
+                                recovery_state=state.recovery,
+                            )
+                        )
+                        is not None
+                        else None
+                    ),
+                )
+            return (live_w, snap_w, owned, canon_name or resolved_chat)
+        except BaseException as exc:
+            is_passthrough = isinstance(exc, SearchChatHistoryError) or (
+                isinstance(exc, Exception)
+                and find_wechat_operation_error(exc) is not None
+            )
+            if isinstance(exc, Exception) and not is_passthrough:
+                _log_history_window_diagnostics(
+                    pid,
+                    main_wid,
+                    main_bounds,
+                    (fallback_title, resolved_chat),
+                    f"expand_failed:{state.recovery.stage_reached}",
+                )
+            if owned:
+                with uninterruptible_cleanup():
+                    try:
+                        _close_per_chat_history_window(pid, cand_wid, main_wid)
+                        state.closed = True
+                    except Exception:  # noqa: BLE001
+                        pass
+            if is_passthrough:
+                raise
+            if isinstance(exc, Exception):
+                raise SearchChatHistoryError(
+                    "history_window_unavailable",
+                    (
+                        "WeChat 'Search Chat History' window opened in a collapsed or "
+                        f"off-screen state and could not be captured: {exc}"
+                    ),
+                    {"chat_name": resolved_chat},
+                ) from exc
+            raise
+
     existing = _find_existing_per_chat_window(pid, main_wid, resolved_chat)
     if existing is not None:
         ewin, etitle = existing
-        esnap = _wx_vis.capture_window(ewin)
-        elayout = detect_per_chat_history_layout(esnap.image_1x)
-        esnap = _reset_reused_per_chat_window(
-            pid, int(ewin["window_id"]), esnap, elayout
-        )
-        return (ewin, esnap, False, etitle)
+        return _prepare_opened_window(ewin, False, etitle)
 
     _wx_ax.invalidate_main_window_cache()
     _, msnap, mlay = _wx_ax.get_or_capture_main_window(post_activate_sleep=0.08)
+    if main_bounds is None:
+        main_bounds = msnap.bounds
     if mlay.chat_header is None:
         raise SearchChatHistoryError(
             "no_active_chat",
@@ -2883,12 +3287,19 @@ def _open_per_chat_history_window_from_open_chat(
     if hist_btn is not None:
         hist_pt = msnap.to_screen_point(hist_btn[0], hist_btn[1])
         pre_wids_direct = {int(w["window_id"]) for w in _wx_vis.list_wechat_windows(pid)}
+        pre_ax_direct = _snapshot_live_ax_window_ids(pid)
         pre_all_direct = {int(x["window_id"]) for x in _list_all_pid_cgwindows(pid)}
+        state.clicked_open_trigger = True
         with target_window_context(pid, main_wid), passive_click_context():
             _wx_ax.click_screen_point(hist_pt[0], hist_pt[1])
         found_p = _wx_ax.poll_until(
             lambda: _probe_per_chat_history_window(
-                pid, main_wid, pre_wids_direct, hdr_title, resolved_chat
+                pid,
+                main_wid,
+                pre_wids_direct,
+                hdr_title,
+                resolved_chat,
+                pre_ax_wids=pre_ax_direct,
             ),
             timeout=1.8,
             interval=0.08,
@@ -2933,6 +3344,7 @@ def _open_per_chat_history_window_from_open_chat(
         pre_pane_x = float(mlay.chat_pane.x)
         base_ov = _snapshot_overlay_ids(pid, min_width=120.0, min_height=80.0)
         pre_wids = {int(w["window_id"]) for w in _wx_vis.list_wechat_windows(pid)}
+        pre_ax_drawer = _snapshot_live_ax_window_ids(pid)
 
         opened_drawer: OpenedDrawer | None = None
         try:
@@ -3007,18 +3419,31 @@ def _open_per_chat_history_window_from_open_chat(
 
             ds_click = opened_drawer[0]
             sx, sy = ds_click.rect_to_screen_center(sch_box.rect)
+            state.clicked_open_trigger = True
             with target_window_context(pid, ds_click.window_id), passive_click_context():
                 _wx_ax.click_screen_point(sx, sy)
 
             found_p = _wx_ax.poll_until(
                 lambda: _probe_per_chat_history_window(
-                    pid, main_wid, pre_wids, hdr_title, resolved_chat
+                    pid,
+                    main_wid,
+                    pre_wids,
+                    hdr_title,
+                    resolved_chat,
+                    pre_ax_wids=pre_ax_drawer,
                 ),
                 timeout=2.2,
                 interval=0.10,
                 sleep_first=True,
             )
             if found_p is None:
+                _log_history_window_diagnostics(
+                    pid,
+                    main_wid,
+                    main_bounds,
+                    tuple(t for t in (hdr_title, resolved_chat) if t),
+                    "open_poll_timeout",
+                )
                 raise SearchChatHistoryError(
                     "history_window_unavailable",
                     "Timed out waiting for WeChat 'Search Chat History' window to open.",
@@ -3044,6 +3469,8 @@ def _open_per_chat_history_window_from_open_chat(
                 _wx_ax.invalidate_main_window_cache()
 
     pwin, owned_by_us = found_p
+    state.pwid = int(pwin["window_id"])
+    state.owned_by_us = owned_by_us
     time.sleep(0.10)
     refreshed = next(
         (
@@ -3053,19 +3480,11 @@ def _open_per_chat_history_window_from_open_chat(
         ),
         pwin,
     )
-    psnap = _wx_vis.capture_window(refreshed)
-    parsed_t = parse_per_chat_search_window_title(str(refreshed.get("title") or ""))
-    canon_name = (
-        parsed_t[0]
-        if parsed_t is not None
-        else canonicalize_chat_title(hdr_title or resolved_chat, requested_name=resolved_chat)
+    if not refreshed.get("title") and pwin.get("title"):
+        refreshed = {**refreshed, "title": pwin["title"]}
+    return _prepare_opened_window(
+        refreshed, owned_by_us, hdr_title or resolved_chat
     )
-    if not owned_by_us:
-        play = detect_per_chat_history_layout(psnap.image_1x)
-        psnap = _reset_reused_per_chat_window(
-            pid, int(refreshed["window_id"]), psnap, play
-        )
-    return (refreshed, psnap, owned_by_us, canon_name or resolved_chat)
 
 
 def search_chat_history_workflow(
@@ -3271,13 +3690,44 @@ def search_chat_history_workflow(
 
     pwid: int | None = None
     owned_by_us = False
-    pre_turn_all_wids = {int(x["window_id"]) for x in _list_all_pid_cgwindows(pid)}
+    session_stack = ExitStack()
+    session_state = _PerChatSessionState()
+    pre_turn_all_wids = {
+        *(int(x["window_id"]) for x in _list_all_pid_cgwindows(pid)),
+        *(int(w["window_id"]) for w in _wx_vis.list_wechat_windows(pid)),
+        *(_snapshot_live_ax_window_ids(pid) or ()),
+    }
 
     try:
         pwin, psnap, owned_by_us, resolved_chat = (
-            _open_per_chat_history_window_from_open_chat(pid, main_wid, resolved_chat)
+            _open_per_chat_history_window_from_open_chat(
+                pid,
+                main_wid,
+                resolved_chat,
+                main_bounds=main_bounds,
+                session_stack=session_stack,
+                session_state=session_state,
+            )
         )
         pwid = int(pwin["window_id"])
+        latest_pwin_box = [pwin]
+
+        def _refresh_pwin_snap(
+            *, fallback_to_last: bool = False
+        ) -> WindowSnapshot | None:
+            cap = _capture_live_per_chat_window(
+                pid,
+                pwid,
+                latest_pwin_box[0] if fallback_to_last else None,
+                main_bounds=main_bounds,
+                session_stack=session_stack,
+                recovery_state=session_state.recovery,
+            )
+            if cap is None:
+                return None
+            latest_pwin_box[0] = cap[0]
+            return cap[1]
+
         playout = detect_per_chat_history_layout(psnap.image_1x)
         needed = norm_offset + norm_limit + 1
 
@@ -3321,15 +3771,7 @@ def search_chat_history_workflow(
                         truncated = False
                         oldest_dt = None
                     else:
-                        live_p = next(
-                            (
-                                w
-                                for w in _wx_vis.list_wechat_windows(pid)
-                                if int(w["window_id"]) == pwid
-                            ),
-                            pwin,
-                        )
-                        psnap_d = _wx_vis.capture_window(live_p)
+                        psnap_d = _refresh_pwin_snap(fallback_to_last=True) or psnap
                         playout_d = detect_per_chat_history_layout(psnap_d.image_1x)
                         all_items, exhausted = _collect_date_timeline_oldest_first(
                             pid=pid,
@@ -3341,6 +3783,7 @@ def search_chat_history_workflow(
                             eff_to=eff_to,
                             today=today,
                             needed_count=needed,
+                            capture_live_fn=_refresh_pwin_snap,
                         )
                         truncated = False
                         oldest_dt = None
@@ -3354,15 +3797,7 @@ def search_chat_history_workflow(
                     time.sleep(0.06)
                     _wx_ax.paste_text(cleaned_query, select_all=True)
                 time.sleep(0.38)
-                live_p = next(
-                    (
-                        w
-                        for w in _wx_vis.list_wechat_windows(pid)
-                        if int(w["window_id"]) == pwid
-                    ),
-                    pwin,
-                )
-                psnap = _wx_vis.capture_window(live_p)
+                psnap = _refresh_pwin_snap(fallback_to_last=True) or psnap
             all_items, exhausted, truncated, oldest_dt = (
                 _collect_all_messages_newest_first(
                     pid=pid,
@@ -3376,12 +3811,18 @@ def search_chat_history_workflow(
                     date_to=parsed_to,
                     today=today,
                     needed_count=needed,
+                    capture_live_fn=_refresh_pwin_snap,
                 )
             )
 
         elif norm_cat == "media":
             psnap, playout, chip_r = _activate_category_tab(
-                pid, pwid, psnap, playout, "media"
+                pid,
+                pwid,
+                psnap,
+                playout,
+                "media",
+                capture_live_fn=_refresh_pwin_snap,
             )
             if cleaned_query is not None:
                 qx = min(
@@ -3395,15 +3836,7 @@ def search_chat_history_workflow(
                 time.sleep(0.08)
                 _type_text_without_select_all(pid, pwid, cleaned_query)
                 time.sleep(0.40)
-                live_p = next(
-                    (
-                        w
-                        for w in _wx_vis.list_wechat_windows(pid)
-                        if int(w["window_id"]) == pwid
-                    ),
-                    pwin,
-                )
-                psnap = _wx_vis.capture_window(live_p)
+                psnap = _refresh_pwin_snap(fallback_to_last=True) or psnap
                 playout = detect_per_chat_history_layout(psnap.image_1x)
             all_items, exhausted = _collect_media_items_newest_first(
                 pid=pid,
@@ -3415,13 +3848,19 @@ def search_chat_history_workflow(
                 date_to=parsed_to,
                 today=today,
                 needed_count=needed,
+                capture_live_fn=_refresh_pwin_snap,
             )
             truncated = False
             oldest_dt = None
 
         else:
             psnap, playout, chip_r = _activate_category_tab(
-                pid, pwid, psnap, playout, norm_cat
+                pid,
+                pwid,
+                psnap,
+                playout,
+                norm_cat,
+                capture_live_fn=_refresh_pwin_snap,
             )
             if cleaned_query is not None:
                 qx = min(
@@ -3435,15 +3874,7 @@ def search_chat_history_workflow(
                 time.sleep(0.08)
                 _type_text_without_select_all(pid, pwid, cleaned_query)
                 time.sleep(0.38)
-                live_p = next(
-                    (
-                        w
-                        for w in _wx_vis.list_wechat_windows(pid)
-                        if int(w["window_id"]) == pwid
-                    ),
-                    pwin,
-                )
-                psnap = _wx_vis.capture_window(live_p)
+                psnap = _refresh_pwin_snap(fallback_to_last=True) or psnap
                 playout = detect_per_chat_history_layout(psnap.image_1x)
             all_items, exhausted, truncated, oldest_dt = (
                 _collect_category_cards_newest_first(
@@ -3457,6 +3888,7 @@ def search_chat_history_workflow(
                     date_to=parsed_to,
                     today=today,
                     needed_count=needed,
+                    capture_live_fn=_refresh_pwin_snap,
                 )
             )
 
@@ -3488,29 +3920,145 @@ def search_chat_history_workflow(
         return result
     finally:
         with uninterruptible_cleanup():
-            # 1. Dismiss any lingering layer>=1 date popup / combo-box menu opened during this turn.
+            eff_pwid = pwid if pwid is not None else session_state.pwid
+            eff_owned = owned_by_us or session_state.owned_by_us
+            rec = session_state.recovery
             try:
-                lingering_popups = [
-                    x
-                    for x in _list_all_pid_cgwindows(pid)
-                    if int(x["window_id"]) not in pre_turn_all_wids
-                    and int(x["window_id"]) != (pwid or -1)
-                    and int(x["layer"]) >= 1
-                ]
-                for lp in sorted(
-                    lingering_popups, key=lambda item: int(item["layer"]), reverse=True
-                ):
-                    with target_window_context(pid, int(lp["window_id"])):
-                        _wx_ax.press_escape()
-                    time.sleep(0.08)
-            except Exception:  # noqa: BLE001
-                pass
-
-            # 2. Close newly opened per-chat history window (`owned_by_us=True` only).
-            if pwid is not None and owned_by_us and pwid != main_wid:
+                # 1. Dismiss any lingering layer>=1 date popup / combo-box menu while foreground lease is active.
                 try:
-                    _close_per_chat_history_window(pid, pwid, main_wid)
-                except Exception as exc:  # noqa: BLE001
-                    logger.debug("Cleanup close_per_chat_history_window failed: %s", exc)
+                    lingering_popups = [
+                        x
+                        for x in _list_all_pid_cgwindows(pid)
+                        if int(x["window_id"]) not in pre_turn_all_wids
+                        and int(x["window_id"]) != (eff_pwid or -1)
+                        and int(x["layer"]) >= 1
+                    ]
+                    for lp in sorted(
+                        lingering_popups,
+                        key=lambda item: int(item["layer"]),
+                        reverse=True,
+                    ):
+                        with target_window_context(pid, int(lp["window_id"])):
+                            _wx_ax.press_escape()
+                        time.sleep(0.08)
+                except Exception:  # noqa: BLE001
+                    pass
 
-            _wx_ax.invalidate_main_window_cache()
+                # 2. Close newly opened per-chat history window (`eff_owned=True`), or restore
+                # valid on-screen original position when reusing a user-opened window (`eff_owned=False`).
+                if eff_pwid is not None and eff_owned and eff_pwid != main_wid:
+                    if not session_state.closed:
+                        try:
+                            _close_per_chat_history_window(pid, eff_pwid, main_wid)
+                            session_state.closed = True
+                        except Exception as exc:  # noqa: BLE001
+                            logger.debug(
+                                "Cleanup close_per_chat_history_window failed: %s", exc
+                            )
+                elif (
+                    eff_pwid is None
+                    and session_state.clicked_open_trigger
+                ):
+                    try:
+                        for orphan in _wx_vis.list_wechat_windows(pid):
+                            owid = int(orphan["window_id"])
+                            if (
+                                owid != main_wid
+                                and owid not in pre_turn_all_wids
+                                and is_per_chat_search_window_title(
+                                    str(orphan.get("title") or "")
+                                )
+                            ):
+                                _close_per_chat_history_window(pid, owid, main_wid)
+                    except Exception:  # noqa: BLE001
+                        pass
+                elif (
+                    eff_pwid is not None
+                    and not eff_owned
+                    and rec.moved_position
+                    and rec.original_ax_position is not None
+                ):
+                    try:
+                        check_disp = _wx_ax.is_live_wechat_pid(pid) or (
+                            _wx_vis.get_active_display_bounds
+                            is not _wx_vis._ORIG_GET_ACTIVE_DISPLAY_BOUNDS
+                        )
+                        cur_disps = (
+                            _wx_vis.get_active_display_bounds() if check_disp else []
+                        )
+                        orig_x, orig_y = rec.original_ax_position
+                        ref_w, ref_h = rec.original_ax_size or (560.0, 720.0)
+                        if cur_disps and _wx_vis.is_window_geometry_usable(
+                            Rect(orig_x, orig_y, max(ref_w, 420.0), max(ref_h, 420.0)),
+                            cur_disps,
+                        ):
+                            ax_reused = _wx_ax.find_ax_window_by_id(
+                                pid, eff_pwid, exclude_main=True
+                            )
+                            if ax_reused is not None:
+                                _wx_ax.ax_set_window_position(
+                                    ax_reused, orig_x, orig_y
+                                )
+                    except Exception:  # noqa: BLE001
+                        pass
+
+                # 3. Restore `main_wid` if Stage Manager (`AppWindowGroupingBehavior=0`) shelved it.
+                if (
+                    rec.attempted_recovery
+                    and main_bounds.width >= 450.0
+                    and main_bounds.height >= 320.0
+                    and (
+                        _wx_ax.is_live_wechat_pid(pid)
+                        or _wx_vis.find_wechat_window_by_id
+                        is not _ORIG_FIND_WECHAT_WINDOW_BY_ID
+                    )
+                ):
+                    try:
+                        target_mw = max(450.0, main_bounds.width - 6.0)
+                        target_mh = max(320.0, main_bounds.height - 6.0)
+                        live_main = _wx_vis.find_wechat_window_by_id(pid, main_wid)
+                        if (
+                            live_main is None
+                            or live_main["bounds"].width < target_mw
+                            or live_main["bounds"].height < target_mh
+                        ):
+                            ax_main = _wx_ax.find_ax_window_by_id(
+                                pid,
+                                main_wid,
+                                expected_title=main_title,
+                                exclude_main=False,
+                            )
+                            if ax_main is not None:
+                                if is_in_foreground_lease():
+                                    focus_frontmost_window(pid, main_wid)
+                                    try:
+                                        AXUIElementSetAttributeValue(
+                                            ax_main, kAXMainAttribute, True
+                                        )
+                                    except Exception:  # noqa: BLE001
+                                        pass
+                                AXUIElementPerformAction(ax_main, kAXRaiseAction)
+                                _wx_ax.poll_until(
+                                    lambda: (
+                                        True
+                                        if (
+                                            (
+                                                lm := _wx_vis.find_wechat_window_by_id(
+                                                    pid, main_wid
+                                                )
+                                            )
+                                            is not None
+                                            and lm["bounds"].width >= target_mw
+                                            and lm["bounds"].height >= target_mh
+                                        )
+                                        else None
+                                    ),
+                                    timeout=0.55,
+                                    interval=0.06,
+                                    sleep_first=True,
+                                )
+                    except Exception:  # noqa: BLE001
+                        pass
+            finally:
+                _wx_ax.invalidate_main_window_cache()
+                session_stack.close()

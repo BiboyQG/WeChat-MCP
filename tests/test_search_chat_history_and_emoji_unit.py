@@ -904,3 +904,648 @@ def test_detect_chat_header_history_button_and_file_transfer_direct_open() -> No
     assert len(clicked_pts) == 1
     assert abs(clicked_pts[0][0] - (1080 - 56.5)) <= 1.5
     drawer_mock.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Issue #45: Stage Manager tiny/off-screen per-chat history window recovery
+# ---------------------------------------------------------------------------
+
+
+def test_issue45_list_wechat_windows_and_geometry_usability() -> None:
+    raw_wins = [
+        {
+            "window_id": 100,
+            "title": "Weixin",
+            "layer": 0,
+            "sharing_state": 1,
+            "bounds": Rect(0.0, 0.0, 1080.0, 720.0),
+        },
+        {
+            "window_id": 901,
+            "title": 'Chat history of "598-FinalProj"(3)',
+            "layer": 0,
+            "sharing_state": 1,
+            "bounds": Rect(-266.0, 856.0, 69.0, 119.0),
+        },
+        {
+            "window_id": 902,
+            "title": '“相亲相爱一家人☺️”的聊天记录',
+            "layer": 0,
+            "sharing_state": 1,
+            "bounds": Rect(18.0, 640.0, 62.0, 99.0),
+        },
+        {
+            "window_id": 903,
+            "title": "WeChat (Window)",
+            "layer": 0,
+            "sharing_state": 1,
+            "bounds": Rect(-266.0, 700.0, 69.0, 119.0),
+        },
+        {
+            "window_id": 904,
+            "title": "",
+            "layer": 0,
+            "sharing_state": 1,
+            "bounds": Rect(10.0, 10.0, 69.0, 119.0),
+        },
+        {
+            "window_id": 905,
+            "title": 'Chat history with "TinyNoise"',
+            "layer": 0,
+            "sharing_state": 1,
+            "bounds": Rect(10.0, 10.0, 20.0, 20.0),
+        },
+    ]
+    with patch.object(wx_vis, "_iter_visible_wechat_cgwindows", return_value=iter(raw_wins)):
+        listed = wx_vis.list_wechat_windows(999)
+
+    assert [w["window_id"] for w in listed] == [100, 901, 902]
+    assert set(listed[1].keys()) == {"window_id", "title", "bounds"}
+
+    d_main = Rect(0.0, 0.0, 1920.0, 1080.0)
+    d_left = Rect(-1440.0, 0.0, 1440.0, 900.0)
+    d_720p = Rect(0.0, 0.0, 1280.0, 720.0)
+
+    # Reject Stage Manager thumbnail, unplugged-monitor off-screen, and top-clipped chrome:
+    assert not wx_vis.is_window_geometry_usable(Rect(-266.0, 856.0, 69.0, 119.0), [d_main])
+    assert not wx_vis.is_window_geometry_usable(Rect(-520.0, 200.0, 560.0, 720.0), [d_main])
+    assert not wx_vis.is_window_geometry_usable(Rect(200.0, -130.0, 560.0, 720.0), [d_main])
+
+    # Accept valid secondary negative-X display and 720p compact display with slight bottom overhang:
+    assert wx_vis.is_window_geometry_usable(Rect(-1000.0, 80.0, 560.0, 720.0), [d_left, d_main])
+    assert wx_vis.is_window_geometry_usable(Rect(100.0, 60.0, 560.0, 720.0), [d_720p])
+
+    dest = wx_vis.compute_target_window_origin(
+        (560.0, 720.0), Rect(-1200.0, 40.0, 960.0, 700.0), [d_left, d_main]
+    )
+    assert dest is not None
+    assert d_left.x + 16.0 <= dest[0] <= d_left.right - 16.0 - 560.0
+    assert dest[1] >= d_left.y + 44.0
+
+
+def test_issue45_ax_window_binding_and_fake_safety() -> None:
+    from unittest.mock import MagicMock
+
+    class _FakeAX:
+        def __init__(self, title: str, pos: tuple[float, float], sz: tuple[float, float]) -> None:
+            self.title = title
+            self.pos = pos
+            self.sz = sz
+
+    for fake_val in (None, {}, MagicMock(), _FakeAX("Weixin", (0, 0), (800, 600)), 42, "win"):
+        assert wx_ax.get_ax_window_id(fake_val) is None
+
+    w_main = _FakeAX("Weixin", (0.0, 0.0), (1080.0, 720.0))
+    w_hist = _FakeAX('Chat history of "GroupA"(5)', (679.0, 179.0), (560.0, 720.0))
+    w_other = _FakeAX('Chat history of "GroupB"(8)', (200.0, 120.0), (560.0, 720.0))
+
+    def _fake_ax_get(el: Any, attr: str) -> Any:
+        if attr == "AXWindows":
+            return [w_main, w_other, w_hist]
+        if isinstance(el, _FakeAX):
+            if attr == "AXTitle":
+                return el.title
+            if attr == "AXPosition":
+                return el.pos
+            if attr == "AXSize":
+                return el.sz
+        return None
+
+    with (
+        patch.object(wx_ax, "AXUIElementCreateApplication", return_value="app"),
+        patch.object(wx_ax, "ax_get", side_effect=_fake_ax_get),
+        patch.object(wx_ax, "axvalue_to_point", side_effect=lambda v: v),
+        patch.object(wx_ax, "axvalue_to_size", side_effect=lambda v: v),
+    ):
+        # Tier 2 unique title fallback succeeds even when CG thumbnail is 69x119 @ (-266, 856):
+        found_t2 = wx_ax.find_ax_window_by_id(
+            999,
+            915,
+            expected_title='Chat history of "GroupA"(5)',
+            expected_bounds=Rect(-266.0, 856.0, 69.0, 119.0),
+        )
+        assert found_t2 is w_hist
+
+        # exclude_main=False finds main Weixin window:
+        found_main = wx_ax.find_ax_window_by_id(
+            999, 100, expected_title="Weixin", exclude_main=False
+        )
+        assert found_main is w_main
+
+        # Tier 1 exact `_AXUIElementGetWindow` binding overrides title ambiguity:
+        with patch.object(
+            wx_ax,
+            "get_ax_window_id",
+            side_effect=lambda el: 915 if el is w_other else (100 if el is w_main else 916),
+        ):
+            assert wx_ax.find_ax_window_by_id(999, 915) is w_other
+
+
+def test_issue45_stage1_and_stage2_recovery_and_no_drawer_fallback() -> None:
+    from contextlib import ExitStack, contextmanager
+    from wechat_mcp.wechat_errors import WeChatOperationError
+
+    d_left = Rect(-1440.0, 0.0, 1440.0, 900.0)
+    d_main = Rect(0.0, 0.0, 1920.0, 1080.0)
+
+    # 1. `window_sharing_disabled` on healthy geometry must propagate immediately (no Stage 1/2):
+    healthy_win = {
+        "window_id": 910,
+        "title": 'Chat history of "Proj"(3)',
+        "bounds": Rect(200.0, 120.0, 560.0, 720.0),
+    }
+    with (
+        patch.object(wx_vis, "get_active_display_bounds", return_value=[d_main]),
+        patch.object(
+            wx_vis,
+            "capture_window",
+            side_effect=WeChatOperationError("window_sharing_disabled", "sharing=0"),
+        ),
+        patch.object(wx_ax, "find_ax_window_by_id") as ax_find_mock,
+    ):
+        with pytest.raises(WeChatOperationError) as exc_info:
+            wx_ax.ensure_window_capturable(999, healthy_win, anchor_bounds=Rect(100, 100, 900, 700))
+        assert exc_info.value.error_code == "window_sharing_disabled"
+        ax_find_mock.assert_not_called()
+
+    # 2. Direct `[💬...]` click opens `69x119 @ (-266, 856)` window -> caught on 1st poll
+    # (0 drawer fallback!) and recovered in Stage 1 without foreground lease:
+    main_img = make_dark_wechat_window(1080, 720, header_y=51, composer_y=560)
+    _paint_header_history_bubble_and_chevron(
+        ImageDraw.Draw(main_img), 1080 - 65, 26, (190, 190, 194)
+    )
+    main_snap = make_snapshot(main_img, window_id=100, title="Weixin", x=400.0, y=100.0)
+    main_lay = wx_vis.detect_main_window_layout(main_img)
+
+    tiny_win = {
+        "window_id": 920,
+        "title": 'Chat history of "598-FinalProj"(3)',
+        "bounds": Rect(-266.0, 856.0, 69.0, 119.0),
+    }
+    mid_anim_win = {
+        "window_id": 920,
+        "title": 'Chat history of "598-FinalProj"(3)',
+        "bounds": Rect(660.0, 140.0, 445.0, 520.0),
+    }
+    expanded_win = {
+        "window_id": 920,
+        "title": 'Chat history of "598-FinalProj"(3)',
+        "bounds": Rect(660.0, 140.0, 560.0, 720.0),
+    }
+    expanded_snap = make_snapshot(
+        Image.new("RGB", (560, 720), (25, 25, 25)),
+        window_id=920,
+        title=expanded_win["title"],
+        x=660.0,
+        y=140.0,
+    )
+    anim_polls = [0]
+    state_expanded = [False]
+    moved_coords: list[tuple[float, float]] = []
+
+    def _dynamic_list_wins(_pid: int) -> list[dict[str, Any]]:
+        main_d = {"window_id": 100, "title": "Weixin", "bounds": main_snap.bounds}
+        if not clicked_header:
+            return [main_d]
+        if not state_expanded[0]:
+            return [main_d, tiny_win]
+        anim_polls[0] += 1
+        # Simulate Stage Manager zoom-in passing through 445x520 before reaching 560x720:
+        return [main_d, mid_anim_win if anim_polls[0] == 1 else expanded_win]
+
+    clicked_header: list[tuple[float, float]] = []
+    fake_ax_win = object()
+
+    with (
+        patch.object(
+            wx_ax,
+            "get_or_capture_main_window",
+            return_value=({"window_id": 100, "bounds": main_snap.bounds, "title": "Weixin"}, main_snap, main_lay),
+        ),
+        patch.object(
+            wx_ax,
+            "extract_chat_title_and_count_from_header",
+            return_value=("598-FinalProj", 3),
+        ),
+        patch.object(wx_vis, "list_wechat_windows", side_effect=_dynamic_list_wins),
+        patch.object(wx_vis, "get_active_display_bounds", return_value=[d_left, d_main]),
+        patch.object(sch_utils, "_list_all_pid_cgwindows", return_value=[]),
+        patch.object(wx_ax, "click_screen_point", side_effect=lambda x, y: clicked_header.append((x, y))),
+        patch.object(wx_ax, "find_ax_window_by_id", return_value=fake_ax_win),
+        patch.object(
+            wx_ax,
+            "ax_get",
+            side_effect=lambda _el, attr: (-900.0, 200.0) if attr == "AXPosition" else ((560.0, 720.0) if attr == "AXSize" else False),
+        ),
+        patch.object(wx_ax, "axvalue_to_point", side_effect=lambda v: v),
+        patch.object(wx_ax, "axvalue_to_size", side_effect=lambda v: v),
+        patch.object(
+            wx_ax,
+            "ax_set_window_position",
+            side_effect=lambda _el, x, y: (moved_coords.append((x, y)) or True),
+        ),
+        patch.object(
+            wx_ax,
+            "AXUIElementPerformAction",
+            side_effect=lambda _el, act: (state_expanded.__setitem__(0, True) if act == "AXRaise" else 0),
+        ),
+        patch.object(wx_vis, "capture_window", return_value=expanded_snap),
+        patch.object(sch_utils, "_capture_open_drawer") as drawer_mock,
+        patch.object(wx_ax, "require_foreground_session") as fg_mock,
+    ):
+        s_state = sch_utils._PerChatSessionState()
+        pwin, psnap, owned, cname = sch_utils._open_per_chat_history_window_from_open_chat(
+            999,
+            100,
+            "598-FinalProj",
+            main_bounds=main_snap.bounds,
+            session_state=s_state,
+        )
+
+    assert pwin["bounds"] == expanded_win["bounds"]
+    assert psnap.image_1x.size == (560, 720)
+    assert owned is True
+    assert cname == "598-FinalProj"
+    assert s_state.recovery.stage_reached == "stage1"
+    assert s_state.recovery.used_foreground_lease is False
+    assert s_state.recovery.moved_position is True
+    assert moved_coords and moved_coords[0][0] >= d_main.x + 16.0
+    drawer_mock.assert_not_called()
+    fg_mock.assert_not_called()
+
+    # 3. Stage 1 stays shelved (`62x99`) -> Stage 2 enters `session_stack` foreground lease,
+    # promotes `pwid`, and holds the lease until `session_stack.close()`:
+    events: list[str] = []
+    stage2_expanded = [False]
+
+    @contextmanager
+    def _fake_fg_lease(*_args: Any, **_kwargs: Any) -> Any:
+        events.append("enter_fg_lease")
+        try:
+            yield
+        finally:
+            events.append("exit_fg_lease")
+
+    with (
+        patch.object(wx_vis, "get_active_display_bounds", return_value=[d_main]),
+        patch.object(
+            wx_vis,
+            "list_wechat_windows",
+            side_effect=lambda _pid: [expanded_win if stage2_expanded[0] else tiny_win],
+        ),
+        patch.object(wx_ax, "find_ax_window_by_id", return_value=fake_ax_win),
+        patch.object(
+            wx_ax,
+            "ax_get",
+            side_effect=lambda _el, attr: (660.0, 140.0) if attr == "AXPosition" else ((560.0, 720.0) if attr == "AXSize" else False),
+        ),
+        patch.object(wx_ax, "axvalue_to_point", side_effect=lambda v: v),
+        patch.object(wx_ax, "axvalue_to_size", side_effect=lambda v: v),
+        patch.object(wx_ax, "AXUIElementPerformAction", return_value=0),
+        patch.object(wx_ax, "AXUIElementSetAttributeValue", return_value=0),
+        patch.object(wx_ax, "require_foreground_session", side_effect=_fake_fg_lease),
+        patch.object(wx_ax, "is_in_foreground_lease", return_value=False),
+        patch.object(
+            wx_ax,
+            "focus_frontmost_window",
+            side_effect=lambda _pid, _wid: (events.append("focus_pwid"), stage2_expanded.__setitem__(0, True), True)[-1],
+        ),
+        patch.object(wx_vis, "capture_window", return_value=expanded_snap),
+    ):
+        stack = ExitStack()
+        norm2 = wx_ax.ensure_window_capturable(
+            999,
+            tiny_win,
+            anchor_bounds=main_snap.bounds,
+            session_stack=stack,
+        )
+        assert norm2.state.stage_reached == "stage2"
+        assert norm2.state.used_foreground_lease is True
+        assert events == ["enter_fg_lease", "focus_pwid"]
+        events.append("close_pwid_before_lease_exit")
+        stack.close()
+        assert events == [
+            "enter_fg_lease",
+            "focus_pwid",
+            "close_pwid_before_lease_exit",
+            "exit_fg_lease",
+        ]
+
+
+def test_issue45_failure_cleanup_no_leak_and_reused_restore() -> None:
+    d_left = Rect(-1440.0, 0.0, 1440.0, 900.0)
+    d_main = Rect(0.0, 0.0, 1920.0, 1080.0)
+    main_img = make_dark_wechat_window(1080, 720, header_y=51, composer_y=560)
+    _paint_header_history_bubble_and_chevron(
+        ImageDraw.Draw(main_img), 1080 - 65, 26, (190, 190, 194)
+    )
+    main_snap = make_snapshot(main_img, window_id=100, title="Weixin", x=300.0, y=100.0)
+    main_lay = wx_vis.detect_main_window_layout(main_img)
+
+    # 1. When a newly opened `69x119` window stays collapsed through Stage 1 & 2:
+    #    - `AXCloseButton` closes it (no traffic-light click on `69x119` thumbnail!)
+    #    - Redacted warning logs `tag=per_chat_target` and `tag=per_chat_other` without leaking `"PrivateChatXYZ"`!
+    stuck_tiny = {
+        "window_id": 930,
+        "title": 'Chat history of "TargetGrp"(4)',
+        "bounds": Rect(-266.0, 856.0, 69.0, 119.0),
+    }
+    other_hist = {
+        "window_id": 931,
+        "title": 'Chat history of "PrivateChatXYZ"(9)',
+        "bounds": Rect(100.0, 100.0, 560.0, 720.0),
+    }
+    opened_flag = [False]
+    closed_via_ax: list[str] = []
+    traffic_clicks: list[tuple[float, float]] = []
+    warn_msgs: list[str] = []
+
+    def _list_stuck(_pid: int) -> list[dict[str, Any]]:
+        base = [{"window_id": 100, "title": "Weixin", "bounds": main_snap.bounds}, other_hist]
+        if opened_flag[0] and not closed_via_ax:
+            base.append(stuck_tiny)
+        return base
+
+    fake_close_btn = "ax_close_btn"
+    fake_ax_stuck = "ax_stuck_win"
+
+    with (
+        patch.object(
+            wx_ax,
+            "get_or_capture_main_window",
+            return_value=({"window_id": 100, "bounds": main_snap.bounds, "title": "Weixin"}, main_snap, main_lay),
+        ),
+        patch.object(wx_ax, "extract_chat_title_and_count_from_header", return_value=("TargetGrp", 4)),
+        patch.object(wx_vis, "list_wechat_windows", side_effect=_list_stuck),
+        patch.object(wx_vis, "get_active_display_bounds", return_value=[d_main]),
+        patch.object(sch_utils, "_list_all_pid_cgwindows", return_value=[]),
+        patch.object(
+            wx_ax,
+            "click_screen_point",
+            side_effect=lambda x, y: (
+                opened_flag.__setitem__(0, True) if not opened_flag[0] else traffic_clicks.append((x, y))
+            ),
+        ),
+        patch.object(wx_ax, "find_ax_window_by_id", return_value=fake_ax_stuck),
+        patch.object(
+            wx_ax,
+            "ax_get",
+            side_effect=lambda _el, attr: fake_close_btn if attr == "AXCloseButton" else None,
+        ),
+        patch.object(
+            sch_utils,
+            "AXUIElementPerformAction",
+            side_effect=lambda el, act: (closed_via_ax.append(f"{el}:{act}") or 0),
+        ),
+        patch.object(wx_ax, "AXUIElementPerformAction", return_value=0),
+        patch.object(wx_ax, "AXUIElementSetAttributeValue", return_value=0),
+        patch.object(wx_ax, "poll_until", side_effect=lambda fn, **_kw: fn()),
+        patch.object(
+            sch_utils.logger,
+            "warning",
+            side_effect=lambda msg, *args: warn_msgs.append(msg % args if args else str(msg)),
+        ),
+    ):
+        with pytest.raises(sch_utils.SearchChatHistoryError) as err_info:
+            sch_utils._open_per_chat_history_window_from_open_chat(
+                999, 100, "TargetGrp", main_bounds=main_snap.bounds
+            )
+
+    assert err_info.value.error_code == "history_window_unavailable"
+    assert closed_via_ax == ["ax_close_btn:AXPress"]
+    assert traffic_clicks == []
+    assert len(warn_msgs) == 1
+    assert "tag=per_chat_target" in warn_msgs[0]
+    assert "tag=per_chat_other" in warn_msgs[0]
+    assert "PrivateChatXYZ" not in warn_msgs[0]
+
+    # 2. Full `search_chat_history_workflow` reusing a pre-existing `69x119` window from `d_left`
+    # while `main_wid` gets shelved to `115x147` (`AppWindowGroupingBehavior=0`):
+    #    - Does NOT close the user's pre-existing `pwid`
+    #    - Restores `orig_pos=(-1000, 80)` on `d_left`
+    #    - Restores `main_wid` via `AXRaise`
+    reused_tiny = {
+        "window_id": 940,
+        "title": 'Chat history of "ReusedGrp"(6)',
+        "bounds": Rect(-266.0, 856.0, 69.0, 119.0),
+    }
+    reused_exp = {
+        "window_id": 940,
+        "title": 'Chat history of "ReusedGrp"(6)',
+        "bounds": Rect(500.0, 140.0, 560.0, 720.0),
+    }
+    reused_snap = make_snapshot(
+        Image.new("RGB", (560, 720), (25, 25, 25)),
+        window_id=940,
+        title=reused_exp["title"],
+        x=500.0,
+        y=140.0,
+    )
+    reused_is_exp = [False]
+    main_is_exp = [False]
+    restored_positions: list[tuple[Any, float, float]] = []
+    raised_els: list[Any] = []
+    fake_ax_reused = "ax_reused_940"
+    fake_ax_main = "ax_main_100"
+
+    with (
+        patch.object(wx_ax, "activate_wechat", return_value=999),
+        patch.object(
+            wx_vis,
+            "find_main_wechat_window",
+            return_value={"window_id": 100, "title": "Weixin", "bounds": main_snap.bounds},
+        ),
+        patch.object(
+            wx_vis,
+            "list_wechat_windows",
+            side_effect=lambda _pid: [
+                {"window_id": 100, "title": "Weixin", "bounds": main_snap.bounds},
+                reused_exp if reused_is_exp[0] else reused_tiny,
+            ],
+        ),
+        patch.object(wx_vis, "get_active_display_bounds", return_value=[d_left, d_main]),
+        patch.object(
+            wx_vis,
+            "find_wechat_window_by_id",
+            side_effect=lambda _pid, wid: (
+                {
+                    "window_id": 100,
+                    "title": "Weixin",
+                    "bounds": main_snap.bounds if main_is_exp[0] else Rect(2000.0, 600.0, 115.0, 147.0),
+                }
+                if wid == 100
+                else None
+            ),
+        ),
+        patch.object(sch_utils, "_list_all_pid_cgwindows", return_value=[]),
+        patch.object(
+            wx_ax,
+            "find_ax_window_by_id",
+            side_effect=lambda _pid, wid, **_kw: fake_ax_main if wid == 100 else fake_ax_reused,
+        ),
+        patch.object(
+            wx_ax,
+            "ax_get",
+            side_effect=lambda _el, attr: (-1000.0, 80.0) if attr == "AXPosition" else ((560.0, 720.0) if attr == "AXSize" else False),
+        ),
+        patch.object(wx_ax, "axvalue_to_point", side_effect=lambda v: v),
+        patch.object(wx_ax, "axvalue_to_size", side_effect=lambda v: v),
+        patch.object(
+            wx_ax,
+            "ax_set_window_position",
+            side_effect=lambda el, x, y: (restored_positions.append((el, x, y)) or True),
+        ),
+        patch.object(
+            wx_ax,
+            "AXUIElementPerformAction",
+            side_effect=lambda el, act: (reused_is_exp.__setitem__(0, True) if (el == fake_ax_reused and act == "AXRaise") else 0),
+        ),
+        patch.object(
+            sch_utils,
+            "AXUIElementPerformAction",
+            side_effect=lambda el, act: (
+                raised_els.append((el, act)),
+                main_is_exp.__setitem__(0, True) if el == fake_ax_main else None,
+                0,
+            )[-1],
+        ),
+        patch.object(wx_vis, "capture_window", return_value=reused_snap),
+        patch.object(wx_vis, "ocr_region", return_value=[_box("No chat history", Rect(180, 260, 200, 24))]),
+        patch.object(wx_ax, "post_scroll"),
+        patch.object(sch_utils, "_close_per_chat_history_window") as close_mock,
+    ):
+        res = sch_utils.search_chat_history_workflow(
+            chat_name="ReusedGrp",
+            category="all",
+            query=None,
+            date_from="2026-12-24",
+            date_to="2026-12-24",
+        )
+
+    assert res["ok"] is True
+    assert res["chat_name"] == "ReusedGrp"
+    assert res["items"] == []
+    close_mock.assert_not_called()
+    assert restored_positions[-1] == (fake_ax_reused, -1000.0, 80.0)
+    assert (fake_ax_main, "AXRaise") in raised_els
+
+
+def test_issue45_coderev_round1_ax_ownership_origin_and_title_lag() -> None:
+    d_left = Rect(-1440.0, 0.0, 1440.0, 900.0)
+    d_top = Rect(0.0, -1080.0, 1920.0, 1080.0)
+    d_main = Rect(0.0, 0.0, 1920.0, 1080.0)
+
+    # 1. `select_target_display` half-open (0, 0) primary fallback never picks left (`right==0`)
+    #    or top (`bottom==0`) neighbor monitors:
+    assert wx_vis.select_target_display(None, [d_left, d_top, d_main]) == d_main
+    assert (
+        wx_vis.select_target_display(Rect(-5000.0, -5000.0, 500.0, 500.0), [d_left, d_main])
+        == d_main
+    )
+
+    # 2. `find_ax_window_by_id` must NOT misbind to a sibling window whose `_AXUIElementGetWindow`
+    #    already proved `awid=921 != 920` even when `AXTitle` or `bounds` match:
+    ax_921 = "ax_sibling_921"
+    with (
+        patch.object(wx_ax, "AXUIElementCreateApplication", return_value="app"),
+        patch.object(
+            wx_ax,
+            "ax_get",
+            side_effect=lambda el, attr: (
+                [ax_921]
+                if attr == "AXWindows"
+                else ("Search Chat History" if (el == ax_921 and attr == "AXTitle") else None)
+            ),
+        ),
+        patch.object(wx_ax, "get_ax_window_id", return_value=921),
+    ):
+        assert (
+            wx_ax.find_ax_window_by_id(
+                999,
+                920,
+                expected_title="Search Chat History",
+                expected_bounds=Rect(100.0, 100.0, 560.0, 720.0),
+            )
+            is None
+        )
+
+    # 3. Pre-existing minimized/off-Space window (`in pre_ax_wids`, `not in pre_wids`) must be
+    #    recognized as `owned=False` (not closed as ours), AND `pre_ax_wids=set()` / `None` must
+    #    NEVER hijack an unrelated chat's history window:
+    ax_other = "ax_other_951"
+    ax_target = "ax_target_950"
+
+    def _ax_probe_get(el: Any, attr: str) -> Any:
+        if attr == "AXWindows":
+            return [ax_other, ax_target]
+        if el == ax_other:
+            if attr == "AXTitle":
+                return 'Chat history of "PrivateOtherChat"(8)'
+            if attr == "AXPosition":
+                return (100.0, 100.0)
+        if el == ax_target:
+            if attr == "AXTitle":
+                return '“相亲相爱一家人☺️”的聊天记录'
+            if attr == "AXPosition":
+                return (200.0, 120.0)
+            if attr == "AXMinimized":
+                return True
+        return None
+
+    with (
+        patch.object(sch_utils, "AXUIElementCreateApplication", return_value="app"),
+        patch.object(wx_ax, "ax_get", side_effect=_ax_probe_get),
+        patch.object(
+            wx_ax,
+            "get_ax_window_id",
+            side_effect=lambda el: 951 if el == ax_other else (950 if el == ax_target else None),
+        ),
+        patch.object(wx_ax, "axvalue_to_point", side_effect=lambda v: v),
+        patch.object(wx_vis, "list_wechat_windows", return_value=[]),
+        patch.object(sch_utils, "_should_use_ax_window_fallback", return_value=True),
+    ):
+        # Empty `pre_ax_wids` or unrelated target must NOT hijack `PrivateOtherChat`:
+        assert (
+            sch_utils._probe_per_chat_window_via_ax(
+                999, 100, target_chats=("UnrelatedTarget",), pre_ax_wids=set()
+            )
+            is None
+        )
+        # Pre-existing minimized window (`950 in pre_ax_wids`, `950 not in pre_wids`) -> `owned=False`:
+        hit = sch_utils._probe_per_chat_history_window(
+            999,
+            100,
+            pre_wids={100},
+            hdr_title="相亲相爱一家人®",
+            resolved_chat="相亲相爱一家人®",
+            pre_ax_wids={100, 950, 951},
+        )
+        assert hit is not None
+        assert hit[0]["window_id"] == 950
+        assert hit[0]["title"] == '“相亲相爱一家人☺️”的聊天记录'
+        assert hit[1] is False
+
+    # 4. `ensure_window_capturable` preserves non-empty `AXTitle` when `kCGWindowName` lags (`""`):
+    lag_snap = make_snapshot(Image.new("RGB", (560, 720), (25, 25, 25)), window_id=950, title="")
+    with (
+        patch.object(wx_vis, "get_active_display_bounds", return_value=[d_main]),
+        patch.object(
+            wx_vis,
+            "list_wechat_windows",
+            return_value=[{"window_id": 950, "title": "", "bounds": Rect(200.0, 120.0, 560.0, 720.0)}],
+        ),
+        patch.object(wx_ax, "find_ax_window_by_id", return_value=None),
+        patch.object(wx_vis, "capture_window", return_value=lag_snap),
+    ):
+        norm_lag = wx_ax.ensure_window_capturable(
+            999,
+            {
+                "window_id": 950,
+                "title": '“相亲相爱一家人☺️”的聊天记录',
+                "bounds": Rect(200.0, 120.0, 0.0, 0.0),
+            },
+            anchor_bounds=Rect(100.0, 80.0, 900.0, 700.0),
+        )
+        assert norm_lag.window["title"] == '“相亲相爱一家人☺️”的聊天记录'
+
+
