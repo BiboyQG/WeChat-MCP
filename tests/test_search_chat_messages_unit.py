@@ -1340,3 +1340,18 @@ def test_cmd_f_scrolls_past_internet_search_results_and_matches_elided_fused_lef
 
 
 
+
+
+def test_message_search_never_captures_a_dismissed_popup(monkeypatch: pytest.MonkeyPatch) -> None:
+    popup = {"window_id": 55, "bounds": Rect(60, 52, 368, 504)}
+    windows = iter([popup, None])
+    monkeypatch.setattr(search_mod.time, "sleep", lambda _: None)
+    monkeypatch.setattr(
+        search_mod._wx_vis, "find_search_popup_window", lambda *a, **kw: next(windows, None)
+    )
+    monkeypatch.setattr(
+        search_mod._wx_vis, "capture_window", lambda _: pytest.fail("expired window")
+    )
+    with pytest.raises(wx_ax.WeChatOperationError) as exc:
+        search_mod._locate_and_click_chat_history_in_popup(123, Rect(0, 0, 900, 700), None)
+    assert exc.value.error_code == "search_interrupted"

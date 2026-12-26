@@ -1762,6 +1762,7 @@ def _locate_and_click_chat_history_in_popup(
         interval=0.10,
     )
     if popup is None:
+        _wx_ax._check_search_focus(pid)
         # Check whether a short "No results found" popover (<85pt) is open.
         short_popup = _wx_vis.find_search_popup_window(pid, main_bounds, min_height=40.0)
         if short_popup is not None:
@@ -1784,14 +1785,12 @@ def _locate_and_click_chat_history_in_popup(
     stable = 0
     fts_rechecked = False
     deferred_bottom_target = False
-    center = _wx_ax.get_list_center(popup)
 
     for step in range(12):
-        refreshed = _wx_vis.find_search_popup_window(pid, main_bounds, min_height=70.0)
-        if refreshed is not None:
-            popup = refreshed
-            center = _wx_ax.get_list_center(popup)
-        psnap = _wx_vis.capture_window(popup)
+        popup, psnap = _wx_ax._read_search_popup(
+            pid, main_bounds, _wx_vis.capture_window
+        )
+        center = _wx_ax.get_list_center(popup)
         raw_boxes = _wx_vis.ocr_region(psnap)
         if any(
             _NO_RESULTS_RE.match(" ".join(b.text.strip().split()))
@@ -1854,7 +1853,9 @@ def _locate_and_click_chat_history_in_popup(
 
         if deferred_bottom_target and target is None:
             _wx_ax.scroll_popup_up(popup, center=center)
-            psnap_up = _wx_vis.capture_window(popup)
+            popup, psnap_up = _wx_ax._read_search_popup(
+                pid, main_bounds, _wx_vis.capture_window
+            )
             up_boxes = _wx_vis.ocr_region(psnap_up)
             up_entries = _wx_ax.extract_search_entries_from_popup(
                 psnap_up, ocr_boxes=up_boxes
