@@ -138,6 +138,39 @@ _LEADING_ELLIPSIS_NOISE_RE = re.compile(r"^(?:[…⋯]+|(?:[.…•·⋯]\s*){2,
 _LEFT_SCROLLBAR_CLOCK_NOISE_RE = re.compile(
     r"((?:^|\s|[^\d])(?:[01]?\d|2[0-3]))[.,·]?\s*[:：]\s*([0-5]\d)[1Il|]?$"
 )
+_RIGHT_EDGE_OCR_CLOCK_RE = re.compile(
+    r"^(?P<prefix>.*?(?:[\s\u4e00-\u9fff…⋯.·•]|^))"
+    r"(?<![A-Za-z0-9])"
+    r"(?P<hh>[0-2OoIl|]?[0-9OoIl|])[.,·]?\s*[:：]\s*(?P<mm>[0-5Oo][0-9OoIl|])"
+    r"(?P<sb>[1Il|])?$"
+)
+_CLOCK_CHAR_TRANSLATION = str.maketrans(
+    {"O": "0", "o": "0", "I": "1", "l": "1", "|": "1"}
+)
+
+
+def _normalize_right_edge_clock_ocr(text: str) -> str:
+    """
+    Normalize a right-edge `HH:MM` timestamp token where Vision OCR confused `'0'`/`'O'`
+    or `'1'`/`'I'`/`'l'`/`'|'` (e.g. `'O3:14'` -> `'03:14'`) or appended a 1-char
+    scrollbar border artifact (`'14:321'` -> `'14:32'`), leaving non-clock titles intact.
+    """
+    m = _RIGHT_EDGE_OCR_CLOCK_RE.match(text)
+    if m is None:
+        return _LEFT_SCROLLBAR_CLOCK_NOISE_RE.sub(r"\1:\2", text)
+    raw_hh = m.group("hh")
+    raw_mm = m.group("mm")
+    if not any(ch.isdigit() for ch in (raw_hh + raw_mm)):
+        return text
+    norm_hh = raw_hh.translate(_CLOCK_CHAR_TRANSLATION)
+    norm_mm = raw_mm.translate(_CLOCK_CHAR_TRANSLATION)
+    if not (norm_hh.isdigit() and norm_mm.isdigit()):
+        return text
+    hh_val = int(norm_hh)
+    mm_val = int(norm_mm)
+    if not (0 <= hh_val <= 23 and 0 <= mm_val <= 59):
+        return text
+    return f"{m.group('prefix')}{norm_hh}:{norm_mm}"
 
 
 def _normalize_search_timestamp(raw_ts: str) -> str:
@@ -852,7 +885,7 @@ def parse_search_msg_left_rows(
             tail = content_boxes[-1]
             tail_txt = " ".join(tail.text.strip().split())
             if tail.rect.right >= ts_min_right:
-                tail_txt = _LEFT_SCROLLBAR_CLOCK_NOISE_RE.sub(r"\1:\2", tail_txt)
+                tail_txt = _normalize_right_edge_clock_ocr(tail_txt)
             tail_core = _LEADING_ELLIPSIS_NOISE_RE.sub("", tail_txt).strip()
             had_lead_ell = tail_core != tail_txt and bool(tail_core)
             cand_ts = tail_core if had_lead_ell else tail_txt
@@ -888,9 +921,7 @@ def parse_search_msg_left_rows(
             continue
 
         if ts_text is None and line_rect.right >= ts_min_right:
-            norm_line_for_ts = _LEFT_SCROLLBAR_CLOCK_NOISE_RE.sub(
-                r"\1:\2", line_text
-            )
+            norm_line_for_ts = _normalize_right_edge_clock_ocr(line_text)
             m_ell_ft = _LEFT_ELLIPSIS_TIME_TAIL_RE.match(norm_line_for_ts)
             if m_ell_ft is not None and m_ell_ft.group("title_stem").strip():
                 line_text = f"{m_ell_ft.group('title_stem').rstrip()}…"
@@ -2325,8 +2356,96 @@ def _collect_right_pane_messages(
                 at_top=at_top_frame,
                 at_bottom=at_bottom,
             )
+            if (
+                scrolls == 0
+                and not moved_any
+                and not collected
+                and not raw_entries
+                and not orphans
+                and not is_empty
+            ):
+                def _probe_initial_detail_paint() -> (
+                    tuple[
+                        WindowSnapshot,
+                        SearchMsgWindowLayout,
+                        list[OCRTextBox],
+                        list[OCRTextBox],
+                        list[_DetailRawEntry],
+                        float,
+                        bool,
+                    ]
+                    | None
+                ):
+                    live_init = next(
+                        (
+                            w
+                            for w in _wx_vis.list_wechat_windows(pid)
+                            if int(w["window_id"]) == int(search_wid)
+                        ),
+                        None,
+                    )
+                    if live_init is None:
+                        return None
+                    cand_s = _wx_vis.capture_window(live_init)
+                    cand_lay = (
+                        cur_layout
+                        if cand_s.image_1x.size == last_size
+                        else detect_search_msg_window_layout(cand_s.image_1x)
+                    )
+                    cand_b = _wx_vis.ocr_region(cand_s, cand_lay.right_list)
+                    c_orph, c_ent, c_br, c_emp = parse_search_detail_entries(
+                        cand_s.image_1x,
+                        cand_lay.right_list,
+                        cand_b,
+                        initial_sender=last_sender,
+                        at_top=True,
+                        at_bottom=at_bottom,
+                    )
+                    if c_emp or c_ent or c_orph:
+                        return (cand_s, cand_lay, cand_b, c_orph, c_ent, c_br, c_emp)
+                    return None
+
+                painted_init = _wx_ax.poll_until(
+                    _probe_initial_detail_paint,
+                    timeout=1.0,
+                    interval=0.08,
+                    sleep_first=True,
+                )
+                if painted_init is not None:
+                    (
+                        snap,
+                        cur_layout,
+                        cached_boxes,
+                        orphans,
+                        raw_entries,
+                        body_right,
+                        is_empty,
+                    ) = painted_init
+                    detail_area = cur_layout.right_list
+                    last_size = snap.image_1x.size
+                    cur_sig = compute_region_signature(
+                        snap.image_1x,
+                        detail_area,
+                        grid_size=(80, 80),
+                        insets=(10, 6, 24, 6),
+                    )
+                    cur_profile = compute_row_profile(snap.image_1x, detail_area)
+                    cached_image_1x = snap.image_1x
+                    cached_area = detail_area
+                    if total_matches is None:
+                        hdr_boxes = _wx_vis.ocr_region(snap, cur_layout.right_header)
+                        total_matches = parse_search_detail_header_count(hdr_boxes)
+
             if is_empty and not collected:
                 return (snap, cur_layout, 0, [], False)
+            if (
+                scrolls == 0
+                and not moved_any
+                and not collected
+                and not raw_entries
+                and not orphans
+            ):
+                return (snap, cur_layout, total_matches, [], False)
 
             frame_subs = [
                 ForwardedSubMessage(sender=e.sender, time=e.time, text=e.text)

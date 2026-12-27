@@ -1574,3 +1574,65 @@ def test_midscreen_tall_entry_split_mmdd_timestamps_and_overlap_url_guards(
         )
         is None
     )
+
+
+def test_merge_newer_forwarded_messages_preserves_distinct_templated_enumerated_rows() -> None:
+    marker = "WX_E2E_SEARCH_20261227_X"
+    # 1. 1-item downward scroll across 4 same-sender same-minute templated messages (#4..#1)
+    f0 = [
+        ForwardedSubMessage("SelfUser", "03:14", f"{marker} #4"),
+        ForwardedSubMessage("SelfUser", "03:14", f"{marker} #3"),
+        ForwardedSubMessage("SelfUser", "03:14", f"{marker} #2"),
+    ]
+    f1 = [
+        ForwardedSubMessage("SelfUser", "03:14", f"{marker} #3"),
+        ForwardedSubMessage("SelfUser", "03:14", f"{marker} #2"),
+        ForwardedSubMessage("SelfUser", "03:14", f"{marker} #1"),
+    ]
+    merged, changed = merge_newer_forwarded_messages(f0, f1)
+    assert changed is True
+    assert [m.text for m in merged] == [
+        f"{marker} #4",
+        f"{marker} #3",
+        f"{marker} #2",
+        f"{marker} #1",
+    ]
+
+    # 2. Bottom-clipped 3-line Record #1 must NOT fuzzy-prefix-collapse into full 4-line Record #2
+    clipped_r1 = [
+        ForwardedSubMessage(
+            "SelfUser",
+            "03:14",
+            f"{marker} record number 1 with enough words to wrap lines",
+        )
+    ]
+    next_r2 = [
+        ForwardedSubMessage(
+            "SelfUser",
+            "03:14",
+            f"{marker} record number 2 with enough words to wrap lines and tail line",
+        )
+    ]
+    merged_clip, _ = merge_newer_forwarded_messages(clipped_r1, next_r2)
+    assert len(merged_clip) == 2
+
+    # 3. CJK numeral templates ("第一版" .. "第四版") also stay distinct across 1-item scroll
+    cjk_f0 = [
+        ForwardedSubMessage("邦邦", "15:20", "每周系统实验汇总报告 第四版 完整结果已归档"),
+        ForwardedSubMessage("邦邦", "15:20", "每周系统实验汇总报告 第三版 完整结果已归档"),
+        ForwardedSubMessage("邦邦", "15:20", "每周系统实验汇总报告 第二版 完整结果已归档"),
+    ]
+    cjk_f1 = [
+        ForwardedSubMessage("邦邦", "15:20", "每周系统实验汇总报告 第三版 完整结果已归档"),
+        ForwardedSubMessage("邦邦", "15:20", "每周系统实验汇总报告 第二版 完整结果已归档"),
+        ForwardedSubMessage("邦邦", "15:20", "每周系统实验汇总报告 第一版 完整结果已归档"),
+    ]
+    merged_cjk, _ = merge_newer_forwarded_messages(cjk_f0, cjk_f1)
+    assert len(merged_cjk) == 4
+
+    # 4. Confusable OCR digit/letter ('O3' vs '03') still aligns as same message
+    ocr_a = [ForwardedSubMessage("SelfUser", "03:14", "Meeting at O3:14 in Room 210")]
+    ocr_b = [ForwardedSubMessage("SelfUser", "03:14", "Meeting at 03:14 in Room 210")]
+    merged_ocr, _ = merge_newer_forwarded_messages(ocr_a, ocr_b)
+    assert len(merged_ocr) == 1
+

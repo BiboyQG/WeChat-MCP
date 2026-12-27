@@ -63,6 +63,7 @@ from .wechat_vision import (
     Rect,
     URL_CANDIDATE_RE,
     WindowSnapshot,
+    _OCR_CONFUSION_PAIRS,
     _find_horizontal_divider,
     capture_window,
     cgimage_to_pil,
@@ -2270,6 +2271,67 @@ def _join_continuation_text(
     return "\n".join(old_lines + rem)
 
 
+_CJK_NUMERAL_CHARS = frozenset("零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾")
+
+
+def _has_distinct_enumerator_conflict(ca: str, cb: str) -> bool:
+    """
+    Return True when two compact message bodies differ in non-confusable ASCII digits,
+    CJK numerals, or short ASCII index tokens (e.g. `#4` vs `#3`, `record 1` vs
+    `record 2`, `第一版` vs `第二版`), preventing distinct templated messages from
+    collapsing during multi-frame semi-global DP alignment.
+    """
+    if not ca or not cb or ca == cb:
+        return False
+    for tag, i1, i2, j1, j2 in SequenceMatcher(None, ca, cb).get_opcodes():
+        if tag == "equal":
+            continue
+        sa_sub = ca[i1:i2]
+        sb_sub = cb[j1:j2]
+        if tag == "replace":
+            da = [ch for ch in sa_sub if ch.isdigit()]
+            db = [ch for ch in sb_sub if ch.isdigit()]
+            if (da or db) and da != db:
+                same_len_confusable = len(sa_sub) == len(sb_sub) and all(
+                    x == y or (x, y) in _OCR_CONFUSION_PAIRS
+                    for x, y in zip(sa_sub, sb_sub)
+                )
+                if not same_len_confusable:
+                    return True
+
+            na_cjk = [ch for ch in sa_sub if ch in _CJK_NUMERAL_CHARS]
+            nb_cjk = [ch for ch in sb_sub if ch in _CJK_NUMERAL_CHARS]
+            if na_cjk and nb_cjk and na_cjk != nb_cjk:
+                return True
+
+            if (
+                1 <= len(sa_sub) <= 2
+                and len(sa_sub) == len(sb_sub)
+                and sa_sub.isascii()
+                and sb_sub.isascii()
+                and sa_sub.isalnum()
+                and sb_sub.isalnum()
+                and sa_sub.casefold() != sb_sub.casefold()
+            ):
+                in_lowercase_word = (
+                    i1 > 0
+                    and i2 < len(ca)
+                    and ca[i1 - 1].islower()
+                    and ca[i2].islower()
+                    and sa_sub.islower()
+                    and sb_sub.islower()
+                )
+                confusable_ascii = all(
+                    x.casefold() == y.casefold() or (x, y) in _OCR_CONFUSION_PAIRS
+                    for x, y in zip(sa_sub, sb_sub)
+                )
+                if not in_lowercase_word and not confusable_ascii:
+                    return True
+        elif (sa_sub.isdigit() or sb_sub.isdigit()) and i2 < len(ca) and j2 < len(cb):
+            return True
+    return False
+
+
 def _sub_message_pair_score(
     a: ForwardedSubMessage, b: ForwardedSubMessage
 ) -> float:
@@ -2295,6 +2357,7 @@ def _sub_message_pair_score(
     fuzzy_prefix_reveal = (
         len(ca) >= 8
         and len(cb) > len(ca)
+        and not _has_distinct_enumerator_conflict(ca, cb[: len(ca)])
         and SequenceMatcher(None, ca, cb[: len(ca) + 2]).ratio() >= 0.76
     )
 
@@ -2313,6 +2376,7 @@ def _sub_message_pair_score(
                 or fuzzy_prefix_reveal
                 or (
                     min(len(ca), len(cb)) >= 6
+                    and not _has_distinct_enumerator_conflict(ca, cb)
                     and SequenceMatcher(None, ca, cb).ratio() >= 0.72
                 )
             )
@@ -2334,7 +2398,7 @@ def _sub_message_pair_score(
 
     time_bonus = 0.6 if same_explicit_time else (0.0 if sender_matches else -0.8)
     if na == nb or ca == cb:
-        return 2.2 + min(4.0, len(ca) / 8.0) + time_bonus
+        return 4.2 + min(4.2, len(ca) / 7.0) + time_bonus
 
     short_first_line_reveal = (
         same_explicit_time
@@ -2348,17 +2412,22 @@ def _sub_message_pair_score(
         or fuzzy_prefix_reveal
         or short_first_line_reveal
     ):
-        return 2.0 + min(3.5, min(len(ca), len(cb)) / 8.0) + time_bonus
+        return 3.0 + min(3.5, min(len(ca), len(cb)) / 8.0) + time_bonus
+
+    if _has_distinct_enumerator_conflict(ca, cb):
+        return -3.5
 
     min_l = min(len(ca), len(cb))
     max_l = max(len(ca), len(cb))
     if same_explicit_time and sa_known and sb_known:
         if min_l >= 4 and (min_l / max_l) >= 0.65:
-            if SequenceMatcher(None, ca, cb).ratio() >= 0.72:
-                return 2.2 + min(3.5, min_l / 8.0)
+            ratio = SequenceMatcher(None, ca, cb).ratio()
+            if ratio >= 0.72:
+                return 1.6 + 1.0 * ratio
     elif min_l >= 8 and (min_l / max_l) >= 0.82:
-        if SequenceMatcher(None, ca, cb).ratio() >= 0.84:
-            return 2.0 + min(3.5, min_l / 8.0)
+        ratio = SequenceMatcher(None, ca, cb).ratio()
+        if ratio >= 0.84:
+            return 1.5 + 1.0 * ratio
     return -3.5
 
 
@@ -2448,6 +2517,24 @@ def merge_newer_forwarded_messages_with_map(
         [_sub_message_pair_score(tail[i], newer_visible[j]) for j in range(m)]
         for i in range(p)
     ]
+    tail_compact = [re.sub(r"\s+", "", t.text) for t in tail]
+    vis_compact = [re.sub(r"\s+", "", v.text) for v in newer_visible]
+    for i in range(p):
+        tc = tail_compact[i]
+        if len(tc) >= 2 and any(
+            tc == vis_compact[j_ex] and scores[i][j_ex] > 0.0 for j_ex in range(m)
+        ):
+            for j in range(m):
+                if tc != vis_compact[j] and not vis_compact[j].startswith(tc):
+                    scores[i][j] = min(scores[i][j], -3.5)
+    for j in range(m):
+        vc = vis_compact[j]
+        if len(vc) >= 2 and any(
+            vc == tail_compact[i_ex] and scores[i_ex][j] > 0.0 for i_ex in range(p)
+        ):
+            for i in range(p):
+                if vc != tail_compact[i] and not vc.startswith(tail_compact[i]):
+                    scores[i][j] = min(scores[i][j], -3.5)
 
     dp: list[list[tuple[float, int, int] | None]] = [
         [None] * (m + 1) for _ in range(p + 1)

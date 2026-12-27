@@ -1475,3 +1475,129 @@ def test_ci_headless_lease_isolation_and_short_no_results_contracts(
         search_mod._locate_and_click_chat_history_in_popup(321, Rect(0, 0, 900, 700), None)
         is False
     )
+
+
+def test_unpainted_detail_pane_wait_and_right_edge_clock_ocr_normalization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from wechat_mcp.search_chat_messages_utils import (
+        _DetailRawEntry,
+        _collect_right_pane_messages,
+        _normalize_right_edge_clock_ocr,
+    )
+
+    # 1. Right-edge 'O'/'0' and 'I'/'l'/'1' clock OCR normalization + left-boundary protection
+    assert _normalize_right_edge_clock_ocr("O3:14") == "03:14"
+    assert _normalize_right_edge_clock_ocr("File Transfer O3:14") == "File Transfer 03:14"
+    assert _normalize_right_edge_clock_ocr("File Transfer 12:O5") == "File Transfer 12:05"
+    assert _normalize_right_edge_clock_ocr("文件传输助手…O3:141") == "文件传输助手…03:14"
+    assert _normalize_right_edge_clock_ocr("Project v2:00") == "Project v2:00"
+    assert _normalize_right_edge_clock_ocr("Year 2016:01") == "Year 2016:01"
+    assert _normalize_right_edge_clock_ocr("Group O3") == "Group O3"
+
+    base_img = _make_search_msg_window_image(selected_row_y=(98, 154))
+    layout = detect_search_msg_window_layout(base_img)
+    title_rect = Rect(64.0, 108.0, 304.0, 18.0)
+    _paint_box(base_img, Rect(16.0, 104.0, 38.0, 38.0), (88, 128, 188))
+    _paint_box(base_img, Rect(64.0, 108.0, 120.0, 18.0), (235, 235, 238))
+    rows = parse_search_msg_left_rows(
+        base_img,
+        layout.left_list,
+        [
+            OCRTextBox("File Transfer O3:14", title_rect, 0.98),
+            OCRTextBox("4 related messages", Rect(64.0, 130.0, 136.0, 15.0), 0.98),
+        ],
+    )
+    assert len(rows) == 1
+    assert rows[0].chat_name == "File Transfer"
+    assert rows[0].time == "03:14"
+    assert rows[0].match_count == 4
+
+    # 2. Unpainted initial SearchMsgDetailView (header shows 4 matches, frame 0 blank -> frame 1 painted):
+    #    waits for paint WITHOUT scrolling Match #1 off the top!
+    blank_snap = make_snapshot(
+        _make_search_msg_window_image(selected_row_y=(98, 154)),
+        window_id=777,
+        bounds=Rect(100.0, 80.0, 904.0, 600.0),
+    )
+    painted_img = _make_search_msg_window_image(selected_row_y=(98, 154))
+    _paint_box(painted_img, Rect(430.0, 170.0, 260.0, 180.0), (210, 210, 215))
+    painted_snap = make_snapshot(
+        painted_img,
+        window_id=777,
+        bounds=Rect(100.0, 80.0, 904.0, 600.0),
+    )
+    captures = {"n": 0}
+    scroll_calls: list[int] = []
+
+    monkeypatch.setattr(
+        search_mod._wx_vis,
+        "list_wechat_windows",
+        lambda _p: [{"window_id": 777, "title": "", "bounds": blank_snap.bounds}],
+    )
+
+    def fake_cap(_w: dict) -> WindowSnapshot:
+        captures["n"] += 1
+        return blank_snap if captures["n"] < 2 else painted_snap
+
+    monkeypatch.setattr(search_mod._wx_vis, "capture_window", fake_cap)
+    monkeypatch.setattr(
+        search_mod._wx_vis,
+        "ocr_region",
+        lambda s, reg=None: (
+            [OCRTextBox('4 chat records matching "MARKER"', Rect(410.0, 108.0, 240.0, 18.0), 0.99)]
+            if (reg is not None and abs(reg.y - layout.right_header.y) <= 4.0)
+            else (
+                []
+                if s is blank_snap
+                else [OCRTextBox("painted", Rect(430.0, 180.0, 120.0, 18.0), 0.99)]
+            )
+        ),
+    )
+    raw_four = [
+        _DetailRawEntry(
+            sender="SelfUser",
+            time="03:14",
+            header_y=165.0 + idx * 60.0,
+            body_lines=[],
+            is_closed=True,
+            text=f"MARKER #{4 - idx}",
+        )
+        for idx in range(4)
+    ]
+    monkeypatch.setattr(
+        search_mod,
+        "parse_search_detail_entries",
+        lambda im, *_a, **_kw: (
+            ([], [], 880.0, False)
+            if im is blank_snap.image_1x
+            else ([], raw_four, 880.0, False)
+        ),
+    )
+    monkeypatch.setattr(
+        search_mod._wx_ax,
+        "post_scroll",
+        lambda _pt, units: scroll_calls.append(units),
+    )
+    monkeypatch.setattr(search_mod.time, "sleep", lambda _s: None)
+
+    _, _, total_cnt, msgs, has_more = _collect_right_pane_messages(
+        321,
+        777,
+        blank_snap,
+        layout,
+        "File Transfer",
+        10,
+        1,
+        allow_scroll=True,
+    )
+    assert total_cnt == 4
+    assert [m["text"] for m in msgs] == [
+        "MARKER #4",
+        "MARKER #3",
+        "MARKER #2",
+        "MARKER #1",
+    ]
+    assert has_more is False
+    assert scroll_calls == []
+
