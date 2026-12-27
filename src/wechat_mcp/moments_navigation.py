@@ -15,6 +15,7 @@ from ApplicationServices import (
     kAXTitleAttribute,
     kAXWindowsAttribute,
 )
+from PIL import Image
 import Quartz
 
 from .edit_chat_info_utils import ChatInfoEditError
@@ -89,6 +90,7 @@ from .wechat_vision import (
     _region_rgb_extrema,
     capture_window,
     compute_region_signature,
+    crop_window_snapshot,
     detect_main_window_layout,
     find_main_wechat_window,
     find_wechat_window_by_id,
@@ -102,7 +104,13 @@ from .wechat_vision import (
     signatures_match,
 )
 
-AlbumWindowMode = Literal["none", "new_window", "reused_tab"]
+AlbumWindowMode = Literal[
+    "none",
+    "new_window",
+    "reused_tab",
+    "in_place_moments",
+    "docked_panel",
+]
 
 _MOMENTS_PROFILE_ROW_LABELS = frozenset({"moments", "朋友圈", "album", "相册", "相冊"})
 _CONTACT_PROFILE_FIELD_MARKERS = (
@@ -240,6 +248,7 @@ class MomentsSession:
     focus_guard: ExitStack | None = None
     self_nickname: str | None = None
     self_is_emoji: bool = False
+    docked_rect: Rect | None = None
 
     def capture_host(self) -> WindowSnapshot:
         win = find_wechat_window_by_id(self.pid, self.host_wid)
@@ -252,7 +261,51 @@ class MomentsSession:
                     "moments_open_failed",
                     "Moments window closed unexpectedly during operation.",
                 )
-        return capture_window(win)
+        raw_snap = capture_window(win)
+        if self.album_mode == "docked_panel" and self.host_wid == self.main_wid:
+            dp: Rect | None = None
+            try:
+                dp = getattr(
+                    detect_main_window_layout(raw_snap.image_1x),
+                    "docked_panel",
+                    None,
+                )
+            except (RuntimeError, ValueError, AttributeError):
+                dp = None
+            eff_dp = dp or self.docked_rect
+            if eff_dp is not None:
+                self.docked_rect = eff_dp
+                return crop_window_snapshot(raw_snap, eff_dp)
+        return raw_snap
+
+    def effective_pane_right(self, snap: WindowSnapshot) -> float:
+        if (
+            not self.is_standalone
+            and self.host_wid == self.main_wid
+            and self.album_mode == "none"
+            and snap.bounds.width >= 800.0
+        ):
+            try:
+                lay = detect_main_window_layout(snap.image_1x)
+                if getattr(lay, "docked_panel", None) is not None and getattr(lay, "chat_pane", None) is not None:
+                    return min(float(snap.bounds.width), float(lay.chat_pane.right))
+            except (RuntimeError, ValueError, AttributeError):
+                pass
+        return float(snap.bounds.width)
+
+    def effective_pane_rect(
+        self,
+        snap: WindowSnapshot,
+        *,
+        max_height: float | None = None,
+    ) -> Rect:
+        p_right = self.effective_pane_right(snap)
+        h = (
+            min(float(max_height), snap.bounds.height)
+            if max_height is not None
+            else snap.bounds.height
+        )
+        return Rect(self.pane_x, 0.0, max(160.0, p_right - self.pane_x), h)
 
 
 def _find_non_composer_standalone_moments_window(pid: int) -> dict[str, Any] | None:
@@ -416,21 +469,59 @@ def rewind_moments_to_top(
     already at top to avoid pull-to-refresh) and return `(top_snapshot, upward_sign)`.
     """
     snap = session.capture_host()
-    win_info = {"window_id": session.host_wid, "title": snap.title, "bounds": snap.bounds}
+    p_right = session.effective_pane_right(snap)
     scroll_area = Rect(
         session.pane_x + 16.0,
         84.0,
-        max(160.0, snap.bounds.width - session.pane_x - 36.0),
+        max(160.0, p_right - session.pane_x - 36.0),
         max(200.0, snap.bounds.height - 104.0),
     )
-    up_sign = get_upward_scroll_sign(win_info, scroll_area)
+    if (
+        session.album_mode == "docked_panel"
+        and session.host_wid == session.main_wid
+        and session.docked_rect is not None
+    ):
+        full_host = find_wechat_window_by_id(session.pid, session.host_wid)
+        cal_win_info = (
+            full_host
+            if full_host is not None
+            else {
+                "window_id": session.host_wid,
+                "title": snap.title,
+                "bounds": Rect(
+                    snap.bounds.x - session.docked_rect.x,
+                    snap.bounds.y - session.docked_rect.y,
+                    session.docked_rect.right,
+                    max(snap.bounds.height, session.docked_rect.bottom),
+                ),
+            }
+        )
+        cal_scroll_area = Rect(
+            session.docked_rect.x + scroll_area.x,
+            session.docked_rect.y + scroll_area.y,
+            scroll_area.width,
+            scroll_area.height,
+        )
+        with target_window_context(session.pid, session.host_wid):
+            up_sign = get_upward_scroll_sign(cal_win_info, cal_scroll_area)
+    else:
+        win_info = {
+            "window_id": session.host_wid,
+            "title": snap.title,
+            "bounds": snap.bounds,
+        }
+        up_sign = get_upward_scroll_sign(win_info, scroll_area)
 
     top_boxes = ocr_region_banded(
         snap,
-        Rect(session.pane_x, 0.0, snap.bounds.width - session.pane_x, min(1040.0, snap.bounds.height)),
+        session.effective_pane_rect(snap, max_height=1040.0),
     )
     cover_bot, self_nick, _ = _detect_cover_banner(
-        snap.image_1x, top_boxes, session.pane_x, snap.bounds.width - 28.0
+        snap.image_1x,
+        top_boxes,
+        session.pane_x,
+        p_right - 28.0,
+        pane_right=p_right,
     )
     if cover_bot is not None:
         if session.scope == "timeline" and self_nick:
@@ -452,13 +543,24 @@ def rewind_moments_to_top(
                     time.sleep(0.025)
         time.sleep(0.18)
         snap = session.capture_host()
+        p_right = session.effective_pane_right(snap)
+        scroll_area = Rect(
+            session.pane_x + 16.0,
+            84.0,
+            max(160.0, p_right - session.pane_x - 36.0),
+            max(200.0, snap.bounds.height - 104.0),
+        )
         cur_sig = compute_region_signature(snap.image_1x, scroll_area, grid_size=(48, 48))
         top_boxes = ocr_region_banded(
             snap,
-            Rect(session.pane_x, 0.0, snap.bounds.width - session.pane_x, min(1040.0, snap.bounds.height)),
+            session.effective_pane_rect(snap, max_height=1040.0),
         )
         cover_bot, self_nick, _ = _detect_cover_banner(
-            snap.image_1x, top_boxes, session.pane_x, snap.bounds.width - 28.0
+            snap.image_1x,
+            top_boxes,
+            session.pane_x,
+            p_right - 28.0,
+            pane_right=p_right,
         )
         if cover_bot is not None:
             if session.scope == "timeline" and self_nick:
@@ -476,35 +578,102 @@ def rewind_moments_to_top(
     return (snap, up_sign)
 
 
+def _compute_aux_window_sigs(
+    image_1x: Image.Image, *, is_moments_win: bool
+) -> tuple[bytes, bytes]:
+    w_f = float(image_1x.width)
+    h_f = float(image_1x.height)
+    if is_moments_win:
+        # Exclude top titlebar/traffic-lights (`y < 56`, `x < 88`) and right overlay scrollbar (`24pt`)
+        full_s = compute_region_signature(
+            image_1x,
+            Rect(0.0, 0.0, w_f, h_f),
+            grid_size=(32, 32),
+            insets=(12, 56, 24, 12),
+        )
+        top_s = compute_region_signature(
+            image_1x,
+            Rect(0.0, 0.0, w_f, min(72.0, h_f)),
+            grid_size=(48, 12),
+            insets=(88, 6, 24, 6),
+        )
+        return (full_s, top_s)
+    full_s = compute_region_signature(
+        image_1x, Rect(0.0, 0.0, w_f, h_f), grid_size=(32, 32)
+    )
+    top_s = compute_region_signature(
+        image_1x, Rect(0.0, 0.0, w_f, min(52.0, h_f)), grid_size=(48, 12)
+    )
+    return (full_s, top_s)
+
+
 def _snapshot_existing_aux_windows(
     pid: int,
     main_wid: int,
     *,
     exclude_wids: set[int] | frozenset[int] = frozenset(),
+    include_standalone_moments: bool = False,
+    pre_docked_out: list[tuple[Rect | None, bytes, bytes]] | None = None,
 ) -> tuple[set[int], dict[int, tuple[bytes, bytes]]]:
     wins = list_wechat_windows(pid)
     pre_wids = {int(w["window_id"]) for w in wins}
     aux_sigs: dict[int, tuple[bytes, bytes]] = {}
+    if pre_docked_out is not None:
+        main_entry = next(
+            (w for w in wins if int(w["window_id"]) == main_wid),
+            None,
+        )
+        if main_entry is not None and main_entry["bounds"].width >= 800.0:
+            try:
+                ms = capture_window(main_entry)
+                dp = detect_main_window_layout(ms.image_1x).docked_panel
+                if dp is not None:
+                    dp_full = compute_region_signature(
+                        ms.image_1x, dp, grid_size=(32, 32)
+                    )
+                    dp_top = compute_region_signature(
+                        ms.image_1x,
+                        Rect(dp.x, dp.y, dp.width, min(52.0, dp.height)),
+                        grid_size=(48, 12),
+                    )
+                    pre_docked_out.append((dp, dp_full, dp_top))
+                else:
+                    pre_docked_out.append((None, b"", b""))
+            except Exception:  # noqa: BLE001
+                pre_docked_out.append((None, b"", b""))
+        else:
+            pre_docked_out.append((None, b"", b""))
+
     for w in wins:
         wid = int(w["window_id"])
         if wid == main_wid or wid in exclude_wids:
             continue
-        if (
+        is_moments_win = w["title"] in MOMENTS_WINDOW_TITLES
+        allow_moments_win = (
+            include_standalone_moments
+            and is_moments_win
+            and w["bounds"].width >= 360.0
+            and w["bounds"].height >= 420.0
+        )
+        if allow_moments_win or (
             w["bounds"].width >= 340.0
             and w["bounds"].height >= 340.0
-            and w["title"] not in MOMENTS_WINDOW_TITLES
+            and not is_moments_win
             and w["title"] not in MAIN_WINDOW_TITLES
             and (is_aux_preview_window_title(w["title"]) or w["title"] == "")
         ):
             try:
                 ws = capture_window(w)
-                full_s = compute_region_signature(
-                    ws.image_1x, Rect(0.0, 0.0, float(ws.image_1x.width), float(ws.image_1x.height)), grid_size=(32, 32)
+                if (
+                    allow_moments_win
+                    and w["bounds"].width <= 560.0
+                    and w["bounds"].height <= 820.0
+                    and is_moments_composer_boxes(w["bounds"], ocr_region(ws))
+                ):
+                    continue
+                aux_sigs[wid] = _compute_aux_window_sigs(
+                    ws.image_1x, is_moments_win=is_moments_win
                 )
-                top_s = compute_region_signature(
-                    ws.image_1x, Rect(0.0, 0.0, float(ws.image_1x.width), min(52.0, float(ws.image_1x.height))), grid_size=(48, 12)
-                )
-                aux_sigs[wid] = (full_s, top_s)
             except Exception:  # noqa: BLE001
                 aux_sigs[wid] = (b"", b"")
     return (pre_wids, aux_sigs)
@@ -516,9 +685,12 @@ def _poll_opened_album_window(
     pre_wids: set[int],
     pre_aux_sigs: dict[int, tuple[bytes, bytes]],
     timeout: float = 2.6,
+    *,
+    pre_docked_state: tuple[Rect | None, bytes, bytes] | None = None,
 ) -> tuple[dict[str, Any], AlbumWindowMode] | None:
     def _probe() -> tuple[dict[str, Any], AlbumWindowMode] | None:
-        for w in list_wechat_windows(pid):
+        cur_wins = list_wechat_windows(pid)
+        for w in cur_wins:
             wid = int(w["window_id"])
             if wid == main_wid:
                 continue
@@ -545,18 +717,60 @@ def _poll_opened_album_window(
                     if find_wechat_operation_error(exc) is not None:
                         raise
                     continue
-                new_full = compute_region_signature(
-                    ws.image_1x, Rect(0.0, 0.0, float(ws.image_1x.width), float(ws.image_1x.height)), grid_size=(32, 32)
+                is_m_win = w["title"] in MOMENTS_WINDOW_TITLES
+                new_full, new_top = _compute_aux_window_sigs(
+                    ws.image_1x, is_moments_win=is_m_win
                 )
-                new_top = compute_region_signature(
-                    ws.image_1x, Rect(0.0, 0.0, float(ws.image_1x.width), min(52.0, float(ws.image_1x.height))), grid_size=(48, 12)
-                )
+                mean_thr = 2.0 if is_m_win else 0.5
+                top_thr = 1.5 if is_m_win else 0.35
+                ch_full = 255 if is_m_win else 24
+                ch_top = 255 if is_m_win else 16
                 if (
                     not old_full
-                    or not signatures_match(new_full, old_full, max_mean_diff=0.5, max_channel_diff=22)
-                    or not signatures_match(new_top, old_top, max_mean_diff=0.35, max_channel_diff=14)
+                    or not signatures_match(
+                        new_full, old_full, max_mean_diff=mean_thr, max_channel_diff=ch_full
+                    )
+                    or not signatures_match(
+                        new_top, old_top, max_mean_diff=top_thr, max_channel_diff=ch_top
+                    )
                 ):
-                    return (w, "reused_tab")
+                    return (w, "in_place_moments" if is_m_win else "reused_tab")
+
+        if pre_docked_state is not None:
+            pre_dp, pre_dp_full, pre_dp_top = pre_docked_state
+            cur_main = next(
+                (w for w in cur_wins if int(w["window_id"]) == main_wid),
+                None,
+            )
+            if cur_main is not None and (
+                pre_dp is not None or cur_main["bounds"].width >= 800.0
+            ):
+                try:
+                    ms = capture_window(cur_main)
+                    dp = detect_main_window_layout(ms.image_1x).docked_panel
+                except Exception:  # noqa: BLE001
+                    dp = None
+                if dp is not None:
+                    if pre_dp is None:
+                        return (dict(cur_main, docked_rect=dp), "docked_panel")
+                    new_dp_full = compute_region_signature(
+                        ms.image_1x, dp, grid_size=(32, 32)
+                    )
+                    new_dp_top = compute_region_signature(
+                        ms.image_1x,
+                        Rect(dp.x, dp.y, dp.width, min(52.0, dp.height)),
+                        grid_size=(48, 12),
+                    )
+                    if (
+                        not pre_dp_full
+                        or not signatures_match(
+                            new_dp_full, pre_dp_full, max_mean_diff=0.5, max_channel_diff=22
+                        )
+                        or not signatures_match(
+                            new_dp_top, pre_dp_top, max_mean_diff=0.35, max_channel_diff=14
+                        )
+                    ):
+                        return (dict(cur_main, docked_rect=dp), "docked_panel")
         return None
 
     opened = poll_until(_probe, timeout=timeout, interval=0.12, sleep_first=True)
@@ -564,6 +778,7 @@ def _poll_opened_album_window(
         return None
     album_win, mode = opened
     album_wid = int(album_win["window_id"])
+    last_dp: Rect | None = album_win.get("docked_rect")
 
     # Wait up to ~2.4s for initial blank/skeleton webview container to paint Album posts
     cover_seen = False
@@ -577,23 +792,36 @@ def _poll_opened_album_window(
             if find_wechat_operation_error(exc) is not None:
                 raise
             break
+        if mode == "docked_panel":
+            try:
+                cur_dp = detect_main_window_layout(snap.image_1x).docked_panel
+            except (RuntimeError, ValueError):
+                cur_dp = None
+            eff_dp = cur_dp or last_dp
+            if eff_dp is not None:
+                last_dp = eff_dp
+                snap = crop_window_snapshot(snap, eff_dp)
         body_rect = Rect(0.0, 82.0, snap.bounds.width, max(120.0, snap.bounds.height - 90.0))
         ext = _region_rgb_extrema(snap.image_1x, body_rect)
         if ext is not None and max(hi - lo for lo, hi in ext) >= 24:
             boxes = ocr_region_banded(snap)
             parsed = parse_album_frame(snap.image_1x, boxes)
             if parsed.posts or parsed.visibility_notice:
-                return (live, mode)
+                out_win = dict(live, docked_rect=last_dp) if last_dp is not None else live
+                return (out_win, mode)
             if parsed.cover_bottom is not None:
                 if cover_seen:
                     # Cover painted across two frames (~0.45s+) with 0 posts -> genuine 0-post empty Album
-                    return (live, mode)
+                    out_win = dict(live, docked_rect=last_dp) if last_dp is not None else live
+                    return (out_win, mode)
                 cover_seen = True
                 time.sleep(0.26)
                 continue
         time.sleep(0.18)
 
     live_final = find_wechat_window_by_id(pid, album_wid) or album_win
+    if last_dp is not None:
+        live_final = dict(live_final, docked_rect=last_dp)
     return (live_final, mode)
 
 
@@ -617,9 +845,15 @@ def _click_moments_row_and_wait_album(
     host_is_popover: bool = False,
     allow_foreground_retry: bool = True,
 ) -> tuple[dict[str, Any], AlbumWindowMode]:
+    pre_docked_list: list[tuple[Rect | None, bytes, bytes]] = []
     pre_wids, pre_aux_sigs = _snapshot_existing_aux_windows(
-        pid, main_wid, exclude_wids={host_wid}
+        pid,
+        main_wid,
+        exclude_wids={host_wid},
+        include_standalone_moments=True,
+        pre_docked_out=pre_docked_list,
     )
+    pre_docked_state = pre_docked_list[0] if pre_docked_list else None
     click_x1 = min(host_snap.bounds.width - 36.0, moments_box.rect.right + 68.0)
     click_y = moments_box.rect.center[1]
     if host_is_popover:
@@ -629,7 +863,14 @@ def _click_moments_row_and_wait_album(
     else:
         with target_window_context(pid, host_wid):
             click_screen_point(*host_snap.to_screen_point(click_x1, click_y))
-    opened = _poll_opened_album_window(pid, main_wid, pre_wids, pre_aux_sigs, timeout=2.0)
+    opened = _poll_opened_album_window(
+        pid,
+        main_wid,
+        pre_wids,
+        pre_aux_sigs,
+        timeout=2.0,
+        pre_docked_state=pre_docked_state,
+    )
     if opened is not None:
         return opened
 
@@ -643,7 +884,14 @@ def _click_moments_row_and_wait_album(
         else:
             with target_window_context(pid, host_wid):
                 click_screen_point(*fresh_snap.rect_to_screen_center(moments_box.rect))
-        opened = _poll_opened_album_window(pid, main_wid, pre_wids, pre_aux_sigs, timeout=2.2)
+        opened = _poll_opened_album_window(
+            pid,
+            main_wid,
+            pre_wids,
+            pre_aux_sigs,
+            timeout=2.2,
+            pre_docked_state=pre_docked_state,
+        )
         if opened is not None:
             return opened
 
@@ -656,10 +904,26 @@ def _click_moments_row_and_wait_album(
                 target_window_context(pid, host_wid),
                 require_foreground_session(pid, reason="contacts_moments_open_retry"),
             ):
+                fg_docked_list: list[tuple[Rect | None, bytes, bytes]] = []
+                fg_pre_wids, fg_pre_aux_sigs = _snapshot_existing_aux_windows(
+                    pid,
+                    main_wid,
+                    exclude_wids={host_wid},
+                    include_standalone_moments=True,
+                    pre_docked_out=fg_docked_list,
+                )
+                fg_pre_docked = fg_docked_list[0] if fg_docked_list else None
                 fg_snap = capture_window(find_wechat_window_by_id(pid, host_wid) or live_host)
                 fg_click_x = min(fg_snap.bounds.width - 36.0, moments_box.rect.right + 68.0)
                 click_screen_point(*fg_snap.to_screen_point(fg_click_x, moments_box.rect.center[1]))
-                opened = _poll_opened_album_window(pid, main_wid, pre_wids, pre_aux_sigs, timeout=2.2)
+                opened = _poll_opened_album_window(
+                    pid,
+                    main_wid,
+                    fg_pre_wids,
+                    fg_pre_aux_sigs,
+                    timeout=2.2,
+                    pre_docked_state=fg_pre_docked,
+                )
                 if opened is not None:
                     return opened
 
@@ -698,6 +962,7 @@ def _open_contact_album_via_open_chat_drawer(
 
     more_pt = main_snap.to_screen_point(*detected_more)
     pre_pane_x = float(layout.chat_pane.x)
+    pre_pane_right = float(layout.chat_pane.right)
     baseline_ov = _snapshot_overlay_ids(pid, min_width=120.0, min_height=80.0)
     keep_ov = set(baseline_ov)
     opened_drawer = None
@@ -706,7 +971,12 @@ def _open_contact_album_via_open_chat_drawer(
         with target_window_context(pid, main_wid):
             click_screen_point(more_pt[0], more_pt[1])
         opened_drawer = poll_until(
-            lambda: _capture_open_drawer(pid, pre_overlay_ids=baseline_ov, chat_pane_x=pre_pane_x),
+            lambda: _capture_open_drawer(
+                pid,
+                pre_overlay_ids=baseline_ov,
+                chat_pane_x=pre_pane_x,
+                chat_pane_right=pre_pane_right,
+            ),
             timeout=1.8,
             interval=0.14,
             sleep_first=True,
@@ -739,7 +1009,15 @@ def _open_contact_album_via_open_chat_drawer(
             target_window_context(pid, main_wid),
             require_foreground_session(pid, reason="contact_profile_moments"),
         ):
-            fresh_d = _capture_open_drawer(pid, pre_overlay_ids=baseline_ov, chat_pane_x=pre_pane_x) or opened_drawer
+            fresh_d = (
+                _capture_open_drawer(
+                    pid,
+                    pre_overlay_ids=baseline_ov,
+                    chat_pane_x=pre_pane_x,
+                    chat_pane_right=pre_pane_right,
+                )
+                or opened_drawer
+            )
             opened_drawer = None
             try:
                 card_snap, card_boxes = _open_contact_profile_card_readonly(
@@ -773,12 +1051,17 @@ def _open_contact_album_via_open_chat_drawer(
             return album_opened
     finally:
         try:
+            close_kw: dict[str, Any] = {
+                "known_open_drawer": opened_drawer,
+                "chat_pane_x": pre_pane_x,
+            }
+            if pre_pane_right < main_snap.bounds.width - 1.0:
+                close_kw["chat_pane_right"] = pre_pane_right
             _close_drawer_and_overlays(
                 pid,
                 keep_ov,
                 more_pt,
-                known_open_drawer=opened_drawer,
-                chat_pane_x=pre_pane_x,
+                **close_kw,
             )
         except Exception:  # noqa: BLE001
             pass
@@ -853,10 +1136,21 @@ def _try_open_contact_album_via_contacts_tab(
                     click_screen_point(*cur_snap.rect_to_screen_center(matched_box.rect))
                 time.sleep(0.38)
                 pane_snap = capture_window(find_wechat_window_by_id(pid, main_wid) or main_win)
+                pane_right_x = pane_snap.bounds.width
+                try:
+                    cp = getattr(
+                        detect_main_window_layout(pane_snap.image_1x),
+                        "chat_pane",
+                        None,
+                    )
+                    if cp is not None:
+                        pane_right_x = float(cp.right)
+                except (RuntimeError, ValueError, AttributeError):
+                    pass
                 right_rect = Rect(
                     sb_rect.right + 8.0,
                     36.0,
-                    max(180.0, pane_snap.bounds.width - sb_rect.right - 16.0),
+                    max(180.0, pane_right_x - sb_rect.right - 16.0),
                     max(180.0, pane_snap.bounds.height - 44.0),
                 )
                 r_boxes = ocr_region_banded(pane_snap, right_rect)
@@ -966,25 +1260,145 @@ def open_moments_session(
                 switched_nav=switched_nav,
             )
             top_snap, _ = rewind_moments_to_top(temp_sess)
+            tl_pane_right = temp_sess.effective_pane_right(top_snap)
             top_boxes = ocr_region_banded(
                 top_snap,
-                Rect(tl_pane_x, 0.0, top_snap.bounds.width - tl_pane_x, min(1040.0, top_snap.bounds.height)),
+                temp_sess.effective_pane_rect(top_snap, max_height=1040.0),
             )
             _, self_nick, self_av_rect = _detect_cover_banner(
-                top_snap.image_1x, top_boxes, tl_pane_x, top_snap.bounds.width - 28.0
+                top_snap.image_1x,
+                top_boxes,
+                tl_pane_x,
+                tl_pane_right - 28.0,
+                pane_right=tl_pane_right,
             )
             if self_nick:
                 init_self_nick = self_nick
                 record_self_identity(pid, self_nick)
 
+            def _probe_self_card_excluding(
+                excl_ids: set[int],
+            ) -> tuple[WindowSnapshot, list[OCRTextBox]] | None:
+                ovs = [
+                    w
+                    for w in list_wechat_overlay_windows(
+                        pid,
+                        min_width=180.0,
+                        min_height=160.0,
+                        include_aux_layer0=True,
+                        exclude_window_ids=excl_ids,
+                    )
+                    if w["title"] not in MOMENTS_WINDOW_TITLES
+                    and w["title"] not in MAIN_WINDOW_TITLES
+                    and w["bounds"].width <= 460.0
+                    and w["bounds"].height <= 660.0
+                ]
+                if not ovs:
+                    return None
+                best = max(ovs, key=lambda w: w["bounds"].width * w["bounds"].height)
+                s_card = capture_window(best)
+                b_card = ocr_region(s_card)
+                if not b_card or not any(
+                    any(mk in b.text.strip().lower() for mk in _CONTACT_PROFILE_FIELD_MARKERS)
+                    or _find_moments_row_box([b]) is not None
+                    for b in b_card
+                ):
+                    return None
+                return (s_card, b_card)
+
+            def _open_album_from_self_card(
+                cs: WindowSnapshot,
+                cb: list[OCRTextBox],
+            ) -> tuple[dict[str, Any], AlbumWindowMode]:
+                nonlocal init_self_nick
+                if not init_self_nick:
+                    parsed_self = parse_contact_profile_card(cs, cb, "")
+                    p_nick = (
+                        parsed_self.get("nickname") or parsed_self.get("remark") or ""
+                    ).strip() or None
+                    if p_nick:
+                        init_self_nick = p_nick
+                        record_self_identity(pid, p_nick)
+                m_box = _find_moments_row_box(cb)
+                if m_box is None:
+                    with target_window_context(pid, int(cs.window_id)):
+                        press_escape()
+                    raise MomentsError(
+                        "moments_unavailable",
+                        "Self Profile Card did not expose a 'Moments' row.",
+                    )
+                try:
+                    return _click_moments_row_and_wait_album(
+                        pid,
+                        main_wid,
+                        int(cs.window_id),
+                        cs,
+                        m_box,
+                        host_is_popover=(int(cs.window_id) != main_wid),
+                    )
+                except BaseException:
+                    with target_window_context(pid, int(cs.window_id)):
+                        press_escape()
+                    raise
+
+            pre_docked_self: list[tuple[Rect | None, bytes, bytes]] = []
             pre_wids, pre_aux_sigs = _snapshot_existing_aux_windows(
-                pid, main_wid, exclude_wids={tl_wid}
+                pid,
+                main_wid,
+                exclude_wids=(set() if tl_standalone else {tl_wid}),
+                include_standalone_moments=True,
+                pre_docked_out=pre_docked_self,
             )
+            pre_docked_state = pre_docked_self[0] if pre_docked_self else None
+            pre_card_ov = {
+                int(w["window_id"])
+                for w in list_wechat_overlay_windows(
+                    pid, min_width=100.0, min_height=100.0, include_aux_layer0=True
+                )
+            }
             opened: tuple[dict[str, Any], AlbumWindowMode] | None = None
+            cover_card_found: tuple[WindowSnapshot, list[OCRTextBox]] | None = None
             if self_av_rect is not None:
-                with target_window_context(pid, tl_wid):
+                with target_window_context(pid, tl_wid), passive_click_context():
                     click_screen_point(*top_snap.rect_to_screen_center(self_av_rect))
-                opened = _poll_opened_album_window(pid, main_wid, pre_wids, pre_aux_sigs, timeout=1.2)
+
+                def _probe_cover_avatar_result() -> (
+                    tuple[str, Any] | None
+                ):
+                    card_hit = _probe_self_card_excluding(pre_card_ov)
+                    if card_hit is not None:
+                        return ("card", card_hit)
+                    alb_hit = _poll_opened_album_window(
+                        pid,
+                        main_wid,
+                        pre_wids,
+                        pre_aux_sigs,
+                        timeout=0.05,
+                        pre_docked_state=pre_docked_state,
+                    )
+                    if alb_hit is not None:
+                        return ("album", alb_hit)
+                    return None
+
+                cover_res = poll_until(
+                    _probe_cover_avatar_result,
+                    timeout=1.4,
+                    interval=0.12,
+                    sleep_first=True,
+                )
+                if cover_res is not None:
+                    if cover_res[0] == "album":
+                        opened = cover_res[1]
+                    else:
+                        cover_card_found = cover_res[1]
+
+            if opened is None and cover_card_found is not None:
+                try:
+                    opened = _open_album_from_self_card(*cover_card_found)
+                except MomentsError as card_err:
+                    if card_err.error_code != "moments_open_failed":
+                        raise
+                    opened = None
 
             if opened is None:
                 # Fallback: top-left `nav_rail` self avatar -> Profile Card -> Moments row
@@ -992,6 +1406,22 @@ def open_moments_session(
                     target_window_context(pid, main_wid),
                     require_foreground_session(pid, reason="self_profile_moments"),
                 ):
+                    stray_ovs = [
+                        w
+                        for w in list_wechat_overlay_windows(
+                            pid,
+                            min_width=100.0,
+                            min_height=100.0,
+                            include_aux_layer0=True,
+                            exclude_window_ids=pre_card_ov,
+                        )
+                        if w["title"] not in MOMENTS_WINDOW_TITLES
+                        and w["title"] not in MAIN_WINDOW_TITLES
+                    ]
+                    for st_w in stray_ovs:
+                        with target_window_context(pid, int(st_w["window_id"])):
+                            press_escape()
+                        time.sleep(0.12)
                     mw_cur = find_wechat_window_by_id(pid, main_wid) or main_win
                     ms_cur = capture_window(mw_cur)
                     pre_ov = {
@@ -999,53 +1429,16 @@ def open_moments_session(
                         for w in list_wechat_overlay_windows(pid, min_width=100.0, min_height=100.0, include_aux_layer0=True)
                     }
                     click_screen_point(*ms_cur.to_screen_point(30.0, 68.0))
-
-                    def _probe_rendered_self_card() -> tuple[WindowSnapshot, list[OCRTextBox]] | None:
-                        ovs = list_wechat_overlay_windows(
-                            pid, min_width=180.0, min_height=160.0, include_aux_layer0=True, exclude_window_ids=pre_ov
-                        )
-                        if not ovs:
-                            return None
-                        best = max(ovs, key=lambda w: w["bounds"].width * w["bounds"].height)
-                        s_card = capture_window(best)
-                        b_card = ocr_region(s_card)
-                        if not b_card or not any(
-                            any(mk in b.text.strip().lower() for mk in _CONTACT_PROFILE_FIELD_MARKERS)
-                            or _find_moments_row_box([b]) is not None
-                            for b in b_card
-                        ):
-                            return None
-                        return (s_card, b_card)
-
-                    card_ready = poll_until(_probe_rendered_self_card, timeout=1.5, interval=0.12, sleep_first=True)
+                    card_ready = poll_until(
+                        lambda: _probe_self_card_excluding(pre_ov),
+                        timeout=1.5,
+                        interval=0.12,
+                        sleep_first=True,
+                    )
                     if card_ready is None:
                         press_escape()
                         raise MomentsError("moments_open_failed", "Could not open self Profile Card to enter Personal Moments Album.")
-                    cs, cb = card_ready
-                    if not init_self_nick:
-                        parsed_self = parse_contact_profile_card(cs, cb, "")
-                        p_nick = (parsed_self.get("nickname") or parsed_self.get("remark") or "").strip() or None
-                        if p_nick:
-                            init_self_nick = p_nick
-                            record_self_identity(pid, p_nick)
-                    m_box = _find_moments_row_box(cb)
-                    if m_box is None:
-                        with target_window_context(pid, int(cs.window_id)):
-                            press_escape()
-                        raise MomentsError("moments_unavailable", "Self Profile Card did not expose a 'Moments' row.")
-                    try:
-                        opened = _click_moments_row_and_wait_album(
-                            pid,
-                            main_wid,
-                            int(cs.window_id),
-                            cs,
-                            m_box,
-                            host_is_popover=(int(cs.window_id) != main_wid),
-                        )
-                    except BaseException:
-                        with target_window_context(pid, int(cs.window_id)):
-                            press_escape()
-                        raise
+                    opened = _open_album_from_self_card(*card_ready)
 
             album_win, album_mode = opened
             return MomentsSession(
@@ -1062,6 +1455,7 @@ def open_moments_session(
                 focus_guard=focus_guard,
                 self_nickname=init_self_nick,
                 self_is_emoji=init_self_emoji,
+                docked_rect=album_win.get("docked_rect"),
             )
 
         # scope == "contact"
@@ -1097,6 +1491,7 @@ def open_moments_session(
                     focus_guard=focus_guard,
                     self_nickname=init_self_nick,
                     self_is_emoji=init_self_emoji,
+                    docked_rect=album_win.get("docked_rect"),
                 )
 
         # Fast path 2: bounded zero-unread lookup in `Contacts` tab (`<= 4` steps)
@@ -1119,6 +1514,7 @@ def open_moments_session(
                 focus_guard=focus_guard,
                 self_nickname=init_self_nick,
                 self_is_emoji=init_self_emoji,
+                docked_rect=album_win.get("docked_rect"),
             )
 
         # Fallback path 3: ensure `Chats` tab (`slot 0`) is active before `open_chat_for_contact`
@@ -1188,6 +1584,7 @@ def open_moments_session(
             focus_guard=focus_guard,
             self_nickname=init_self_nick,
             self_is_emoji=init_self_emoji,
+            docked_rect=album_win.get("docked_rect"),
         )
     except BaseException:
         with uninterruptible_cleanup():
@@ -1276,6 +1673,46 @@ def close_moments_session(session: MomentsSession | None) -> None:
                         with target_window_context(session.pid, session.host_wid):
                             send_key_with_modifiers(KEY_W, Quartz.kCGEventFlagMaskCommand)
                         time.sleep(0.12)
+                elif session.album_mode == "in_place_moments" and session.host_wid != session.main_wid:
+                    for _ in range(3):
+                        live_m = find_wechat_window_by_id(session.pid, session.host_wid)
+                        if live_m is None:
+                            break
+                        m_snap = capture_window(live_m)
+                        top_b = ocr_region(
+                            m_snap,
+                            Rect(0.0, 0.0, m_snap.bounds.width, min(135.0, m_snap.bounds.height)),
+                        )
+                        det_h = locate_details_header_and_back(top_b, m_snap.bounds.width)
+                        pin_h = locate_pinned_list_header_and_back(top_b, m_snap.bounds.width)
+                        back_pt = (
+                            det_h[1]
+                            if det_h is not None
+                            else (pin_h[1] if pin_h is not None else (26.0, 62.0))
+                        )
+                        with target_window_context(session.pid, session.host_wid), passive_click_context():
+                            click_screen_point(*m_snap.to_screen_point(back_pt[0], back_pt[1]))
+                        time.sleep(0.22)
+                        if det_h is None and pin_h is None:
+                            break
+                elif session.album_mode == "docked_panel" and session.host_wid == session.main_wid:
+                    for _ in range(2):
+                        try:
+                            d_snap = session.capture_host()
+                        except Exception:  # noqa: BLE001
+                            break
+                        top_b = ocr_region(
+                            d_snap,
+                            Rect(0.0, 0.0, d_snap.bounds.width, min(135.0, d_snap.bounds.height)),
+                        )
+                        det_h = locate_details_header_and_back(top_b, d_snap.bounds.width)
+                        pin_h = locate_pinned_list_header_and_back(top_b, d_snap.bounds.width)
+                        if det_h is None and pin_h is None:
+                            break
+                        back_pt = det_h[1] if det_h is not None else pin_h[1]  # type: ignore[index]
+                        with target_window_context(session.pid, session.host_wid), passive_click_context():
+                            click_screen_point(*d_snap.to_screen_point(back_pt[0], back_pt[1]))
+                        time.sleep(0.22)
                 _restore_nav_slot(
                     session.pid,
                     session.main_wid,
@@ -1393,8 +1830,13 @@ def enter_album_item_details(
             Rect(0.0, 0.0, cur_snap.bounds.width, min(46.0, cur_snap.bounds.height)),
             grid_size=(48, 12),
         )
-        if (time.monotonic() + 0.75 >= deadline) and not signatures_match(
-            cur_tab_sig, pre_tab_sig, max_mean_diff=0.45, max_channel_diff=18
+        if (
+            (time.monotonic() + 0.75 >= deadline)
+            and session.album_mode in ("new_window", "reused_tab")
+            and session.host_wid != session.main_wid
+            and not signatures_match(
+                cur_tab_sig, pre_tab_sig, max_mean_diff=0.45, max_channel_diff=18
+            )
         ):
             with target_window_context(session.pid, session.host_wid):
                 send_key_with_modifiers(KEY_W, Quartz.kCGEventFlagMaskCommand)

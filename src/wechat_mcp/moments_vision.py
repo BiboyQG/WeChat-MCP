@@ -589,11 +589,31 @@ def find_moments_dots_pills(
                     elif r >= 110 and g >= 110 and b >= 118 and abs(r - g) <= 22:
                         dot_xs.append(xx)
                 else:
-                    if 8 <= diff <= 36 and abs(r - g) <= 12 and abs(g - b) <= 14:
+                    if (
+                        5 <= diff <= 38
+                        and abs(r - g) <= 12
+                        and abs(g - b) <= 14
+                        and (r + g + b) <= (bg_r + bg_g + bg_b) - 10
+                    ):
                         pill_xs.append(xx)
-                    elif r <= 135 and g <= 145 and b <= 165 and diff >= 45:
+                    elif (r <= 135 and g <= 145 and b <= 165 and diff >= 45) or (
+                        (b - r) >= 12
+                        and b >= g + 4
+                        and r <= 198
+                        and g <= 206
+                        and b <= 224
+                        and diff >= 28
+                    ):
                         dot_xs.append(xx)
-            if len(pill_xs) >= 14 and len(dot_xs) >= 2 and (dot_xs[-1] - dot_xs[0]) in range(4, 18):
+            has_two_dots = len(dot_xs) >= 2 and any(
+                (dot_xs[i + 1] - dot_xs[i]) >= 2 for i in range(len(dot_xs) - 1)
+            )
+            if (
+                len(pill_xs) >= 10
+                and (len(pill_xs) + len(dot_xs)) >= 16
+                and has_two_dots
+                and (dot_xs[-1] - dot_xs[0]) in range(4, 19)
+            ):
                 p_min, p_max = min(pill_xs[0], dot_xs[0] - 8), max(pill_xs[-1], dot_xs[-1] + 8)
                 if 20 <= (p_max - p_min) <= 48:
                     row_candidates.append((yy, p_min, p_max))
@@ -788,6 +808,8 @@ def _detect_cover_banner(
     boxes: list[OCRTextBox],
     pane_x: float,
     col_right: float,
+    *,
+    pane_right: float | None = None,
 ) -> tuple[float | None, str | None, Rect | None]:
     """
     Detect the top Moments cover banner when visible at the top of a Timeline or
@@ -800,17 +822,23 @@ def _detect_cover_banner(
     del col_right
     rgb = image_1x if image_1x.mode == "RGB" else image_1x.convert("RGB")
     w, h = rgb.size
-    if h < 260 or (w - pane_x) < 240:
+    eff_right = (
+        min(float(w), float(pane_right)) if pane_right is not None else float(w)
+    )
+    eff_right_i = max(0, min(w, int(round(eff_right))))
+    if h < 260 or (eff_right - pane_x) < 240:
         return (None, None, None)
     px = rgb.load()
     assert px is not None
-    feed_bg = _sample_bg_rgb(rgb, min(w - 4, int(pane_x + 12)), min(h - 10, h - 40))
+    feed_bg = _sample_bg_rgb(
+        rgb, min(eff_right_i - 4, int(pane_x + 12)), min(h - 10, h - 40)
+    )
 
-    lx1 = min(w - 4, int(pane_x + 10.0))
-    lx2 = min(w - 4, int(pane_x + 22.0))
-    rx1 = max(lx2 + 20, w - 22)
-    rx2 = max(lx2 + 10, w - 12)
-    mid_x = min(w - 4, int((pane_x + w) * 0.5))
+    lx1 = min(eff_right_i - 4, int(pane_x + 10.0))
+    lx2 = min(eff_right_i - 4, int(pane_x + 22.0))
+    rx1 = max(lx2 + 20, eff_right_i - 22)
+    rx2 = max(lx2 + 10, eff_right_i - 12)
+    mid_x = min(eff_right_i - 4, int((pane_x + eff_right) * 0.5))
     scan_max_y = min(h - 40, 1020)
 
     def _margin_diff(x: int, y: int) -> int:
@@ -850,6 +878,8 @@ def _detect_cover_banner(
 
     # Case B: Unset dark cover banner (uniform dark top + full-width bottom vignette + far-right square avatar)
     if transition_y is None:
+        top_ref_l = px[lx1, min(scan_max_y - 1, 64)]
+        top_ref_r = px[rx1, min(scan_max_y - 1, 64)]
         for yy in range(180, scan_max_y - 36, 4):
             # Look for full-width subtle vignette shadow band across left & center margins
             # immediately followed by pure feed_bg below `yy + 16`
@@ -858,12 +888,35 @@ def _detect_cover_banner(
             below_l = _margin_diff(lx1, yy + 20)
             below_m = _margin_diff(mid_x, yy + 20)
             if 5 <= d_l <= 24 and 5 <= d_m <= 24 and below_l <= 3 and below_m <= 3:
-                # Confirm far-right cover avatar (`[w - 92 .. w - 18]`) straddling `yy`
-                av_x0 = max(int(pane_x + 100), w - 92)
-                av_x1 = max(av_x0 + 20, w - 16)
+                # Verify outer pane margins above `yy - 28` are uniform unset-cover fill
+                # and no scrolled feed avatar sits above `yy - 44`.
+                upper_ys = list(range(64, max(68, yy - 28), 16))
+                uniform_hits = sum(
+                    1
+                    for uy in upper_ys
+                    if max(
+                        abs(px[lx1, uy][0] - top_ref_l[0]),
+                        abs(px[lx1, uy][1] - top_ref_l[1]),
+                        abs(px[lx1, uy][2] - top_ref_l[2]),
+                    )
+                    <= 16
+                    and max(
+                        abs(px[rx1, uy][0] - top_ref_r[0]),
+                        abs(px[rx1, uy][1] - top_ref_r[1]),
+                        abs(px[rx1, uy][2] - top_ref_r[2]),
+                    )
+                    <= 16
+                )
+                if upper_ys and (uniform_hits / len(upper_ys)) < 0.75:
+                    continue
+                if find_moments_avatars(rgb, pane_x + 36.0, 58.0, float(yy - 44)):
+                    continue
+                # Confirm far-right cover avatar (`[eff_right_i - 92 .. eff_right_i - 16]`) straddling `yy`
+                av_x0 = max(int(pane_x + 100), eff_right_i - 92)
+                av_x1 = max(av_x0 + 20, eff_right_i - 16)
                 av_rows = 0
                 for ay in range(max(60, yy - 36), min(h - 8, yy + 24), 2):
-                    if sum(1 for ax in range(av_x0, av_x1, 3) if _margin_diff(ax, ay) >= 22) >= 8:
+                    if sum(1 for ax in range(av_x0, min(w, av_x1), 3) if _margin_diff(ax, ay) >= 22) >= 8:
                         av_rows += 1
                 if av_rows >= 14:
                     transition_y = float(yy + 8)
@@ -872,7 +925,9 @@ def _detect_cover_banner(
     if transition_y is None:
         return (None, None, None)
 
-    av_rect = Rect(max(pane_x + 80.0, float(w) - 82.0), transition_y - 44.0, 58.0, 58.0)
+    av_rect = Rect(
+        max(pane_x + 80.0, eff_right - 82.0), transition_y - 44.0, 58.0, 58.0
+    )
     nick_cands = [
         b
         for b in _merge_row_boxes(boxes)
@@ -1529,6 +1584,7 @@ def parse_timeline_or_details_frame(
     boxes: list[OCRTextBox],
     *,
     pane_x: float = 0.0,
+    pane_right: float | None = None,
     is_details: bool = False,
     at_bottom: bool = False,
     self_nickname: str | None = None,
@@ -1538,23 +1594,44 @@ def parse_timeline_or_details_frame(
     structured posts plus an optional `headless_tail` above the first avatar/hairline.
     """
     win_w, win_h = float(image_1x.width), float(image_1x.height)
-    pane_w = max(200.0, win_w - pane_x)
-    col_left, col_right = detect_moments_column_span(image_1x, pane_x, pane_w, boxes)
+    eff_right = min(win_w, float(pane_right)) if pane_right is not None else win_w
+    pane_w = max(200.0, eff_right - pane_x)
+    filtered_boxes = (
+        [b for b in boxes if b.rect.x < eff_right - 4.0]
+        if eff_right < win_w - 2.0
+        else boxes
+    )
+    col_left, col_right = detect_moments_column_span(
+        image_1x, pane_x, pane_w, filtered_boxes
+    )
 
     cover_bottom: float | None = None
     detected_self: str | None = None
     self_av_rect: Rect | None = None
     if not is_details:
         cover_bottom, detected_self, self_av_rect = _detect_cover_banner(
-            image_1x, boxes, pane_x, col_right
+            image_1x,
+            filtered_boxes,
+            pane_x,
+            col_right,
+            pane_right=eff_right,
         )
     eff_self = self_nickname or detected_self
-    min_y = max(76.0 if is_details else 54.0, (cover_bottom - 4.0) if cover_bottom is not None else 54.0)
+    min_y = max(
+        76.0 if is_details else 54.0,
+        (cover_bottom + 2.0) if cover_bottom is not None else 54.0,
+    )
     max_y = win_h - 6.0
 
     avatars = find_moments_avatars(image_1x, col_left, min_y, max_y)
-    dots_list = find_moments_dots_pills(image_1x, col_left, col_right, min_y, max_y, boxes=boxes)
-    hairlines = [] if is_details else find_horizontal_hairlines(image_1x, col_left, col_right, min_y, max_y)
+    dots_list = find_moments_dots_pills(
+        image_1x, col_left, col_right, min_y, max_y, boxes=filtered_boxes
+    )
+    hairlines = (
+        []
+        if is_details
+        else find_horizontal_hairlines(image_1x, col_left, col_right, min_y, max_y)
+    )
 
     if is_details:
         # `Details` (`详情`) displays a single Moment; exclude indented commenter avatars below `dots_rect`
@@ -1563,7 +1640,7 @@ def parse_timeline_or_details_frame(
         if main_avs:
             avatars = [main_avs[0]]
         elif dots_list:
-            det_hdr = locate_details_header_and_back(boxes, win_w)
+            det_hdr = locate_details_header_and_back(filtered_boxes, eff_right)
             top_y = (det_hdr[0].rect.bottom + 24.0) if det_hdr is not None else 96.0
             avatars = [Rect(col_left, top_y, 40.0, 40.0)]
         else:
@@ -1574,10 +1651,14 @@ def parse_timeline_or_details_frame(
         [a.y - 12.0 for a in avatars] + [hy for hy in hairlines],
         default=max_y,
     )
-    if not is_details and cover_bottom is None and first_boundary > min_y + 24.0:
+    if (
+        not is_details
+        and (cover_bottom is None or cover_bottom < 240.0)
+        and first_boundary > min_y + 24.0
+    ):
         tail_cand = _parse_post_slice(
             image_1x,
-            boxes,
+            filtered_boxes,
             col_left=col_left,
             col_right=col_right,
             y_top=min_y,
@@ -1587,13 +1668,18 @@ def parse_timeline_or_details_frame(
             bottom_complete=(bool(avatars) or bool(hairlines) or at_bottom),
             self_nickname=eff_self,
         )
+        has_footer_anchor = tail_cand is not None and (
+            tail_cand.dots_rect is not None
+            or bool(tail_cand.time)
+            or bool(tail_cand.likes)
+            or bool(tail_cand.comments)
+        )
         if tail_cand is not None and (
-            tail_cand.text
-            or tail_cand.time
-            or tail_cand.dots_rect is not None
-            or tail_cand.likes
-            or tail_cand.comments
-            or tail_cand.location
+            has_footer_anchor
+            or (
+                (cover_bottom is None or cover_bottom < 140.0)
+                and (bool(tail_cand.text) or bool(tail_cand.location))
+            )
         ):
             headless_tail = tail_cand
 
@@ -1614,7 +1700,7 @@ def parse_timeline_or_details_frame(
 
         parsed = _parse_post_slice(
             image_1x,
-            boxes,
+            filtered_boxes,
             col_left=col_left,
             col_right=col_right,
             y_top=y0,
@@ -1644,17 +1730,28 @@ def parse_details_overflow_comments(
     boxes: list[OCRTextBox],
     *,
     pane_x: float = 0.0,
+    pane_right: float | None = None,
     self_nickname: str | None = None,
 ) -> list[ParsedMomentComment]:
     """Parse comments from a scrolled `Details` viewport after `dots_rect` has scrolled above the header."""
     win_w, win_h = float(image_1x.width), float(image_1x.height)
-    pane_w = max(200.0, win_w - pane_x)
-    col_left, col_right = detect_moments_column_span(image_1x, pane_x, pane_w, boxes)
-    dots_list = find_moments_dots_pills(image_1x, col_left, col_right, 76.0, win_h - 6.0, boxes=boxes)
+    eff_right = min(win_w, float(pane_right)) if pane_right is not None else win_w
+    pane_w = max(200.0, eff_right - pane_x)
+    filtered_boxes = (
+        [b for b in boxes if b.rect.x < eff_right - 4.0]
+        if eff_right < win_w - 2.0
+        else boxes
+    )
+    col_left, col_right = detect_moments_column_span(
+        image_1x, pane_x, pane_w, filtered_boxes
+    )
+    dots_list = find_moments_dots_pills(
+        image_1x, col_left, col_right, 76.0, win_h - 6.0, boxes=filtered_boxes
+    )
     y0 = (dots_list[0].bottom + 4.0) if dots_list else 84.0
     _, cmts = _parse_interactions_block(
         image_1x,
-        boxes,
+        filtered_boxes,
         col_left,
         col_right,
         y0,

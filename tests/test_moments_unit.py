@@ -1927,6 +1927,724 @@ def test_single_post_album_no_duplicate_on_scrollbar_fade_no_false_emoji_and_thr
     assert pinned_targets == [(22875, 250)]
 
 
+def test_moments_self_profile_card_inplace_navigation_splitview_and_light_dots(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from conftest import make_dark_wechat_window
+    from wechat_mcp.moments_vision import (
+        ParsedMomentPost,
+        TimelineFrameParse,
+        find_moments_dots_pills,
+        parse_timeline_or_details_frame,
+    )
+
+    # 1. Light Mode 1x anti-aliased #576B95 steel-blue dots RGB(167,177,198) on #F7F7F7 pill
+    light_feed = Image.new("RGB", (600, 320), (255, 255, 255))
+    dl = ImageDraw.Draw(light_feed)
+    dl.rounded_rectangle((508, 190, 540, 209), radius=4, fill=(247, 247, 247))
+    dl.rectangle((518, 198, 520, 201), fill=(167, 177, 198))
+    dl.rectangle((527, 198, 529, 201), fill=(167, 177, 198))
+    pills_light = find_moments_dots_pills(light_feed, 36.0, 564.0, 60.0, 300.0)
+    assert len(pills_light) == 1
+    assert abs(pills_light[0].center[0] - 524.0) <= 4.0
+    assert abs(pills_light[0].center[1] - 199.5) <= 3.0
+
+    # 2. 4-pane 1332x687 docked split-view embedded Moments (pane_x=300, pane_right=884):
+    #    finds '••' pill at x=825 and fences out docked article OCR at x >= 900.
+    base_dark = make_dark_wechat_window(
+        width=884, height=687, nav_x=60, sidebar_x=300, header_y=52, composer_y=487
+    )
+    split_img = Image.new("RGB", (1332, 687), (25, 25, 25))
+    split_img.paste(base_dark, (0, 0))
+    ds = ImageDraw.Draw(split_img)
+    ds.rectangle((301, 0, 883, 686), fill=(25, 25, 25))
+    ds.rectangle((884, 0, 887, 686), fill=(74, 74, 76))
+    ds.rectangle((888, 0, 1331, 46), fill=(36, 36, 38))
+    ds.rectangle((888, 47, 1331, 686), fill=(242, 242, 244))
+    av_sp = _paint_avatar(split_img, 344, 120)
+    auth_sp = _box("Alice", av_sp.right + 12, 122, 54, 16)
+    _paint_steel_blue_box(split_img, auth_sp.rect)
+    _paint_dots_pill(split_img, 810, 210)
+    _paint_hairline(split_img, 348, 840, 250)
+
+    split_boxes = [
+        auth_sp,
+        _box("Moments post inside central pane", av_sp.right + 12, 154, 240, 16),
+        _box("15 mins ago", av_sp.right + 12, 210, 88, 15),
+        _box("Docked Web Article Noise", 930, 154, 220, 18),
+    ]
+    split_snap = make_snapshot(split_img, window_id=100, title="Weixin")
+    split_sess = MomentsSession(
+        22875, 100, "timeline", None, 100, 300.0, False, "none", None, False
+    )
+    eff_r = split_sess.effective_pane_right(split_snap)
+    assert abs(eff_r - 884.0) <= 2.0
+    parsed_split = parse_timeline_or_details_frame(
+        split_img, split_boxes, pane_x=300.0, pane_right=eff_r
+    )
+    assert len(parsed_split.posts) == 1
+    assert parsed_split.posts[0].dots_rect is not None
+    assert abs(parsed_split.posts[0].dots_rect.center[0] - 826.0) <= 8.0
+    assert "Docked Web Article Noise" not in parsed_split.posts[0].text
+
+    # 3. Bottom-clipped post (<10 chars, shared_title=None, dots_rect=None) matches full post
+    #    on next frame and is NOT prematurely consumed by already_counted before deferral.
+    p_clipped = ParsedMomentPost(
+        author="Bob",
+        text="Hi",
+        time="",
+        media_type="none",
+        media_count=0,
+        interactions_loaded=False,
+        card_top=520.0,
+        card_bottom=680.0,
+        bottom_complete=False,
+        shared_title=None,
+        dots_rect=None,
+    )
+    p_full = ParsedMomentPost(
+        author="Bob",
+        text="Hi there!",
+        time="5 mins ago",
+        media_type="link",
+        media_count=1,
+        interactions_loaded=True,
+        card_top=240.0,
+        card_bottom=440.0,
+        bottom_complete=True,
+        shared_title="Deep Tech Paper",
+        dots_rect=Rect(810.0, 410.0, 32.0, 20.0),
+    )
+    assert wf_mod._same_moment_identity(p_clipped, p_full, is_album=False) is True
+
+    frame0 = make_snapshot(Image.new("RGB", (888, 687), (25, 25, 25)), window_id=100, title="Weixin")
+    frame1_im = Image.new("RGB", (888, 687), (25, 25, 25))
+    ImageDraw.Draw(frame1_im).rectangle((340, 240, 760, 410), fill=(62, 62, 66))
+    frame1 = make_snapshot(frame1_im, window_id=100, title="Weixin")
+    step_state = {"idx": 0}
+    tl_sess = MomentsSession(
+        22875, 100, "timeline", None, 100, 300.0, False, "none", None, False
+    )
+    tl_sess.capture_host = lambda: frame1 if step_state["idx"] >= 1 else frame0  # type: ignore[method-assign]
+    monkeypatch.setattr(wf_mod, "target_window_context", _noop_ctx)
+    monkeypatch.setattr(
+        wf_mod,
+        "post_scroll",
+        lambda *_a: step_state.__setitem__("idx", step_state["idx"] + 1),
+    )
+    monkeypatch.setattr(wf_mod, "ocr_region_banded", lambda *_a, **_k: [])
+    monkeypatch.setattr(
+        wf_mod,
+        "parse_timeline_or_details_frame",
+        lambda snap_im, *_a, **_k: TimelineFrameParse(
+            posts=[p_clipped] if snap_im is frame0.image_1x else [p_full],
+            headless_tail=None,
+            cover_bottom=None,
+            self_nickname=None,
+            self_avatar_rect=None,
+        ),
+    )
+    monkeypatch.setattr(wf_mod.time, "sleep", lambda _s: None)
+    req_like = validate_interact_moment_arguments(
+        action="like", scope="timeline", author="Bob", confirm=False
+    )
+    _, located_post, in_det = wf_mod._locate_target_moment_for_interaction(
+        tl_sess, req_like, frame0, 1
+    )
+    assert in_det is False
+    assert located_post.dots_rect is not None
+    assert located_post.shared_title == "Deep Tech Paper"
+
+    # 4. open_moments_session(scope="self") when cover avatar opens 328x328 Self Profile Card
+    #    and navigates pre-existing standalone 'Moments' window in-place + '<' Back cleanup (zero Cmd+W!).
+    tl_img = Image.new("RGB", (600, 820), (25, 25, 25))
+    dt = ImageDraw.Draw(tl_img)
+    dt.rectangle((0, 0, 599, 240), fill=(58, 86, 128))
+    dt.rectangle((520, 200, 576, 256), fill=(210, 180, 140))
+    alb_img = Image.new("RGB", (600, 820), (28, 28, 30))
+    da = ImageDraw.Draw(alb_img)
+    da.rectangle((40, 120, 540, 240), fill=(68, 68, 72))
+
+    moments_win = {"window_id": 200, "title": "Moments", "bounds": Rect(100, 60, 600, 820)}
+    main_win = {"window_id": 100, "title": "Weixin", "bounds": Rect(0, 0, 888, 687)}
+    self_card_win = {"window_id": 350, "title": "", "layer": 0, "bounds": Rect(460, 220, 328, 328)}
+
+    nav_state = {"card_open": False, "in_album": False, "clicks": [], "keys": []}
+
+    monkeypatch.setattr(nav_mod, "activate_wechat", lambda: 22875)
+    monkeypatch.setattr(nav_mod, "find_main_wechat_window", lambda _p: main_win)
+    monkeypatch.setattr(
+        nav_mod,
+        "find_wechat_window_by_id",
+        lambda _p, wid: (
+            moments_win
+            if wid == 200
+            else (self_card_win if (wid == 350 and nav_state["card_open"]) else main_win)
+        ),
+    )
+    monkeypatch.setattr(
+        nav_mod,
+        "list_wechat_windows",
+        lambda _p: [main_win, moments_win],
+    )
+    monkeypatch.setattr(
+        nav_mod,
+        "list_wechat_overlay_windows",
+        lambda _p, **kw: (
+            [self_card_win]
+            if (nav_state["card_open"] and 350 not in kw.get("exclude_window_ids", set()))
+            else []
+        ),
+    )
+    monkeypatch.setattr(
+        nav_mod,
+        "_open_timeline_view",
+        lambda _p, _mw: (200, 0.0, True, None, False),
+    )
+    monkeypatch.setattr(
+        nav_mod,
+        "capture_window",
+        lambda w: (
+            make_snapshot(
+                alb_img if nav_state["in_album"] else tl_img,
+                bounds=moments_win["bounds"],
+                window_id=200,
+                title="Moments",
+            )
+            if int(w["window_id"]) == 200
+            else (
+                make_snapshot(
+                    Image.new("RGB", (328, 328), (36, 36, 38)),
+                    bounds=self_card_win["bounds"],
+                    window_id=350,
+                    title="",
+                )
+                if int(w["window_id"]) == 350
+                else make_snapshot(
+                    Image.new("RGB", (888, 687), (25, 25, 25)),
+                    bounds=main_win["bounds"],
+                    window_id=100,
+                    title="Weixin",
+                )
+            )
+        ),
+    )
+    monkeypatch.setattr(nav_mod, "get_upward_scroll_sign", lambda *_a: 1)
+    monkeypatch.setattr(
+        nav_mod,
+        "ocr_region_banded",
+        lambda s, *_a, **_k: (
+            [
+                _box("15 Jan.", 80, 140, 56, 16),
+                _box("My personal post", 180, 140, 160, 16),
+            ]
+            if (s.window_id == 200 and nav_state["in_album"])
+            else [_box("SelfUser", 440, 214, 70, 18)]
+        ),
+    )
+    monkeypatch.setattr(
+        nav_mod,
+        "ocr_region",
+        lambda s, *_a, **_k: (
+            [
+                _box("SelfUser", 92, 48, 86, 18),
+                _box("Weixin ID: self_id", 92, 74, 120, 14),
+                _box("Moments", 24, 180, 64, 16),
+            ]
+            if s.window_id == 350
+            else []
+        ),
+    )
+
+    def fake_nav_click(sx: float, sy: float) -> None:
+        nav_state["clicks"].append((sx, sy))
+        if not nav_state["card_open"] and sx >= 600.0:
+            nav_state["card_open"] = True
+        elif nav_state["card_open"] and self_card_win["bounds"].contains_point(sx, sy):
+            nav_state["card_open"] = False
+            nav_state["in_album"] = True
+        elif nav_state["in_album"] and abs(sx - (100.0 + 26.0)) <= 10.0:
+            nav_state["in_album"] = False
+
+    monkeypatch.setattr(nav_mod, "click_screen_point", fake_nav_click)
+    monkeypatch.setattr(
+        nav_mod,
+        "send_key_with_modifiers",
+        lambda k, m: nav_state["keys"].append((k, m)),
+    )
+    monkeypatch.setattr(nav_mod, "require_foreground_session", _noop_ctx)
+    monkeypatch.setattr(nav_mod, "target_window_context", _noop_ctx)
+    monkeypatch.setattr(nav_mod, "passive_click_context", _noop_ctx)
+    monkeypatch.setattr(nav_mod.time, "sleep", lambda _s: None)
+
+    self_sess = nav_mod.open_moments_session("self")
+    assert self_sess.host_wid == 200
+    assert self_sess.album_mode == "in_place_moments"
+    # Zero fallback clicks on main_win nav_rail (30, 68)!
+    assert all(not (abs(cx - 30.0) <= 5.0 and abs(cy - 68.0) <= 5.0) for cx, cy in nav_state["clicks"])
+
+    close_moments_session(self_sess)
+    assert nav_state["in_album"] is False
+    # Zero Cmd+W sent to standalone 'Moments' window!
+    assert nav_state["keys"] == []
+
+
+def test_nudge_post_for_interaction_skips_like_scroll_and_updates_headless_dots_on_comment_nudge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Frame 1: Top of timeline with cover banner (`y=0..280`) and Post 1 whose `dots_rect`
+    # sits at `y=605` (`bottom=625`: clearly visible for `like`, needs headroom for `comment`).
+    img1 = Image.new("RGB", (888, 687), (25, 25, 25))
+    col_l, col_r = detect_moments_column_span(img1, 300.0, 588.0, [])
+    _paint_rect(img1, Rect(300, 0, 588, 280), (140, 105, 80))
+    av1 = _paint_avatar(img1, col_l + 8, 318)
+    auth1 = _box("SkiPoster", av1.right + 12, 320, 80, 16)
+    _paint_steel_blue_box(img1, auth1.rect)
+    _paint_dots_pill(img1, col_r - 40, 605)
+    _paint_hairline(img1, col_l + 12, col_r - 12, 631)
+    snap1 = make_snapshot(img1, window_id=100, title="Weixin")
+    boxes1 = [auth1, _box("2 hour(s) ago", av1.right + 12, 607, 92, 14)]
+
+    parsed1 = parse_timeline_or_details_frame(
+        snap1.image_1x, boxes1, pane_x=300.0, pane_right=888.0
+    )
+    assert len(parsed1.posts) == 1
+    post1 = parsed1.posts[0]
+    assert post1.dots_rect is not None and abs(post1.dots_rect.y - 605.0) <= 4.0
+
+    # Frame 2: Scrolled down by ~256px — partially collapsed cover (`y=0..168`),
+    # Post 1's avatar scrolled behind cover while its `2 hour(s) ago` + `••` sit at `y=349`,
+    # followed by hairline at `y=375` and Post 2 below `y=390`.
+    img2 = Image.new("RGB", (888, 687), (25, 25, 25))
+    _paint_rect(img2, Rect(300, 0, 588, 168), (140, 105, 80))
+    _paint_dots_pill(img2, col_r - 40, 349)
+    _paint_hairline(img2, col_l + 12, col_r - 12, 375)
+    av2 = _paint_avatar(img2, col_l + 8, 396)
+    auth2 = _box("SecondPoster", av2.right + 12, 398, 96, 16)
+    _paint_steel_blue_box(img2, auth2.rect)
+    snap2 = make_snapshot(img2, window_id=100, title="Weixin")
+    boxes2 = [
+        _box("2 hour(s) ago", av1.right + 12, 351, 92, 14),
+        auth2,
+        _box("Dinner photos", av2.right + 12, 430, 110, 16),
+    ]
+
+    scroll_calls: list[int] = []
+    sess = MomentsSession(
+        pid=22875,
+        main_wid=100,
+        scope="timeline",
+        resolved_chat_name=None,
+        host_wid=100,
+        pane_x=300.0,
+        is_standalone=False,
+        album_mode="none",
+        orig_nav_slot=None,
+        switched_nav=False,
+    )
+    sess.capture_host = lambda: snap2  # type: ignore[method-assign]
+    monkeypatch.setattr(wf_mod, "target_window_context", _noop_ctx)
+    monkeypatch.setattr(wf_mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        wf_mod, "post_scroll", lambda _pt, units: scroll_calls.append(int(units))
+    )
+    monkeypatch.setattr(
+        wf_mod,
+        "ocr_region_banded",
+        lambda s, *_a, **_k: boxes1 if s is snap1 else boxes2,
+    )
+
+    # 1. `like`/`unlike` (`need_comment_headroom=False`): `dots_rect.bottom=625 <= 639` -> 0 scrolls!
+    ns_like, np_like = wf_mod._nudge_post_for_interaction(
+        sess, snap1, post1, 1, is_details=False, need_comment_headroom=False
+    )
+    assert ns_like is snap1
+    assert scroll_calls == []
+    assert np_like.dots_rect == post1.dots_rect
+
+    # 2. `comment` (`need_comment_headroom=True`): scrolls once and updates `dots_rect` to `y~349`
+    # (never leaving stale `y~605` paired with `snap2`!).
+    ns_cmt, np_cmt = wf_mod._nudge_post_for_interaction(
+        sess, snap1, post1, 1, is_details=False, need_comment_headroom=True
+    )
+    assert ns_cmt is snap2
+    assert len(scroll_calls) == 1
+    assert np_cmt.dots_rect is not None
+    assert abs(np_cmt.dots_rect.y - 349.0) <= 6.0
+
+
+def test_docked_rewind_calibration_traffic_light_immunity_3level_close_and_nudge_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. `rewind_moments_to_top` on `album_mode="docked_panel"` passes uncropped `main_wid`
+    #    bounds and `docked_rect`-translated `scroll_area` to `get_upward_scroll_sign`.
+    full_main = {"window_id": 100, "title": "Weixin", "bounds": Rect(200.0, 100.0, 1332.0, 687.0)}
+    dock_r = Rect(888.0, 0.0, 444.0, 687.0)
+    cropped_im = Image.new("RGB", (444, 687), (28, 28, 30))
+    ImageDraw.Draw(cropped_im).rectangle((0, 0, 443, 240), fill=(90, 110, 140))
+    cropped_snap = make_snapshot(
+        cropped_im,
+        bounds=Rect(200.0 + 888.0, 100.0, 444.0, 687.0),
+        window_id=100,
+        title="Weixin",
+    )
+    dock_sess = MomentsSession(
+        pid=22875,
+        main_wid=100,
+        scope="contact",
+        resolved_chat_name="Alice",
+        host_wid=100,
+        pane_x=0.0,
+        is_standalone=True,
+        album_mode="docked_panel",
+        orig_nav_slot=None,
+        switched_nav=False,
+        docked_rect=dock_r,
+    )
+    dock_sess.capture_host = lambda: cropped_snap  # type: ignore[method-assign]
+    cal_args: list[tuple[dict[str, object], Rect]] = []
+    monkeypatch.setattr(nav_mod, "find_wechat_window_by_id", lambda _p, wid: full_main if wid == 100 else None)
+    monkeypatch.setattr(nav_mod, "target_window_context", _noop_ctx)
+    monkeypatch.setattr(nav_mod, "ocr_region_banded", lambda *_a, **_k: [])
+    monkeypatch.setattr(
+        nav_mod,
+        "get_upward_scroll_sign",
+        lambda wi, sa: (cal_args.append((wi, sa)) or 1),
+    )
+    _, sign_out = nav_mod.rewind_moments_to_top(dock_sess)
+    assert sign_out == 1
+    assert len(cal_args) == 1
+    assert cal_args[0][0]["bounds"] == full_main["bounds"]
+    assert cal_args[0][1].x == 888.0 + 16.0
+
+    # 2. Traffic-light activation at `(14..68, 14..28)` on a background standalone `'Moments'`
+    #    window must NOT false-trigger `in_place_moments` in `_poll_opened_album_window`.
+    bg_tl = Image.new("RGB", (600, 820), (25, 25, 25))
+    ImageDraw.Draw(bg_tl).rectangle((0, 0, 599, 240), fill=(58, 86, 128))
+    ImageDraw.Draw(bg_tl).ellipse((14, 14, 26, 26), fill=(72, 72, 74))
+    ImageDraw.Draw(bg_tl).ellipse((34, 14, 46, 26), fill=(72, 72, 74))
+    ImageDraw.Draw(bg_tl).ellipse((54, 14, 66, 26), fill=(72, 72, 74))
+    fg_tl = bg_tl.copy()
+    ImageDraw.Draw(fg_tl).ellipse((14, 14, 26, 26), fill=(255, 95, 86))
+    ImageDraw.Draw(fg_tl).ellipse((34, 14, 46, 26), fill=(255, 189, 46))
+    ImageDraw.Draw(fg_tl).ellipse((54, 14, 66, 26), fill=(39, 201, 63))
+    m_win = {"window_id": 200, "title": "Moments", "bounds": Rect(100, 60, 600, 820)}
+    s_old = nav_mod._compute_aux_window_sigs(bg_tl, is_moments_win=True)
+    monkeypatch.setattr(nav_mod, "list_wechat_windows", lambda _p: [full_main, m_win])
+    monkeypatch.setattr(
+        nav_mod,
+        "capture_window",
+        lambda _w: make_snapshot(fg_tl, bounds=m_win["bounds"], window_id=200, title="Moments"),
+    )
+    monkeypatch.setattr(nav_mod.time, "sleep", lambda _s: None)
+    assert (
+        nav_mod._poll_opened_album_window(
+            22875, 100, {100, 200}, {200: s_old}, timeout=0.15
+        )
+        is None
+    )
+
+    # 3. `close_moments_session` unwinds 3-level `in_place_moments` stack (`Details -> My Pinned Posts -> Album -> Timeline`)
+    #    and unwinds `Details -> Album` on `docked_panel` without extra clicks once at Album root.
+    ip_depth = {"level": 3, "clicks": 0}
+    monkeypatch.setattr(nav_mod, "find_wechat_window_by_id", lambda _p, _w: m_win)
+    monkeypatch.setattr(nav_mod, "require_foreground_session", _noop_ctx)
+    monkeypatch.setattr(nav_mod, "passive_click_context", _noop_ctx)
+    monkeypatch.setattr(nav_mod, "is_live_wechat_pid", lambda _p: False)
+    monkeypatch.setattr(
+        nav_mod,
+        "ocr_region",
+        lambda *_a, **_k: (
+            [_box("<", 20.0, 56.0, 14.0, 18.0), _box("Details", 268.0, 56.0, 64.0, 18.0)]
+            if ip_depth["level"] == 3
+            else (
+                [_box("<", 20.0, 56.0, 14.0, 18.0), _box("My Pinned Posts", 230.0, 56.0, 140.0, 18.0)]
+                if ip_depth["level"] == 2
+                else []
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        nav_mod,
+        "click_screen_point",
+        lambda *_a: (
+            ip_depth.__setitem__("clicks", ip_depth["clicks"] + 1),
+            ip_depth.__setitem__("level", max(0, ip_depth["level"] - 1)),
+        ),
+    )
+    ip_sess = MomentsSession(
+        22875, 100, "self", "Self", 200, 0.0, True, "in_place_moments", None, False
+    )
+    close_moments_session(ip_sess)
+    assert ip_depth["clicks"] == 3 and ip_depth["level"] == 0
+
+    dp_depth = {"in_details": True, "clicks": 0}
+    dock_sess.capture_host = lambda: cropped_snap  # type: ignore[method-assign]
+    monkeypatch.setattr(
+        nav_mod,
+        "ocr_region",
+        lambda *_a, **_k: (
+            [_box("<", 20.0, 56.0, 14.0, 18.0), _box("Details", 190.0, 56.0, 64.0, 18.0)]
+            if dp_depth["in_details"]
+            else []
+        ),
+    )
+    monkeypatch.setattr(
+        nav_mod,
+        "click_screen_point",
+        lambda *_a: (
+            dp_depth.__setitem__("clicks", dp_depth["clicks"] + 1),
+            dp_depth.__setitem__("in_details", False),
+        ),
+    )
+    close_moments_session(dock_sess)
+    assert dp_depth["clicks"] == 1 and dp_depth["in_details"] is False
+
+    # 4. `_nudge_post_for_interaction` must NOT steal an upper post's `••` pill when
+    #    `expected_top >= tail_ceiling`, and must keep scrolling down on tall `Details`
+    #    (`prev_dots is None`) instead of prematurely rewinding.
+    tall_det0_im = Image.new("RGB", (800, 700), (25, 25, 25))
+    ImageDraw.Draw(tall_det0_im).rectangle((180, 140, 620, 480), fill=(92, 60, 52))
+    tall_det0 = make_snapshot(tall_det0_im, window_id=700, title="WeChat (Window)")
+    tall_det1_im = Image.new("RGB", (800, 700), (25, 25, 25))
+    ImageDraw.Draw(tall_det1_im).rectangle((180, 110, 620, 340), fill=(52, 82, 110))
+    tall_det1 = make_snapshot(tall_det1_im, window_id=700, title="WeChat (Window)")
+    tall_det2_im = Image.new("RGB", (800, 700), (25, 25, 25))
+    ImageDraw.Draw(tall_det2_im).rectangle((180, 96, 620, 210), fill=(72, 92, 62))
+    d_col_l, d_col_r = detect_moments_column_span(tall_det2_im, 0.0, 800.0, [])
+    _paint_dots_pill(tall_det2_im, d_col_r - 40, 420)
+    tall_det2 = make_snapshot(tall_det2_im, window_id=700, title="WeChat (Window)")
+    det_frames = [tall_det1, tall_det2]
+    det_scrolls: list[int] = []
+    det_sess = MomentsSession(22875, 100, "contact", "Alice", 700, 0.0, True, "new_window", None, False)
+    det_sess.capture_host = lambda: det_frames.pop(0) if det_frames else tall_det2  # type: ignore[method-assign]
+    monkeypatch.setattr(wf_mod, "target_window_context", _noop_ctx)
+    monkeypatch.setattr(wf_mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(wf_mod, "post_scroll", lambda _pt, u: det_scrolls.append(int(u)))
+    monkeypatch.setattr(wf_mod, "ocr_region_banded", lambda *_a, **_k: [])
+    init_det_post = ParsedMomentPost(
+        author="Alice",
+        text="9-photo grid",
+        time="",
+        media_type="image",
+        media_count=9,
+        interactions_loaded=False,
+        card_top=96.0,
+        card_bottom=694.0,
+        dots_rect=None,
+    )
+    _, out_det_post = wf_mod._nudge_post_for_interaction(
+        det_sess, tall_det0, init_det_post, 1, is_details=True, need_comment_headroom=False
+    )
+    assert all(u < 0 for u in det_scrolls) and len(det_scrolls) == 2
+    assert out_det_post.dots_rect is not None and abs(out_det_post.dots_rect.y - 420.0) <= 6.0
+
+    # Lower post (`expected_top >= tail_ceiling`) never steals upper post's `••` pill above `parsed.posts[0]`
+    upper_pill_im0 = Image.new("RGB", (888, 687), (25, 25, 25))
+    ImageDraw.Draw(upper_pill_im0).rectangle((360, 260, 760, 620), fill=(85, 65, 95))
+    upper_pill_snap0 = make_snapshot(upper_pill_im0, window_id=100, title="Weixin")
+
+    upper_pill_im1 = Image.new("RGB", (888, 687), (25, 25, 25))
+    t_col_l, t_col_r = detect_moments_column_span(upper_pill_im1, 300.0, 588.0, [])
+    _paint_dots_pill(upper_pill_im1, t_col_r - 40, 88)  # unrelated post's pill above `posts[0]`!
+    _paint_hairline(upper_pill_im1, t_col_l + 12, t_col_r - 12, 118)
+    av_mid = _paint_avatar(upper_pill_im1, t_col_l + 8, 140)
+    auth_mid = _box("OtherAuthor", av_mid.right + 12, 142, 90, 16)
+    _paint_steel_blue_box(upper_pill_im1, auth_mid.rect)
+    upper_pill_snap1 = make_snapshot(upper_pill_im1, window_id=100, title="Weixin")
+
+    tl_nudge_sess = MomentsSession(22875, 100, "timeline", None, 100, 300.0, False, "none", None, False)
+    tl_nudge_sess.capture_host = lambda: upper_pill_snap1  # type: ignore[method-assign]
+    monkeypatch.setattr(wf_mod, "ocr_region_banded", lambda *_a, **_k: [auth_mid])
+    low_target = ParsedMomentPost(
+        author="TargetBelow",
+        text="Tall post below",
+        time="",
+        media_type="image",
+        media_count=4,
+        interactions_loaded=False,
+        card_top=600.0,
+        card_bottom=681.0,
+        dots_rect=None,
+    )
+    _, out_low = wf_mod._nudge_post_for_interaction(
+        tl_nudge_sess, upper_pill_snap0, low_target, 1, is_details=False, need_comment_headroom=False
+    )
+    assert out_low.dots_rect is None
+
+    # 5. `open_moments_session("self")`: if cover-avatar Self Profile Card fails with
+    #    `moments_open_failed`, falls through cleanly to top-left `nav_rail` self-avatar fallback.
+    cover_tl_im = Image.new("RGB", (600, 820), (25, 25, 25))
+    ImageDraw.Draw(cover_tl_im).rectangle((0, 0, 599, 240), fill=(58, 86, 128))
+    ImageDraw.Draw(cover_tl_im).rectangle((520, 200, 576, 256), fill=(210, 180, 140))
+    fb_alb_win = {"window_id": 880, "title": "WeChat (Window)", "bounds": Rect(120, 80, 620, 800)}
+    fb_card1 = {"window_id": 360, "title": "", "layer": 3, "bounds": Rect(450, 210, 320, 320)}
+    fb_card2 = {"window_id": 361, "title": "", "layer": 3, "bounds": Rect(240, 120, 320, 320)}
+    fb_state = {"calls": 0, "cover_clicked": False, "nav_clicked": False}
+    monkeypatch.setattr(nav_mod, "activate_wechat", lambda: 22875)
+    monkeypatch.setattr(nav_mod, "find_main_wechat_window", lambda _p: full_main)
+    monkeypatch.setattr(
+        nav_mod,
+        "find_wechat_window_by_id",
+        lambda _p, wid: {
+            100: full_main,
+            200: m_win,
+            360: fb_card1,
+            361: fb_card2,
+            880: fb_alb_win,
+        }.get(int(wid)),
+    )
+    monkeypatch.setattr(nav_mod, "_open_timeline_view", lambda _p, _m: (200, 0.0, True, None, False))
+    monkeypatch.setattr(
+        nav_mod,
+        "rewind_moments_to_top",
+        lambda _s: (make_snapshot(cover_tl_im, bounds=m_win["bounds"], window_id=200, title="Moments"), 1),
+    )
+    monkeypatch.setattr(nav_mod, "ocr_region_banded", lambda *_a, **_k: [_box("SelfNick", 430, 214, 72, 18)])
+    monkeypatch.setattr(
+        nav_mod,
+        "list_wechat_overlay_windows",
+        lambda _p, **kw: [
+            w
+            for wid, w, flag in ((360, fb_card1, fb_state["cover_clicked"]), (361, fb_card2, fb_state["nav_clicked"]))
+            if flag and wid not in kw.get("exclude_window_ids", set())
+        ],
+    )
+    monkeypatch.setattr(
+        nav_mod,
+        "capture_window",
+        lambda w: make_snapshot(
+            Image.new("RGB", (int(w["bounds"].width), int(w["bounds"].height)), (36, 36, 38)),
+            bounds=w["bounds"],
+            window_id=int(w["window_id"]),
+            title=w.get("title", ""),
+        ),
+    )
+    monkeypatch.setattr(
+        nav_mod,
+        "ocr_region",
+        lambda *_a, **_k: [
+            _box("SelfNick", 90, 46, 80, 18),
+            _box("Weixin ID: self_wx", 90, 72, 120, 14),
+            _box("Moments", 24, 180, 64, 16),
+        ],
+    )
+    monkeypatch.setattr(
+        nav_mod,
+        "click_screen_point",
+        lambda sx, _sy: fb_state.__setitem__(
+            "cover_clicked" if sx >= 500.0 else "nav_clicked", True
+        ),
+    )
+    monkeypatch.setattr(nav_mod, "press_escape", lambda: None)
+
+    def fake_click_moments_row(*_a, **_kw):
+        fb_state["calls"] += 1
+        if fb_state["calls"] == 1:
+            raise MomentsError("moments_open_failed", "first card dismissed")
+        return (fb_alb_win, "new_window")
+
+    monkeypatch.setattr(nav_mod, "_click_moments_row_and_wait_album", fake_click_moments_row)
+    fb_sess = nav_mod.open_moments_session("self")
+    assert fb_state["calls"] == 2
+    assert fb_sess.host_wid == 880 and fb_sess.album_mode == "new_window"
+
+    # 6. `get_type_hints(_compute_aux_window_sigs)` resolves `Image.Image`, and
+    #    `_nudge_post_for_interaction` rewinds (instead of wiping `dots_rect`) when a high-gain
+    #    comment-headroom scroll overshoots an already-found `dots_rect` off the top edge
+    #    (both on Timeline with residual `headless_tail` comments and on `is_details=True`).
+    import typing
+
+    assert "image_1x" in typing.get_type_hints(nav_mod._compute_aux_window_sigs)
+
+    ov_det0_im = Image.new("RGB", (800, 700), (25, 25, 25))
+    ImageDraw.Draw(ov_det0_im).rectangle((180, 140, 620, 480), fill=(92, 60, 52))
+    _paint_dots_pill(ov_det0_im, d_col_r - 40, 590)
+    ov_det0 = make_snapshot(ov_det0_im, window_id=700, title="WeChat (Window)")
+    ov_det_overshot_im = Image.new("RGB", (800, 700), (25, 25, 25))
+    ImageDraw.Draw(ov_det_overshot_im).rectangle((180, 96, 620, 320), fill=(52, 82, 110))
+    ov_det_overshot = make_snapshot(ov_det_overshot_im, window_id=700, title="WeChat (Window)")
+
+    ov_frames = [ov_det_overshot, ov_det0]
+    ov_scrolls: list[int] = []
+    ov_sess = MomentsSession(22875, 100, "contact", "Alice", 700, 0.0, True, "new_window", None, False)
+    ov_sess.capture_host = lambda: ov_frames.pop(0) if ov_frames else ov_det0  # type: ignore[method-assign]
+    monkeypatch.setattr(wf_mod, "post_scroll", lambda _pt, u: ov_scrolls.append(int(u)))
+    monkeypatch.setattr(wf_mod, "ocr_region_banded", lambda *_a, **_k: [])
+    ov_post0 = ParsedMomentPost(
+        author="Alice",
+        text="Comment headroom post",
+        time="1 hour ago",
+        media_type="image",
+        media_count=1,
+        interactions_loaded=True,
+        card_top=120.0,
+        card_bottom=660.0,
+        dots_rect=Rect(d_col_r - 40.0, 590.0, 31.0, 20.0),
+    )
+    _, ov_out = wf_mod._nudge_post_for_interaction(
+        ov_sess, ov_det0, ov_post0, 1, is_details=True, need_comment_headroom=True
+    )
+    assert len(ov_scrolls) == 2 and ov_scrolls[0] < 0 and ov_scrolls[1] > 0
+    assert ov_out.dots_rect is not None and abs(ov_out.dots_rect.y - 590.0) <= 6.0
+
+    # Timeline post with visible `dots_rect` (`y=160`) and long uncompleted comments below:
+    # caps `need_down_px` by `dots_rect.y - 84 = 76` AND rewinds if high-gain scroll overshoots
+    # `dots_rect` above `min_y` leaving only residual `headless_tail` comments (`dots_rect=None`).
+    tl_ov0_im = Image.new("RGB", (888, 687), (25, 25, 25))
+    av_tl = _paint_avatar(tl_ov0_im, t_col_l + 8, 92)
+    auth_tl = _box("LongThreadAuthor", av_tl.right + 12, 94, 120, 16)
+    _paint_steel_blue_box(tl_ov0_im, auth_tl.rect)
+    _paint_dots_pill(tl_ov0_im, t_col_r - 40, 160)
+    tl_ov0 = make_snapshot(tl_ov0_im, window_id=100, title="Weixin")
+
+    tl_ov1_im = Image.new("RGB", (888, 687), (25, 25, 25))
+    ImageDraw.Draw(tl_ov1_im).rectangle((380, 120, 810, 620), fill=(36, 36, 40))
+    cmt_only_a = _box("Commenter", av_tl.right + 16, 150, 74, 16)
+    _paint_steel_blue_box(tl_ov1_im, cmt_only_a.rect)
+    cmt_only_b = _box(": Residual comment after overshoot", av_tl.right + 92, 150, 210, 16)
+    tl_ov1 = make_snapshot(tl_ov1_im, window_id=100, title="Weixin")
+
+    tl_ov_frames = [tl_ov1, tl_ov0]
+    tl_ov_scrolls: list[int] = []
+    tl_ov_sess = MomentsSession(22875, 100, "timeline", None, 100, 300.0, False, "none", None, False)
+    tl_ov_sess.capture_host = lambda: tl_ov_frames.pop(0) if tl_ov_frames else tl_ov0  # type: ignore[method-assign]
+    monkeypatch.setattr(wf_mod, "post_scroll", lambda _pt, u: tl_ov_scrolls.append(int(u)))
+    monkeypatch.setattr(
+        wf_mod,
+        "ocr_region_banded",
+        lambda s, *_a, **_k: (
+            [auth_tl, _box("10 min ago", av_tl.right + 12, 162, 82, 14)]
+            if s is tl_ov0
+            else [cmt_only_a, cmt_only_b]
+        ),
+    )
+    tl_ov_post0 = ParsedMomentPost(
+        author="LongThreadAuthor",
+        text="",
+        time="10 min ago",
+        media_type="text",
+        media_count=0,
+        interactions_loaded=False,
+        card_top=88.0,
+        card_bottom=681.0,
+        bottom_complete=False,
+        dots_rect=Rect(t_col_r - 40.0, 160.0, 31.0, 20.0),
+    )
+    _, tl_ov_out = wf_mod._nudge_post_for_interaction(
+        tl_ov_sess, tl_ov0, tl_ov_post0, 1, is_details=False, need_comment_headroom=True
+    )
+    assert len(tl_ov_scrolls) == 2 and tl_ov_scrolls[0] < 0 and tl_ov_scrolls[1] > 0
+    assert tl_ov_out.dots_rect is not None and abs(tl_ov_out.dots_rect.y - 160.0) <= 6.0
+
+
+
+
+
+
+
+
+
 
 
 

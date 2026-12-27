@@ -26,6 +26,7 @@ from .moments_vision import (
     _lines_fuzzy_same,
     detect_moments_column_span,
     find_delete_comment_boxes,
+    find_moments_dots_pills,
     has_delete_comment_prompt,
     locate_inline_comment_composer,
     match_target_comment,
@@ -81,8 +82,9 @@ class _SeenPostTrack:
 
 def _scroll_region_for_session(session: MomentsSession, snap: WindowSnapshot) -> Rect:
     x0 = session.pane_x + 12.0
+    p_right = session.effective_pane_right(snap)
     # Exclude the rightmost 36pt so transient macOS overlay scrollbars never pollute stationary checks
-    w = max(160.0, snap.bounds.width - x0 - 36.0)
+    w = max(160.0, p_right - x0 - 36.0)
     return Rect(x0, 84.0, w, max(180.0, snap.bounds.height - 96.0))
 
 
@@ -111,6 +113,7 @@ def _core_text_key(s: str) -> str:
 def _same_moment_identity(a: ParsedMomentPost, b: ParsedMomentPost, *, is_album: bool) -> bool:
     if a.author != b.author or a.author_is_emoji != b.author_is_emoji:
         return False
+    partial = (not is_album) and ((not a.bottom_complete) or (not b.bottom_complete))
     ca = _core_text_key(a.text)
     cb = _core_text_key(b.text)
     sa = _core_text_key(a.shared_title or "")
@@ -129,19 +132,39 @@ def _same_moment_identity(a: ParsedMomentPost, b: ParsedMomentPost, *, is_album:
                 and b.visual_sig
             ):
                 return signatures_match(a.visual_sig, b.visual_sig, max_mean_diff=12.0, max_channel_diff=52)
-            return False
-        if ca == cb or (min(len(ca), len(cb)) >= 10 and (ca.startswith(cb[:14]) or cb.startswith(ca[:14]))):
+            if (
+                partial
+                and (
+                    (not ca and not a.bottom_complete and (a.card_bottom - a.card_top) <= 72.0)
+                    or (not cb and not b.bottom_complete and (b.card_bottom - b.card_top) <= 72.0)
+                )
+            ):
+                text_matched = True
+            else:
+                return False
+        elif ca == cb or (min(len(ca), len(cb)) >= 10 and (ca.startswith(cb[:14]) or cb.startswith(ca[:14]))):
             text_matched = True
         elif min(len(ca), len(cb)) >= 8 and SequenceMatcher(None, ca, cb).ratio() >= 0.86:
+            text_matched = True
+        elif partial and min(len(ca), len(cb)) >= 2 and (
+            (not a.bottom_complete and len(ca) <= len(cb) and cb.startswith(ca))
+            or (not b.bottom_complete and len(cb) <= len(ca) and ca.startswith(cb))
+        ):
             text_matched = True
         else:
             return False
     if sa or sb:
         if not sa or not sb:
+            if not (
+                partial
+                and text_matched
+                and ((not sa and not a.bottom_complete) or (not sb and not b.bottom_complete))
+            ):
+                return False
+        elif sa != sb and not (min(len(sa), len(sb)) >= 8 and SequenceMatcher(None, sa, sb).ratio() >= 0.86):
             return False
-        if sa != sb and not (min(len(sa), len(sb)) >= 8 and SequenceMatcher(None, sa, sb).ratio() >= 0.86):
-            return False
-        text_matched = True
+        else:
+            text_matched = True
     if not is_album and not text_matched and a.time and b.time and a.time.casefold() != b.time.casefold():
         return False
     if not ca and not sa and a.visual_sig and b.visual_sig:
@@ -283,12 +306,14 @@ def _read_timeline_moments(
             float(target_total),
             f"Scanning Moments timeline ({len(collected)}/{target_total} posts, {step} scrolls)...",
         )
-        pane_rect = Rect(session.pane_x, 0.0, snap.bounds.width - session.pane_x, snap.bounds.height)
+        p_right = session.effective_pane_right(snap)
+        pane_rect = session.effective_pane_rect(snap)
         boxes = ocr_region_banded(snap, pane_rect)
         parsed = parse_timeline_or_details_frame(
             snap.image_1x,
             boxes,
             pane_x=session.pane_x,
+            pane_right=p_right,
             is_details=False,
             at_bottom=at_bottom,
             self_nickname=session.self_nickname,
@@ -315,13 +340,15 @@ def _read_timeline_moments(
                 click_screen_point(*snap.rect_to_screen_center(ft_cand.full_text_rect))
             time.sleep(0.28)
             snap = session.capture_host()
+            p_right = session.effective_pane_right(snap)
             boxes = ocr_region_banded(
-                snap, Rect(session.pane_x, 0.0, snap.bounds.width - session.pane_x, snap.bounds.height)
+                snap, session.effective_pane_rect(snap)
             )
             parsed = parse_timeline_or_details_frame(
                 snap.image_1x,
                 boxes,
                 pane_x=session.pane_x,
+                pane_right=p_right,
                 is_details=False,
                 at_bottom=at_bottom,
                 self_nickname=session.self_nickname,
@@ -343,6 +370,10 @@ def _read_timeline_moments(
                 ),
                 None,
             )
+            top_tail_ceiling = min(
+                160.0,
+                (parsed.posts[0].card_top - 8.0) if parsed.posts else 160.0,
+            )
             if hit_idx is not None:
                 # `pending_post` still has its avatar on screen at `parsed.posts[hit_idx]`,
                 # so `parsed.posts[hit_idx]` already has unclipped top lines plus fuller bottom content.
@@ -351,7 +382,7 @@ def _read_timeline_moments(
                 pending_post = None
             elif (
                 parsed.headless_tail is not None
-                and pending_post.card_top < 84.0
+                and pending_post.card_top < top_tail_ceiling
                 and not any(
                     tr.y_bot >= parsed.headless_tail.card_top + 16.0
                     for tr in seen_tracks
@@ -641,54 +672,278 @@ def _nudge_post_for_interaction(
     up_sign: int,
     *,
     is_details: bool,
+    need_comment_headroom: bool = True,
 ) -> tuple[WindowSnapshot, ParsedMomentPost]:
     """
-    Ensure the matched post's `dots_rect` and comments block sit cleanly inside the
-    viewport with `>= 155pt` headroom below `dots_rect` for the inline Comment box.
+    Ensure the matched post's `dots_rect` (and comments block when commenting) sits
+    cleanly inside the viewport without leaving `dots_rect` on stale pre-scroll rows.
     """
     cur_snap = snap
     cur_post = post
+    bottom_margin = 155.0 if need_comment_headroom else 48.0
+    target_offset = 190.0 if need_comment_headroom else 76.0
     for _ in range(3):
         need_down_px = 0.0
         if cur_post.dots_rect is None:
             need_down_px = max(140.0, cur_snap.bounds.height * 0.34)
-        elif cur_post.dots_rect.bottom > cur_snap.bounds.height - 155.0:
-            need_down_px = cur_post.dots_rect.bottom - (cur_snap.bounds.height - 190.0)
-        elif not cur_post.bottom_complete and cur_post.card_bottom >= cur_snap.bounds.height - 12.0:
+        elif cur_post.dots_rect.bottom > cur_snap.bounds.height - bottom_margin:
+            need_down_px = cur_post.dots_rect.bottom - (
+                cur_snap.bounds.height - target_offset
+            )
+        elif (
+            need_comment_headroom
+            and not cur_post.bottom_complete
+            and cur_post.card_bottom >= cur_snap.bounds.height - 12.0
+        ):
             need_down_px = 140.0
+
+        if cur_post.dots_rect is not None:
+            max_safe_down = max(
+                0.0, cur_post.dots_rect.y - (96.0 if is_details else 84.0)
+            )
+            need_down_px = min(need_down_px, max_safe_down)
 
         if need_down_px <= 16.0:
             break
-        units = compute_scroll_lines(min(260.0, max(72.0, need_down_px)), min_lines=2, max_lines=20)
+        scroll_px = min(260.0, max(72.0, need_down_px))
+        if cur_post.dots_rect is not None:
+            scroll_px = min(
+                scroll_px,
+                max(24.0, cur_post.dots_rect.y - (96.0 if is_details else 84.0)),
+            )
+        elif not is_details and cur_post.card_top < 210.0:
+            scroll_px = min(scroll_px, max(96.0, cur_snap.bounds.height * 0.26))
+        sr = _scroll_region_for_session(session, cur_snap)
+        prev_prof = compute_row_profile(cur_snap.image_1x, sr)
+        prev_sig = compute_region_signature(cur_snap.image_1x, sr, grid_size=(48, 48))
+        units = compute_scroll_lines(scroll_px, min_lines=2, max_lines=20)
         with target_window_context(session.pid, session.host_wid):
             post_scroll(_scroll_cursor_for_session(session, cur_snap), -up_sign * units)
         time.sleep(0.24)
         next_snap = session.capture_host()
-        pane_r = Rect(session.pane_x, 0.0, next_snap.bounds.width - session.pane_x, next_snap.bounds.height)
+        next_sr = _scroll_region_for_session(session, next_snap)
+        shift_dy = estimate_vertical_shift(
+            prev_prof,
+            compute_row_profile(next_snap.image_1x, next_sr),
+            max_shift_ratio=0.72,
+        )
+        next_sig = compute_region_signature(next_snap.image_1x, next_sr, grid_size=(48, 48))
+        if _is_scroll_stationary(prev_sig, next_sig, shift_dy):
+            cur_snap = next_snap
+            break
+        eff_dy = float(shift_dy) if shift_dy < 0 else -scroll_px
+        expected_top = cur_post.card_top + eff_dy
+        p_right = session.effective_pane_right(next_snap)
+        pane_r = session.effective_pane_rect(next_snap)
+        next_boxes = ocr_region_banded(next_snap, pane_r)
         parsed = parse_timeline_or_details_frame(
             next_snap.image_1x,
-            ocr_region_banded(next_snap, pane_r),
+            next_boxes,
             pane_x=session.pane_x,
+            pane_right=p_right,
             is_details=is_details,
             at_bottom=is_details,
             self_nickname=session.self_nickname,
         )
-        cur_snap = next_snap
-        if is_details and parsed.posts:
-            cur_post = merge_headless_tail_into_post(cur_post, parsed.posts[0])
-            cur_post.dots_rect = parsed.posts[0].dots_rect or cur_post.dots_rect
-            cur_post.comments = parsed.posts[0].comments or cur_post.comments
-        else:
-            hit = next(
-                (p for p in parsed.posts if _same_moment_identity(cur_post, p, is_album=False)),
+        prev_dots = cur_post.dots_rect
+
+        def _rewind_overshot() -> None:
+            nonlocal cur_snap, cur_post
+            with target_window_context(session.pid, session.host_wid):
+                post_scroll(
+                    _scroll_cursor_for_session(session, next_snap),
+                    up_sign * units,
+                )
+            time.sleep(0.24)
+            rev_snap = session.capture_host()
+            rev_right = session.effective_pane_right(rev_snap)
+            rev_boxes = ocr_region_banded(
+                rev_snap, session.effective_pane_rect(rev_snap)
+            )
+            rev_parsed = parse_timeline_or_details_frame(
+                rev_snap.image_1x,
+                rev_boxes,
+                pane_x=session.pane_x,
+                pane_right=rev_right,
+                is_details=is_details,
+                at_bottom=is_details,
+                self_nickname=session.self_nickname,
+            )
+            cur_snap = rev_snap
+            if is_details and rev_parsed.posts:
+                cur_post = merge_headless_tail_into_post(cur_post, rev_parsed.posts[0])
+                cur_post.dots_rect = rev_parsed.posts[0].dots_rect or prev_dots
+                cur_post.comments = rev_parsed.posts[0].comments or cur_post.comments
+                return
+            rev_hit = next(
+                (
+                    p
+                    for p in rev_parsed.posts
+                    if _same_moment_identity(cur_post, p, is_album=False)
+                ),
                 None,
             )
+            if rev_hit is not None:
+                cur_post = rev_hit
+            elif (
+                rev_parsed.headless_tail is not None
+                and rev_parsed.headless_tail.dots_rect is not None
+            ):
+                cur_post = merge_headless_tail_into_post(
+                    cur_post, rev_parsed.headless_tail
+                )
+                cur_post.dots_rect = rev_parsed.headless_tail.dots_rect
+
+        if is_details:
+            if parsed.posts and (
+                parsed.posts[0].dots_rect is not None or prev_dots is None
+            ):
+                cur_snap = next_snap
+                cur_post = merge_headless_tail_into_post(cur_post, parsed.posts[0])
+                cur_post.dots_rect = parsed.posts[0].dots_rect
+                cur_post.comments = parsed.posts[0].comments or cur_post.comments
+            else:
+                col_l, col_r = detect_moments_column_span(
+                    next_snap.image_1x,
+                    session.pane_x,
+                    max(200.0, p_right - session.pane_x),
+                    next_boxes,
+                )
+                det_pills = find_moments_dots_pills(
+                    next_snap.image_1x,
+                    col_l,
+                    col_r,
+                    76.0,
+                    max(96.0, next_snap.bounds.height - 6.0),
+                    boxes=next_boxes,
+                )
+                if det_pills:
+                    if parsed.posts:
+                        cur_post = merge_headless_tail_into_post(
+                            cur_post, parsed.posts[0]
+                        )
+                        cur_post.comments = (
+                            parsed.posts[0].comments or cur_post.comments
+                        )
+                    cur_snap = next_snap
+                    cur_post.card_top = expected_top
+                    cur_post.card_bottom += eff_dy
+                    cur_post.dots_rect = det_pills[0]
+                elif prev_dots is None:
+                    cur_snap = next_snap
+                    cur_post.card_top = expected_top
+                    cur_post.card_bottom += eff_dy
+                    cur_post.dots_rect = None
+                else:
+                    _rewind_overshot()
+                    break
+        else:
+            id_hits = [
+                p
+                for p in parsed.posts
+                if _same_moment_identity(cur_post, p, is_album=False)
+            ]
+            hit = (
+                min(id_hits, key=lambda p: abs(p.card_top - expected_top))
+                if id_hits
+                else None
+            )
+            if hit is None:
+                pos_hits = [
+                    p
+                    for p in parsed.posts
+                    if p.author == cur_post.author
+                    and p.author_is_emoji == cur_post.author_is_emoji
+                    and abs(p.card_top - expected_top) <= 68.0
+                ]
+                if pos_hits:
+                    hit = min(pos_hits, key=lambda p: abs(p.card_top - expected_top))
+            tail_ceiling = (
+                (parsed.posts[0].card_top - 8.0)
+                if parsed.posts
+                else max(240.0, next_snap.bounds.height * 0.45)
+            )
             if hit is not None:
+                if not hit.text and cur_post.text:
+                    hit.text = cur_post.text
                 cur_post = hit
-            elif parsed.headless_tail is not None:
+                cur_snap = next_snap
+            elif (
+                parsed.headless_tail is not None
+                and expected_top < tail_ceiling
+                and (parsed.headless_tail.dots_rect is not None or prev_dots is None)
+            ):
                 cur_post = merge_headless_tail_into_post(cur_post, parsed.headless_tail)
-                cur_post.dots_rect = parsed.headless_tail.dots_rect or cur_post.dots_rect
+                cur_post.dots_rect = parsed.headless_tail.dots_rect
                 cur_post.comments = parsed.headless_tail.comments or cur_post.comments
+                cur_post.card_top = expected_top
+                cur_snap = next_snap
+            elif expected_top < tail_ceiling:
+                col_l, col_r = detect_moments_column_span(
+                    next_snap.image_1x,
+                    session.pane_x,
+                    max(200.0, p_right - session.pane_x),
+                    next_boxes,
+                )
+                upper_pills = find_moments_dots_pills(
+                    next_snap.image_1x,
+                    col_l,
+                    col_r,
+                    54.0,
+                    max(76.0, tail_ceiling + 8.0),
+                    boxes=next_boxes,
+                )
+                if upper_pills:
+                    if parsed.headless_tail is not None:
+                        cur_post = merge_headless_tail_into_post(
+                            cur_post, parsed.headless_tail
+                        )
+                        cur_post.comments = (
+                            parsed.headless_tail.comments or cur_post.comments
+                        )
+                    cur_post.dots_rect = upper_pills[0]
+                    cur_post.card_top = expected_top
+                    cur_snap = next_snap
+                elif prev_dots is None:
+                    # Tall post whose `dots_rect` has not entered the viewport yet
+                    cur_post.card_top = expected_top
+                    cur_post.card_bottom += eff_dy
+                    cur_snap = next_snap
+                else:
+                    _rewind_overshot()
+                    break
+            elif prev_dots is not None and shift_dy < 0:
+                col_l, col_r = detect_moments_column_span(
+                    next_snap.image_1x,
+                    session.pane_x,
+                    max(200.0, p_right - session.pane_x),
+                    next_boxes,
+                )
+                exp_dy = prev_dots.y + float(shift_dy)
+                near_pills = [
+                    d
+                    for d in find_moments_dots_pills(
+                        next_snap.image_1x,
+                        col_l,
+                        col_r,
+                        max(54.0, exp_dy - 40.0),
+                        min(next_snap.bounds.height - 6.0, exp_dy + 60.0),
+                        boxes=next_boxes,
+                    )
+                    if d.y >= tail_ceiling - 4.0
+                ]
+                cur_post.dots_rect = (
+                    min(near_pills, key=lambda d: abs(d.y - exp_dy))
+                    if near_pills
+                    else Rect(prev_dots.x, max(54.0, exp_dy), prev_dots.width, prev_dots.height)
+                )
+                cur_post.card_top = expected_top
+                cur_snap = next_snap
+            else:
+                cur_post.card_top = expected_top
+                cur_post.card_bottom += eff_dy
+                cur_post.dots_rect = None
+                cur_snap = next_snap
 
     return (cur_snap, cur_post)
 
@@ -712,11 +967,13 @@ def _locate_target_moment_for_interaction(
         counted_tracks: list[_SeenPostTrack] = []
         for step in range(max_scrolls + 1):
             check_cancelled()
-            pane_r = Rect(session.pane_x, 0.0, snap.bounds.width - session.pane_x, snap.bounds.height)
+            p_right = session.effective_pane_right(snap)
+            pane_r = session.effective_pane_rect(snap)
             parsed = parse_timeline_or_details_frame(
                 snap.image_1x,
                 ocr_region_banded(snap, pane_r),
                 pane_x=session.pane_x,
+                pane_right=p_right,
                 is_details=False,
                 at_bottom=(stationary >= 2),
                 self_nickname=session.self_nickname,
@@ -740,13 +997,17 @@ def _locate_target_moment_for_interaction(
                     ),
                     None,
                 )
+                top_tail_ceiling = min(
+                    160.0,
+                    (parsed.posts[0].card_top - 8.0) if parsed.posts else 160.0,
+                )
                 if hit_idx is not None:
                     if not parsed.posts[hit_idx].text and pending.text:
                         parsed.posts[hit_idx].text = pending.text
                     pending = None
                 elif (
                     parsed.headless_tail is not None
-                    and pending.card_top < 84.0
+                    and pending.card_top < top_tail_ceiling
                     and not any(
                         tr.y_bot >= parsed.headless_tail.card_top + 16.0
                         for tr in seen_tracks
@@ -781,10 +1042,27 @@ def _locate_target_moment_for_interaction(
                     for ct in counted_tracks
                 )
                 if not already_counted and moment_matches_filter(cand, query=req.query, author=req.author):
+                    if (
+                        not cand.bottom_complete
+                        and cand.dots_rect is None
+                        and stationary < 2
+                        and step < max_scrolls
+                    ):
+                        pending = cand
+                        break
                     matches += 1
                     counted_tracks.append(_SeenPostTrack(cand.card_top, cand.card_bottom, cand))
                     if matches == req.occurrence:
-                        ns, np = _nudge_post_for_interaction(session, snap, cand, up_sign, is_details=False)
+                        ns, np = _nudge_post_for_interaction(
+                            session,
+                            snap,
+                            cand,
+                            up_sign,
+                            is_details=False,
+                            need_comment_headroom=(
+                                req.action in ("comment", "reply_comment")
+                            ),
+                        )
                         return (ns, np, False)
                 if cand.bottom_complete or stationary >= 2:
                     seen_tracks.append(_SeenPostTrack(cand.card_top, cand.card_bottom, cand))
@@ -878,7 +1156,14 @@ def _locate_target_moment_for_interaction(
                                 session, det_snap, item, up_sign, scroll_comments=need_scroll_cmts, stop_when=stop_cb
                             )
                             if req.action in ("like", "unlike", "comment"):
-                                ns, np = _nudge_post_for_interaction(session, live_det_snap, det_post, up_sign, is_details=True)
+                                ns, np = _nudge_post_for_interaction(
+                                    session,
+                                    live_det_snap,
+                                    det_post,
+                                    up_sign,
+                                    is_details=True,
+                                    need_comment_headroom=(req.action == "comment"),
+                                )
                                 return (ns, np, True)
                             return (live_det_snap, det_post, True)
                         snap = return_from_details_to_album(session, entered_pin[1])
@@ -906,7 +1191,14 @@ def _locate_target_moment_for_interaction(
                         session, det_snap, item, up_sign, scroll_comments=need_scroll_cmts, stop_when=stop_cb
                     )
                     if req.action in ("like", "unlike", "comment"):
-                        ns, np = _nudge_post_for_interaction(session, live_det_snap, det_post, up_sign, is_details=True)
+                        ns, np = _nudge_post_for_interaction(
+                            session,
+                            live_det_snap,
+                            det_post,
+                            up_sign,
+                            is_details=True,
+                            need_comment_headroom=(req.action == "comment"),
+                        )
                         return (ns, np, True)
                     return (live_det_snap, det_post, True)
 
@@ -950,17 +1242,21 @@ def _refresh_post_after_activation_if_resized(
     in_details: bool,
 ) -> tuple[WindowSnapshot, ParsedMomentPost]:
     live_snap = session.capture_host()
+    live_right = session.effective_pane_right(live_snap)
+    pre_right = session.effective_pane_right(pre_snap)
     if (
         int(live_snap.bounds.width) == int(pre_snap.bounds.width)
         and int(live_snap.bounds.height) == int(pre_snap.bounds.height)
+        and abs(live_right - pre_right) <= 4.0
     ):
         return (live_snap, post)
 
-    pane_r = Rect(session.pane_x, 0.0, live_snap.bounds.width - session.pane_x, live_snap.bounds.height)
+    pane_r = session.effective_pane_rect(live_snap)
     parsed = parse_timeline_or_details_frame(
         live_snap.image_1x,
         ocr_region_banded(live_snap, pane_r),
         pane_x=session.pane_x,
+        pane_right=live_right,
         is_details=in_details,
         at_bottom=in_details,
         self_nickname=session.self_nickname,
@@ -976,37 +1272,42 @@ def _open_dots_popover_pill(
     host_snap: WindowSnapshot,
     dots_rect: Rect,
 ) -> tuple[WindowSnapshot, bool, Rect, Rect | None]:
-    pre_ov = {
+    excluded_base = {int(session.host_wid), int(session.main_wid)}
+    pre_ov = excluded_base | {
         int(w["window_id"])
         for w in list_wechat_overlay_windows(
-            session.pid, min_width=40.0, min_height=20.0, include_aux_layer0=False
+            session.pid, min_width=40.0, min_height=20.0, include_aux_layer0=True
         )
     }
-    click_screen_point(*host_snap.rect_to_screen_center(dots_rect))
+    sx, sy = host_snap.rect_to_screen_center(dots_rect)
 
     def _probe_pill() -> tuple[WindowSnapshot, bool, Rect, Rect | None] | None:
         ovs = [
             w
             for w in list_wechat_overlay_windows(
                 session.pid,
-                min_width=130.0,
-                min_height=22.0,
-                include_aux_layer0=False,
+                min_width=110.0,
+                min_height=20.0,
+                include_aux_layer0=True,
                 exclude_window_ids=pre_ov,
             )
-            if w["bounds"].width <= 360.0 and w["bounds"].height <= 72.0
+            if w["bounds"].width <= 360.0 and w["bounds"].height <= 76.0
         ]
         if not ovs:
             return None
-        pill_w = ovs[0]
-        ps = capture_window(pill_w)
-        pb = ocr_region(ps)
-        parsed = parse_action_popover_pill(pb, ps.bounds.width)
-        if parsed is None:
-            return None
-        return (ps, parsed[0], parsed[1], parsed[2])
+        for pill_w in ovs:
+            ps = capture_window(pill_w)
+            pb = ocr_region(ps)
+            parsed = parse_action_popover_pill(pb, ps.bounds.width)
+            if parsed is not None:
+                return (ps, parsed[0], parsed[1], parsed[2])
+        return None
 
-    found = poll_until(_probe_pill, timeout=1.4, interval=0.10, sleep_first=True)
+    click_screen_point(sx, sy)
+    found = poll_until(_probe_pill, timeout=0.65, interval=0.09, sleep_first=True)
+    if found is None:
+        click_screen_point(sx, sy)
+        found = poll_until(_probe_pill, timeout=0.85, interval=0.09, sleep_first=True)
     if found is None:
         press_escape()
         raise MomentsError(
@@ -1024,9 +1325,10 @@ def _type_and_submit_inline_comment(
     require_reply_placeholder: bool,
 ) -> None:
     snap = session.capture_host()
-    pane_w = max(200.0, snap.bounds.width - session.pane_x)
+    p_right = session.effective_pane_right(snap)
+    pane_w = max(200.0, p_right - session.pane_x)
     boxes = ocr_region_banded(
-        snap, Rect(session.pane_x, 0.0, snap.bounds.width - session.pane_x, snap.bounds.height)
+        snap, session.effective_pane_rect(snap)
     )
     col_left, col_right = detect_moments_column_span(snap.image_1x, session.pane_x, pane_w, boxes)
     comp = locate_inline_comment_composer(
@@ -1060,10 +1362,11 @@ def _type_and_submit_inline_comment(
 
     def _check_ready() -> tuple[WindowSnapshot, Rect] | None:
         s = session.capture_host()
+        pr = session.effective_pane_right(s)
         bs = ocr_region_banded(
-            s, Rect(session.pane_x, 0.0, s.bounds.width - session.pane_x, s.bounds.height)
+            s, session.effective_pane_rect(s)
         )
-        cl, cr = detect_moments_column_span(s.image_1x, session.pane_x, max(200.0, s.bounds.width - session.pane_x), bs)
+        cl, cr = detect_moments_column_span(s.image_1x, session.pane_x, max(200.0, pr - session.pane_x), bs)
         c_now = locate_inline_comment_composer(
             s.image_1x, bs, min_y=min_y, col_left=cl, col_right=cr
         )
@@ -1091,10 +1394,11 @@ def _type_and_submit_inline_comment(
 
     def _composer_closed() -> bool | None:
         s = session.capture_host()
+        pr = session.effective_pane_right(s)
         bs = ocr_region_banded(
-            s, Rect(session.pane_x, 0.0, s.bounds.width - session.pane_x, s.bounds.height)
+            s, session.effective_pane_rect(s)
         )
-        cl, cr = detect_moments_column_span(s.image_1x, session.pane_x, max(200.0, s.bounds.width - session.pane_x), bs)
+        cl, cr = detect_moments_column_span(s.image_1x, session.pane_x, max(200.0, pr - session.pane_x), bs)
         if locate_inline_comment_composer(s.image_1x, bs, min_y=min_y, col_left=cl, col_right=cr) is None:
             return True
         return None
@@ -1316,13 +1620,15 @@ def interact_moment_workflow(req: InteractMomentRequest) -> dict[str, Any]:
             # req.action == "reply_comment" and req.confirm is True
             assert req.comment_text is not None and target_cmt is not None
             # Re-parse live visible comments on the current active `snap` so `row_rect` is never stale
-            live_pane_r = Rect(session.pane_x, 0.0, snap.bounds.width - session.pane_x, snap.bounds.height)
+            live_p_right = session.effective_pane_right(snap)
+            live_pane_r = session.effective_pane_rect(snap)
             live_boxes = ocr_region_banded(snap, live_pane_r)
             if in_details:
                 live_det_parsed = parse_timeline_or_details_frame(
                     snap.image_1x,
                     live_boxes,
                     pane_x=session.pane_x,
+                    pane_right=live_p_right,
                     is_details=True,
                     at_bottom=True,
                     self_nickname=session.self_nickname,
@@ -1331,7 +1637,11 @@ def interact_moment_workflow(req: InteractMomentRequest) -> dict[str, Any]:
                     live_det_parsed.posts[0].comments
                     if (live_det_parsed.posts and live_det_parsed.posts[0].dots_rect is not None)
                     else parse_details_overflow_comments(
-                        snap.image_1x, live_boxes, pane_x=session.pane_x, self_nickname=session.self_nickname
+                        snap.image_1x,
+                        live_boxes,
+                        pane_x=session.pane_x,
+                        pane_right=live_p_right,
+                        self_nickname=session.self_nickname,
                     )
                 )
             else:
@@ -1361,7 +1671,7 @@ def interact_moment_workflow(req: InteractMomentRequest) -> dict[str, Any]:
             near_rect = Rect(
                 session.pane_x,
                 max(48.0, re_cmt.row_rect.y - 36.0),
-                snap.bounds.width - session.pane_x,
+                max(160.0, live_p_right - session.pane_x),
                 min(240.0, snap.bounds.height - max(48.0, re_cmt.row_rect.y - 36.0)),
             )
             pre_near_deletes = find_delete_comment_boxes(
@@ -1372,7 +1682,10 @@ def interact_moment_workflow(req: InteractMomentRequest) -> dict[str, Any]:
                 for w in list_all_wechat_cgwindows(session.pid, min_width=36.0, min_height=20.0)
             }
             _, col_r_live = detect_moments_column_span(
-                snap.image_1x, session.pane_x, max(200.0, snap.bounds.width - session.pane_x), live_boxes
+                snap.image_1x,
+                session.pane_x,
+                max(200.0, live_p_right - session.pane_x),
+                live_boxes,
             )
             # Click to the right of `colon_x` (never pulling left into the steel-blue author nickname link!)
             click_lx = min(col_r_live - 12.0, re_cmt.colon_x + 14.0)
