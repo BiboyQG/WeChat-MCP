@@ -16,7 +16,7 @@ It reads WeChat in the background with Apple Vision OCR and acts through window-
 
 ## Quick setup
 
-Requires WeChat for Mac `4.x+`, running and signed in (English or 简体中文 UI, Light or Dark Mode), [`uv`](https://docs.astral.sh/uv/), and the **Accessibility** and **Screen & System Audio Recording** [permissions](docs/detailed-guide.md#permissions) for your terminal or MCP host app.
+Requires WeChat for Mac `4.2+` (latest stable release), running and signed in (English or 简体中文 UI, Light or Dark Mode), [`uv`](https://docs.astral.sh/uv/), and the **Accessibility** and **Screen & System Audio Recording** [permissions](docs/detailed-guide.md#permissions) for your terminal or MCP host app.
 
 <details>
 <summary><b>Let your agent set it up</b>: paste this prompt into Claude Code, Codex, or Antigravity</summary>

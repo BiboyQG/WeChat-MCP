@@ -16,7 +16,7 @@
 
 ## 快速接入
 
-需要已启动并登录的微信 Mac 版 `4.x+`（界面可以是简体中文或 English，深色、浅色模式都支持）、[`uv`](https://docs.astral.sh/uv/)，以及为终端或 MCP 宿主应用开启的**辅助功能**和**录屏与系统录音**两项[权限](detailed-guide.md#permissions)。
+需要已启动并登录的微信 Mac 版 `4.2+`（最新稳定版；界面可以是简体中文或 English，深色、浅色模式都支持）、[`uv`](https://docs.astral.sh/uv/)，以及为终端或 MCP 宿主应用开启的**辅助功能**和**录屏与系统录音**两项[权限](detailed-guide.md#permissions)。
 
 <details>
 <summary><b>让 Agent 自己配置</b>：把这段提示词粘贴给 Claude Code、Codex 或 Antigravity</summary>

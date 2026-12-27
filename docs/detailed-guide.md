@@ -31,7 +31,7 @@ The server adapts automatically to arbitrary window dimensions, multi-monitor ne
 ### Requirements
 
 - macOS. The server depends on Apple Vision, Quartz `CGWindow` capture, and the Accessibility APIs, so Windows and Linux are not supported.
-- WeChat for Mac `4.x+` (`com.tencent.xinWeChat`), running and signed in. English and Simplified Chinese (`简体中文`) UI are supported in both Dark Mode and Light Mode (all 4 combinations, with full CJK + English OCR for chat titles, contacts, and messages).
+- WeChat for Mac `4.2+` (`com.tencent.xinWeChat`, latest stable release), running and signed in. English and Simplified Chinese (`简体中文`) UI are supported in both Dark Mode and Light Mode (all 4 combinations, with full CJK + English OCR for chat titles, contacts, and messages).
 - Python 3.12+, or [`uv`](https://docs.astral.sh/uv/), which supplies it:
 
   ```bash

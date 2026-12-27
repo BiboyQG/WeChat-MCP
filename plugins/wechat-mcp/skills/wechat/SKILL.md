@@ -19,7 +19,7 @@ description: >-
 
 # WeChat Automation Workflows
 
-Drive WeChat for Mac (`4.x+`, English or Simplified Chinese UI, Dark or Light Mode) safely and token-efficiently through the `wechat-mcp` MCP server.
+Drive WeChat for Mac (`4.2+`, English or Simplified Chinese UI, Dark or Light Mode) safely and token-efficiently through the `wechat-mcp` MCP server.
 
 ## 1. Situational Awareness & Exact Chat Resolution
 
@@ -74,7 +74,7 @@ When asked to check multiple chats or catch up on unread updates:
 ## 6. macOS Permission & Runtime Troubleshooting
 
 If a tool fails with a permission or window-visibility error (`error_code` and `hint` in the returned payload):
-1. **`wechat_not_running` / `window_minimized` / `app_hidden` / `window_on_other_space`**: Confirm **WeChat for Mac (`4.x+`)** is running, signed in, unminimized from the Dock, and located on the current macOS Desktop Space (it does not need to be frontmost — `wechat-mcp` operates WeChat in the background without stealing focus or moving the user's cursor, borrowing focus briefly and restoring the active app only for macOS `WindowServer` foreground-only popovers and file sheets).
+1. **`wechat_not_running` / `window_minimized` / `app_hidden` / `window_on_other_space`**: Confirm **WeChat for Mac (`4.2+`)** is running, signed in, unminimized from the Dock, and located on the current macOS Desktop Space (it does not need to be frontmost — `wechat-mcp` operates WeChat in the background without stealing focus or moving the user's cursor, borrowing focus briefly and restoring the active app only for macOS `WindowServer` foreground-only popovers and file sheets).
 2. **`window_sharing_disabled`**: WeChat set `kCGWindowSharingState = 0`, causing macOS to return all-black window captures. Guide the user to open WeChat **Settings → General / Shortcuts** (`设置 → 通用 / 快捷键`) and uncheck **"Hide current window when taking screenshot"** (`截图时隐藏当前窗口`).
 3. **`screen_recording_denied` / Accessibility failures**: Guide the user to grant **both** permissions to their terminal or coding-agent host app in **System Settings → Privacy & Security**:
    - **Accessibility**
