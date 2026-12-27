@@ -4375,6 +4375,7 @@ def _open_per_chat_history_window_from_open_chat(
         )
         more_pt = msnap.to_screen_point(more_lx, more_ly)
         pre_pane_x = float(mlay.chat_pane.x)
+        pre_pane_right = float(mlay.chat_pane.right)
         base_ov = _snapshot_overlay_ids(pid, min_width=120.0, min_height=80.0)
         pre_wids = {int(w["window_id"]) for w in _wx_vis.list_wechat_windows(pid)}
         pre_ax_drawer = _snapshot_live_ax_window_ids(pid)
@@ -4385,7 +4386,10 @@ def _open_per_chat_history_window_from_open_chat(
                 _wx_ax.click_screen_point(more_pt[0], more_pt[1])
             opened_drawer = _wx_ax.poll_until(
                 lambda: _capture_open_drawer(
-                    pid, pre_overlay_ids=base_ov, chat_pane_x=pre_pane_x
+                    pid,
+                    pre_overlay_ids=base_ov,
+                    chat_pane_x=pre_pane_x,
+                    chat_pane_right=pre_pane_right,
                 ),
                 timeout=1.8,
                 interval=0.15,
@@ -4440,7 +4444,10 @@ def _open_per_chat_history_window_from_open_chat(
                     )
                 time.sleep(0.22)
                 cur_dr = _capture_open_drawer(
-                    pid, pre_overlay_ids=base_ov, chat_pane_x=pre_pane_x
+                    pid,
+                    pre_overlay_ids=base_ov,
+                    chat_pane_x=pre_pane_x,
+                    chat_pane_right=pre_pane_right,
                 )
 
             if sch_box is None or opened_drawer is None:
@@ -4490,12 +4497,17 @@ def _open_per_chat_history_window_from_open_chat(
                         if found_p is not None
                         else base_ov
                     )
+                    close_kw: dict[str, Any] = {
+                        "known_open_drawer": None,
+                        "chat_pane_x": pre_pane_x,
+                    }
+                    if pre_pane_right < msnap.bounds.width - 1.0:
+                        close_kw["chat_pane_right"] = pre_pane_right
                     _close_drawer_and_overlays(
                         pid,
                         excl_ov,
                         more_pt,
-                        known_open_drawer=None,
-                        chat_pane_x=pre_pane_x,
+                        **close_kw,
                     )
                 except Exception:  # noqa: BLE001
                     pass

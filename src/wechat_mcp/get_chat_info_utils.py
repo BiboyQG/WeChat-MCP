@@ -764,6 +764,8 @@ def _collect_group_chat_info(
     baseline_overlays: set[int],
     initial_opened: OpenedDrawer,
     pre_pane_x: float | None,
+    *,
+    pre_pane_right: float | None = None,
 ) -> tuple[dict[str, Any], OpenedDrawer | None]:
     """
     Inspect a group `Chat Info` drawer in strictly read-only mode (zero clicks on
@@ -1076,7 +1078,10 @@ def _collect_group_chat_info(
         time.sleep(0.22)
 
         next_opened = _capture_open_drawer(
-            pid, pre_overlay_ids=baseline_overlays, chat_pane_x=pre_pane_x
+            pid,
+            pre_overlay_ids=baseline_overlays,
+            chat_pane_x=pre_pane_x,
+            chat_pane_right=pre_pane_right,
         )
         if next_opened is None:
             _commit_chunks(is_bottom_frame=True)
@@ -1711,12 +1716,14 @@ def get_chat_info_for_open_chat(
         post_activate_sleep=0.1,
     )
     pre_pane_x = float(layout.chat_pane.x)
+    pre_pane_right = float(layout.chat_pane.right)
     baseline_overlays = _snapshot_overlay_ids(pid)
     existing = _capture_open_drawer(
         pid,
         pre_overlay_ids=set(),
         main_snap=main_snap,
         chat_pane_x=pre_pane_x,
+        chat_pane_right=pre_pane_right,
     )
     if existing is None and layout.chat_header is None:
         raise ChatInfoEditError(
@@ -1785,7 +1792,7 @@ def get_chat_info_for_open_chat(
             main_snap.image_1x, layout.chat_header
         )
     else:
-        more_lx = max(24.0, main_snap.bounds.width - 24.0)
+        more_lx = max(24.0, pre_pane_right - 24.0)
         more_ly = 26.0
     more_pt = main_snap.to_screen_point(more_lx, more_ly)
 
@@ -1808,6 +1815,7 @@ def get_chat_info_for_open_chat(
                     pid,
                     pre_overlay_ids=pre_click_overlays,
                     chat_pane_x=pre_pane_x,
+                    chat_pane_right=pre_pane_right,
                 ),
                 timeout=1.8,
                 interval=0.16,
@@ -1846,6 +1854,7 @@ def get_chat_info_for_open_chat(
                 baseline_overlays,
                 opened,
                 pre_pane_x,
+                pre_pane_right=pre_pane_right,
             )
             return result_payload
 
@@ -1897,7 +1906,10 @@ def get_chat_info_for_open_chat(
                     press_escape()
                 time.sleep(0.16)
             cur_opened = _capture_open_drawer(
-                pid, pre_overlay_ids=baseline_overlays, chat_pane_x=pre_pane_x
+                pid,
+                pre_overlay_ids=baseline_overlays,
+                chat_pane_x=pre_pane_x,
+                chat_pane_right=pre_pane_right,
             )
             for _ in range(4):
                 if cur_opened is None:
@@ -1930,7 +1942,10 @@ def get_chat_info_for_open_chat(
                 )
                 time.sleep(0.20)
                 nxt_opened = _capture_open_drawer(
-                    pid, pre_overlay_ids=baseline_overlays, chat_pane_x=pre_pane_x
+                    pid,
+                    pre_overlay_ids=baseline_overlays,
+                    chat_pane_x=pre_pane_x,
+                    chat_pane_right=pre_pane_right,
                 )
                 if nxt_opened is None:
                     latest_verified_drawer = None
@@ -1963,12 +1978,17 @@ def get_chat_info_for_open_chat(
     finally:
         if opened_any_ui:
             try:
+                close_kw: dict[str, Any] = {
+                    "known_open_drawer": latest_verified_drawer,
+                    "chat_pane_x": pre_pane_x,
+                }
+                if pre_pane_right < main_snap.bounds.width - 1.0:
+                    close_kw["chat_pane_right"] = pre_pane_right
                 closed_snap = _close_drawer_and_overlays(
                     pid,
                     baseline_overlays,
                     more_pt,
-                    known_open_drawer=latest_verified_drawer,
-                    chat_pane_x=pre_pane_x,
+                    **close_kw,
                 )
             finally:
                 invalidate_main_window_cache()

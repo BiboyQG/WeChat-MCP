@@ -201,6 +201,18 @@ class Rect:
         y1 = max(y0, min(self.bottom, max_h))
         return Rect(x0, y0, x1 - x0, y1 - y0)
 
+    def union(self, other: Rect) -> Rect:
+        return rect_union(self, other)
+
+
+def rect_union(a: Rect, b: Rect) -> Rect:
+    """Return the bounding rectangle enclosing both `a` and `b`."""
+    x0 = min(a.x, b.x)
+    y0 = min(a.y, b.y)
+    x1 = max(a.right, b.right)
+    y1 = max(a.bottom, b.bottom)
+    return Rect(x0, y0, max(0.0, x1 - x0), max(0.0, y1 - y0))
+
 
 @dataclass(frozen=True)
 class OCRTextBox:
@@ -242,6 +254,7 @@ class MainWindowLayout:
     chat_header: Rect | None
     message_area: Rect | None
     composer_area: Rect | None
+    docked_panel: Rect | None = None
 
 
 WINDOW_SHARING_DISABLED_HINT = (
@@ -1339,7 +1352,209 @@ def crop_cgimage(
     return sub_cg
 
 
-def _capture_cgimage_via_screencapture(window_id: int) -> Any | None:
+def crop_window_snapshot(snapshot: WindowSnapshot, local_rect: Rect) -> WindowSnapshot:
+    """
+    Crop `snapshot` to window-local `local_rect` (in 1x logical points), returning a
+    sub-`WindowSnapshot` whose `bounds` are offset into global screen coordinates and
+    whose `cg_image` and `image_1x` match `local_rect` 1:1.
+    """
+    clamped = local_rect.clamp(snapshot.bounds.width, snapshot.bounds.height)
+    if clamped.width <= 0.0 or clamped.height <= 0.0:
+        return snapshot
+
+    sub_cg = snapshot.cg_image
+    if sub_cg is not None and snapshot.bounds.width > 0.0 and snapshot.bounds.height > 0.0:
+        try:
+            cg_w = int(Quartz.CGImageGetWidth(sub_cg))
+            cg_h = int(Quartz.CGImageGetHeight(sub_cg))
+        except Exception:  # noqa: BLE001
+            cg_w, cg_h = 0, 0
+        if cg_w > 0 and cg_h > 0:
+            sx = cg_w / snapshot.bounds.width
+            sy = cg_h / snapshot.bounds.height
+            cropped_cg = crop_cgimage(
+                sub_cg,
+                clamped.x * sx,
+                clamped.y * sy,
+                clamped.width * sx,
+                clamped.height * sy,
+            )
+            if cropped_cg is not None:
+                sub_cg = cropped_cg
+
+    img_w, img_h = snapshot.image_1x.size
+    x0 = max(0, min(img_w - 1, int(round(clamped.x))))
+    y0 = max(0, min(img_h - 1, int(round(clamped.y))))
+    x1 = max(x0 + 1, min(img_w, int(round(clamped.right))))
+    y1 = max(y0 + 1, min(img_h, int(round(clamped.bottom))))
+    sub_1x = snapshot.image_1x.crop((x0, y0, x1, y1))
+    target_w = max(1, int(round(clamped.width)))
+    target_h = max(1, int(round(clamped.height)))
+    if sub_1x.size != (target_w, target_h):
+        sub_1x = sub_1x.resize((target_w, target_h), Image.Resampling.BILINEAR)
+
+    return WindowSnapshot(
+        window_id=snapshot.window_id,
+        title=snapshot.title,
+        bounds=Rect(
+            snapshot.bounds.x + clamped.x,
+            snapshot.bounds.y + clamped.y,
+            clamped.width,
+            clamped.height,
+        ),
+        cg_image=sub_cg,
+        image_1x=sub_1x,
+    )
+
+
+def _rects_touch_or_overlap(a: Rect, b: Rect, *, tol: float = 24.0) -> bool:
+    return (
+        a.x - tol <= b.right
+        and b.x - tol <= a.right
+        and a.y - tol <= b.bottom
+        and b.y - tol <= a.bottom
+    )
+
+
+def _crop_screencapture_union_if_needed(
+    cg_image: Any,
+    window_id: int,
+    bounds: Rect | None,
+) -> Any:
+    """
+    When `/usr/sbin/screencapture -x -o -l <child_wid>` captures an attached/child
+    menu or popover on macOS 27+, WindowServer composites the parent+child union frame
+    rather than `bounds` alone. Detect this union against visible same-PID windows and
+    crop `cg_image` back to `bounds` before `WindowSnapshot` construction so both
+    Vision OCR (`cg_image`) and 1x geometry (`image_1x`) match `bounds`.
+    """
+    if (
+        cg_image is None
+        or bounds is None
+        or bounds.width <= 1.0
+        or bounds.height <= 1.0
+    ):
+        return cg_image
+    try:
+        w_px = int(Quartz.CGImageGetWidth(cg_image))
+        h_px = int(Quartz.CGImageGetHeight(cg_image))
+    except Exception:  # noqa: BLE001
+        return cg_image
+    if w_px <= 0 or h_px <= 0:
+        return cg_image
+
+    rx = w_px / bounds.width
+    ry = h_px / bounds.height
+    if (
+        abs(rx - ry) <= 0.04
+        and min(abs(rx - s) for s in (1.0, 2.0)) <= 0.05
+        and min(
+            abs(w_px - round(bounds.width * s)) + abs(h_px - round(bounds.height * s))
+            for s in (1.0, 2.0)
+        )
+        <= 6
+    ):
+        return cg_image
+
+    win_entry = _query_window_info_entry(window_id)
+    if win_entry is None:
+        return cg_image
+    raw_pid = win_entry.get("kCGWindowOwnerPID")
+    if raw_pid is None:
+        return cg_image
+    owner_pid = int(raw_pid)
+    win_layer = int(win_entry.get("kCGWindowLayer", 0) or 0)
+
+    peers = [
+        w
+        for w in _iter_visible_wechat_cgwindows(owner_pid)
+        if w["window_id"] != window_id
+        and w["bounds"].width > 1.0
+        and w["bounds"].height > 1.0
+    ]
+    if not peers:
+        return cg_image
+
+    candidates: list[tuple[int, Rect]] = []
+    for p in peers:
+        pb: Rect = p["bounds"]
+        p_layer = int(p.get("layer", 0))
+        if (p_layer <= win_layer or p_layer == 0) and _rects_touch_or_overlap(
+            pb, bounds
+        ):
+            u = rect_union(pb, bounds)
+            if max(u.width - bounds.width, u.height - bounds.height) > 4.0:
+                candidates.append((0 if p_layer == 0 else 1, u))
+
+    for host in peers:
+        if int(host.get("layer", 0)) != 0:
+            continue
+        hb: Rect = host["bounds"]
+        if not _rects_touch_or_overlap(hb, bounds):
+            continue
+        u_fam = rect_union(hb, bounds)
+        for sib in peers:
+            if sib["window_id"] == host["window_id"]:
+                continue
+            if int(sib.get("layer", 0)) <= max(win_layer, 101) and (
+                _rects_touch_or_overlap(sib["bounds"], hb, tol=4.0)
+                or _rects_touch_or_overlap(sib["bounds"], bounds, tol=4.0)
+            ):
+                u_fam = rect_union(u_fam, sib["bounds"])
+        if max(u_fam.width - bounds.width, u_fam.height - bounds.height) > 4.0:
+            candidates.append((2, u_fam))
+
+    max_tol_px = max(8, int(round(0.02 * max(w_px, h_px))))
+    best_match: tuple[tuple[int, float, int], Rect, float, float] | None = None
+    for prio, u in candidates:
+        if u.width <= 1.0 or u.height <= 1.0:
+            continue
+        sx = w_px / u.width
+        sy = h_px / u.height
+        if abs(sx - sy) > 0.04:
+            continue
+        if min(abs(sx - s) for s in (1.0, 2.0)) > 0.06:
+            continue
+        px_err = min(
+            abs(w_px - round(u.width * s)) + abs(h_px - round(u.height * s))
+            for s in (1.0, 2.0)
+        )
+        if px_err > max_tol_px:
+            continue
+        rank = (int(px_err), abs(sx - sy), prio)
+        if best_match is None or rank < best_match[0]:
+            best_match = (rank, u, sx, sy)
+
+    if best_match is None:
+        return cg_image
+
+    _, u_best, sx_best, sy_best = best_match
+    cropped = crop_cgimage(
+        cg_image,
+        (bounds.x - u_best.x) * sx_best,
+        (bounds.y - u_best.y) * sy_best,
+        bounds.width * sx_best,
+        bounds.height * sy_best,
+    )
+    if cropped is None:
+        return cg_image
+    logger.debug(
+        "Cropped screencapture parent+child union (%dx%d -> %dx%d) for window_id=%d bounds=%s union=%s",
+        w_px,
+        h_px,
+        int(Quartz.CGImageGetWidth(cropped)),
+        int(Quartz.CGImageGetHeight(cropped)),
+        window_id,
+        bounds,
+        u_best,
+    )
+    return cropped
+
+
+def _capture_cgimage_via_screencapture(
+    window_id: int,
+    bounds: Rect | None = None,
+) -> Any | None:
     """
     Capture `window_id`'s unclipped backing buffer via `/usr/sbin/screencapture -x -o -l`
     and decode it into an in-memory `CGImageRef` before unlinking the temporary PNG.
@@ -1382,7 +1597,10 @@ def _capture_cgimage_via_screencapture(window_id: int) -> Any | None:
         png_cg = Quartz.CGImageCreateWithPNGDataProvider(
             provider, None, False, Quartz.kCGRenderingIntentDefault
         )
-        return materialize_cgimage(png_cg) if png_cg is not None else None
+        if png_cg is None:
+            return None
+        mat_cg = materialize_cgimage(png_cg)
+        return _crop_screencapture_union_if_needed(mat_cg, window_id, bounds)
     except Exception as exc:  # noqa: BLE001
         logger.debug("screencapture -l fallback failed for window_id=%s: %s", window_id, exc)
         return None
@@ -1440,7 +1658,7 @@ def _capture_window_cgimage(window_id: int, bounds: Rect) -> Any:
     global _cgwindow_backend_state, _cgwindow_tested_fn
     mode = _configured_capture_backend()
     if mode == "screencapture":
-        cg_sc = _capture_cgimage_via_screencapture(window_id)
+        cg_sc = _capture_cgimage_via_screencapture(window_id, bounds)
         if cg_sc is not None:
             return cg_sc
         if _query_window_sharing_state(window_id) == 0:
@@ -1472,7 +1690,7 @@ def _capture_window_cgimage(window_id: int, bounds: Rect) -> Any:
         state = _cgwindow_backend_state
 
     if state == "fallback_screencapture":
-        cg_fb = _capture_cgimage_via_screencapture(window_id)
+        cg_fb = _capture_cgimage_via_screencapture(window_id, bounds)
         if cg_fb is not None:
             return cg_fb
         if _query_window_sharing_state(window_id) == 0:
@@ -1508,7 +1726,7 @@ def _capture_window_cgimage(window_id: int, bounds: Rect) -> Any:
             _raise_window_sharing_disabled(window_id, bounds)
 
     if timed_out or win_entry is not None:
-        cg_sc = _capture_cgimage_via_screencapture(window_id)
+        cg_sc = _capture_cgimage_via_screencapture(window_id, bounds)
         if cg_sc is not None:
             with _capture_backend_lock:
                 if _cgwindow_tested_fn is create_fn:
@@ -2647,6 +2865,181 @@ def _find_horizontal_divider(
     return max(matches, key=lambda item: item[1])[0]
 
 
+def _detect_chat_horizontal_dividers(
+    raw: bytes,
+    width: int,
+    height: int,
+    sidebar_x: int,
+    chat_right_x: int,
+) -> tuple[int | None, int | None]:
+    """Locate `(header_y, composer_y)` horizontal dividers inside `[sidebar_x .. chat_right_x]`."""
+    chat_x_start = sidebar_x + 14
+    chat_x_end = min(width - 1, max(chat_x_start + 20, chat_right_x - 18))
+    if chat_x_end <= chat_x_start:
+        return (None, None)
+    x_step = max(2, (chat_x_end - chat_x_start) // 180)
+    x_samples = range(chat_x_start, chat_x_end, x_step)
+    # Real WeChat 4.x's horizontal `composer_y` hairline is inset to ~[sidebar_x + 10 .. chat_right_x - 15],
+    # whereas avatars begin at `sidebar_x + 18`, bubbles at `sidebar_x + 58`, and QuoteChips
+    # (rounded radius=4 at `sidebar_x + 16`) leave `[sidebar_x + 10 .. sidebar_x + 16]` untouched.
+    left_margin_xs = range(sidebar_x + 10, min(chat_right_x - 20, sidebar_x + 18), 2)
+    right_margin_xs = range(
+        max(sidebar_x + 18, chat_right_x - 52),
+        max(sidebar_x + 20, chat_right_x - 18),
+        2,
+    )
+
+    header_y = _find_horizontal_divider(
+        raw,
+        width,
+        y_min=38,
+        y_max=min(96, height // 4),
+        x_samples=x_samples,
+        min_edge_ratio=0.88,
+        pick_first=True,
+        left_margin_xs=left_margin_xs,
+        right_margin_xs=right_margin_xs,
+    )
+
+    composer_min_y = (header_y or 52) + 48
+    composer_max_y = height - 48
+    composer_y = (
+        _find_horizontal_divider(
+            raw,
+            width,
+            y_min=composer_min_y,
+            y_max=composer_max_y,
+            x_samples=x_samples,
+            min_edge_ratio=0.88,
+            pick_first=False,
+            pick_last=True,
+            left_margin_xs=left_margin_xs,
+            right_margin_xs=right_margin_xs,
+        )
+        if header_y is not None and composer_max_y >= composer_min_y
+        else None
+    )
+    return (header_y, composer_y)
+
+
+def _detect_docked_right_panel(
+    raw: bytes,
+    width: int,
+    height: int,
+    sidebar_x: int,
+) -> tuple[int, int, int | None, int | None] | None:
+    """
+    Detect WeChat 4.2+'s 4th right-side docked split-view browser/album panel inside
+    the main `Weixin` window, returning `(split_left, split_right, header_y, composer_y)`.
+
+    Enforces `width - split_right >= 355` so `~280..290pt` embedded `Chat Info`
+    drawers are never misclassified as a docked split-view panel.
+    """
+    min_chat_w = 220
+    min_docked_w = 355
+    x_min = max(1, sidebar_x + min_chat_w)
+    x_max = min(width - 2, width - (min_docked_w - 10))
+    if x_max < x_min:
+        return None
+
+    top_ys = range(10, min(46, height - 1), 2)
+    body_y0 = max(56, int(height * 0.08))
+    body_y1 = max(body_y0 + 40, min(height - 24, int(height * 0.94)))
+    body_ys = range(body_y0, body_y1, max(2, (body_y1 - body_y0) // 200))
+    if not top_ys or not body_ys:
+        return None
+
+    stride = width * 3
+    top_rows = [y * stride for y in top_ys]
+    body_rows = [y * stride for y in body_ys]
+    n_top = len(top_rows)
+    n_body = len(body_rows)
+
+    hit_cols: list[tuple[int, float, float]] = []
+    for x in range(x_min, x_max + 1):
+        off_prev = (x - 1) * 3
+        off_curr = x * 3
+        top_hits = 0
+        for row in top_rows:
+            ia = row + off_prev
+            ib = row + off_curr
+            if (
+                abs(raw[ia] - raw[ib]) >= 3
+                or abs(raw[ia + 1] - raw[ib + 1]) >= 3
+                or abs(raw[ia + 2] - raw[ib + 2]) >= 3
+            ):
+                top_hits += 1
+        top_ratio = top_hits / n_top
+        if top_ratio < 0.68:
+            continue
+
+        body_hits = 0
+        max_body_misses = n_body - _min_required_hits(n_body, 0.78)
+        body_misses = 0
+        for row in body_rows:
+            ia = row + off_prev
+            ib = row + off_curr
+            if (
+                abs(raw[ia] - raw[ib]) >= 3
+                or abs(raw[ia + 1] - raw[ib + 1]) >= 3
+                or abs(raw[ia + 2] - raw[ib + 2]) >= 3
+            ):
+                body_hits += 1
+            else:
+                body_misses += 1
+                if body_misses > max_body_misses:
+                    break
+        else:
+            hit_cols.append((x, top_ratio, body_hits / n_body))
+
+    if not hit_cols:
+        return None
+
+    groups: list[list[tuple[int, float, float]]] = []
+    for col in hit_cols:
+        if (
+            groups
+            and col[0] - groups[-1][-1][0] <= 8
+            and col[0] - groups[-1][0][0] <= 12
+        ):
+            groups[-1].append(col)
+        else:
+            groups.append([col])
+
+    # Evaluate rightmost splitter candidates first so a coexisting embedded Chat Info
+    # drawer inside chat_pane never shadows the outer docked-panel splitter sash.
+    for grp in reversed(groups):
+        split_left = grp[0][0]
+        split_right = grp[-1][0]
+        if split_left - sidebar_x < min_chat_w or (width - split_right) < min_docked_w:
+            continue
+        hdr_y, comp_y = _detect_chat_horizontal_dividers(
+            raw, width, height, sidebar_x, split_left
+        )
+        if hdr_y is not None and comp_y is not None:
+            return (split_left, split_right, hdr_y, comp_y)
+
+        best_top = max(c[1] for c in grp)
+        best_body = max(c[2] for c in grp)
+        if best_top >= 0.75 and best_body >= 0.85:
+            off_l = max(0, split_left - 5) * 3
+            off_r = min(width - 1, split_right + 5) * 3
+            bg_diff = 0
+            for row in body_rows:
+                la = row + off_l
+                ra = row + off_r
+                bg_diff += max(
+                    abs(raw[la] - raw[ra]),
+                    abs(raw[la + 1] - raw[ra + 1]),
+                    abs(raw[la + 2] - raw[ra + 2]),
+                )
+            mean_bg_diff = bg_diff / n_body
+            if (split_right - split_left) >= 2 or mean_bg_diff >= 3.0:
+                return (split_left, split_right, hdr_y, comp_y)
+
+    return None
+
+
 def detect_main_window_layout(image_1x: Image.Image) -> MainWindowLayout:
     """
     Detect WeChat's dynamic multi-pane geometry directly from a 1x logical-point
@@ -2743,48 +3136,22 @@ def detect_main_window_layout(image_1x: Image.Image) -> MainWindowLayout:
             f"Could not detect WeChat sidebar/chat vertical divider in {width}x{height} window"
         )
 
-    chat_x_start = sidebar_x + 14
-    chat_x_end = max(chat_x_start + 20, width - 18)
-    x_step = max(2, (chat_x_end - chat_x_start) // 180)
-    x_samples = range(chat_x_start, chat_x_end, x_step)
-    # Real WeChat 4.x's horizontal `composer_y` hairline is inset to ~[sidebar_x + 10 .. width - 15],
-    # whereas avatars begin at `sidebar_x + 18`, bubbles at `sidebar_x + 58`, and QuoteChips
-    # (rounded radius=4 at `sidebar_x + 16`) leave `[sidebar_x + 10 .. sidebar_x + 16]` untouched.
-    left_margin_xs = range(sidebar_x + 10, min(width - 20, sidebar_x + 18), 2)
-    right_margin_xs = range(
-        max(sidebar_x + 18, width - 52), max(sidebar_x + 20, width - 18), 2
+    header_y, composer_y = _detect_chat_horizontal_dividers(
+        raw, width, height, sidebar_x, width
     )
-
-    header_y = _find_horizontal_divider(
-        raw,
-        width,
-        y_min=38,
-        y_max=min(96, height // 4),
-        x_samples=x_samples,
-        min_edge_ratio=0.88,
-        pick_first=True,
-        left_margin_xs=left_margin_xs,
-        right_margin_xs=right_margin_xs,
-    )
-
-    composer_min_y = (header_y or 52) + 48
-    composer_max_y = height - 48
-    composer_y = (
-        _find_horizontal_divider(
-            raw,
-            width,
-            y_min=composer_min_y,
-            y_max=composer_max_y,
-            x_samples=x_samples,
-            min_edge_ratio=0.88,
-            pick_first=False,
-            pick_last=True,
-            left_margin_xs=left_margin_xs,
-            right_margin_xs=right_margin_xs,
-        )
-        if header_y is not None and composer_max_y >= composer_min_y
-        else None
-    )
+    chat_right_x = width
+    docked_panel: Rect | None = None
+    if (header_y is None or composer_y is None) and (width - sidebar_x) >= 580:
+        docked = _detect_docked_right_panel(raw, width, height, sidebar_x)
+        if docked is not None:
+            split_left, split_right, header_y, composer_y = docked
+            chat_right_x = split_left
+            docked_panel = Rect(
+                float(split_right),
+                0.0,
+                float(width - split_right),
+                float(height),
+            )
 
     sidebar_top_h = float(header_y) if header_y is not None else 52.0
     nav_rail = Rect(0.0, 0.0, float(nav_x), float(height))
@@ -2793,7 +3160,7 @@ def detect_main_window_layout(image_1x: Image.Image) -> MainWindowLayout:
     sidebar_list = Rect(
         float(nav_x), sidebar_top_h, sidebar_w, float(height) - sidebar_top_h
     )
-    chat_w = float(width - sidebar_x)
+    chat_w = float(chat_right_x - sidebar_x)
     chat_pane = Rect(float(sidebar_x), 0.0, chat_w, float(height))
 
     if header_y is not None and composer_y is not None:
@@ -2816,13 +3183,15 @@ def detect_main_window_layout(image_1x: Image.Image) -> MainWindowLayout:
         composer_area = None
 
     logger.debug(
-        "Detected WeChat layout (%dx%d): nav_x=%d, sidebar_x=%d, header_y=%s, composer_y=%s",
+        "Detected WeChat layout (%dx%d): nav_x=%d, sidebar_x=%d, chat_right_x=%d, header_y=%s, composer_y=%s, docked=%s",
         width,
         height,
         nav_x,
         sidebar_x,
+        chat_right_x,
         header_y,
         composer_y,
+        docked_panel,
     )
     return MainWindowLayout(
         window_size=(width, height),
@@ -2833,4 +3202,5 @@ def detect_main_window_layout(image_1x: Image.Image) -> MainWindowLayout:
         chat_header=chat_header,
         message_area=message_area,
         composer_area=composer_area,
+        docked_panel=docked_panel,
     )

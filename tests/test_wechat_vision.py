@@ -1564,6 +1564,189 @@ def test_detect_main_window_layout_supports_wechat42_484pt_collapsed_60pt_sideba
         assert lay.sidebar_list.x == 60.0 and lay.sidebar_list.width == 60.0
         assert lay.chat_header is not None
         assert lay.chat_header.x == 120.0 and lay.chat_header.width == 364.0
+        assert lay.docked_panel is None
+
+
+def test_screencapture_parent_child_union_cropping_and_crop_window_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pathlib import Path
+    import subprocess
+    import Quartz
+    import wechat_mcp.wechat_vision as wv
+
+    monkeypatch.setattr(wv.Quartz, "CGPreflightScreenCaptureAccess", lambda: True)
+    monkeypatch.setenv("WECHAT_MCP_CAPTURE_BACKEND", "screencapture")
+
+    parent_bounds = Rect(840.0, 0.0, 1080.0, 1080.0)
+    menu_bounds = Rect(978.0, 32.0, 315.0, 689.0)
+    overhang_bounds = Rect(978.0, 500.0, 315.0, 689.0)
+
+    def make_union_png(union_rect: Rect, child_rect: Rect, out_png: Path) -> None:
+        w2 = int(round(union_rect.width * 2))
+        h2 = int(round(union_rect.height * 2))
+        canvas = Image.new("RGB", (w2, h2), (240, 20, 20))
+        d = ImageDraw.Draw(canvas)
+        cx0 = int(round((child_rect.x - union_rect.x) * 2))
+        cy0 = int(round((child_rect.y - union_rect.y) * 2))
+        cx1 = cx0 + int(round(child_rect.width * 2))
+        cy1 = cy0 + int(round(child_rect.height * 2))
+        d.rectangle((cx0, cy0, cx1 - 1, cy1 - 1), fill=(18, 210, 88))
+        canvas.save(out_png, format="PNG")
+
+    active_child = {"bounds": menu_bounds}
+    ws_queries = {"count": 0}
+
+    def fake_run(cmd, **_kwargs):
+        out_png = Path(cmd[-1])
+        u = wv.rect_union(parent_bounds, active_child["bounds"])
+        make_union_png(u, active_child["bounds"], out_png)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    def fake_window_info(_opts, wid):
+        ws_queries["count"] += 1
+        cb = active_child["bounds"]
+        child_entry = {
+            "kCGWindowNumber": 98065,
+            "kCGWindowOwnerPID": 777,
+            "kCGWindowLayer": 101,
+            "kCGWindowAlpha": 1.0,
+            "kCGWindowSharingState": 1,
+            "kCGWindowName": "",
+            "kCGWindowBounds": {
+                "X": cb.x,
+                "Y": cb.y,
+                "Width": cb.width,
+                "Height": cb.height,
+            },
+        }
+        parent_entry = {
+            "kCGWindowNumber": 98000,
+            "kCGWindowOwnerPID": 777,
+            "kCGWindowLayer": 0,
+            "kCGWindowAlpha": 1.0,
+            "kCGWindowSharingState": 1,
+            "kCGWindowName": "WeChat (Window)",
+            "kCGWindowBounds": {
+                "X": parent_bounds.x,
+                "Y": parent_bounds.y,
+                "Width": parent_bounds.width,
+                "Height": parent_bounds.height,
+            },
+        }
+        if wid == 98065:
+            return [child_entry]
+        return [child_entry, parent_entry]
+
+    monkeypatch.setattr(wv.subprocess, "run", fake_run)
+    monkeypatch.setattr(wv.Quartz, "CGWindowListCopyWindowInfo", fake_window_info)
+
+    # 1. Menu inside parent (2160x2160 union -> exact 630x1378 CGImage & 315x689 1x)
+    snap_in = wv.capture_window(
+        {"window_id": 98065, "title": "", "bounds": menu_bounds, "layer": 101}
+    )
+    assert int(Quartz.CGImageGetWidth(snap_in.cg_image)) == 630
+    assert int(Quartz.CGImageGetHeight(snap_in.cg_image)) == 1378
+    assert snap_in.image_1x.size == (315, 689)
+    r_mid, g_mid, b_mid = snap_in.image_1x.getpixel((150, 300))
+    assert r_mid < 40 and g_mid > 190 and b_mid < 110
+
+    # 2. Menu overhanging below parent (2160x2378 union -> exact 630x1378 CGImage)
+    active_child["bounds"] = overhang_bounds
+    snap_over = wv.capture_window(
+        {"window_id": 98065, "title": "", "bounds": overhang_bounds, "layer": 101}
+    )
+    assert int(Quartz.CGImageGetWidth(snap_over.cg_image)) == 630
+    assert int(Quartz.CGImageGetHeight(snap_over.cg_image)) == 1378
+    assert snap_over.image_1x.size == (315, 689)
+    r_bot, g_bot, b_bot = snap_over.image_1x.getpixel((150, 650))
+    assert r_bot < 40 and g_bot > 190
+
+    # 3. Exact-size capture fast-paths without querying WindowServer
+    def fake_exact_run(cmd, **_kwargs):
+        out_png = Path(cmd[-1])
+        Image.new("RGB", (630, 1378), (40, 80, 160)).save(out_png, format="PNG")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(wv.subprocess, "run", fake_exact_run)
+    q_before = ws_queries["count"]
+    snap_exact = wv.capture_window(
+        {"window_id": 98065, "title": "", "bounds": menu_bounds, "layer": 101}
+    )
+    assert ws_queries["count"] == q_before
+    assert snap_exact.image_1x.size == (315, 689)
+
+    # 4. crop_window_snapshot crops both @2x CGImage and @1x PIL image with global bounds offset
+    sub_snap = wv.crop_window_snapshot(snap_in, Rect(10.0, 20.0, 120.0, 200.0))
+    assert sub_snap.bounds == Rect(988.0, 52.0, 120.0, 200.0)
+    assert sub_snap.image_1x.size == (120, 200)
+    assert int(Quartz.CGImageGetWidth(sub_snap.cg_image)) == 240
+    assert int(Quartz.CGImageGetHeight(sub_snap.cg_image)) == 400
+    assert sub_snap.to_screen_point(5.0, 7.0) == (993.0, 59.0)
+
+
+@pytest.mark.parametrize("light_mode", [False, True])
+def test_detect_main_window_layout_supports_4pane_docked_split_view(
+    light_mode: bool,
+) -> None:
+    builder = _make_light_wechat_window if light_mode else make_dark_wechat_window
+    base_3pane = builder(
+        width=884,
+        height=687,
+        nav_x=60,
+        sidebar_x=300,
+        header_y=52,
+        composer_y=487,
+        with_bubbles=True,
+    )
+    full = Image.new("RGB", (1332, 687), (255, 255, 255) if light_mode else (28, 28, 30))
+    full.paste(base_3pane, (0, 0))
+    draw = ImageDraw.Draw(full)
+    sash_rgb = (212, 212, 215) if light_mode else (74, 74, 76)
+    tab_bg = (236, 236, 238) if light_mode else (36, 36, 38)
+    page_bg = (255, 255, 255) if light_mode else (24, 24, 26)
+    draw.rectangle((884, 0, 887, 686), fill=sash_rgb)
+    draw.rectangle((888, 0, 1331, 46), fill=tab_bg)
+    draw.rectangle((888, 47, 1331, 686), fill=page_bg)
+
+    # 1. Active chat + docked right split-view browser panel
+    lay = detect_main_window_layout(full)
+    assert lay.window_size == (1332, 687)
+    assert abs(lay.nav_rail.width - 60.0) <= 2.0
+    assert abs(lay.chat_pane.x - 300.0) <= 2.0
+    assert abs(lay.chat_pane.right - 884.0) <= 2.0
+    assert lay.docked_panel is not None
+    assert abs(lay.docked_panel.x - 888.0) <= 2.0
+    assert abs(lay.docked_panel.right - 1332.0) <= 2.0
+    assert lay.chat_header is not None and abs(lay.chat_header.height - 52.0) <= 2.0
+    assert abs(lay.chat_header.width - lay.chat_pane.width) <= 1.0
+    assert lay.message_area is not None and abs(lay.message_area.width - lay.chat_pane.width) <= 1.0
+    assert lay.composer_area is not None and abs(lay.composer_area.y - 487.0) <= 2.0
+
+    # 2. Active chat + coexisting 284pt embedded Chat Info drawer (600..884) + docked panel (888..1332)
+    with_drawer = full.copy()
+    dd = ImageDraw.Draw(with_drawer)
+    drawer_bg = (245, 245, 247) if light_mode else (38, 38, 40)
+    drawer_edge = (220, 220, 222) if light_mode else (58, 58, 60)
+    dd.rectangle((601, 0, 883, 686), fill=drawer_bg)
+    dd.line((600, 0, 600, 686), fill=drawer_edge)
+    lay_dr = detect_main_window_layout(with_drawer)
+    assert lay_dr.docked_panel is not None
+    assert abs(lay_dr.chat_pane.right - 884.0) <= 2.0
+    assert abs(lay_dr.docked_panel.x - 888.0) <= 2.0
+
+    # 3. Composer-less central pane (e.g. embedded Moments feed in 300..884) + docked panel (888..1332)
+    moments_split = full.copy()
+    md = ImageDraw.Draw(moments_split)
+    feed_bg = (255, 255, 255) if light_mode else (25, 25, 25)
+    md.rectangle((301, 0, 883, 686), fill=feed_bg)
+    md.rectangle((301, 0, 883, 210), fill=(52, 62, 76))
+    lay_mom = detect_main_window_layout(moments_split)
+    assert abs(lay_mom.chat_pane.x - 300.0) <= 2.0
+    assert abs(lay_mom.chat_pane.right - 884.0) <= 2.0
+    assert lay_mom.docked_panel is not None
+    assert abs(lay_mom.docked_panel.x - 888.0) <= 2.0
+    assert lay_mom.chat_header is None and lay_mom.composer_area is None
 
 
 
