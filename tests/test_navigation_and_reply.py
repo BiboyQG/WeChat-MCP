@@ -720,7 +720,10 @@ def test_matches_menu_label_and_is_same_chat_name() -> None:
     assert wx_ax.matches_menu_label("→ 引用...", quote_labels) is True
     assert wx_ax.matches_menu_label("✎ 设置备注和标签...", edit_labels) is True
     assert wx_ax.matches_menu_label("12 Edit Contact", edit_labels) is True
+    assert wx_ax.matches_menu_label("Open With..>", frozenset({"open with"})) is True
+    assert wx_ax.matches_menu_label("• 打开方式 ›", frozenset({"打开方式"})) is True
     assert wx_ax.matches_menu_label("   ...  ", quote_labels) is False
+    assert wx_ax.matches_menu_label(" ... > ", quote_labels) is False
     assert wx_ax.matches_menu_label("Quote reply message", quote_labels) is False
 
     assert wx_ax.is_same_chat_name("Alice Wang", "  alice wang ") is True

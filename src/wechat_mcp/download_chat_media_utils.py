@@ -150,7 +150,9 @@ _ADD_STICKER_LABELS = frozenset(
 )
 _EXTRACT_TEXT_LABELS = frozenset({"extract text", "提取文字"})
 _FILE_OPEN_EXCLUSIVE_LABELS = frozenset({"open", "打开", "開啟"})
-_FILE_OPEN_WITH_ONLY_LABELS = frozenset({"open with", "打开方式", "開啟方式"})
+_FILE_OPEN_WITH_ONLY_LABELS = frozenset(
+    {"open with", "0pen with", "打开方式", "開啟方式"}
+)
 _SHARED_SHOW_IN_FINDER_LABELS = frozenset(
     {
         'show in "finder"',
@@ -203,6 +205,7 @@ _KNOWN_MENU_LABELS = (
             "find in chat",
             "open with default browser",
             "open with weixin",
+            "ask ai",
             "引用",
             "转发",
             "轉發",
@@ -214,6 +217,7 @@ _KNOWN_MENU_LABELS = (
             "提醒",
             "翻译",
             "搜一搜",
+            "问一问",
             "放大",
             "放大阅读",
             "定位到聊天位置",
@@ -2167,28 +2171,45 @@ def classify_media_context_menu(
        `Add Sticker` appears alongside `Save as…`).
     """
     resolve_pt = point_resolver or (lambda r: r.center)
-    known_hits = sum(
+    merged_lines = _wx_ax._cluster_and_merge_lines(
+        list(boxes), cy_tolerance=6.0, max_gap=24.0
+    )
+    raw_hits = sum(
         1 for b in boxes if matches_menu_label(b.text, _KNOWN_MENU_LABELS)
     )
+    merged_hits = sum(
+        1 for b in merged_lines if matches_menu_label(b.text, _KNOWN_MENU_LABELS)
+    )
+    known_hits = max(raw_hits, merged_hits)
     min_known = 1 if from_overlay_window else 2
     if known_hits < min_known:
         return ContextMenuVerdict(menu_detected=False, accepted=False)
 
-    if any(matches_menu_label(b.text, _VIDEO_EXCLUSIVE_LABELS) for b in boxes):
+    all_candidates = list(boxes) + [
+        ln for ln in merged_lines if all(ln is not b for b in boxes)
+    ]
+
+    def _has_label(labels: frozenset[str]) -> bool:
+        return any(matches_menu_label(b.text, labels) for b in all_candidates)
+
+    if _has_label(_VIDEO_EXCLUSIVE_LABELS):
         return ContextMenuVerdict(
             menu_detected=True, accepted=False, reject_reason="video"
         )
-    if any(matches_menu_label(b.text, _VOICE_EXCLUSIVE_LABELS) for b in boxes):
+    if _has_label(_VOICE_EXCLUSIVE_LABELS):
         return ContextMenuVerdict(
             menu_detected=True, accepted=False, reject_reason="voice"
         )
-    if any(matches_menu_label(b.text, _UPLOAD_IN_PROGRESS_LABELS) for b in boxes):
+    if _has_label(_UPLOAD_IN_PROGRESS_LABELS):
         return ContextMenuVerdict(
             menu_detected=True, accepted=False, reject_reason="uploading"
         )
 
     def _find_pt(labels: frozenset[str]) -> tuple[float, float] | None:
-        hit = next((b for b in boxes if matches_menu_label(b.text, labels)), None)
+        hit = next(
+            (b for b in all_candidates if matches_menu_label(b.text, labels)),
+            None,
+        )
         return resolve_pt(hit.rect) if hit is not None else None
 
     copy_pt = _find_pt(_COPY_MENU_LABELS)
@@ -2216,18 +2237,10 @@ def classify_media_context_menu(
     has_file_dl = any(
         pt is not None for pt in (download_to_pt, download_pt, pause_dl_pt)
     )
-    has_file_open = any(
-        matches_menu_label(b.text, _FILE_OPEN_EXCLUSIVE_LABELS) for b in boxes
-    )
-    has_true_image_exclusive = any(
-        matches_menu_label(b.text, _TRUE_IMAGE_EXCLUSIVE_LABELS) for b in boxes
-    )
-    has_edit_label = any(
-        matches_menu_label(b.text, _EDIT_MENU_LABELS) for b in boxes
-    )
-    has_open_with = any(
-        matches_menu_label(b.text, _FILE_OPEN_WITH_ONLY_LABELS) for b in boxes
-    )
+    has_file_open = _has_label(_FILE_OPEN_EXCLUSIVE_LABELS)
+    has_true_image_exclusive = _has_label(_TRUE_IMAGE_EXCLUSIVE_LABELS)
+    has_edit_label = _has_label(_EDIT_MENU_LABELS)
+    has_open_with = _has_label(_FILE_OPEN_WITH_ONLY_LABELS)
 
     if has_file_dl or has_file_open:
         resolved_type: ResolvedMediaType = "file"

@@ -376,6 +376,43 @@ def test_context_menu_truth_table_classifier() -> None:
     )
     assert v_file_421.accepted is True and v_file_421.resolved_type == "file"
 
+    # 7c. WeChat 4.2.2 downloaded file card with submenu chevron (`C Edit` + `•• ASk AI` + `Open With..>`)
+    #     and split `Open` + `With..>` OCR boxes -> file!
+    v_file_422 = classify_media_context_menu(
+        _mk(
+            [
+                "Copy",
+                "C Edit",
+                "• Forward...",
+                "R Add to Favorites",
+                "Select...",
+                "Reminder",
+                "@ Quote",
+                "•• ASk AI",
+                'Show in "Finder"',
+                "Save as...",
+                "Open With..>",
+                "Delete",
+            ]
+        ),
+        from_overlay_window=True,
+        stage1_type="file",
+    )
+    assert v_file_422.accepted is True and v_file_422.resolved_type == "file"
+
+    v_split_open_with = classify_media_context_menu(
+        [
+            OCRTextBox("Copy", Rect(12.0, 12.0, 48.0, 15.0), 0.99),
+            OCRTextBox("C Edit", Rect(12.0, 32.0, 56.0, 15.0), 0.99),
+            OCRTextBox("Save as...", Rect(12.0, 52.0, 72.0, 15.0), 0.99),
+            OCRTextBox("Open", Rect(12.0, 72.0, 38.0, 15.0), 0.99),
+            OCRTextBox("With..>", Rect(54.0, 72.0, 56.0, 15.0), 0.99),
+        ],
+        from_overlay_window=True,
+        stage1_type="image",
+    )
+    assert v_split_open_with.accepted is True and v_split_open_with.resolved_type == "file"
+
     # 8. Plain text bubble (`Copy` + `Translate` + `Quote`, no `Save as…`) -> reject!
     v_txt = classify_media_context_menu(
         _mk(["Copy", "Forward...", "Quote", "Translate", "Search"]),

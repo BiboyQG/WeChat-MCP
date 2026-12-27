@@ -428,20 +428,32 @@ def find_bottom_action_box(
 _MENU_ICON_PREFIX_RE = re.compile(
     r"^(?:[^\w\s]{1,3}|[A-Za-z0-9]{1,2}|[\(\[（［]?[\u2e80-\u9fff\uf900-\ufaff]{1,2}[\)\]）］]?)\s+"
 )
+_MENU_LEADING_NOISE_CHARS = "…. \t"
+_MENU_TRAILING_NOISE_CHARS = "….·•>›▸▹▶▷►»＞ \t"
 _T = TypeVar("_T")
 
 
 def matches_menu_label(text: str, labels: frozenset[str]) -> bool:
     """
     Match a context-menu OCR string against casefolded `labels`, stripping trailing
-    ellipses (`'...'` / `'…'`) and leading 1x SVG icon glyphs (e.g. `'G Quote'`).
+    ellipses (`'...'` / `'…'`), submenu disclosure chevrons (`'Open With..>'`), and
+    leading 1x SVG icon glyphs (e.g. `'G Quote'`, `'C Edit'`).
     """
-    cleaned = text.strip().strip("….").strip()
+    cleaned = " ".join(
+        text.lstrip(_MENU_LEADING_NOISE_CHARS)
+        .rstrip(_MENU_TRAILING_NOISE_CHARS)
+        .split()
+    )
     if not cleaned:
         return False
     if cleaned.casefold() in labels:
         return True
-    stripped_icon = _MENU_ICON_PREFIX_RE.sub("", cleaned).strip("….").strip()
+    stripped_icon = " ".join(
+        _MENU_ICON_PREFIX_RE.sub("", cleaned)
+        .lstrip(_MENU_LEADING_NOISE_CHARS)
+        .rstrip(_MENU_TRAILING_NOISE_CHARS)
+        .split()
+    )
     return bool(stripped_icon) and stripped_icon.casefold() in labels
 
 
