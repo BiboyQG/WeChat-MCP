@@ -1,6 +1,6 @@
 import type { L10n } from '../prefs'
 
-export const VERSION = '2026.12.26.2'
+export const VERSION = '2026.12.27'
 
 export const links = {
   github: 'https://github.com/BiboyQG/WeChat-MCP',
@@ -62,7 +62,7 @@ export const specs: { term: L10n; value: L10n; detail?: L10n }[] = [
   },
   {
     term: { en: 'WeChat', zh: '微信' },
-    value: { en: 'WeChat for Mac 4.x+', zh: '微信 Mac 版 4.x+' },
+    value: { en: 'WeChat for Mac 4.2+', zh: '微信 Mac 版 4.2+' },
   },
   {
     term: { en: 'Runtime', zh: '运行环境' },
@@ -313,8 +313,8 @@ export const requirements = {
     title: { en: 'Supported setups', zh: '支持的环境' },
     items: [
       {
-        en: 'Any window size down to `484×444`, where the sidebar shows only avatars, and any position of the dividers between the chat list, the messages and the input box',
-        zh: '任意窗口尺寸（最小到侧栏只剩头像的 `484×444`），以及会话列表、消息区、输入框之间任意分栏比例',
+        en: 'Any window size down to `484×444` (where the sidebar shows only avatars), any divider ratio between the chat list, messages and input box, and 4-pane right-hand docked browser / Moments split-view',
+        zh: '任意窗口尺寸（最小到侧栏只剩头像的 `484×444`）、会话列表/消息区/输入框之间任意分栏比例，以及右侧停靠内置浏览器或相册的 4 栏分屏模式',
       },
       {
         en: 'Secondary displays, including negative screen coordinates',

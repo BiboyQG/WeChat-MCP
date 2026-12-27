@@ -24,6 +24,57 @@ export const changelogCopy = {
 
 export const releases: Release[] = [
   {
+    version: '2026.12.27',
+    date: '2026-12-27',
+    title: {
+      en: 'Docked 4-pane split-view support, `screencapture -l` child-union cropping, inline edit focus gate, and Moments & search hardening',
+      zh: '4 栏右侧停靠分屏支持、`screencapture -l` 父子联合帧自动裁剪、内联编辑焦点门禁及朋友圈与搜索加固',
+    },
+    summary: {
+      en: 'Hardens WeChat 4.2.2 on macOS 27+ across 4-pane right-hand docked split-view, Light Mode, `1x` displays, and background window routing (#51–#56): auto-crops parent+child union frames returned by `/usr/sbin/screencapture -x -o -l` back to exact child menu/popover bounds, adds `MainWindowLayout.docked_panel` for docked browser (`read_chat_link`) and Moments split-view (`read_moments` / `interact_moment`), gates `edit_contact_info` & `edit_group_chat_info` behind `#07C160` inline focus verification with automatic `Edit Contact` modal escalation and read-back verification, supports direct Self Profile Card `Moments` entry and `<` Back unwind without closing `Moments`, and prevents blank-frame skips and templated-message deduplication collapses in `search_chat_messages`.',
+      zh: '针对 macOS 27+ 与 WeChat 4.2.2 全面加固 4 栏右侧分屏、浅色模式、`1x` 显示器与后台路由交互（#51–#56）：自动检测并将 `/usr/sbin/screencapture -x -o -l` 抓取子菜单/浮层时合成的父子联合帧裁剪回精确子窗口 `bounds`，新增 `MainWindowLayout.docked_panel` 支持右侧停靠浏览器（`read_chat_link`）与朋友圈分屏（`read_moments` / `interact_moment`），为 `edit_contact_info` 与 `edit_group_chat_info` 增加输入前 `#07C160` 内联焦点校验、「编辑联系人」模态框自动升级与提交后读回核验，支持封面头像个人资料卡直进「朋友圈」及无损 `<` 返回，并修复 `search_chat_messages` 首帧未绘制盲滚漏检与相似模板消息跨屏误合并。',
+    },
+    install: 'pip install -U wechat-mcp-server',
+    groups: [
+      {
+        heading: {
+          en: '`screencapture -l` child-union cropping, 4-pane `docked_panel` split-view, and context-menu classification (#52, #53)',
+          zh: '`screencapture -l` 父子联合帧裁剪、4 栏 `docked_panel` 停靠分屏与右键菜单分类（#52, #53）',
+        },
+        items: [
+          {
+            en: 'Detects when macOS 27+ `/usr/sbin/screencapture -x -o -l` composites a parent+child union frame for attached context menus or `layer=3` popovers and crops the `CGImage` back to `@1x`/`@2x` child bounds before OCR; strips trailing submenu chevrons (`"Open With..>"`, `›`, `▸`) in `matches_menu_label` and evaluates row-merged menu lines in `classify_media_context_menu` so Light-Mode and background `download_chat_media` calls classify menus reliably.',
+            zh: '自动检测 macOS 27+ `/usr/sbin/screencapture -x -o -l` 对附着右键菜单或 `layer=3` 浮层返回的父子联合帧并在 OCR 前按 `@1x`/`@2x` 裁剪回子窗口 `bounds`；在 `matches_menu_label` 中剥离尾部子菜单展开箭头（`"Open With..>"`、`›`、`▸`）并在 `classify_media_context_menu` 中联合评估同行合并文本，确保浅色模式与后台下 `download_chat_media` 稳定识别文件/图片菜单。',
+          },
+          {
+            en: 'Extends `MainWindowLayout` with `docked_panel` (`>= 355pt` right-hand splitters) and `crop_window_snapshot`, enabling `read_chat_link` to open, crop, scroll, and extract `Copy Link` URLs and rendered articles inside WeChat 4.2.2’s right-hand docked browser panel (`safe_max_x = max(60.0, w - 84.0)`) with foreground open retry and `main_wid`-safe cleanup.',
+            zh: '在 `MainWindowLayout` 中新增 `docked_panel`（`>= 355pt` 右侧全高分栏）与 `crop_window_snapshot`，使 `read_chat_link` 原生支持在 WeChat 4.2.2 主窗口右侧停靠浏览器面板内打开、裁剪、滚屏并提取「复制链接」URL 与正文（适配固定右侧 `[Q, ↗]` 工具栏与后台未打开时的前台点击重试，且绝不向主窗口发送 `Cmd+W`）。',
+          },
+        ],
+      },
+      {
+        heading: {
+          en: 'Two-column profile targeting, inline focus gate, Moments in-place/split-view albums, and templated search pagination (#51, #54, #55, #56)',
+          zh: '联系人双列值格聚焦门禁、朋友圈原地/分屏相册导航与模板化搜索分页对齐（#51, #54, #55, #56）',
+        },
+        items: [
+          {
+            en: 'Targets right-column `Remark` value cells on WeChat 4.2+ two-column Contact Profile Cards, verifies active inline editing (`#07C160` focus ring / scrollbar-excluded field activation + main chat composer AX focus veto) before typing or pressing `Return`, auto-escalates non-editable cards via passive menu click to the `Edit Contact` modal dialog, and verifies persistence via post-commit OCR read-back (`edit_verification_failed`).',
+            zh: '支持 WeChat 4.2+ 双列联系人资料卡右侧「备注」值格精准点击，在输入与回车前强制校验内联编辑态激活（`#07C160` 绿框/剔除右侧浮层滚动条后的字段像素变化 + 主聊天输入框 AX 焦点否决），不可内联编辑时以被动菜单点击自动升级至「设置备注和标签」模态框，并通过提交后 OCR 读回校验结果（`edit_verification_failed`），杜绝失焦误发聊天消息。',
+          },
+          {
+            en: 'Clicks `Moments` directly when the timeline cover avatar opens the Self Profile Card, supports `in_place_moments` (traffic-light-immune change detection and up-to-3-level `<` Back unwind) and `docked_panel` albums, fences embedded Moments timelines to `effective_pane_right`, defers bottom-clipped matching posts lacking `dots_rect` by 1 scroll step, separates `like`/`unlike` (`48pt`) vs `comment` (`155pt`) headroom with overshoot rewind, and relaxes Light-Mode `1x` `••` / `#576B95` thresholds.',
+            zh: '在时间线封面头像弹出个人资料卡时直接后台点击卡内「朋友圈」进入本人相册，新增 `in_place_moments`（排除标题栏红绿灯伪变化、结束时按最多 3 层 `<` 原路退回而不关闭独立朋友圈窗口）与 `docked_panel` 相册模式，通过 `effective_pane_right` 隔离右侧分屏，对底部截断未露出 `••` 的匹配动态延后一帧计数，按点赞（`48pt`）与评论（`155pt`）区分底部余量并支持上沿过冲自动回滚，同时放宽浅色模式 `1x` `••` 与 `#576B95` 钢蓝阈值。',
+          },
+          {
+            en: 'Polls `SearchMsgDetailView` for initial content render before scrolling in `search_chat_messages`, normalizes right-edge `"O3:14" -> "03:14"` timestamps, and vetoes non-confusable digit/enumerator replacements (`#1` vs `#2`) across both `fuzzy_prefix_reveal` and full-body pagination alignment so distinct templated messages never collapse. Thanks to `@pennnnnnnnnn` for reporting #51–#56.',
+            zh: '在 `search_chat_messages` 首次滚动前轮询等待 `SearchMsgDetailView` 完成首帧渲染，修正右边缘 `"O3:14" -> "03:14"` 时间戳识别，并在 `fuzzy_prefix_reveal` 与全文跨页拼接中统一拦截非易混数字/序号替换（如 `#1` vs `#2`），配合同帧共存排斥避免相似模板消息跨页误合并（感谢 `@pennnnnnnnnn` 反馈 #51–#56）。',
+          },
+        ],
+      },
+    ],
+  },
+  {
     version: '2026.12.26.2',
     date: '2026-12-26',
     title: {
