@@ -1035,7 +1035,7 @@ wheels = [
 
 [[package]]
 name = "wechat-mcp-server"
-version = "2026.12.26.2"
+version = "2026.12.27"
 source = { editable = "." }
 dependencies = [
     { name = "mcp", extra = ["cli"] },
