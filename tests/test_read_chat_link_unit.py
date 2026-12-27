@@ -625,3 +625,208 @@ def test_forwarded_read_chat_link_rejects_non_link_sub_index_and_cleans_up(
     assert res["content"] is None
     assert res["content_error"] == "Network timeout rendering page"
     assert cleaned_sessions == [100, 100]
+
+
+def test_extract_link_from_webview_supports_docked_split_view_and_click_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+    from PIL import ImageDraw
+    from conftest import make_dark_wechat_window
+
+    def make_4pane(page_tag: int) -> Image.Image:
+        base = make_dark_wechat_window(
+            width=884,
+            height=687,
+            nav_x=60,
+            sidebar_x=300,
+            header_y=52,
+            composer_y=487,
+            with_bubbles=True,
+        )
+        full = Image.new("RGB", (1332, 687), (26, 26, 28))
+        full.paste(base, (0, 0))
+        d = ImageDraw.Draw(full)
+        d.rectangle((884, 0, 887, 686), fill=(74, 74, 76))
+        d.rectangle((888, 0, 1331, 46), fill=(36, 36, 38))
+        d.rectangle(
+            (888, 47, 1331, 686),
+            fill=(244, 244, 246) if page_tag == 1 else (228, 236, 248),
+        )
+        d.rectangle((910, 90 + page_tag * 30, 1280, 130 + page_tag * 30), fill=(40, 60, 110))
+        return full
+
+    img_3pane = make_dark_wechat_window(
+        width=888,
+        height=687,
+        nav_x=60,
+        sidebar_x=300,
+        header_y=52,
+        composer_y=487,
+        with_bubbles=True,
+    )
+    img_4pane_a = make_4pane(1)
+    img_4pane_b = make_4pane(2)
+
+    state: dict[str, Any] = {
+        "mode": "3pane",
+        "link_clicks": 0,
+        "menu_open": False,
+        "closed_wids": [],
+        "scroll_pts": [],
+        "more_clicks": [],
+    }
+    menu_win = {
+        "window_id": 501,
+        "title": "",
+        "layer": 101,
+        "bounds": Rect(1050.0, 44.0, 260.0, 420.0),
+    }
+
+    def fake_list_windows(_pid: int) -> list[dict[str, Any]]:
+        b = (
+            Rect(100.0, 80.0, 888.0, 687.0)
+            if state["mode"] == "3pane"
+            else Rect(100.0, 80.0, 1332.0, 687.0)
+        )
+        return [{"window_id": 100, "title": "Weixin", "bounds": b}]
+
+    def fake_list_all(_pid: int, **kwargs: Any) -> list[dict[str, Any]]:
+        excl = kwargs.get("exclude_window_ids", set())
+        out = list(fake_list_windows(_pid))
+        if state["menu_open"] and 501 not in excl:
+            out.append(dict(menu_win))
+        return out
+
+    def fake_capture(w: dict[str, Any]) -> WindowSnapshot:
+        wid = int(w["window_id"])
+        if wid == 501:
+            return make_snapshot(
+                Image.new("RGB", (260, 420), (40, 40, 42)),
+                bounds=menu_win["bounds"],
+                window_id=501,
+                title="",
+            )
+        cur_img = (
+            img_3pane
+            if state["mode"] == "3pane"
+            else (img_4pane_a if state["mode"] == "docked_a" else img_4pane_b)
+        )
+        return make_snapshot(cur_img, bounds=w["bounds"], window_id=100, title="Weixin")
+
+    def fake_ocr(snap: WindowSnapshot, region: Rect | None = None) -> list[OCRTextBox]:
+        if snap.window_id == 501:
+            return [OCRTextBox("Copy Link", Rect(18.0, 74.0, 96.0, 18.0), 0.99)]
+        # Docked sub-snapshot MUST be cropped to panel width (never full 1332x687!)
+        assert snap.bounds.width <= 540.0
+        if region is not None and region.height <= 95.0:
+            return []
+        label = (
+            "Docked Article One Body Line"
+            if state["mode"] == "docked_a"
+            else "Docked Article Two Updated Body Line"
+        )
+        return [OCRTextBox(label, Rect(24.0, 96.0, 280.0, 22.0), 0.99)]
+
+    fake_pb = _FakeStringPasteboard()
+
+    def fake_click(sx: float, sy: float) -> None:
+        if abs(sx - 520.0) <= 5.0 and abs(sy - 320.0) <= 5.0:
+            state["link_clicks"] += 1
+            # Simulate background click #1 ignored -> retry click #2 opens docked split-view!
+            if state["link_clicks"] == 2:
+                state["mode"] = "docked_a"
+            elif state["link_clicks"] >= 3:
+                state["mode"] = "docked_b"
+        elif not state["menu_open"]:
+            state["more_clicks"].append((sx, sy))
+            state["menu_open"] = True
+        else:
+            state["menu_open"] = False
+            url_val = (
+                "https://example.com/article-one"
+                if state["mode"] == "docked_a"
+                else "https://example.com/article-two"
+            )
+            fake_pb.set_url(url_val)
+
+    def fake_scroll(pt: tuple[float, float], _units: int) -> None:
+        state["scroll_pts"].append(pt)
+
+    @contextmanager
+    def noop_ctx(*_a: Any, **_kw: Any):
+        yield
+
+    monkeypatch.setattr(link_mod, "list_wechat_windows", fake_list_windows)
+    monkeypatch.setattr(link_mod, "list_all_wechat_cgwindows", fake_list_all)
+    monkeypatch.setattr(link_mod, "list_wechat_overlay_windows", lambda *_a, **_kw: [])
+    monkeypatch.setattr(link_mod, "capture_window", fake_capture)
+    monkeypatch.setattr(link_mod, "ocr_region", fake_ocr)
+    monkeypatch.setattr(link_mod, "click_screen_point", fake_click)
+    monkeypatch.setattr(link_mod, "post_scroll", fake_scroll)
+    monkeypatch.setattr(link_mod, "preserve_general_pasteboard", noop_ctx)
+    monkeypatch.setattr(link_mod, "require_foreground_session", noop_ctx)
+    monkeypatch.setattr(link_mod, "target_window_context", noop_ctx)
+    monkeypatch.setattr(
+        link_mod,
+        "_close_owned_popup_window",
+        lambda _pid, wid, _mwid, _info: state["closed_wids"].append(wid),
+    )
+    monkeypatch.setattr(link_mod.time, "sleep", lambda _s: None)
+
+    # Call 1: 3-pane -> background click #1 misses -> retry click #2 opens new docked panel
+    host_snap_1 = make_snapshot(
+        img_3pane, bounds=Rect(100.0, 80.0, 888.0, 687.0), window_id=100, title="Weixin"
+    )
+    url1, content1, trunc1, err1 = link_mod.extract_link_from_webview(
+        999,
+        100,
+        100,
+        host_snap_1,
+        (420.0, 240.0),
+        {100},
+        include_content=True,
+        max_scrolls=1,
+        pasteboard=fake_pb,
+    )
+    assert state["link_clicks"] == 2
+    assert url1 == "https://example.com/article-one"
+    assert content1 == "Docked Article One Body Line"
+    assert trunc1 is False and err1 is None
+    # (...) click stayed strictly left of Q/Undock ([100 + 1332 - 84 = 1348]) inside docked panel (>= 988)
+    assert state["more_clicks"] and 988.0 <= state["more_clicks"][-1][0] <= 1348.0
+    # Scroll hovered inside docked panel (screen x >= 100 + 888 = 988), NEVER inside chat_pane!
+    assert all(pt[0] >= 988.0 for pt in state["scroll_pts"])
+    assert state["closed_wids"] == []
+
+    # Call 2: pre-existing docked panel updates in-place to article two (also Works for wider 520pt panel)
+    host_snap_2 = make_snapshot(
+        img_4pane_a, bounds=Rect(100.0, 80.0, 1332.0, 687.0), window_id=100, title="Weixin"
+    )
+    url2, content2, trunc2, err2 = link_mod.extract_link_from_webview(
+        999,
+        100,
+        100,
+        host_snap_2,
+        (420.0, 240.0),
+        {100},
+        include_content=True,
+        max_scrolls=0,
+        pasteboard=fake_pb,
+    )
+    assert url2 == "https://example.com/article-two"
+    assert content2 == "Docked Article Two Updated Body Line"
+    assert trunc2 is False and err2 is None
+    assert state["closed_wids"] == []
+
+    wide_dock_snap = make_snapshot(
+        Image.new("RGB", (520, 687), (36, 36, 38)),
+        bounds=Rect(888.0, 0.0, 520.0, 687.0),
+        window_id=100,
+        title="Weixin",
+    )
+    cands_wide, _ = link_mod._locate_webview_more_candidates(
+        wide_dock_snap, is_docked=True
+    )
+    assert any(abs(cx - (520.0 - 106.5)) <= 1.0 for cx, _ in cands_wide)
+

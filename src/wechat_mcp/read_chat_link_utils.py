@@ -86,6 +86,7 @@ from .wechat_vision import (
     capture_window,
     compute_region_signature,
     compute_row_profile,
+    crop_window_snapshot,
     detect_main_window_layout,
     estimate_vertical_shift,
     find_main_wechat_window,
@@ -448,17 +449,23 @@ def detect_main_chat_link_card(
     )
 
 
-def _find_more_circle_candidates(image_1x: Image.Image) -> list[tuple[float, float]]:
+def _find_more_circle_candidates(
+    image_1x: Image.Image,
+    *,
+    is_docked: bool = False,
+) -> list[tuple[float, float]]:
     """
     Detect the `16x16` monochrome circle-with-3-dots `(...)` More button inside the
-    active tab capsule of `'WeChat (Window)'`, strictly excluding the right-hand
-    `[W - 142 .. W]` window controls (`Q` Find, `[↙]` Split-View Dock, and `📌` Pin).
+    active tab capsule of `'WeChat (Window)'` or `Weixin`'s right-side `docked_panel`,
+    strictly fencing out right-hand toolbar controls (`Q` Find, Dock/Undock, Pin).
     """
     rgb = image_1x if image_1x.mode == "RGB" else image_1x.convert("RGB")
     w, h = rgb.size
-    max_x = min(w - 142, w - 16)
+    min_x = 32 if is_docked else 124
+    right_fence = 84 if is_docked else 142
+    max_x = min(w - right_fence, w - 16)
     max_y = min(56, h - 12)
-    if max_x <= 124 or max_y <= 16:
+    if max_x <= min_x or max_y <= 16:
         return []
 
     px = rgb.load()
@@ -467,7 +474,7 @@ def _find_more_circle_candidates(image_1x: Image.Image) -> list[tuple[float, flo
 
     scored: list[tuple[int, int, int]] = []
     for cy in range(16, max_y):
-        for cx in range(124, max_x):
+        for cx in range(min_x, max_x):
             bg_l = px[max(0, cx - 11), cy]
             bg_r = px[min(w - 1, cx + 11), cy]
             if max(abs(bg_l[0] - bg_r[0]), abs(bg_l[1] - bg_r[1]), abs(bg_l[2] - bg_r[2])) > 16:
@@ -530,31 +537,41 @@ def _find_more_circle_candidates(image_1x: Image.Image) -> list[tuple[float, flo
 
 def _locate_webview_more_candidates(
     web_snap: WindowSnapshot,
+    *,
+    is_docked: bool = False,
 ) -> tuple[list[tuple[float, float]], float]:
     """
     Return ordered window-local `(lx, ly)` candidates for the `(...)` More menu button
-    in `'WeChat (Window)'`, plus `toolbar_bottom` (`y` boundary above rendered content).
+    in `'WeChat (Window)'` or `Weixin`'s docked split-view panel, plus `toolbar_bottom`.
 
-    Strictly fences all candidates to `lx <= width - 142` so the right-hand window
-    controls (`Q` Find, `[↙]` Dock Split-View, `📌` Pin) are never clicked.
+    Strictly fences all candidates to `lx <= width - 142` (standalone) or
+    `lx <= width - 84` (docked, where `Q` Find begins at `width - 71` and `[↗]` Undock
+    at `width - 37`) so right-hand window/panel controls are never clicked.
     """
     w = float(web_snap.image_1x.width)
     h = float(web_snap.image_1x.height)
-    safe_max_x = max(60.0, w - 142.0)
+    safe_max_x = max(60.0, w - (84.0 if is_docked else 142.0))
     top_h = min(56.0, max(44.0, h * 0.12))
-    top_rect = Rect(max(0.0, w * 0.35), 0.0, min(w, w * 0.65), top_h)
+    top_rect = (
+        Rect(0.0, 0.0, w, top_h)
+        if is_docked
+        else Rect(max(0.0, w * 0.35), 0.0, min(w, w * 0.65), top_h)
+    )
     top_boxes = [b for b in ocr_region(web_snap, top_rect) if b.text.strip()]
 
     candidates: list[tuple[float, float]] = []
     toolbar_bottom = 52.0
     circle_pts = [
-        pt for pt in _find_more_circle_candidates(web_snap.image_1x) if pt[0] <= safe_max_x
+        pt
+        for pt in _find_more_circle_candidates(web_snap.image_1x, is_docked=is_docked)
+        if pt[0] <= safe_max_x
     ]
 
+    ai_min_x = w * 0.25 if is_docked else w * 0.38
     ai_boxes = [
         b
         for b in top_boxes
-        if b.rect.x >= w * 0.38
+        if b.rect.x >= ai_min_x
         and b.rect.center[1] <= 64.0
         and _ASK_AI_ANCHOR_RE.search(b.text)
     ]
@@ -572,17 +589,22 @@ def _locate_webview_more_candidates(
         toolbar_bottom = max(toolbar_bottom, min(92.0, ai_box.rect.bottom + 14.0))
         for offset in (36.0, 50.0):
             lx = ai_box.rect.x - offset
-            if 40.0 <= lx <= safe_max_x:
+            if (28.0 if is_docked else 40.0) <= lx <= safe_max_x:
                 candidates.append((lx, cy))
 
     for circle_pt in circle_pts:
         candidates.append(circle_pt)
         toolbar_bottom = max(toolbar_bottom, min(88.0, circle_pt[1] + 28.0))
 
-    # Safe active-tab right-edge fallbacks (with 'Ask AI' = W - 256; without 'Ask AI' = W - 172)
-    for fallback_lx in (w - 256.0, w - 172.0):
-        if 80.0 <= fallback_lx <= safe_max_x and 24.0 < h:
-            candidates.append((fallback_lx, 24.0))
+    if is_docked:
+        for fallback_lx in (w - 106.5, w - 190.0):
+            if 32.0 <= fallback_lx <= safe_max_x and 28.0 < h:
+                candidates.append((fallback_lx, 27.5))
+    else:
+        # Safe active-tab right-edge fallbacks (with 'Ask AI' = W - 256; without 'Ask AI' = W - 172)
+        for fallback_lx in (w - 256.0, w - 172.0):
+            if 80.0 <= fallback_lx <= safe_max_x and 24.0 < h:
+                candidates.append((fallback_lx, 24.0))
 
     deduped: list[tuple[float, float]] = []
     for pt in candidates:
@@ -598,15 +620,18 @@ def _copy_url_from_webview_toolbar(
     web_win: dict[str, Any],
     web_snap: WindowSnapshot,
     *,
+    is_docked: bool = False,
     pasteboard: Any | None = None,
 ) -> tuple[str, float]:
     """
-    Open the top-bar `(...)` Carbon menu in `'WeChat (Window)'`, OCR-verify `'Copy Link'`,
-    copy the full `https?://` URL while preserving the user's clipboard, and return
-    `(url, toolbar_bottom)`.
+    Open the top-bar `(...)` Carbon menu in `'WeChat (Window)'` or docked split-view,
+    OCR-verify `'Copy Link'`, copy the full `https?://` URL while preserving the user's
+    clipboard, and return `(url, toolbar_bottom)`.
     """
     web_wid = int(web_win["window_id"])
-    candidates, toolbar_bottom = _locate_webview_more_candidates(web_snap)
+    candidates, toolbar_bottom = _locate_webview_more_candidates(
+        web_snap, is_docked=is_docked
+    )
     if not candidates:
         raise ChatLinkError(
             "link_url_extract_failed",
@@ -668,7 +693,7 @@ def _copy_url_from_webview_toolbar(
             hit_box = next(
                 (
                     b
-                    for b in menu_lines
+                    for b in (menu_lines + raw_boxes)
                     if matches_menu_label(b.text, _COPY_LINK_MENU_LABELS)
                 ),
                 None,
@@ -817,22 +842,59 @@ def _merge_scrolled_article_lines(
     return accumulated + cleaned[first_new:]
 
 
+def _capture_webview_panel(
+    live_win: dict[str, Any],
+    *,
+    is_docked: bool = False,
+    fallback_docked_rect: Rect | None = None,
+) -> tuple[WindowSnapshot, Rect | None]:
+    """Capture standalone `'WeChat (Window)'` or crop `main_wid` to its `docked_panel`."""
+    raw_snap = capture_window(live_win)
+    if not is_docked:
+        return (raw_snap, None)
+    detected_dp: Rect | None = None
+    try:
+        detected_dp = detect_main_window_layout(raw_snap.image_1x).docked_panel
+    except (RuntimeError, ValueError):
+        detected_dp = None
+    eff_dp = detected_dp or fallback_docked_rect
+    if eff_dp is None:
+        raise RuntimeError("WeChat docked split-view browser panel is no longer visible.")
+    return (crop_window_snapshot(raw_snap, eff_dp), eff_dp)
+
+
 def _read_webview_article_content(
     pid: int,
     web_wid: int,
     toolbar_bottom: float,
     max_scrolls: int,
+    *,
+    is_docked: bool = False,
+    initial_docked_rect: Rect | None = None,
 ) -> tuple[str | None, bool, str | None]:
     """
     OCR up to `max_scrolls + 1` screens of rendered article body inside `'WeChat (Window)'`
-    using pure background routed scrolling; returns `(content, truncated, content_error)`.
+    or `Weixin`'s docked split-view panel using background routed scrolling; returns
+    `(content, truncated, content_error)`.
     """
     try:
+        latest_docked_rect: list[Rect | None] = [initial_docked_rect]
+
         def _get_live_web() -> dict[str, Any] | None:
             return next(
                 (w for w in list_wechat_windows(pid) if int(w["window_id"]) == web_wid),
                 None,
             )
+
+        def _capture_live(live: dict[str, Any]) -> WindowSnapshot:
+            panel_snap, dp_rect = _capture_webview_panel(
+                live,
+                is_docked=is_docked,
+                fallback_docked_rect=latest_docked_rect[0],
+            )
+            if dp_rect is not None:
+                latest_docked_rect[0] = dp_rect
+            return panel_snap
 
         def _extract_body_lines(snap: WindowSnapshot) -> tuple[list[str], Rect, float]:
             w = float(snap.image_1x.width)
@@ -872,7 +934,7 @@ def _read_webview_article_content(
             live = _get_live_web()
             if live is None:
                 return (None, False, "WeChat browser window closed before content could be read.")
-            snap = capture_window(live)
+            snap = _capture_live(live)
             lines, body_r, max_bot = _extract_body_lines(snap)
             if sum(len(x) for x in lines) >= 24 or len(lines) >= 2 or time.monotonic() >= deadline:
                 ready_frame = (snap, lines, body_r, max_bot)
@@ -910,7 +972,7 @@ def _read_webview_article_content(
                 live_rw = _get_live_web()
                 if live_rw is None:
                     break
-                rw_snap = capture_window(live_rw)
+                rw_snap = _capture_live(live_rw)
                 rw_sig = compute_region_signature(
                     rw_snap.image_1x,
                     body_rect,
@@ -977,7 +1039,7 @@ def _read_webview_article_content(
             live = _get_live_web()
             if live is None:
                 break
-            next_snap = capture_window(live)
+            next_snap = _capture_live(live)
             next_prof = compute_row_profile(next_snap.image_1x, body_rect)
             shift_dy = estimate_vertical_shift(
                 prev_prof, next_prof, max_shift_ratio=0.78
@@ -1021,7 +1083,7 @@ def _read_webview_article_content(
                 live_retry = _get_live_web()
                 if live_retry is None:
                     break
-                next_snap = capture_window(live_retry)
+                next_snap = _capture_live(live_retry)
                 next_prof = compute_row_profile(next_snap.image_1x, body_rect)
                 shift_dy = estimate_vertical_shift(
                     prev_prof, next_prof, max_shift_ratio=0.78
@@ -1053,7 +1115,7 @@ def _read_webview_article_content(
                 time.sleep(0.24)
                 live2 = _get_live_web()
                 if live2 is not None:
-                    alt_snap = capture_window(live2)
+                    alt_snap = _capture_live(live2)
                     alt_prof = compute_row_profile(alt_snap.image_1x, body_rect)
                     alt_dy = estimate_vertical_shift(
                         prev_prof, alt_prof, max_shift_ratio=0.78
@@ -1150,8 +1212,46 @@ def extract_link_from_webview(
             except Exception:  # noqa: BLE001
                 pre_preview_sigs[bwid] = (b"", b"", z_idx)
 
+    pre_docked_rect: Rect | None = None
+    pre_docked_full_sig = b""
+    pre_docked_top_sig = b""
+    pre_main_win = next(
+        (w for w in before_wins if int(w["window_id"]) == main_wid),
+        None,
+    )
+    if pre_main_win is not None:
+        try:
+            pre_ms = (
+                host_snap
+                if int(host_wid) == int(main_wid)
+                else capture_window(pre_main_win)
+            )
+            pre_lay = detect_main_window_layout(pre_ms.image_1x)
+            pre_docked_rect = pre_lay.docked_panel
+            if pre_docked_rect is not None:
+                pre_docked_full_sig = compute_region_signature(
+                    pre_ms.image_1x,
+                    pre_docked_rect,
+                    grid_size=(32, 32),
+                )
+                pre_docked_top_sig = compute_region_signature(
+                    pre_ms.image_1x,
+                    Rect(
+                        pre_docked_rect.x,
+                        pre_docked_rect.y,
+                        pre_docked_rect.width,
+                        min(56.0, pre_docked_rect.height),
+                    ),
+                    grid_size=(48, 12),
+                    insets=(4, 2, 4, 2),
+                )
+        except Exception:  # noqa: BLE001
+            pre_docked_rect = None
+
     web_win: dict[str, Any] | None = None
     web_owned = False
+    is_docked = False
+    docked_rect: Rect | None = None
     click_sx, click_sy = host_snap.to_screen_point(*click_local_pt)
     click_t0 = time.monotonic()
 
@@ -1165,7 +1265,7 @@ def extract_link_from_webview(
             with target_window_context(pid, host_wid):
                 click_screen_point(click_sx, click_sy)
 
-            def _probe_webview() -> tuple[dict[str, Any], bool] | None:
+            def _probe_webview() -> tuple[dict[str, Any], bool, bool, Rect | None] | None:
                 cur_wins = list_wechat_windows(pid)
                 for idx_w, w in enumerate(cur_wins):
                     wid = int(w["window_id"])
@@ -1178,7 +1278,7 @@ def extract_link_from_webview(
                             and w["bounds"].width >= 340.0
                             and w["bounds"].height >= 280.0
                         ):
-                            return (w, True)
+                            return (w, True, False, None)
                     elif wid in pre_preview_sigs:
                         old_s, old_top_s, old_z = pre_preview_sigs[wid]
                         ws = capture_window(w)
@@ -1221,23 +1321,95 @@ def extract_link_from_webview(
                             and (time.monotonic() - click_t0) >= 0.45
                         )
                         if sig_changed or raised_front:
-                            return (w, False)
+                            return (w, False, False, None)
+
+                cur_main = next(
+                    (w for w in cur_wins if int(w["window_id"]) == main_wid),
+                    None,
+                )
+                if cur_main is not None and (
+                    pre_docked_rect is not None or cur_main["bounds"].width >= 800.0
+                ):
+                    try:
+                        ms = capture_window(cur_main)
+                        mlay = detect_main_window_layout(ms.image_1x)
+                    except Exception:  # noqa: BLE001
+                        mlay = None
+                    if mlay is not None and mlay.docked_panel is not None:
+                        dp = mlay.docked_panel
+                        if pre_docked_rect is None:
+                            return (cur_main, False, True, dp)
+                        new_dp_sig = compute_region_signature(
+                            ms.image_1x,
+                            dp,
+                            grid_size=(32, 32),
+                        )
+                        new_dp_top_sig = compute_region_signature(
+                            ms.image_1x,
+                            Rect(
+                                dp.x,
+                                dp.y,
+                                dp.width,
+                                min(56.0, dp.height),
+                            ),
+                            grid_size=(48, 12),
+                            insets=(4, 2, 4, 2),
+                        )
+                        dp_changed = (
+                            not pre_docked_full_sig
+                            or not signatures_match(
+                                new_dp_sig,
+                                pre_docked_full_sig,
+                                max_mean_diff=0.5,
+                                max_channel_diff=24,
+                            )
+                            or not signatures_match(
+                                new_dp_top_sig,
+                                pre_docked_top_sig,
+                                max_mean_diff=0.35,
+                                max_channel_diff=14,
+                            )
+                        )
+                        if dp_changed:
+                            return (cur_main, False, True, dp)
                 return None
 
             opened = poll_until(
-                _probe_webview, timeout=3.5, interval=0.10, sleep_first=True
+                _probe_webview, timeout=1.3, interval=0.10, sleep_first=True
             )
+            if opened is None:
+                with (
+                    require_foreground_session(
+                        pid,
+                        reason="open_link_webview_retry",
+                        allow_hid_input=False,
+                        activate_on_enter=True,
+                    ),
+                    target_window_context(pid, host_wid),
+                ):
+                    click_screen_point(click_sx, click_sy)
+                opened = poll_until(
+                    _probe_webview, timeout=2.2, interval=0.10, sleep_first=True
+                )
             if opened is None:
                 raise ChatLinkError(
                     "link_open_failed",
                     "Timed out waiting for WeChat built-in browser window ('WeChat (Window)') to open.",
                 )
-            web_win, web_owned = opened
+            web_win, web_owned, is_docked, docked_rect = opened
 
             # Wait up to ~1.5s for the active tab capsule & (...) button to render cleanly.
-            web_snap = capture_window(web_win)
+            web_snap, cur_dp = _capture_webview_panel(
+                web_win,
+                is_docked=is_docked,
+                fallback_docked_rect=docked_rect,
+            )
+            if cur_dp is not None:
+                docked_rect = cur_dp
             for _ in range(9):
-                if _find_more_circle_candidates(web_snap.image_1x):
+                if _find_more_circle_candidates(
+                    web_snap.image_1x, is_docked=is_docked
+                ):
                     time.sleep(0.10)
                     live_ready = next(
                         (
@@ -1249,7 +1421,13 @@ def extract_link_from_webview(
                     )
                     if live_ready is not None:
                         web_win = live_ready
-                        web_snap = capture_window(web_win)
+                        web_snap, cur_dp = _capture_webview_panel(
+                            web_win,
+                            is_docked=is_docked,
+                            fallback_docked_rect=docked_rect,
+                        )
+                        if cur_dp is not None:
+                            docked_rect = cur_dp
                     break
                 time.sleep(0.15)
                 live_w = next(
@@ -1263,10 +1441,20 @@ def extract_link_from_webview(
                 if live_w is None:
                     break
                 web_win = live_w
-                web_snap = capture_window(web_win)
+                web_snap, cur_dp = _capture_webview_panel(
+                    web_win,
+                    is_docked=is_docked,
+                    fallback_docked_rect=docked_rect,
+                )
+                if cur_dp is not None:
+                    docked_rect = cur_dp
 
             url, toolbar_bottom = _copy_url_from_webview_toolbar(
-                pid, web_win, web_snap, pasteboard=pasteboard
+                pid,
+                web_win,
+                web_snap,
+                is_docked=is_docked,
+                pasteboard=pasteboard,
             )
 
         # Outer passive lease exited -> user's frontmost app is restored during multi-scroll OCR!
@@ -1275,7 +1463,12 @@ def extract_link_from_webview(
         content_error: str | None = None
         if include_content:
             content, content_truncated, content_error = _read_webview_article_content(
-                pid, int(web_win["window_id"]), toolbar_bottom, max_scrolls
+                pid,
+                int(web_win["window_id"]),
+                toolbar_bottom,
+                max_scrolls,
+                is_docked=is_docked,
+                initial_docked_rect=docked_rect,
             )
         return (url, content, content_truncated, content_error)
     finally:
@@ -1313,7 +1506,12 @@ def extract_link_from_webview(
                     time.sleep(0.10)
             except Exception:  # noqa: BLE001
                 pass
-            if web_win is not None and web_owned:
+            if (
+                web_win is not None
+                and web_owned
+                and not is_docked
+                and int(web_win["window_id"]) != int(main_wid)
+            ):
                 try:
                     with require_foreground_session(
                         pid,
@@ -1775,13 +1973,17 @@ def _read_main_chat_link(
                     cur_win = find_main_wechat_window(pid)
                     cur_snap = capture_window(cur_win)
                     cur_ma = message_area
-                    if (
-                        int(cur_snap.bounds.width) != int(initial_bounds.width)
-                        or int(cur_snap.bounds.height) != int(initial_bounds.height)
-                    ):
+                    try:
                         refreshed = detect_main_window_layout(cur_snap.image_1x)
                         if refreshed.message_area is not None:
                             cur_ma = refreshed.message_area
+                    except (RuntimeError, ValueError):
+                        pass
+                    target_sig = (
+                        initial_bottom_sig
+                        if abs(cur_ma.width - message_area.width) <= 4.0
+                        else None
+                    )
                     with target_window_context(pid, int(cur_win["window_id"])):
                         _scroll_down_until_bottom(
                             pid,
@@ -1790,7 +1992,7 @@ def _read_main_chat_link(
                             -upward_sign,
                             max_rounds=max(18, scrolls + 4),
                             min_confirm_rounds=2,
-                            target_bottom_sig=initial_bottom_sig,
+                            target_bottom_sig=target_sig,
                         )
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
