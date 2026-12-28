@@ -1709,3 +1709,276 @@ def test_collapsed_dual_search_overlays_slps_deactivation_and_popup_shrink_to_64
         ],
     )
     assert wx_ax._collect_search_entries(dropdown_popup) == []
+
+
+def test_issue62_wecom_header_org_blur_canonicalization_and_midscroll_upward_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from conftest import make_dark_wechat_window, paint_text_box
+    import wechat_mcp.list_recent_chats_utils as lrc_utils
+
+    # 1. `_check_search_focus` surfaces `screen_locked=True` + unlock hint when macOS screen is locked:
+    monkeypatch.setattr(wx_ax, "is_in_foreground_lease", lambda: True)
+    monkeypatch.setattr(wx_ax, "is_live_wechat_pid", lambda _p: True)
+    monkeypatch.setattr(wx_ax, "_get_live_frontmost_pid", lambda: 999)
+    monkeypatch.setattr(wx_ax, "is_macos_screen_locked", lambda: True)
+    with pytest.raises(wx_ax.WeChatOperationError) as lock_exc:
+        wx_ax._check_search_focus(888)
+    assert lock_exc.value.error_code == "search_interrupted"
+    assert lock_exc.value.extra.get("screen_locked") is True
+    assert "locked" in str(lock_exc.value).lower()
+    assert "unlock" in (lock_exc.value.hint or "").lower()
+    monkeypatch.setattr(wx_ax, "is_macos_screen_locked", lambda: False)
+
+    # 2. Pre-click `is_same_chat_name` stays strict (rejecting 3-diff `@仮因外变`),
+    #    while post-click `_matches_opened_chat_header` & `can_reuse_open_chat` accept & canonicalize:
+    assert not wx_ax.is_same_chat_name("饭团福利官 @仮因外变", "饭团福…@饭团外卖")
+    assert wx_ax._matches_opened_chat_header(
+        "饭团福利官 @仮因外变",
+        "饭团福利官 @仮因外变",
+        wx_ax.EmojiEdgeFlags(),
+        "饭团福…@饭団外卖",
+    )
+    assert wx_ax.can_reuse_open_chat(
+        "饭团福…@饭団外卖",
+        get_current_fn=lambda: "饭团福利官 @仮因外变",
+    ) == (True, "饭团福利官@饭团外卖")
+
+    for wrong_hdr, req_t in (
+        ("客服@阿里云", "客服@腾讯云"),
+        ("福利群@美团外卖", "福利群@饭团外卖"),
+        ("饭团福利一群 @仮因外变", "饭团福利二群@饭团外卖"),
+        ("项目组@京东物流", "项目组@顺丰速运"),
+    ):
+        assert not wx_ax._matches_opened_chat_header(
+            wrong_hdr, wrong_hdr, wx_ax.EmojiEdgeFlags(), req_t
+        )
+
+    # 3. `_open_chat_via_background_sidebar_scroll` default `max_scrolls=16` (>6 steps)
+    #    AND mid-scroll upward recovery when sidebar started scrolled midway at step 4:
+    frames: list[tuple[WindowSnapshot, list[Any]]] = []
+    lay = wx_ax.detect_main_window_layout(make_dark_wechat_window(900, 620))
+    for idx in range(13):
+        im = make_dark_wechat_window(900, 620)
+        # Distinct multi-row visual signature per frame inside `sidebar_list`
+        for band in range(6):
+            by_band = 72 + ((idx * 47 + band * 78) % 460)
+            bw_band = 76.0 + ((idx * 29 + band * 31) % 90)
+            paint_text_box(
+                im,
+                Rect(74.0, float(by_band), bw_band, 28.0),
+                (210 + (idx * 3) % 40, 215, 228),
+            )
+        by = 70 + idx * 36
+        sn = make_snapshot(im, window_id=77, bounds=Rect(100.0, 80.0, 900.0, 620.0))
+        r_rect = Rect(118.0, float(by), 120.0, 16.0)
+        r_name = (
+            "Above Fold Target"
+            if idx == 1
+            else ("Deep Row 11" if idx == 11 else f"Chat_{idx}")
+        )
+        row = lrc_utils.SidebarChatRow(
+            chat_name=r_name,
+            title_rect=r_rect,
+            screen_target=wx_ax.ScreenTarget(278.0, 80.0 + by + 8.0, r_rect, r_name),
+            raw_ocr_title=r_name,
+        )
+        frames.append((sn, [row]))
+
+    sc = {"idx": 0}
+
+    def _cap(_w: Any) -> WindowSnapshot:
+        return frames[sc["idx"]][0]
+
+    def _scroll(_pt: Any, delta: int) -> None:
+        if delta < 0:
+            sc["idx"] = min(len(frames) - 1, sc["idx"] + 1)
+        elif abs(delta) >= 80:
+            sc["idx"] = max(0, sc["idx"] - 2)
+        else:
+            sc["idx"] = max(0, sc["idx"] - 1)
+
+    monkeypatch.setattr(wx_ax.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(wx_ax, "_CACHED_UPWARD_SCROLL_SIGN", 1)
+    monkeypatch.setattr(wx_ax, "get_upward_scroll_sign", lambda *_a: 1)
+    monkeypatch.setattr(wx_ax, "get_or_capture_main_window", lambda **_kw: (321, _cap(None), lay))
+    monkeypatch.setattr(
+        wx_ax,
+        "find_main_wechat_window",
+        lambda _p: {"window_id": 77, "title": "Weixin", "bounds": Rect(100.0, 80.0, 900.0, 620.0)},
+    )
+    monkeypatch.setattr(wx_ax, "capture_window", _cap)
+    monkeypatch.setattr(wx_ax, "post_scroll", _scroll)
+    monkeypatch.setattr(
+        lrc_utils,
+        "extract_sidebar_chat_rows",
+        lambda s_arg, _sb, **_kw: next(rows for sn, rows in frames if sn is s_arg),
+    )
+    monkeypatch.setattr(
+        lrc_utils,
+        "_is_sidebar_bottom_visible",
+        lambda _im, _sb, rows: rows[0].chat_name == "Chat_12",
+    )
+    monkeypatch.setattr(
+        wx_ax,
+        "_click_and_verify_sidebar_target",
+        lambda el, *_a, **_kw: {"chat_name": el.text},
+    )
+
+    # (a) Deep row at step 11 (> old 6-scroll cap) opens in background & rewinds to 0:
+    sc["idx"] = 0
+    assert wx_ax._open_chat_via_background_sidebar_scroll("Deep Row 11") == {
+        "chat_name": "Deep Row 11"
+    }
+    assert sc["idx"] == 0
+
+    # (b) Sidebar starting mid-scroll at step 5 recovers upward to true top, finds `"Above Fold Target"` at step 1, and rewinds to 0:
+    sc["idx"] = 5
+    assert wx_ax._open_chat_via_background_sidebar_scroll("Above Fold Target") == {
+        "chat_name": "Above Fold Target"
+    }
+    assert sc["idx"] == 0
+
+    # (c) Mid-scroll fuzzy/elided safety invariants:
+    #     - Unread `'Boss_Unread'` at `idx=0` is NEVER clicked by stale coordinates when unique elided
+    #       `'饭团福…@饭团外卖'` sits at `idx=5`; ONLY `'饭团福…@饭团外卖'` is clicked and sidebar rewinds to 0.
+    #     - Exact match `'项目需求讨论群'` at `idx=1` wins over elided `'项目需求讨论…'` seen first at `idx=5`.
+    #     - Two elided siblings `'项目需求讨论…'` at `idx=1` and `idx=5` (or `idx=1` and `idx=8`) make 0 clicks (`None`).
+    clicked_targets: list[str] = []
+    monkeypatch.setattr(
+        wx_ax,
+        "_click_and_verify_sidebar_target",
+        lambda el, *_a, **_kw: (
+            clicked_targets.append(el.text) or {"chat_name": el.text}
+        ),
+    )
+
+    def _set_frame_row(idx: int, name: str, *, unread: bool = False) -> None:
+        sn_i, _ = frames[idx]
+        by_i = 70 + idx * 36
+        rr_i = Rect(118.0, float(by_i), 120.0, 16.0)
+        frames[idx] = (
+            sn_i,
+            [
+                lrc_utils.SidebarChatRow(
+                    chat_name=name,
+                    title_rect=rr_i,
+                    screen_target=wx_ax.ScreenTarget(278.0, 80.0 + by_i + 8.0, rr_i, name),
+                    raw_ocr_title=name,
+                    unread=unread,
+                )
+            ],
+        )
+
+    _set_frame_row(0, "Boss_Unread", unread=True)
+    _set_frame_row(5, "饭团福…@饭团外卖", unread=True)
+    clicked_targets.clear()
+    sc["idx"] = 5
+    assert wx_ax._open_chat_via_background_sidebar_scroll("饭团福…@饭团外卖") == {
+        "chat_name": "饭团福…@饭团外卖"
+    }
+    assert clicked_targets == ["饭团福…@饭团外卖"]
+    assert sc["idx"] == 0
+
+    # Exact match above `start_sig_0` (`idx=1`) beats elided prefix match at `start_sig_0` (`idx=5`):
+    _set_frame_row(1, "项目需求讨论群")
+    _set_frame_row(5, "项目需求讨论…")
+    clicked_targets.clear()
+    sc["idx"] = 5
+    assert wx_ax._open_chat_via_background_sidebar_scroll("项目需求讨论群") == {
+        "chat_name": "项目需求讨论群"
+    }
+    assert clicked_targets == ["项目需求讨论群"]
+    assert sc["idx"] == 0
+
+    # Two elided siblings (`idx=1` and `idx=5`, then `idx=1` and `idx=8`) -> 0 clicks, returns `None`:
+    _set_frame_row(1, "项目需求讨论…")
+    _set_frame_row(5, "项目需求讨论…")
+    clicked_targets.clear()
+    sc["idx"] = 5
+    assert wx_ax._open_chat_via_background_sidebar_scroll("项目需求讨论群") is None
+    assert clicked_targets == []
+    assert sc["idx"] == 0
+
+    _set_frame_row(5, "Chat_5")
+    _set_frame_row(8, "项目需求讨论…")
+    clicked_targets.clear()
+    sc["idx"] = 5
+    assert wx_ax._open_chat_via_background_sidebar_scroll("项目需求讨论群") is None
+    assert clicked_targets == []
+    assert sc["idx"] == 0
+
+    # (d) Continuous-pixel non-integer-step mid-scroll (`scroll_y=180pt`, `step_px_a ~ 250pt`,
+    #     so downward steps from `0pt` never revisit `180pt` and sweep past `start_sig_0` to bottom):
+    virt_names = [f"VRow_{i:02d}" for i in range(16)]
+    virt_state = {"scroll_y": 180.0}
+    max_scroll_y = max(0.0, 16 * 62.0 - lay.sidebar_list.height)
+    snap_rows_map: dict[int, list[Any]] = {}
+
+    def _render_virtual_snap() -> WindowSnapshot:
+        sy = virt_state["scroll_y"]
+        im_v = make_dark_wechat_window(900, 620)
+        v_rows: list[Any] = []
+        for r_i, nm in enumerate(virt_names):
+            ry = lay.sidebar_list.y + 14.0 + r_i * 62.0 - sy
+            if ry + 16.0 < lay.sidebar_list.y + 4.0 or ry > lay.sidebar_list.bottom - 10.0:
+                continue
+            bw = 82.0 + (r_i * 17) % 70
+            paint_text_box(
+                im_v,
+                Rect(74.0, ry, bw, 24.0),
+                (195 + (r_i * 7) % 50, 208, 224),
+            )
+            rr_v = Rect(118.0, ry, 120.0, 16.0)
+            v_rows.append(
+                lrc_utils.SidebarChatRow(
+                    chat_name=nm,
+                    title_rect=rr_v,
+                    screen_target=wx_ax.ScreenTarget(278.0, 80.0 + ry + 8.0, rr_v, nm),
+                    raw_ocr_title=nm,
+                )
+            )
+        sn_v = make_snapshot(im_v, window_id=77, bounds=Rect(100.0, 80.0, 900.0, 620.0))
+        snap_rows_map[id(sn_v)] = v_rows
+        return sn_v
+
+    def _virt_scroll(_pt: Any, delta: int) -> None:
+        px_shift = -float(delta) * 10.0
+        virt_state["scroll_y"] = min(max_scroll_y, max(0.0, virt_state["scroll_y"] + px_shift))
+
+    monkeypatch.setattr(wx_ax, "compute_scroll_lines", lambda px, **_kw: max(3, int(round(px / 10.0))))
+    monkeypatch.setattr(wx_ax, "get_or_capture_main_window", lambda **_kw: (321, _render_virtual_snap(), lay))
+    monkeypatch.setattr(wx_ax, "capture_window", lambda _w: _render_virtual_snap())
+    monkeypatch.setattr(wx_ax, "post_scroll", _virt_scroll)
+    monkeypatch.setattr(
+        lrc_utils,
+        "extract_sidebar_chat_rows",
+        lambda s_arg, _sb, **_kw: snap_rows_map[id(s_arg)],
+    )
+    monkeypatch.setattr(
+        lrc_utils,
+        "_is_sidebar_bottom_visible",
+        lambda _im, _sb, _rows: virt_state["scroll_y"] >= max_scroll_y - 1.0,
+    )
+
+    for unique_row_idx in (6, 10):
+        virt_names[:] = [f"VRow_{i:02d}" for i in range(16)]
+        virt_names[unique_row_idx] = "饭团福…@饭团外卖"
+        virt_state["scroll_y"] = 180.0
+        clicked_targets.clear()
+        assert wx_ax._open_chat_via_background_sidebar_scroll("饭团福…@饭团外卖") == {
+            "chat_name": "饭团福…@饭团外卖"
+        }
+        assert clicked_targets == ["饭团福…@饭团外卖"]
+        assert virt_state["scroll_y"] == 0.0
+
+    # Two elided siblings in continuous-pixel mid-scroll (`row 2` and `row 10`) -> 0 clicks:
+    virt_names[:] = [f"VRow_{i:02d}" for i in range(16)]
+    virt_names[2] = "项目需求讨论…"
+    virt_names[10] = "项目需求讨论…"
+    virt_state["scroll_y"] = 180.0
+    clicked_targets.clear()
+    assert wx_ax._open_chat_via_background_sidebar_scroll("项目需求讨论群") is None
+    assert clicked_targets == []
+    assert virt_state["scroll_y"] == 0.0
+

@@ -58,6 +58,7 @@ from .chat_title_utils import (
     canonicalize_chat_title,
     detect_title_edge_emoji_pixels,
     emoji_stem_collision_key,
+    fold_middle_dots,
     format_non_chat_folder_error,
     has_meaningful_elided_prefix,
     is_meaningful_elided_title,
@@ -69,6 +70,7 @@ from .chat_title_utils import (
     matches_emoji_ocr_chat_title,
     matches_emoji_ocr_chat_title_detail,
     matches_emoji_ocr_noise_stem,
+    matches_wecom_header_org_blur,
     normalize_chat_title as _normalize_chat_title,
     normalize_cjk_script,
     split_elided_chat_prefix,
@@ -92,6 +94,7 @@ from .wechat_input import (
     is_hid_lease_active,
     is_in_foreground_lease,
     is_live_wechat_pid,
+    is_macos_screen_locked,
     is_routed_backend_available,
     passive_click_context,
     post_routed_click,
@@ -479,7 +482,9 @@ _CJK_OR_AT_ADJ_SPACE_RE = re.compile(
 
 
 def _fold_cjk_or_at_spaces(text: str) -> str:
-    return _CJK_OR_AT_ADJ_SPACE_RE.sub("", normalize_cjk_script(text)).casefold()
+    return _CJK_OR_AT_ADJ_SPACE_RE.sub(
+        "", fold_middle_dots(normalize_cjk_script(text))
+    ).casefold()
 
 
 def is_same_chat_name(
@@ -824,6 +829,8 @@ def _matches_opened_chat_header(
             if _row_matches_elided_request(
                 cur, tgt, row_edges=hdr_edges, max_cjk_diffs=2
             ):
+                return True
+            if matches_wecom_header_org_blur(cur, tgt):
                 return True
             tgt_norm = _normalize_chat_title(tgt) or tgt
             if _is_same_builtin_chat_alias(cur_norm, tgt_norm):
@@ -1374,12 +1381,15 @@ def can_reuse_open_chat(
         if (
             cur is not None
             and not is_sidebar_aggregator_name(cur)
-            and is_same_chat_name(
-                cur,
-                cleaned,
-                allow_file_transfer_alias=allow_file_transfer_alias,
-                allow_cjk_drift=req_is_elided,
-                allow_current_elided=False,
+            and (
+                is_same_chat_name(
+                    cur,
+                    cleaned,
+                    allow_file_transfer_alias=allow_file_transfer_alias,
+                    allow_cjk_drift=req_is_elided,
+                    allow_current_elided=False,
+                )
+                or matches_wecom_header_org_blur(cur, cleaned)
             )
         ):
             return (True, canonicalize_chat_title(cur, requested_name=cleaned) or cur)
@@ -1397,22 +1407,30 @@ def can_reuse_open_chat(
     eff_raw = raw_hdr or canon_hdr or ""
     if is_sidebar_aggregator_name(eff_raw):
         return (False, canon_hdr)
-    matched = is_same_chat_name(
-        eff_raw,
-        cleaned,
-        allow_file_transfer_alias=allow_file_transfer_alias,
-        current_edges=hdr_edges,
-        allow_cjk_drift=req_is_elided,
-        allow_current_elided=False,
-    ) or (
-        canon_hdr is not None
-        and is_same_chat_name(
-            canon_hdr,
+    matched = (
+        is_same_chat_name(
+            eff_raw,
             cleaned,
             allow_file_transfer_alias=allow_file_transfer_alias,
             current_edges=hdr_edges,
             allow_cjk_drift=req_is_elided,
             allow_current_elided=False,
+        )
+        or (
+            canon_hdr is not None
+            and is_same_chat_name(
+                canon_hdr,
+                cleaned,
+                allow_file_transfer_alias=allow_file_transfer_alias,
+                current_edges=hdr_edges,
+                allow_cjk_drift=req_is_elided,
+                allow_current_elided=False,
+            )
+        )
+        or matches_wecom_header_org_blur(eff_raw, cleaned)
+        or (
+            canon_hdr is not None
+            and matches_wecom_header_org_blur(canon_hdr, cleaned)
         )
     )
     if not matched:
@@ -2366,9 +2384,16 @@ def _is_no_results_search_popup(popup_info: dict[str, Any]) -> bool:
 
 
 def _check_search_focus(pid: int) -> None:
-    """A foreground lease does not prevent the user from switching apps."""
+    """A foreground lease does not prevent the user from switching apps or locking the screen."""
     if not (is_in_foreground_lease() and is_live_wechat_pid(pid)):
         return
+    if is_macos_screen_locked():
+        raise WeChatOperationError(
+            "search_interrupted",
+            "WeChat cannot acquire foreground focus for global search while the macOS screen is locked.",
+            hint="Unlock the macOS screen (or disable screen auto-lock) and retry.",
+            extra={"screen_locked": True},
+        )
     front_pid = _get_live_frontmost_pid()
     if front_pid > 0 and front_pid != int(pid):
         raise WeChatOperationError(
@@ -4115,7 +4140,7 @@ def _click_and_verify_sidebar_target(
 
 def _open_chat_via_background_sidebar_scroll(
     chat_name: str,
-    max_scrolls: int = 6,
+    max_scrolls: int = 16,
 ) -> dict[str, Any] | None:
     """
     Scroll WeChat's `layer=0` session sidebar in the background to locate and click
@@ -4204,24 +4229,14 @@ def _open_chat_via_background_sidebar_scroll(
             allow_elided=False,
         )
     top_elided_rows = [row for row in rows0 if _is_fuzzy_sidebar_row(row)]
-    if _is_sidebar_bottom_visible(snapshot.image_1x, sb, rows0):
-        if len(top_elided_rows) == 1 and (
-            req_was_elided or not top_elided_rows[0].unread
-        ):
-            check_cancelled()
-            return _click_and_verify_sidebar_target(
-                top_elided_rows[0].screen_target,
-                chat_name,
-                (pid, snapshot.window_id),
-                pre_snapshot=snapshot,
-                pre_layout=layout,
-                allow_elided=True,
-            )
-        return None
+    initial_bottom_visible = _is_sidebar_bottom_visible(
+        snapshot.image_1x, sb, rows0
+    )
 
-    top_sig_0 = compute_region_signature(
+    start_sig_0 = compute_region_signature(
         snapshot.image_1x, sb, grid_size=(48, 72), insets=(4, 4, 14, 4)
     )
+    top_sig_0 = start_sig_0
     last_sig = top_sig_0
     main_win: dict[str, Any] = {
         "window_id": snapshot.window_id,
@@ -4230,18 +4245,21 @@ def _open_chat_via_background_sidebar_scroll(
     }
     needs_rewind = False
     rewound_to_top = False
+    already_at_true_top = False
     attempted_fuzzy_click = False
+    start_fuzzy_row = top_elided_rows[0] if len(top_elided_rows) == 1 else None
+    start_fuzzy_sy: float | None = (
+        start_fuzzy_row.screen_target.screen_y
+        if start_fuzzy_row is not None
+        else None
+    )
     saw_ambiguous_elided = len(top_elided_rows) > 1
     matched_fuzzy: tuple[int, Any, bool] | None = (
-        (0, top_elided_rows[0], bool(top_elided_rows[0].unread))
-        if len(top_elided_rows) == 1
+        (0, start_fuzzy_row, bool(start_fuzzy_row.unread))
+        if start_fuzzy_row is not None
         else None
     )
-    tracked_elided_sy: float | None = (
-        top_elided_rows[0].screen_target.screen_y
-        if len(top_elided_rows) == 1
-        else None
-    )
+    tracked_elided_sy: float | None = start_fuzzy_sy
     upward_sign: int | None = None
     scrolled_steps = 0
     stationary = 0
@@ -4253,7 +4271,11 @@ def _open_chat_via_background_sidebar_scroll(
             if _CACHED_UPWARD_SCROLL_SIGN is None:
                 needs_rewind = True
             upward_sign = get_upward_scroll_sign(main_win, sb)
-            while scrolled_steps < max_scrolls and sb.width >= 110.0:
+            while (
+                not initial_bottom_visible
+                and scrolled_steps < max_scrolls
+                and sb.width >= 110.0
+            ):
                 check_cancelled()
                 step_px = (
                     max(60.0, sb.height * 0.45)
@@ -4345,60 +4367,313 @@ def _open_chat_via_background_sidebar_scroll(
                 if _is_sidebar_bottom_visible(snapshot.image_1x, sb, frame_rows):
                     break
 
-            if (
-                not saw_ambiguous_elided
-                and matched_fuzzy is not None
-                and matched_fuzzy[0] > 0
-                and (req_was_elided or not matched_fuzzy[2])
-                and sb.width >= 110.0
-            ):
-                attempted_fuzzy_click = True
-                found_step, found_row, _ = matched_fuzzy
-                if found_step == scrolled_steps:
+            # Rewind to the true top and probe whether `start_sig_0` was actually
+            # mid-scroll (e.g. left scrolled partway down by a prior action) BEFORE
+            # clicking any fuzzy/elided candidate so exact matches and sibling
+            # collisions above `start_sig_0` are always checked first.
+            phase1_steps = scrolled_steps
+            if sb.width >= 110.0:
+                eff_up_probe = upward_sign if upward_sign is not None else 1
+                cur_probe_sig = compute_region_signature(
+                    snapshot.image_1x,
+                    sb,
+                    grid_size=(48, 72),
+                    insets=(4, 4, 14, 4),
+                )
+                prev_up = cur_probe_sig
+                up_stat = 0
+                confirmed_start_is_top = False
+                max_up_bursts = max(12, scrolled_steps + max_scrolls + 4)
+                for _ in range(max_up_bursts):
                     check_cancelled()
-                    logger.info(
-                        "Using unique scrolled sidebar match %r for %r on step %d",
-                        found_row.chat_name,
-                        chat_name,
-                        found_step,
+                    at_start_before = signatures_match(cur_probe_sig, start_sig_0)
+                    center = snapshot.rect_to_screen_center(sb)
+                    needs_rewind = True
+                    for b_i in range(3):
+                        post_scroll(center, eff_up_probe * 90)
+                        if b_i < 2:
+                            time.sleep(0.015)
+                    time.sleep(0.10)
+                    check_cancelled()
+                    main_win = find_main_wechat_window(pid)
+                    snapshot = capture_window(main_win)
+                    cur_probe_sig = compute_region_signature(
+                        snapshot.image_1x,
+                        sb,
+                        grid_size=(48, 72),
+                        insets=(4, 4, 14, 4),
                     )
-                    clicked = _click_and_verify_sidebar_target(
-                        found_row.screen_target,
-                        chat_name,
-                        (pid, snapshot.window_id),
-                        pre_snapshot=snapshot,
-                        pre_layout=layout,
-                        allow_elided=True,
+                    if at_start_before and signatures_match(
+                        cur_probe_sig, start_sig_0
+                    ):
+                        confirmed_start_is_top = True
+                        break
+                    if signatures_match(cur_probe_sig, prev_up):
+                        up_stat += 1
+                        if up_stat >= 2:
+                            break
+                    else:
+                        up_stat = 0
+                    prev_up = cur_probe_sig
+
+                true_top_sig = cur_probe_sig
+                top_sig_0 = true_top_sig
+                last_sig = true_top_sig
+                already_at_true_top = True
+                rewound_to_top = True
+
+                if not confirmed_start_is_top and not signatures_match(
+                    true_top_sig, start_sig_0
+                ):
+                    # Sidebar started mid-scroll! Check true-top rows and scan down to `start_sig_0`.
+                    true_top_rows = extract_sidebar_chat_rows(
+                        snapshot, sb, ocr_fn=ocr_region, detect_badges=True
                     )
-                    if clicked is not None:
-                        return clicked
-                else:
-                    eff_up = upward_sign if upward_sign is not None else 1
-                    step_px_up = (
+                    top_hit = _match_scrollable_sidebar_target(
+                        _targets_from_sidebar_rows(true_top_rows),
+                        chat_name,
+                        allow_elided=False,
+                    )
+                    if top_hit is not None:
+                        check_cancelled()
+                        return _click_and_verify_sidebar_target(
+                            top_hit[1],
+                            chat_name,
+                            (pid, snapshot.window_id),
+                            pre_snapshot=snapshot,
+                            pre_layout=layout,
+                            allow_elided=False,
+                        )
+                    true_top_elided = [
+                        r for r in true_top_rows if _is_fuzzy_sidebar_row(r)
+                    ]
+                    # Always replace `top_elided_rows` with true-top rows so stale
+                    # mid-scroll `start_sig_0` coordinates can never be clicked at top.
+                    top_elided_rows = true_top_elided
+                    saw_ambiguous_above = len(true_top_elided) > 1
+                    above_fuzzy: tuple[int, Any, bool] | None = None
+                    above_tracked_sy: float | None = None
+                    if len(true_top_elided) == 1:
+                        tr0 = true_top_elided[0]
+                        above_fuzzy = (
+                            0,
+                            tr0,
+                            bool(tr0.unread or tr0.mentioned_me),
+                        )
+                        above_tracked_sy = tr0.screen_target.screen_y
+
+                    step_px_a = (
                         max(60.0, sb.height * 0.45)
                         if sb.height < 260.0
                         else max(115.0, min(sb.height * 0.50, sb.height - 140.0))
                     )
-                    up_lines = compute_scroll_lines(
-                        step_px_up, min_lines=3, max_lines=36
+                    reached_start_sig = False
+                    reached_bottom_above = _is_sidebar_bottom_visible(
+                        snapshot.image_1x, sb, true_top_rows
                     )
-                    for _ in range(scrolled_steps - found_step + 2):
+                    above_budget = max_scrolls + phase1_steps
+                    above_steps = 0
+                    above_stat = 0
+                    while (
+                        not reached_bottom_above
+                        and above_steps < above_budget
+                        and sb.width >= 110.0
+                    ):
                         check_cancelled()
-                        post_scroll(
-                            snapshot.rect_to_screen_center(sb), eff_up * up_lines
+                        step_px_a = (
+                            max(60.0, sb.height * 0.45)
+                            if sb.height < 260.0
+                            else max(115.0, min(sb.height * 0.50, sb.height - 140.0))
                         )
+                        step_lines_a = compute_scroll_lines(
+                            step_px_a, min_lines=3, max_lines=36
+                        )
+                        already_at_true_top = False
+                        rewound_to_top = False
+                        post_scroll(
+                            snapshot.rect_to_screen_center(sb),
+                            -eff_up_probe * step_lines_a,
+                        )
+                        above_steps += 1
+                        scrolled_steps += 1
                         time.sleep(0.16)
                         check_cancelled()
                         main_win = find_main_wechat_window(pid)
                         snapshot = capture_window(main_win)
-                        up_rows = extract_sidebar_chat_rows(
+                        a_sig = compute_region_signature(
+                            snapshot.image_1x,
+                            sb,
+                            grid_size=(48, 72),
+                            insets=(4, 4, 14, 4),
+                        )
+                        if signatures_match(a_sig, last_sig):
+                            above_stat += 1
+                            if above_stat >= 2:
+                                reached_bottom_above = True
+                                break
+                            continue
+                        above_stat = 0
+                        last_sig = a_sig
+
+                        a_rows = extract_sidebar_chat_rows(
                             snapshot, sb, ocr_fn=ocr_region, detect_badges=False
                         )
-                        up_hits = [r for r in up_rows if _is_fuzzy_sidebar_row(r)]
-                        if len(up_hits) == 1:
+                        a_hit = _match_scrollable_sidebar_target(
+                            _targets_from_sidebar_rows(a_rows),
+                            chat_name,
+                            allow_elided=False,
+                        )
+                        if a_hit is not None:
+                            check_cancelled()
+                            return _click_and_verify_sidebar_target(
+                                a_hit[1],
+                                chat_name,
+                                (pid, snapshot.window_id),
+                                pre_snapshot=snapshot,
+                                pre_layout=layout,
+                                allow_elided=False,
+                            )
+                        if signatures_match(a_sig, start_sig_0):
+                            reached_start_sig = True
+                            break
+                        if not saw_ambiguous_above:
+                            a_elided = [
+                                r for r in a_rows if _is_fuzzy_sidebar_row(r)
+                            ]
+                            if len(a_elided) > 1:
+                                saw_ambiguous_above = True
+                            elif len(a_elided) == 1:
+                                cand_a = a_elided[0]
+                                cand_sy = cand_a.screen_target.screen_y
+                                if above_fuzzy is None:
+                                    is_unr_a = _row_is_unread_on_snapshot(
+                                        snapshot, sb, a_rows, cand_a
+                                    )
+                                    above_fuzzy = (above_steps, cand_a, is_unr_a)
+                                    above_tracked_sy = cand_sy
+                                elif (
+                                    above_tracked_sy is not None
+                                    and 8.0 <= (above_tracked_sy - cand_sy) <= step_px_a * 1.65
+                                    and _pair_overlap_score(above_fuzzy[1], cand_a)
+                                    >= 1.5
+                                ):
+                                    above_fuzzy = (
+                                        above_steps,
+                                        cand_a,
+                                        above_fuzzy[2],
+                                    )
+                                    above_tracked_sy = cand_sy
+                                else:
+                                    saw_ambiguous_above = True
+                            else:
+                                above_tracked_sy = None
+                        if _is_sidebar_bottom_visible(
+                            snapshot.image_1x, sb, a_rows
+                        ):
+                            reached_bottom_above = True
+                            break
+
+                    saw_ambiguous_elided = (
+                        saw_ambiguous_elided or saw_ambiguous_above
+                    )
+                    if not reached_start_sig and reached_bottom_above:
+                        matched_fuzzy = above_fuzzy
+                    elif above_fuzzy is not None and not saw_ambiguous_elided:
+                        if matched_fuzzy is None:
+                            matched_fuzzy = above_fuzzy
+                        elif (
+                            reached_start_sig
+                            and start_fuzzy_row is not None
+                            and start_fuzzy_sy is not None
+                            and above_tracked_sy is not None
+                            and 8.0
+                            <= (above_tracked_sy - start_fuzzy_sy)
+                            <= step_px_a * 1.65
+                            and _pair_overlap_score(
+                                above_fuzzy[1], start_fuzzy_row
+                            )
+                            >= 1.5
+                        ):
+                            matched_fuzzy = (
+                                above_fuzzy[0],
+                                above_fuzzy[1],
+                                bool(matched_fuzzy[2] or above_fuzzy[2]),
+                            )
+                        else:
+                            saw_ambiguous_elided = True
+
+                # Entire sidebar `[true_top .. bottom]` has now been scanned with zero
+                # exact matches. Click the unique fuzzy/elided match if unambiguous.
+                if (
+                    not saw_ambiguous_elided
+                    and matched_fuzzy is not None
+                    and (req_was_elided or not matched_fuzzy[2])
+                    and sb.width >= 110.0
+                ):
+                    attempted_fuzzy_click = True
+                    cur_rows_now = extract_sidebar_chat_rows(
+                        snapshot, sb, ocr_fn=ocr_region, detect_badges=False
+                    )
+                    cur_hits_now = [
+                        r for r in cur_rows_now if _is_fuzzy_sidebar_row(r)
+                    ]
+                    if len(cur_hits_now) > 1:
+                        saw_ambiguous_elided = True
+                    elif len(cur_hits_now) == 1:
+                        check_cancelled()
+                        clicked = _click_and_verify_sidebar_target(
+                            cur_hits_now[0].screen_target,
+                            chat_name,
+                            (pid, snapshot.window_id),
+                            pre_snapshot=snapshot,
+                            pre_layout=layout,
+                            allow_elided=True,
+                        )
+                        if clicked is not None:
+                            return clicked
+                    else:
+                        if not already_at_true_top:
+                            prev_loc_up = last_sig
+                            loc_up_stat = 0
+                            for _ in range(max(10, scrolled_steps + 4)):
+                                check_cancelled()
+                                center = snapshot.rect_to_screen_center(sb)
+                                for b_i in range(3):
+                                    post_scroll(center, eff_up_probe * 90)
+                                    if b_i < 2:
+                                        time.sleep(0.015)
+                                time.sleep(0.10)
+                                main_win = find_main_wechat_window(pid)
+                                snapshot = capture_window(main_win)
+                                loc_sig = compute_region_signature(
+                                    snapshot.image_1x,
+                                    sb,
+                                    grid_size=(48, 72),
+                                    insets=(4, 4, 14, 4),
+                                )
+                                last_sig = loc_sig
+                                if signatures_match(loc_sig, top_sig_0):
+                                    already_at_true_top = True
+                                    rewound_to_top = True
+                                    break
+                                if signatures_match(loc_sig, prev_loc_up):
+                                    loc_up_stat += 1
+                                    if loc_up_stat >= 2:
+                                        break
+                                else:
+                                    loc_up_stat = 0
+                                prev_loc_up = loc_sig
+
+                        top_chk_rows = extract_sidebar_chat_rows(
+                            snapshot, sb, ocr_fn=ocr_region, detect_badges=False
+                        )
+                        top_chk_hits = [
+                            r for r in top_chk_rows if _is_fuzzy_sidebar_row(r)
+                        ]
+                        if len(top_chk_hits) == 1:
                             check_cancelled()
                             clicked = _click_and_verify_sidebar_target(
-                                up_hits[0].screen_target,
+                                top_chk_hits[0].screen_target,
                                 chat_name,
                                 (pid, snapshot.window_id),
                                 pre_snapshot=snapshot,
@@ -4407,20 +4682,76 @@ def _open_chat_via_background_sidebar_scroll(
                             )
                             if clicked is not None:
                                 return clicked
-                            break
-                        if top_sig_0 and signatures_match(
-                            compute_region_signature(
-                                snapshot.image_1x,
-                                sb,
-                                grid_size=(48, 72),
-                                insets=(4, 4, 14, 4),
-                            ),
-                            top_sig_0,
-                        ):
-                            break
+                        elif len(top_chk_hits) == 0:
+                            step_px_loc = (
+                                max(60.0, sb.height * 0.45)
+                                if sb.height < 260.0
+                                else max(
+                                    115.0,
+                                    min(sb.height * 0.50, sb.height - 140.0),
+                                )
+                            )
+                            down_lines_loc = compute_scroll_lines(
+                                step_px_loc, min_lines=3, max_lines=36
+                            )
+                            loc_stat = 0
+                            for _ in range(max(max_scrolls, matched_fuzzy[0] + 2)):
+                                check_cancelled()
+                                already_at_true_top = False
+                                rewound_to_top = False
+                                post_scroll(
+                                    snapshot.rect_to_screen_center(sb),
+                                    -eff_up_probe * down_lines_loc,
+                                )
+                                scrolled_steps += 1
+                                time.sleep(0.16)
+                                check_cancelled()
+                                main_win = find_main_wechat_window(pid)
+                                snapshot = capture_window(main_win)
+                                d_sig = compute_region_signature(
+                                    snapshot.image_1x,
+                                    sb,
+                                    grid_size=(48, 72),
+                                    insets=(4, 4, 14, 4),
+                                )
+                                if signatures_match(d_sig, last_sig):
+                                    loc_stat += 1
+                                    if loc_stat >= 2:
+                                        break
+                                    continue
+                                loc_stat = 0
+                                last_sig = d_sig
+                                d_rows = extract_sidebar_chat_rows(
+                                    snapshot,
+                                    sb,
+                                    ocr_fn=ocr_region,
+                                    detect_badges=False,
+                                )
+                                d_hits = [
+                                    r
+                                    for r in d_rows
+                                    if _is_fuzzy_sidebar_row(r)
+                                ]
+                                if len(d_hits) == 1:
+                                    check_cancelled()
+                                    clicked = _click_and_verify_sidebar_target(
+                                        d_hits[0].screen_target,
+                                        chat_name,
+                                        (pid, snapshot.window_id),
+                                        pre_snapshot=snapshot,
+                                        pre_layout=layout,
+                                        allow_elided=True,
+                                    )
+                                    if clicked is not None:
+                                        return clicked
+                                    break
+                                if _is_sidebar_bottom_visible(
+                                    snapshot.image_1x, sb, d_rows
+                                ):
+                                    break
         finally:
             with uninterruptible_cleanup():
-                if needs_rewind and sb.width >= 110.0:
+                if needs_rewind and not already_at_true_top and sb.width >= 110.0:
                     try:
                         eff_sign = (
                             upward_sign
@@ -4462,8 +4793,8 @@ def _open_chat_via_background_sidebar_scroll(
                             "Failed to rewind sidebar after background chat lookup: %s",
                             exc,
                         )
-                    finally:
-                        invalidate_main_window_cache()
+                if needs_rewind:
+                    invalidate_main_window_cache()
 
     if (
         len(top_elided_rows) == 1
@@ -4473,23 +4804,22 @@ def _open_chat_via_background_sidebar_scroll(
         and (req_was_elided or not top_elided_rows[0].unread)
     ):
         check_cancelled()
-        logger.info(
-            "Using unique top-sidebar elided match %r for %r after exact sidebar scan",
-            top_elided_rows[0].chat_name,
-            chat_name,
-        )
-        fresh_top_target = top_elided_rows[0].screen_target
         try:
             top_rows_now = extract_sidebar_chat_rows(
                 snapshot, sb, ocr_fn=ocr_region, detect_badges=False
             )
             top_hits_now = [r for r in top_rows_now if _is_fuzzy_sidebar_row(r)]
-            if len(top_hits_now) == 1:
-                fresh_top_target = top_hits_now[0].screen_target
         except Exception:  # noqa: BLE001
-            pass
+            return None
+        if len(top_hits_now) != 1:
+            return None
+        logger.info(
+            "Using unique top-sidebar elided match %r for %r after exact sidebar scan",
+            top_hits_now[0].chat_name,
+            chat_name,
+        )
         return _click_and_verify_sidebar_target(
-            fresh_top_target,
+            top_hits_now[0].screen_target,
             chat_name,
             (pid, snapshot.window_id),
             pre_snapshot=snapshot,
@@ -4583,10 +4913,22 @@ def open_chat_for_contact(
     use_ex = (
         _select_contact_from_search_results is _ORIG_SELECT_CONTACT_FROM_SEARCH_RESULTS
     )
+    lease_extra: dict[str, Any] = {"chat_name": chat_name}
+    cached_for_lease = getattr(_TURN_CACHE, "entry", None)
+    if cached_for_lease is not None and cached_for_lease.snapshot.window_id > 0:
+        lease_extra["window_id"] = int(cached_for_lease.snapshot.window_id)
+    elif search_pid is not None and is_live_wechat_pid(search_pid):
+        try:
+            lease_extra["window_id"] = int(
+                find_main_wechat_window(search_pid).get("window_id") or 0
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
     with require_foreground_session(
         search_pid,
         reason="global_search_popup",
-        extra={"chat_name": chat_name},
+        extra=lease_extra,
     ):
         check_cancelled()
         if can_scroll_sidebar and search_pid is not None and is_live_wechat_pid(search_pid):
