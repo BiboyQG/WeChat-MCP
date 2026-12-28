@@ -13,6 +13,11 @@ import AppKit
 import objc
 import Quartz
 
+try:
+    import ApplicationServices as _AS_MOD
+except Exception:  # noqa: BLE001
+    _AS_MOD = None  # type: ignore[assignment]
+
 from .logging_config import logger
 
 _ORIG_APPKIT = AppKit
@@ -74,6 +79,7 @@ class _NativeBindings:
     _slps_post_record: Any = None
     _slps_get_front_process: Any = None
     _slps_set_front_process: Any = None
+    _ax_get_window: Any = None
 
     @classmethod
     def ensure_loaded(cls) -> bool:
@@ -136,6 +142,16 @@ class _NativeBindings:
                 cls._get_process_pid = None
                 cls._slps_get_front_process = None
                 cls._slps_set_front_process = None
+            try:
+                ax_get_win = as_lib._AXUIElementGetWindow
+                ax_get_win.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.POINTER(ctypes.c_uint32),
+                ]
+                ax_get_win.restype = ctypes.c_int32
+                cls._ax_get_window = ax_get_win
+            except Exception:  # noqa: BLE001
+                cls._ax_get_window = None
             cls._available = True
         except Exception as exc:  # noqa: BLE001
             cls._available = False
@@ -200,6 +216,21 @@ class _NativeBindings:
                 psn, int(max(0, window_id)) & 0xFFFFFFFF, 0x200
             )
         ) == 0
+
+    @classmethod
+    def get_ax_window_id(cls, ax_elem: Any) -> int:
+        if not cls.ensure_loaded() or cls._ax_get_window is None or ax_elem is None:
+            return 0
+        out_wid = ctypes.c_uint32(0)
+        try:
+            if (
+                int(cls._ax_get_window(objc.pyobjc_id(ax_elem), ctypes.byref(out_wid)))
+                == 0
+            ):
+                return int(out_wid.value)
+        except Exception:  # noqa: BLE001
+            return 0
+        return 0
 
 
 def is_routed_backend_available() -> bool:
@@ -373,9 +404,28 @@ def invalidate_slps_focus(
 
 def _is_pid_active(target_pid: int, app_obj: Any, ws: Any = None) -> bool:
     cur_front = _get_live_frontmost_pid(ws)
-    if cur_front > 0:
-        return cur_front == int(target_pid)
-    return app_obj is not None and bool(app_obj.isActive())
+    if not _use_live_slps_frontmost():
+        if cur_front > 0:
+            return cur_front == int(target_pid)
+        return app_obj is not None and bool(app_obj.isActive())
+    if cur_front > 0 and cur_front != int(target_pid):
+        return False
+    if cur_front <= 0:
+        return app_obj is not None and bool(app_obj.isActive())
+    if _AS_MOD is not None:
+        try:
+            ax_app = _AS_MOD.AXUIElementCreateApplication(int(target_pid))
+            timeout_fn = getattr(_AS_MOD, "AXUIElementSetMessagingTimeout", None)
+            if callable(timeout_fn):
+                timeout_fn(ax_app, 0.15)
+            err, val = _AS_MOD.AXUIElementCopyAttributeValue(
+                ax_app, "AXFrontmost", None
+            )
+            if err == 0:
+                return bool(val)
+        except Exception:  # noqa: BLE001
+            pass
+    return True
 
 
 def _restore_menu_borrowed_focus_if_needed(wechat_pid: int | None = None) -> None:
@@ -898,6 +948,31 @@ def _use_live_slps_frontmost() -> bool:
     )
 
 
+def is_macos_screen_locked() -> bool:
+    """
+    Return True when the macOS console session is locked (`CGSSessionScreenIsLocked`
+    or `kCGSSessionOnConsoleKey == False`), during which WindowServer blocks apps
+    from acquiring frontmost focus for transient popups (`Cmd+F`, `Qt::Popup`).
+    """
+    if not _use_live_slps_frontmost():
+        return False
+    query_fn = getattr(Quartz, "CGSessionCopyCurrentDictionary", None)
+    if not callable(query_fn):
+        return False
+    try:
+        sess = query_fn()
+        if not sess:
+            return False
+        if bool(sess.get("CGSSessionScreenIsLocked")):
+            return True
+        on_console = sess.get("kCGSSessionOnConsoleKey")
+        if on_console is not None and not bool(on_console):
+            return True
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
 def _get_live_frontmost_pid(ws: Any = None) -> int:
     if _use_live_slps_frontmost():
         slps_pid = _NativeBindings.get_frontmost_pid()
@@ -916,6 +991,180 @@ def _activate_process(pid: int, app_obj: Any, *, window_id: int = 0) -> None:
         _NativeBindings.set_front_process(int(pid), window_id=window_id)
     if app_obj is not None:
         app_obj.activateWithOptions_(AppKit.NSApplicationActivateIgnoringOtherApps)
+
+
+def _resolve_activation_wid(
+    pid: int, extra: dict[str, Any] | None = None
+) -> int:
+    if extra:
+        try:
+            ext_wid = int(extra.get("window_id") or 0)
+            if ext_wid > 0:
+                return ext_wid
+        except (TypeError, ValueError):
+            pass
+    pinned_pair: tuple[int, int] | None = getattr(_INPUT_STATE, "pinned_target", None)
+    if (
+        pinned_pair is not None
+        and pinned_pair[0] == int(pid)
+        and int(pinned_pair[1]) > 0
+    ):
+        return int(pinned_pair[1])
+    last_wid = int(getattr(_INPUT_STATE, "last_keyboard_wid", 0) or 0)
+    if last_wid > 0 and (
+        not _use_live_slps_frontmost()
+        or find_wechat_window_by_id(int(pid), last_wid) is not None
+    ):
+        return last_wid
+    if _use_live_slps_frontmost():
+        try:
+            main_win = find_main_wechat_window(int(pid))
+            return int(main_win.get("window_id") or 0)
+        except Exception:  # noqa: BLE001
+            return 0
+    return 0
+
+
+def _find_ax_window_for_activation(ax_app: Any, target_wid: int) -> Any:
+    if _AS_MOD is None or ax_app is None:
+        return None
+    try:
+        err, raw_wins = _AS_MOD.AXUIElementCopyAttributeValue(
+            ax_app, "AXWindows", None
+        )
+        wins = list(raw_wins) if (err == 0 and raw_wins) else []
+    except Exception:  # noqa: BLE001
+        wins = []
+    if target_wid > 0:
+        for w in wins:
+            if _NativeBindings.get_ax_window_id(w) == int(target_wid):
+                return w
+    if wins:
+        return wins[0]
+    for attr in ("AXMainWindow", "AXFocusedWindow"):
+        try:
+            err, val = _AS_MOD.AXUIElementCopyAttributeValue(ax_app, attr, None)
+            if err == 0 and val is not None:
+                return val
+        except Exception:  # noqa: BLE001
+            continue
+    return None
+
+
+def ensure_foreground_active(
+    pid: int,
+    app_obj: Any = None,
+    ws: Any = None,
+    *,
+    window_id: int = 0,
+) -> bool:
+    """
+    Activate `pid` (`window_id`) as the true Cocoa/WindowServer frontmost application
+    inside a foreground session, escalating across 3 tiers on live macOS when macOS
+    Cooperative Activation or split-brain SLPS focus leaves `AXFrontmost == False`.
+    """
+    if is_macos_screen_locked():
+        logger.warning(
+            "macOS screen is locked (CGSSessionScreenIsLocked); skipping foreground activation escalation for pid=%s",
+            pid,
+        )
+        return False
+    eff_ws = ws if ws is not None else AppKit.NSWorkspace.sharedWorkspace()
+    eff_app = (
+        app_obj
+        if app_obj is not None
+        else AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(
+            int(pid)
+        )
+    )
+    eff_wid = (
+        int(window_id)
+        if int(window_id or 0) > 0
+        else _resolve_activation_wid(int(pid))
+    )
+    live_mode = _use_live_slps_frontmost()
+
+    # Tier 1: SLPS kCPSUserGenerated + NSRunningApplication.activateWithOptions_
+    _activate_process(int(pid), eff_app, window_id=eff_wid)
+    t1_deadline = time.monotonic() + (0.24 if live_mode else 0.28)
+    while time.monotonic() < t1_deadline:
+        if _is_pid_active(int(pid), eff_app, eff_ws):
+            return True
+        time.sleep(0.02)
+    if not live_mode:
+        return _is_pid_active(int(pid), eff_app, eff_ws)
+
+    # Tier 2: unhide (if Cmd+H hidden) + AXFrontmost=True + AXMain/AXRaise + SLPS
+    try:
+        is_hidden = (
+            getattr(eff_app, "isHidden", None) if eff_app is not None else None
+        )
+        if callable(is_hidden) and bool(is_hidden()):
+            unhide_fn = getattr(eff_app, "unhide", None)
+            if callable(unhide_fn):
+                unhide_fn()
+    except Exception:  # noqa: BLE001
+        pass
+    if _AS_MOD is not None:
+        try:
+            ax_app = _AS_MOD.AXUIElementCreateApplication(int(pid))
+            timeout_fn = getattr(_AS_MOD, "AXUIElementSetMessagingTimeout", None)
+            if callable(timeout_fn):
+                timeout_fn(ax_app, 0.15)
+            _AS_MOD.AXUIElementSetAttributeValue(ax_app, "AXFrontmost", True)
+            ax_win = _find_ax_window_for_activation(ax_app, eff_wid)
+            if ax_win is not None:
+                _AS_MOD.AXUIElementSetAttributeValue(ax_win, "AXMain", True)
+                _AS_MOD.AXUIElementPerformAction(ax_win, "AXRaise")
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Tier-2 AX foreground promotion warning: %s", exc)
+    _activate_process(int(pid), eff_app, window_id=eff_wid)
+    t2_deadline = time.monotonic() + 0.28
+    while time.monotonic() < t2_deadline:
+        if _is_pid_active(int(pid), eff_app, eff_ws):
+            return True
+        time.sleep(0.02)
+
+    # Tier 3: Cooperative-Activation-compliant LaunchServices NSWorkspaceOpenConfiguration
+    try:
+        bundle_url = (
+            eff_app.bundleURL()
+            if eff_app is not None and hasattr(eff_app, "bundleURL")
+            else None
+        )
+        open_cfg_cls = getattr(AppKit, "NSWorkspaceOpenConfiguration", None)
+        open_fn = getattr(
+            eff_ws,
+            "openApplicationAtURL_configuration_completionHandler_",
+            None,
+        )
+        if (
+            bundle_url is not None
+            and open_cfg_cls is not None
+            and callable(open_fn)
+        ):
+            cfg = open_cfg_cls.configuration()
+            cfg.setActivates_(True)
+            if hasattr(cfg, "setAddsToRecentItems_"):
+                cfg.setAddsToRecentItems_(False)
+            done_evt = threading.Event()
+            open_fn(bundle_url, cfg, lambda *_cb_args: done_evt.set())
+            done_evt.wait(timeout=0.15)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Tier-3 NSWorkspace foreground activation warning: %s", exc)
+    _NativeBindings.set_front_process(int(pid), window_id=eff_wid)
+    t3_deadline = time.monotonic() + 0.38
+    while time.monotonic() < t3_deadline:
+        if _is_pid_active(int(pid), eff_app, eff_ws):
+            return True
+        time.sleep(0.025)
+
+    logger.warning(
+        "Foreground activation escalation did not confirm active state for pid=%s wid=%s",
+        pid,
+        eff_wid,
+    )
+    return _is_pid_active(int(pid), eff_app, eff_ws)
 
 
 def focus_frontmost_window(pid: int, window_id: int) -> bool:
@@ -952,7 +1201,7 @@ def require_foreground_session(
     restore the user's previous frontmost application on exit whenever no active
     foreground lease remains.
     """
-    _ = (reason, extra)
+    _ = reason
     depth = int(getattr(_INPUT_STATE, "lease_depth", 0))
     prev_active_depth = int(getattr(_INPUT_STATE, "active_lease_depth", 0))
     prev_allow_hid = bool(getattr(_INPUT_STATE, "lease_allow_hid", False))
@@ -1021,10 +1270,18 @@ def require_foreground_session(
         wx_app = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(
             int(pid)
         )
-        if activate_on_enter and wx_app is not None and _get_live_frontmost_pid(ws) != int(pid):
+        if (
+            activate_on_enter
+            and wx_app is not None
+            and not _is_pid_active(int(pid), wx_app, ws)
+        ):
             _wait_for_user_typing_pause()
             rechecked_front = _get_live_frontmost_pid(ws)
-            if rechecked_front > 0 and (rechecked_front != int(pid) or depth == 0):
+            rechecked_wx_active = _is_pid_active(int(pid), wx_app, ws)
+            if rechecked_front > 0 and (
+                rechecked_front != int(pid)
+                or (rechecked_wx_active and depth == 0 and not switched_focus)
+            ):
                 _INPUT_STATE.lease_origin_pid = rechecked_front
                 _INPUT_STATE.lease_origin_app = (
                     AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(
@@ -1032,21 +1289,12 @@ def require_foreground_session(
                     )
                     or getattr(_INPUT_STATE, "lease_origin_app", None)
                 )
-            if rechecked_front != int(pid):
-                pinned_pair: tuple[int, int] | None = getattr(
-                    _INPUT_STATE, "pinned_target", None
+            if not rechecked_wx_active:
+                target_wid = _resolve_activation_wid(int(pid), extra)
+                ensure_foreground_active(
+                    int(pid), wx_app, ws, window_id=target_wid
                 )
-                if pinned_pair is not None and pinned_pair[0] == int(pid):
-                    target_wid = int(pinned_pair[1])
-                else:
-                    target_wid = int(getattr(_INPUT_STATE, "last_keyboard_wid", 0) or 0)
-                _activate_process(int(pid), wx_app, window_id=target_wid)
                 switched_focus = True
-                deadline = time.monotonic() + 0.28
-                while time.monotonic() < deadline:
-                    if _is_pid_active(int(pid), wx_app, ws):
-                        break
-                    time.sleep(0.02)
         yield
     finally:
         _INPUT_STATE.lease_depth = depth

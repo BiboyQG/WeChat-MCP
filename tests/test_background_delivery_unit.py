@@ -1299,3 +1299,205 @@ def test_sidebar_post_escape_slps_retry_relocation_overlay_and_header_fallbacks(
     assert wx_in._INPUT_STATE.last_slps_active == (555, 99)
     wx_in.ensure_slps_key_window(555, 11)
     assert slps_events == [(555, 99, False), (555, 11, True)]
+
+
+def test_issue62_63_live_active_split_brain_wid_resolution_and_3tier_escalation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(wx_in.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(wx_in, "is_routed_backend_available", lambda: True)
+    monkeypatch.setattr(wx_in, "is_live_wechat_pid", lambda pid: pid == 888)
+    monkeypatch.setattr(wx_in, "_wait_for_user_typing_pause", lambda *_a, **_kw: None)
+
+    state: dict[str, Any] = {
+        "slps_front": 888,  # split-brain: SLPS reports WeChat, but AXFrontmost is still False!
+        "ax_frontmost": False,
+        "hidden": True,
+        "events": [],
+        "set_front_calls": [],
+    }
+
+    class _FakeAS:
+        @staticmethod
+        def AXUIElementCreateApplication(pid: int) -> tuple[str, int]:
+            return ("ax_app", pid)
+
+        @staticmethod
+        def AXUIElementSetMessagingTimeout(_el: Any, _t: float) -> int:
+            return 0
+
+        @staticmethod
+        def AXUIElementCopyAttributeValue(
+            el: Any, attr: str, _out: Any
+        ) -> tuple[int, Any]:
+            if attr == "AXFrontmost":
+                if el == ("ax_app", 888):
+                    return (0, state["ax_frontmost"])
+                return (0, state["slps_front"] == el[1])
+            if attr == "AXWindows":
+                return (0, [("ax_win", 4242)])
+            return (-1, None)
+
+        @staticmethod
+        def AXUIElementSetAttributeValue(el: Any, attr: str, val: Any) -> int:
+            state["events"].append(("ax_set", el, attr, val))
+            return 0
+
+        @staticmethod
+        def AXUIElementPerformAction(el: Any, action: str) -> int:
+            state["events"].append(("ax_act", el, action))
+            return 0
+
+    class _FakeOpenCfg:
+        def __init__(self) -> None:
+            self.activates = False
+
+        @classmethod
+        def configuration(cls) -> "_FakeOpenCfg":
+            return cls()
+
+        def setActivates_(self, v: bool) -> None:
+            self.activates = bool(v)
+
+        def setAddsToRecentItems_(self, _v: bool) -> None:
+            pass
+
+    class _FakeAppObj:
+        def __init__(self, pid: int) -> None:
+            self._pid = pid
+
+        def processIdentifier(self) -> int:
+            return self._pid
+
+        def isActive(self) -> bool:
+            # Simulates stale False in non-NSRunLoop MCP process even after activation!
+            return False
+
+        def isHidden(self) -> bool:
+            return bool(state["hidden"]) if self._pid == 888 else False
+
+        def unhide(self) -> None:
+            state["hidden"] = False
+            state["events"].append(("unhide", self._pid))
+
+        def bundleURL(self) -> str:
+            return "file:///Applications/WeChat.app"
+
+        def isTerminated(self) -> bool:
+            return False
+
+        def activateWithOptions_(self, _opts: int) -> bool:
+            state["events"].append(("activate", self._pid))
+            if self._pid != 888:
+                state["slps_front"] = self._pid
+            return True
+
+    class _FakeWS:
+        def frontmostApplication(self) -> _FakeAppObj:
+            return _FakeAppObj(state["slps_front"])
+
+        def openApplicationAtURL_configuration_completionHandler_(
+            self, url: str, cfg: _FakeOpenCfg, handler: Any
+        ) -> None:
+            state["events"].append(("ws_open", url, cfg.activates))
+            if cfg.activates:
+                state["ax_frontmost"] = True
+                state["slps_front"] = 888
+            if callable(handler):
+                handler(None, None)
+
+    class _FakeAppKit:
+        NSApplicationActivateIgnoringOtherApps = 2
+        NSWorkspaceOpenConfiguration = _FakeOpenCfg
+
+        class NSWorkspace:
+            @staticmethod
+            def sharedWorkspace() -> _FakeWS:
+                return _FakeWS()
+
+        class NSRunningApplication:
+            @staticmethod
+            def runningApplicationWithProcessIdentifier_(pid: int) -> _FakeAppObj:
+                return _FakeAppObj(int(pid))
+
+    fake_clock = [100.0]
+
+    def _fake_monotonic() -> float:
+        fake_clock[0] += 0.15
+        return fake_clock[0]
+
+    monkeypatch.setattr(wx_in.time, "monotonic", _fake_monotonic)
+    monkeypatch.setattr(wx_in, "_AS_MOD", _FakeAS)
+    monkeypatch.setattr(wx_in, "AppKit", _FakeAppKit)
+    monkeypatch.setattr(wx_in, "_use_live_slps_frontmost", lambda: True)
+    monkeypatch.setattr(
+        wx_in._NativeBindings,
+        "get_frontmost_pid",
+        classmethod(lambda _cls: state["slps_front"]),
+    )
+    monkeypatch.setattr(
+        wx_in._NativeBindings,
+        "set_front_process",
+        classmethod(
+            lambda _cls, pid, window_id=0: (
+                state["set_front_calls"].append((int(pid), int(window_id))),
+                state.__setitem__("slps_front", int(pid)),
+                True,
+            )[-1]
+        ),
+    )
+    monkeypatch.setattr(
+        wx_in._NativeBindings,
+        "get_ax_window_id",
+        classmethod(lambda _cls, el: int(el[1]) if isinstance(el, tuple) else 0),
+    )
+    monkeypatch.setattr(
+        wx_in,
+        "find_main_wechat_window",
+        lambda _pid: {"window_id": 4242, "bounds": Rect(100, 80, 900, 700)},
+    )
+
+    # 1. Cold-start `_resolve_activation_wid` falls back to live `find_main_wechat_window` (`4242`),
+    #    while `extra["window_id"]` overrides it:
+    wx_in._INPUT_STATE.pinned_target = None
+    wx_in._INPUT_STATE.last_keyboard_wid = 0
+    assert wx_in._resolve_activation_wid(888) == 4242
+    assert wx_in._resolve_activation_wid(888, {"window_id": 9191}) == 9191
+
+    # 2. Split-brain (`slps_front == 888` from menu borrow, `ax_frontmost == False`, `menu_prev == 111`):
+    #    `_is_pid_active` returns False, `require_foreground_session` escalates Tier 1 -> Tier 2 -> Tier 3
+    #    using `wid=4242`, confirms `AXFrontmost == True` despite stale `isActive() == False`,
+    #    and restores `origin_pid == 111` on exit!
+    wx_in._INPUT_STATE.stolen_by_menu_prev_pid = 111
+    wx_in._INPUT_STATE.stolen_by_menu_wx_pid = 888
+    assert wx_in._is_pid_active(888, _FakeAppObj(888), _FakeWS()) is False
+
+    with wx_in.require_foreground_session(888, reason="test_split_brain_escalation"):
+        assert state["ax_frontmost"] is True
+        assert wx_in._is_pid_active(888, _FakeAppObj(888), _FakeWS()) is True
+        assert (888, 4242) in state["set_front_calls"]
+        assert ("unhide", 888) in state["events"]
+        assert ("ax_set", ("ax_app", 888), "AXFrontmost", True) in state["events"]
+        assert ("ax_set", ("ax_win", 4242), "AXMain", True) in state["events"]
+        assert ("ax_act", ("ax_win", 4242), "AXRaise") in state["events"]
+        assert ("ws_open", "file:///Applications/WeChat.app", True) in state["events"]
+
+    # Previous user frontmost app `111` restored on exit!
+    assert state["slps_front"] == 111
+    assert state["set_front_calls"][-1] == (111, 0)
+
+    # 3. `is_macos_screen_locked()` fast-returns `False` in `ensure_foreground_active`:
+    sess_dict: dict[str, Any] = {"CGSSessionScreenIsLocked": True}
+    monkeypatch.setattr(
+        wx_in.Quartz, "CGSessionCopyCurrentDictionary", lambda: sess_dict, raising=False
+    )
+    assert wx_in.is_macos_screen_locked() is True
+    state["events"].clear()
+    assert wx_in.ensure_foreground_active(888, _FakeAppObj(888), _FakeWS()) is False
+    assert state["events"] == []  # Zero futile Tier 1/2/3 calls while screen is locked!
+
+    sess_dict.clear()
+    sess_dict["kCGSSessionOnConsoleKey"] = True
+    assert wx_in.is_macos_screen_locked() is False
+
+
