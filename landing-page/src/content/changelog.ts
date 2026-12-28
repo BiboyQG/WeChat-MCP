@@ -24,6 +24,49 @@ export const changelogCopy = {
 
 export const releases: Release[] = [
   {
+    version: '2026.12.28.1',
+    date: '2026-12-28',
+    title: {
+      en: 'Full-scan sidebar deduplication, background per-chat search & date-timeline fallbacks, WeCom header `@Org` verification, and screen-lock diagnostics',
+      zh: '全量侧栏扫描去重、单聊历史窗口后台关键词与时间线降级、企微顶部栏 `@Org` 模糊核验及 macOS 锁屏检测',
+    },
+    summary: {
+      en: 'Eliminates cross-frame stitch-boundary duplicates and colored WeCom glued timestamps in `list_recent_chats` full scans (#61), adds background `UniqueChatSearchMsgWindow` keyword fallback, mid-scroll `[true_top .. bottom]` sidebar recovery, and blurred WeCom `@Org` header canonicalization (#62), adds Frame-0 zero-popup date shortcuts and background reverse-chronological date scanning (#63), and detects macOS screen lock via `Quartz.CGSessionCopyCurrentDictionary()` (`screen_locked: true`).',
+      zh: '彻底消除 `list_recent_chats` 全量侧栏扫描中的跨帧拼接边界重复与企微彩色 `@组织` 粘连时间戳（#61），为 `search_chat_history` 新增后台 `UniqueChatSearchMsgWindow` 关键词搜索降级、侧栏中段连续像素偏移回顶全扫与企微顶部栏彩色小字 `@组织` 模糊核验还原（#62），为历史日期筛选新增首屏免弹窗直出与后台逆序时间线降级（#63），并通过 `Quartz.CGSessionCopyCurrentDictionary()` 即时识别 macOS 锁屏状态（`screen_locked: true`）。',
+    },
+    install: 'pip install -U wechat-mcp-server',
+    groups: [
+      {
+        heading: {
+          en: 'Full-scan sidebar stitch deduplication, pre-scan top rewind, and colored WeCom timestamp peeling (#61)',
+          zh: '全量侧栏扫描跨帧拼接去重、扫描前回顶校准与企微彩色尾标粘连时间戳剥离（#61）',
+        },
+        items: [
+          {
+            en: 'Rewinds a pre-scrolled WeChat sidebar to its true top before paged scanning, splits glued trailing timestamps after intra-line segment merging so orange/green WeCom `@Org` suffixes (`"汉庭杭….＠华住会 2025/12/10"`) cleanly separate `chat_name` and `time`, folds middle-dot OCR variants (`·` / `•` / `・` / `∙` / `‧` / `･` / `⋅`) and clipped trailing `@` / `@  Org` variants, and adds 1-outlier suffix-prefix overlap (`Tier 2a`), dropped-row gap anchors (`Tier 2b`), tall-window 14-row cold-start calibration, and sibling-safe cross-frame boundary deduplication (`1 <= j - i <= 24`, `1 <= abs(df) <= 2`).',
+            zh: '在分页扫描前探测并将预滚过的侧栏回卷至真正顶部；合并行内分段后统一剥离尾部粘连时间（修复企微橙/绿色 `@组织` 与日期粘连如 `"汉庭杭….＠华住会 2025/12/10"`）；折叠中间点 OCR 变体（`·` / `•` / `・` / `∙` / `‧` / `･` / `⋅`）与截断 `@` 尾标；补齐 1 异常行跨帧重叠（Tier 2a）、丢行间距锚点对齐（Tier 2b）、高窗口 14 行冷启动校准容错以及带中文数字/天干地支/配对反义词/带圈序号兄弟群防误合并守卫的有界跨帧去重（保留同帧与远距离同名不同联系人）。',
+          },
+        ],
+      },
+      {
+        heading: {
+          en: 'Background per-chat search & date-timeline fallbacks, mid-scroll sidebar lookup, WeCom header `@Org` canonicalization, and screen-lock detection (#62, #63)',
+          zh: '单聊历史窗口后台关键词与时间线降级、侧栏中段回顶查找、企微顶部栏 `@Org` 还原及锁屏诊断（#62, #63）',
+        },
+        items: [
+          {
+            en: 'Falls back to background `UniqueChatSearchMsgWindow` keyword typing whenever global `SearchMsgWindow` (`Cmd+F`) cannot acquire foreground focus, expands background sidebar scroll lookup to `16` steps with continuous-pixel mid-scroll `[true_top .. bottom]` recovery, verifies and canonicalizes blurred colored WeCom `@Org` header badges (`"饭团福利官 @仮因外变"` -> `"饭团福利官@饭团外卖"`), and wraps `UniqueChatSearchMsgWindow` self-activation in `activate_on_enter=False` so the user’s frontmost app is restored.',
+            zh: '当全局 `SearchMsgWindow`（`Cmd+F`）无法获取前台焦点时自动降级至纯后台 `UniqueChatSearchMsgWindow` 关键词检索；将后台侧栏滚动查找扩展至 `16` 步并支持任意连续像素中段偏移回顶补扫完整 `[true_top .. bottom]`；新增点击后企微彩色小字 `@组织` 低对比模糊核验与规范化还原（如 `"饭团福利官 @仮因外变"` → `"饭团福利官@饭团外卖"`），并用 `activate_on_enter=False` 租约包裹 `UniqueChatSearchMsgWindow` 自激活以恢复用户原前台应用。',
+          },
+          {
+            en: 'Resolves top-screen date ranges in `O(1)` without opening `Select send date`, falls back to background reverse-chronological timeline scanning (`oldest_first`) when the foreground calendar popup is unavailable (tolerating blinking `|` search-bar carets), and detects locked macOS sessions via `Quartz.CGSessionCopyCurrentDictionary()` to skip futile activation retries and report `screen_locked: true` + an unlock `hint`. Thanks to `@pennnnnnnnnn` for reporting #61, #62, and #63.',
+            zh: '日期区间完全落在首屏时免开 `Select send date` 日历弹窗直出结果，日历弹窗不可用时自动降级为纯后台逆序时间线扫描并翻转为 `oldest_first`（同时兼容搜索框闪烁光标 `|` 的 OCR 识别），并通过 `Quartz.CGSessionCopyCurrentDictionary()` 即时检测 macOS 锁屏会话，跳过无效激活重试并在确需前台弹窗时返回 `screen_locked: true` 与解锁 `hint`（感谢 `@pennnnnnnnnn` 反馈 #61、#62 与 #63）。',
+          },
+        ],
+      },
+    ],
+  },
+  {
     version: '2026.12.28',
     date: '2026-12-28',
     title: {
