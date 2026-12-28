@@ -4,7 +4,7 @@ import calendar
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 import math
 import re
 import time
@@ -82,10 +82,13 @@ from .search_chat_messages_utils import (
     parse_search_msg_left_rows,
     verify_chat_exists_zero_click,
 )
-from .wechat_errors import find_wechat_operation_error
+from .wechat_errors import WeChatOperationError, find_wechat_operation_error
 from .wechat_input import (
+    ensure_foreground_active,
     focus_frontmost_window,
+    invalidate_slps_focus,
     is_in_foreground_lease,
+    is_macos_screen_locked,
     passive_click_context,
     require_foreground_session,
     target_window_context,
@@ -195,7 +198,7 @@ _ORDERED_TAB_KEYS: tuple[str, ...] = (
     "date",
 )
 _SEARCH_PLACEHOLDER_RE = re.compile(
-    r"^(?:[QqOo0•·∙●🔍🔎]\s*)?(?:search(?:\s+for\s+text\s+in\s+images)?|搜索|搜尋)(?:\s*[🎤🎙])?$",
+    r"^(?:[QqOo0•·∙●🔍🔎]\s*)?(?:[|｜丨¦]\s*)?(?:search(?:\s+for\s+text\s+in\s+images)?|搜索|搜尋)(?:\s*[|｜丨¦🎤🎙])?$",
     re.IGNORECASE,
 )
 _PIPE_SPLIT_RE = re.compile(r"\s*[|｜丨¦]\s*")
@@ -1070,6 +1073,8 @@ def _are_search_bar_boxes_only_placeholder(sb_boxes: Sequence[OCRTextBox]) -> bo
         if _SEARCH_PLACEHOLDER_RE.match(t):
             continue
         if _STANDALONE_SEARCH_LENS_RE.match(t) and b.rect.x <= min(56.0, min_ph_x + 4.0):
+            continue
+        if t in ("|", "｜", "丨", "¦") and b.rect.x <= min_ph_x + 6.0:
             continue
         return False
     return True
@@ -2140,8 +2145,19 @@ def _select_earliest_active_date_in_range(
         cur_snap.image_1x, cur_layout.list_area, grid_size=(64, 64), insets=(8, 6, 16, 6)
     )
 
+    if is_macos_screen_locked():
+        raise SearchChatHistoryError(
+            "date_picker_unavailable",
+            "WeChat's 'Select send date' dialog cannot open while the macOS screen is locked.",
+            {
+                "screen_locked": True,
+                "hint": "Unlock the macOS screen (or disable screen auto-lock) and retry.",
+            },
+        )
+
     with ExitStack() as local_lease:
-        if not is_in_foreground_lease():
+        was_already_in_lease = is_in_foreground_lease()
+        if not was_already_in_lease:
             target_stack = (
                 session_stack
                 if (hold_for_session and session_stack is not None)
@@ -2162,6 +2178,8 @@ def _select_earliest_active_date_in_range(
                 and recovery_state is not None
             ):
                 recovery_state.used_foreground_lease = True
+        elif _wx_ax.is_live_wechat_pid(pid):
+            ensure_foreground_active(pid, window_id=pwid)
 
         focus_frontmost_window(pid, pwid)
         if _wx_ax.is_live_wechat_pid(pid):
@@ -2312,6 +2330,8 @@ def _select_earliest_active_date_in_range(
                 dpop = _find_dpop()
             if dpop is None:
                 check_cancelled()
+                if _wx_ax.is_live_wechat_pid(pid):
+                    ensure_foreground_active(pid, window_id=pwid)
                 focus_frontmost_window(pid, pwid)
                 if _wx_ax.is_live_wechat_pid(pid):
                     ax_pw = _wx_ax.find_ax_window_by_id(pid, pwid, exclude_main=True)
@@ -2910,6 +2930,8 @@ def _collect_all_messages_newest_first(
     today: date,
     needed_count: int,
     capture_live_fn: Callable[[], WindowSnapshot | None] | None = None,
+    collect_full_range: bool = False,
+    max_scrolls_override: int | None = None,
 ) -> tuple[list[dict[str, Any]], bool, bool, str | None]:
     """Scan an `all` / `SearchMsgDetailView` pane (`newest_first`) with optional date bounds."""
     snap = initial_snap
@@ -2969,7 +2991,11 @@ def _collect_all_messages_newest_first(
         return (kept, consec_older, stop_early)
 
     kept_items: list[dict[str, Any]] = []
-    eff_collect_cap = _compute_history_max_scrolls(needed_count)
+    eff_collect_cap = (
+        int(max_scrolls_override)
+        if max_scrolls_override is not None
+        else _compute_history_max_scrolls(needed_count)
+    )
     ff_scrolls = 0
     collect_scrolls = 0
     while True:
@@ -3017,7 +3043,7 @@ def _collect_all_messages_newest_first(
                 reached_before_from = True
                 break
 
-        if len(kept_items) >= needed_count:
+        if not collect_full_range and len(kept_items) >= needed_count:
             break
         if same_frame and (not moved_any or unchanged >= 2):
             hit_bottom = True
@@ -3048,11 +3074,19 @@ def _collect_all_messages_newest_first(
         else:
             collect_scrolls += 1
         scrolls = ff_scrolls + collect_scrolls
-        report_progress(
-            float(min(len(kept_items), needed_count)),
-            float(needed_count),
-            f"Scanning {chat_label!r} messages ({len(kept_items)}/{needed_count} matched, {scrolls} screens)...",
-        )
+        if collect_full_range:
+            cap_total = float(max(1, eff_collect_cap))
+            report_progress(
+                float(min(scrolls, max(1, eff_collect_cap))),
+                cap_total,
+                f"Scanning {chat_label!r} full date range ({len(kept_items)} matched, {scrolls} screens)...",
+            )
+        else:
+            report_progress(
+                float(min(len(kept_items), needed_count)),
+                float(needed_count),
+                f"Scanning {chat_label!r} messages ({len(kept_items)}/{needed_count} matched, {scrolls} screens)...",
+            )
         if capture_live_fn is not None:
             next_s = capture_live_fn()
             if next_s is None:
@@ -3831,6 +3865,7 @@ def _try_zero_switch_global_keyword_fast_path(
     today: date,
     limit: int,
     offset: int,
+    fallback_error_sink: list[SearchChatHistoryError] | None = None,
 ) -> dict[str, Any] | None:
     """
     Zero-chat-switch, unread-safe fast path via standalone `SearchMsgWindow` when
@@ -3877,7 +3912,11 @@ def _try_zero_switch_global_keyword_fast_path(
         with require_foreground_session(
             pid,
             reason="search_chat_history_fast_path",
-            extra={"chat_name": target_chat, "query": cleaned_query},
+            extra={
+                "chat_name": target_chat,
+                "query": cleaned_query,
+                "window_id": main_wid,
+            },
         ):
             ensure_main_window_frontmost(pid, main_wid, main_bounds, main_title)
             _wx_ax.focus_and_type_search(cleaned_query)
@@ -4121,6 +4160,56 @@ def _try_zero_switch_global_keyword_fast_path(
                         if oldest_dt is not None:
                             payload["oldest_scanned_date"] = oldest_dt
                     return payload
+    except WeChatOperationError as op_exc:
+        if op_exc.error_code not in (
+            "search_interrupted",
+            "search_window_unavailable",
+        ):
+            raise
+        need_verify_zero_hits = False
+        if fallback_error_sink is not None:
+            fallback_error_sink.append(
+                SearchChatHistoryError(
+                    op_exc.error_code, str(op_exc), op_exc.to_error_fields()
+                )
+            )
+        logger.warning(
+            "Global search fast path hit %s (%s); falling back to background per-chat Search Chat History window",
+            op_exc.error_code,
+            op_exc,
+        )
+        return None
+    except SearchChatMessagesError as scm_exc:
+        if scm_exc.error_code not in (
+            "search_interrupted",
+            "search_window_unavailable",
+            "search_timeout",
+        ):
+            raise SearchChatHistoryError(
+                scm_exc.error_code, scm_exc.message, scm_exc.extra
+            ) from scm_exc
+        need_verify_zero_hits = False
+        if fallback_error_sink is not None:
+            fallback_error_sink.append(
+                SearchChatHistoryError(
+                    scm_exc.error_code, scm_exc.message, scm_exc.extra
+                )
+            )
+        logger.warning(
+            "Global search fast path hit %s (%s); falling back to background per-chat Search Chat History window",
+            scm_exc.error_code,
+            scm_exc.message,
+        )
+        return None
+    except RuntimeError as rt_exc:
+        if find_wechat_operation_error(rt_exc) is not None:
+            raise
+        need_verify_zero_hits = False
+        logger.warning(
+            "Global search fast path hit popup capture RuntimeError (%s); falling back to background per-chat Search Chat History window",
+            rt_exc,
+        )
+        return None
     finally:
         with uninterruptible_cleanup():
             try:
@@ -4142,10 +4231,55 @@ def _try_zero_switch_global_keyword_fast_path(
     if need_verify_zero_hits:
         try:
             resolved_c, cands = verify_chat_exists_zero_click(target_chat)
+        except WeChatOperationError as v_op_exc:
+            if v_op_exc.error_code not in (
+                "search_interrupted",
+                "search_window_unavailable",
+            ):
+                raise
+            if fallback_error_sink is not None:
+                fallback_error_sink.append(
+                    SearchChatHistoryError(
+                        v_op_exc.error_code,
+                        str(v_op_exc),
+                        v_op_exc.to_error_fields(),
+                    )
+                )
+            logger.warning(
+                "Zero-hit global verification hit %s (%s); falling back to background per-chat Search Chat History window",
+                v_op_exc.error_code,
+                v_op_exc,
+            )
+            return None
         except SearchChatMessagesError as s_exc:
+            if s_exc.error_code in (
+                "search_interrupted",
+                "search_window_unavailable",
+                "search_timeout",
+            ):
+                if fallback_error_sink is not None:
+                    fallback_error_sink.append(
+                        SearchChatHistoryError(
+                            s_exc.error_code, s_exc.message, s_exc.extra
+                        )
+                    )
+                logger.warning(
+                    "Zero-hit global verification hit %s (%s); falling back to background per-chat Search Chat History window",
+                    s_exc.error_code,
+                    s_exc.message,
+                )
+                return None
             raise SearchChatHistoryError(
                 s_exc.error_code, s_exc.message, s_exc.extra
             ) from s_exc
+        except RuntimeError as v_rt_exc:
+            if find_wechat_operation_error(v_rt_exc) is not None:
+                raise
+            logger.warning(
+                "Zero-hit global verification hit RuntimeError (%s); falling back to background per-chat Search Chat History window",
+                v_rt_exc,
+            )
+            return None
         if resolved_c is None:
             raise SearchChatHistoryError(
                 "chat_not_found",
@@ -4391,10 +4525,77 @@ def _open_per_chat_history_window_from_open_chat(
                 resolved_chat,
                 pre_ax_wids=pre_ax_direct,
             ),
-            timeout=1.8,
+            timeout=0.95,
             interval=0.08,
             sleep_first=True,
         )
+        if found_p is None:
+            found_p = _probe_per_chat_history_window(
+                pid,
+                main_wid,
+                pre_wids_direct,
+                hdr_title,
+                resolved_chat,
+                pre_ax_wids=pre_ax_direct,
+            )
+        if (
+            found_p is None
+            and _wx_ax.is_live_wechat_pid(pid)
+            and not is_in_foreground_lease()
+        ):
+            new_overlays = [
+                lp
+                for lp in _list_all_pid_cgwindows(
+                    pid, min_width=28.0, min_height=24.0
+                )
+                if int(lp["window_id"]) not in pre_all_direct
+                and int(lp["layer"]) >= 1
+            ]
+            if not new_overlays:
+                retry_pt: tuple[float, float] | None = hist_pt
+                live_m_now = _wx_vis.find_wechat_window_by_id(pid, main_wid)
+                if live_m_now is not None and (
+                    abs(live_m_now["bounds"].x - msnap.bounds.x) > 1.5
+                    or abs(live_m_now["bounds"].y - msnap.bounds.y) > 1.5
+                    or abs(live_m_now["bounds"].width - msnap.bounds.width) > 1.5
+                    or abs(live_m_now["bounds"].height - msnap.bounds.height) > 1.5
+                ):
+                    try:
+                        _wx_ax.invalidate_main_window_cache()
+                        _, msnap_r, mlay_r = _wx_ax.get_or_capture_main_window()
+                        hb_r = (
+                            _wx_ax.detect_chat_header_history_button(
+                                msnap_r.image_1x, mlay_r.chat_header
+                            )
+                            if mlay_r.chat_header is not None
+                            else None
+                        )
+                        retry_pt = (
+                            msnap_r.to_screen_point(hb_r[0], hb_r[1])
+                            if hb_r is not None
+                            else None
+                        )
+                    except Exception:  # noqa: BLE001
+                        retry_pt = None
+                if retry_pt is not None and not _wx_ax._has_wechat_layer_overlay_at(
+                    pid, retry_pt[0], retry_pt[1]
+                ):
+                    invalidate_slps_focus(pid, main_wid)
+                    with target_window_context(pid, main_wid):
+                        _wx_ax.click_screen_point(retry_pt[0], retry_pt[1])
+                    found_p = _wx_ax.poll_until(
+                        lambda: _probe_per_chat_history_window(
+                            pid,
+                            main_wid,
+                            pre_wids_direct,
+                            hdr_title,
+                            resolved_chat,
+                            pre_ax_wids=pre_ax_direct,
+                        ),
+                        timeout=1.10,
+                        interval=0.08,
+                        sleep_first=True,
+                    )
         if found_p is None:
             # Dismiss any stray dropdown menu if the header click missed the bubble icon.
             with uninterruptible_cleanup():
@@ -4589,6 +4790,80 @@ def _open_per_chat_history_window_from_open_chat(
     )
 
 
+_CLOCK_ONLY_TIME_RE = re.compile(
+    r"^\s*(?:上午|下午|凌晨|早上|清晨|中午|傍晚|晚上)?\s*\d{1,2}[:：]\d{2}(?:\s?[AP]M)?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _try_frame0_date_range_shortcut(
+    top_entries: Sequence[Any],
+    *,
+    chat_label: str,
+    parsed_from: date,
+    eff_to: date,
+    today: date,
+) -> list[dict[str, Any]] | None:
+    """
+    When Frame 0 of an unfiltered, top-aligned `UniqueChatSearchMsgWindow` already
+    contains all messages in `[parsed_from, eff_to]` followed by an explicit older
+    cutoff entry `< parsed_from` (with zero missing/unparsed timestamps above it),
+    return those items in `oldest_first` order with zero popups and zero foreground lease.
+    """
+    if len(top_entries) < 2:
+        return None
+    cur_ceil: int | None = None
+    prev_dt: date | None = None
+    in_range_newest_first: list[dict[str, Any]] = []
+    older_count = 0
+    saw_explicit_older = False
+
+    for e in top_entries:
+        raw_t = str(getattr(e, "time", "") or "").strip()
+        if not raw_t:
+            return None
+        dt, had_y = resolve_wechat_date_with_year_flag(
+            raw_t, today=today, explicit_year_ceiling=cur_ceil
+        )
+        if dt is None:
+            return None
+        if prev_dt is not None and dt > prev_dt:
+            return None
+        prev_dt = dt
+        if had_y:
+            cur_ceil = dt.year if cur_ceil is None else min(cur_ceil, dt.year)
+        if dt > eff_to:
+            continue
+        if dt >= parsed_from:
+            in_range_newest_first.append(
+                {
+                    "chat_name": chat_label,
+                    "sender": e.sender,
+                    "time": raw_t,
+                    "date": dt.isoformat(),
+                    "text": e.text,
+                }
+            )
+            continue
+        older_count += 1
+        is_recent_rel = (
+            parsed_from >= (today - timedelta(days=6))
+            and not bool(_CLOCK_ONLY_TIME_RE.match(raw_t))
+        )
+        has_month_day = bool(re.search(r"\d{1,2}[./月-]\d{1,2}", raw_t))
+        if (
+            had_y
+            or older_count >= 2
+            or is_recent_rel
+            or (has_month_day and (today - parsed_from).days <= 180)
+        ):
+            saw_explicit_older = True
+
+    if not saw_explicit_older:
+        return None
+    return list(reversed(in_range_newest_first))
+
+
 def search_chat_history_workflow(
     chat_name: str | None = None,
     category: HistoryCategory = "all",
@@ -4659,6 +4934,7 @@ def search_chat_history_workflow(
     )
 
     # 2. Zero-chat-switch global SearchMsgWindow fast path when `category == "all"` and `query` is set.
+    fast_path_errors: list[SearchChatHistoryError] = []
     if pre_existing is None and norm_cat == "all" and cleaned_query is not None:
         fast_target = active_chat_for_reuse
         if fast_target is None:
@@ -4669,46 +4945,75 @@ def search_chat_history_workflow(
         if parsed_from is not None and parsed_from > today:
             try:
                 res_c, cands = verify_chat_exists_zero_click(fast_target)
-            except SearchChatMessagesError as s_exc:
-                raise SearchChatHistoryError(
-                    s_exc.error_code, s_exc.message, s_exc.extra
-                ) from s_exc
-            if res_c is None:
-                raise SearchChatHistoryError(
-                    "chat_not_found",
-                    f"No exact chat match for {fast_target!r}.",
-                    {"chat_name": fast_target, "candidates": cands},
+            except WeChatOperationError as f_op_exc:
+                if f_op_exc.error_code not in (
+                    "search_interrupted",
+                    "search_window_unavailable",
+                ):
+                    raise
+                fast_path_errors.append(
+                    SearchChatHistoryError(
+                        f_op_exc.error_code,
+                        str(f_op_exc),
+                        f_op_exc.to_error_fields(),
+                    )
                 )
-            return {
-                "ok": True,
-                "chat_name": res_c,
-                "category": "all",
-                "query": cleaned_query,
-                "date_from": parsed_from.isoformat(),
-                "date_to": parsed_to.isoformat() if parsed_to else None,
-                "order": "newest_first",
-                "items": [],
-                "returned_count": 0,
-                "offset": norm_offset,
-                "limit": norm_limit,
-                "has_more": False,
-                "next_offset": None,
-            }
-        fast_res = _try_zero_switch_global_keyword_fast_path(
-            pid=pid,
-            main_wid=main_wid,
-            main_bounds=main_bounds,
-            main_title=main_title,
-            target_chat=fast_target,
-            cleaned_query=cleaned_query,
-            date_from=parsed_from,
-            date_to=parsed_to,
-            today=today,
-            limit=norm_limit,
-            offset=norm_offset,
-        )
-        if fast_res is not None:
-            return fast_res
+                res_c, cands = None, {}
+            except SearchChatMessagesError as s_exc:
+                if s_exc.error_code in (
+                    "search_interrupted",
+                    "search_window_unavailable",
+                    "search_timeout",
+                ):
+                    fast_path_errors.append(
+                        SearchChatHistoryError(
+                            s_exc.error_code, s_exc.message, s_exc.extra
+                        )
+                    )
+                    res_c, cands = None, {}
+                else:
+                    raise SearchChatHistoryError(
+                        s_exc.error_code, s_exc.message, s_exc.extra
+                    ) from s_exc
+            if not fast_path_errors:
+                if res_c is None:
+                    raise SearchChatHistoryError(
+                        "chat_not_found",
+                        f"No exact chat match for {fast_target!r}.",
+                        {"chat_name": fast_target, "candidates": cands},
+                    )
+                return {
+                    "ok": True,
+                    "chat_name": res_c,
+                    "category": "all",
+                    "query": cleaned_query,
+                    "date_from": parsed_from.isoformat(),
+                    "date_to": parsed_to.isoformat() if parsed_to else None,
+                    "order": "newest_first",
+                    "items": [],
+                    "returned_count": 0,
+                    "offset": norm_offset,
+                    "limit": norm_limit,
+                    "has_more": False,
+                    "next_offset": None,
+                }
+        if not fast_path_errors:
+            fast_res = _try_zero_switch_global_keyword_fast_path(
+                pid=pid,
+                main_wid=main_wid,
+                main_bounds=main_bounds,
+                main_title=main_title,
+                target_chat=fast_target,
+                cleaned_query=cleaned_query,
+                date_from=parsed_from,
+                date_to=parsed_to,
+                today=today,
+                limit=norm_limit,
+                offset=norm_offset,
+                fallback_error_sink=fast_path_errors,
+            )
+            if fast_res is not None:
+                return fast_res
 
     # 3. Resolve/open target chat in main window (unless pre_existing matched directly).
     if pre_existing is not None:
@@ -4783,6 +5088,8 @@ def search_chat_history_workflow(
             if not _session_supports_per_chat_history_window(
                 msnap_chk, mlay_chk.chat_header, resolved_chat
             ):
+                if fast_path_errors:
+                    raise fast_path_errors[0]
                 raise SearchChatHistoryError(
                     "history_window_unsupported",
                     f"Session {resolved_chat!r} has neither a header Search Chat History button nor a Chat Info drawer.",
@@ -4815,16 +5122,32 @@ def search_chat_history_workflow(
     }
 
     try:
-        pwin, psnap, owned_by_us, resolved_chat = (
-            _open_per_chat_history_window_from_open_chat(
-                pid,
-                main_wid,
-                resolved_chat,
-                main_bounds=main_bounds,
-                session_stack=session_stack,
-                session_state=session_state,
+        if _wx_ax.is_live_wechat_pid(pid):
+            session_stack.enter_context(
+                require_foreground_session(
+                    pid,
+                    reason="guard_per_chat_history_self_activation",
+                    activate_on_enter=False,
+                )
             )
-        )
+        try:
+            pwin, psnap, owned_by_us, resolved_chat = (
+                _open_per_chat_history_window_from_open_chat(
+                    pid,
+                    main_wid,
+                    resolved_chat,
+                    main_bounds=main_bounds,
+                    session_stack=session_stack,
+                    session_state=session_state,
+                )
+            )
+        except SearchChatHistoryError as open_exc:
+            if (
+                open_exc.error_code == "history_window_unsupported"
+                and fast_path_errors
+            ):
+                raise fast_path_errors[0] from open_exc
+            raise
         pwid = int(pwin["window_id"])
         latest_pwin_box = [pwin]
 
@@ -4869,6 +5192,7 @@ def search_chat_history_workflow(
                 oldest_dt: str | None = None
             else:
                 newest_dt: date | None = None
+                top_entries: list[Any] = []
                 if can_trust_top_newest:
                     _, top_entries, _, _ = parse_search_detail_entries(
                         psnap.image_1x,
@@ -4889,40 +5213,131 @@ def search_chat_history_workflow(
                     exhausted = True
                     truncated = False
                     oldest_dt = None
-                else:
-                    picked = _select_earliest_active_date_in_range(
-                        pid,
-                        pwid,
-                        psnap,
-                        playout,
-                        parsed_from,
-                        eff_to,
-                        session_stack=session_stack,
-                        recovery_state=session_state.recovery,
-                        capture_live_fn=_refresh_pwin_snap,
+                elif (
+                    newest_dt is not None
+                    and can_trust_top_newest
+                    and (
+                        frame0_items := _try_frame0_date_range_shortcut(
+                            top_entries,
+                            chat_label=resolved_chat,
+                            parsed_from=parsed_from,
+                            eff_to=eff_to,
+                            today=today,
+                        )
                     )
-                    if not picked:
-                        all_items = []
+                    is not None
+                ):
+                    all_items = frame0_items
+                    exhausted = True
+                    truncated = False
+                    oldest_dt = None
+                else:
+                    try:
+                        picked = _select_earliest_active_date_in_range(
+                            pid,
+                            pwid,
+                            psnap,
+                            playout,
+                            parsed_from,
+                            eff_to,
+                            session_stack=session_stack,
+                            recovery_state=session_state.recovery,
+                            capture_live_fn=_refresh_pwin_snap,
+                        )
+                    except (SearchChatHistoryError, WeChatOperationError) as picker_exc:
+                        err_c = str(getattr(picker_exc, "error_code", "") or "")
+                        if err_c not in (
+                            "date_picker_unavailable",
+                            "search_interrupted",
+                        ):
+                            raise
+                        psnap_fb = (
+                            _refresh_pwin_snap(fallback_to_last=True) or psnap
+                        )
+                        playout_fb = detect_per_chat_history_layout(
+                            psnap_fb.image_1x
+                        )
+                        fb_boxes = _wx_vis.ocr_region(
+                            psnap_fb, playout_fb.list_area
+                        )
+                        fb_has_banner = any(
+                            b.rect.x <= playout_fb.list_area.x + 54.0
+                            and parse_history_date_banner(b.text) is not None
+                            for b in fb_boxes
+                        )
+                        can_fb = (
+                            (owned_by_us or session_state.reused_window_at_top)
+                            and _is_per_chat_search_bar_unfiltered(
+                                psnap_fb, playout_fb
+                            )
+                            and not fb_has_banner
+                        )
+                        if not can_fb:
+                            raise
+                        logger.warning(
+                            "Date picker unavailable (%s: %s); scanning %r in background newest-first mode for [%s, %s]",
+                            err_c,
+                            picker_exc,
+                            resolved_chat,
+                            parsed_from,
+                            eff_to,
+                        )
+                        fb_scroll_budget = _compute_history_max_scrolls(
+                            max(needed, 40)
+                        )
+                        fb_items, fb_exhausted, _fb_trunc, _fb_oldest = (
+                            _collect_all_messages_newest_first(
+                                pid=pid,
+                                win_id=pwid,
+                                initial_snap=psnap_fb,
+                                detail_area_fn=lambda sn: detect_per_chat_history_layout(
+                                    sn.image_1x
+                                ).list_area,
+                                chat_label=resolved_chat,
+                                date_from=parsed_from,
+                                date_to=eff_to,
+                                today=today,
+                                needed_count=needed,
+                                capture_live_fn=_refresh_pwin_snap,
+                                collect_full_range=True,
+                                max_scrolls_override=fb_scroll_budget,
+                            )
+                        )
+                        if not fb_exhausted:
+                            raise
+                        all_items = list(reversed(fb_items))
                         exhausted = True
                         truncated = False
                         oldest_dt = None
                     else:
-                        psnap_d = _refresh_pwin_snap(fallback_to_last=True) or psnap
-                        playout_d = detect_per_chat_history_layout(psnap_d.image_1x)
-                        all_items, exhausted = _collect_date_timeline_oldest_first(
-                            pid=pid,
-                            pwid=pwid,
-                            initial_snap=psnap_d,
-                            layout=playout_d,
-                            chat_label=resolved_chat,
-                            date_from=parsed_from,
-                            eff_to=eff_to,
-                            today=today,
-                            needed_count=needed,
-                            capture_live_fn=_refresh_pwin_snap,
-                        )
-                        truncated = (not exhausted) and (len(all_items) < needed)
-                        oldest_dt = None
+                        if not picked:
+                            all_items = []
+                            exhausted = True
+                            truncated = False
+                            oldest_dt = None
+                        else:
+                            psnap_d = (
+                                _refresh_pwin_snap(fallback_to_last=True) or psnap
+                            )
+                            playout_d = detect_per_chat_history_layout(
+                                psnap_d.image_1x
+                            )
+                            all_items, exhausted = _collect_date_timeline_oldest_first(
+                                pid=pid,
+                                pwid=pwid,
+                                initial_snap=psnap_d,
+                                layout=playout_d,
+                                chat_label=resolved_chat,
+                                date_from=parsed_from,
+                                eff_to=eff_to,
+                                today=today,
+                                needed_count=needed,
+                                capture_live_fn=_refresh_pwin_snap,
+                            )
+                            truncated = (not exhausted) and (
+                                len(all_items) < needed
+                            )
+                            oldest_dt = None
 
         elif norm_cat == "all":
             if cleaned_query is not None:

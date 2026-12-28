@@ -2301,7 +2301,10 @@ def test_issue47_search_bar_chip_variants_reused_reset_and_shortcut_guards() -> 
 
     for ph_boxes in (
         [_box("Q Search", Rect(54.0, 62.0, 74.0, 18.0))],
+        [_box("Q |Search", Rect(54.0, 62.0, 78.0, 18.0))],
+        [_box("Q", Rect(54.0, 62.0, 14.0, 18.0)), _box("|", Rect(68.0, 62.0, 4.0, 18.0)), _box("Search", Rect(74.0, 62.0, 52.0, 18.0))],
         [_box("Q", Rect(54.0, 62.0, 14.0, 18.0)), _box("Search", Rect(74.0, 62.0, 52.0, 18.0))],
+        [_box("|搜索", Rect(72.0, 62.0, 40.0, 18.0))],
         [_box("搜索", Rect(74.0, 62.0, 36.0, 18.0))],
     ):
         assert sch_utils._detect_any_search_bar_chip(snap, layout, sb_boxes=ph_boxes) is None
@@ -3463,6 +3466,489 @@ def test_offset_scaled_history_scroll_budget_and_honest_scan_truncation(
     assert trunc_res["scan_truncated"] is True
     assert trunc_res["newest_scanned_date"] == "2026-12-27"
     _ = main_ly
+
+
+def test_issue62_63_fast_path_bg_fallback_frame0_shortcut_and_date_bg_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import timedelta
+
+    monkeypatch.setattr(sch_utils.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(wx_ax.time, "sleep", lambda _s: None)
+
+    main_im = make_dark_wechat_window(960, 680)
+    main_sn = make_snapshot(main_im, window_id=100, title="Weixin")
+    main_ly = wx_vis.detect_main_window_layout(main_im)
+    main_win = {"window_id": 100, "title": "Weixin", "bounds": main_sn.bounds}
+
+    p_im_0 = Image.new("RGB", (562, 640), (25, 25, 25))
+    ImageDraw.Draw(p_im_0).rectangle((80, 196, 300, 220), fill=(220, 220, 220))
+    p_im_1 = Image.new("RGB", (562, 640), (25, 25, 25))
+    ImageDraw.Draw(p_im_1).rectangle((120, 310, 360, 340), fill=(195, 210, 225))
+    p_sn_0 = make_snapshot(p_im_0, window_id=501, title='Chat history with "Leo"')
+    p_sn_1 = make_snapshot(p_im_1, window_id=501, title='Chat history with "Leo"')
+    p_win = {"window_id": 501, "title": 'Chat history with "Leo"', "bounds": p_sn_0.bounds}
+
+    # 1. Issue #62-B: `_try_zero_switch_global_keyword_fast_path` hitting `search_interrupted`
+    #    cleans up popups and falls back to Step 3 (`UniqueChatSearchMsgWindow` in background):
+    dismissed_popups: list[bool] = []
+    typed_queries: list[str] = []
+
+    with (
+        patch.object(wx_ax, "activate_wechat", return_value=999),
+        patch.object(wx_vis, "find_main_wechat_window", return_value=main_win),
+        patch.object(wx_vis, "list_wechat_windows", return_value=[main_win]),
+        patch.object(sch_utils, "_find_existing_per_chat_window", return_value=None),
+        patch.object(
+            wx_ax,
+            "focus_and_type_search",
+            side_effect=WeChatOperationError(
+                "search_interrupted", "WeChat lost focus during global search"
+            ),
+        ),
+        patch.object(
+            wx_ax,
+            "dismiss_search_popup_if_open",
+            side_effect=lambda: dismissed_popups.append(True),
+        ),
+        patch.object(
+            wx_ax, "get_or_capture_main_window", return_value=(main_win, main_sn, main_ly)
+        ),
+        patch.object(wx_ax, "can_reuse_open_chat", return_value=(True, "Leo")),
+        patch.object(
+            sch_utils,
+            "_open_per_chat_history_window_from_open_chat",
+            return_value=(p_win, p_sn_0, True, "Leo"),
+        ),
+        patch.object(sch_utils, "_close_per_chat_history_window"),
+        patch.object(wx_ax, "click_screen_point"),
+        patch.object(
+            wx_ax,
+            "paste_text",
+            side_effect=lambda q, **_kw: typed_queries.append(q),
+        ),
+        patch.object(
+            sch_utils,
+            "_capture_live_per_chat_window",
+            return_value=(p_win, p_sn_0),
+        ),
+        patch.object(
+            wx_vis,
+            "ocr_region",
+            return_value=[
+                _box("Leo", Rect(86.0, 196.0, 56.0, 16.0)),
+                _box("14:20", Rect(486.0, 196.0, 42.0, 16.0)),
+                _box("quarterly budget approved", Rect(86.0, 220.0, 210.0, 16.0)),
+            ],
+        ),
+    ):
+        kw_res = sch_utils.search_chat_history_workflow(
+            chat_name="Leo",
+            category="all",
+            query="budget",
+            limit=10,
+            offset=0,
+        )
+    assert kw_res["ok"] is True
+    assert kw_res["returned_count"] == 1
+    assert kw_res["items"][0]["text"] == "quarterly budget approved"
+    assert dismissed_popups == [True]
+    assert typed_queries == ["budget"]
+
+    # If Step 3 hits `history_window_unsupported` (e.g. Official Account without history window),
+    # re-raise the original `search_interrupted` rather than masking it:
+    with (
+        patch.object(wx_ax, "activate_wechat", return_value=999),
+        patch.object(wx_vis, "find_main_wechat_window", return_value=main_win),
+        patch.object(wx_vis, "list_wechat_windows", return_value=[main_win]),
+        patch.object(sch_utils, "_find_existing_per_chat_window", return_value=None),
+        patch.object(
+            wx_ax,
+            "focus_and_type_search",
+            side_effect=WeChatOperationError(
+                "search_interrupted", "WeChat lost focus during global search"
+            ),
+        ),
+        patch.object(wx_ax, "dismiss_search_popup_if_open"),
+        patch.object(
+            wx_ax, "get_or_capture_main_window", return_value=(main_win, main_sn, main_ly)
+        ),
+        patch.object(wx_ax, "can_reuse_open_chat", return_value=(True, "SomeFeed")),
+        patch.object(
+            sch_utils,
+            "_open_per_chat_history_window_from_open_chat",
+            side_effect=sch_utils.SearchChatHistoryError(
+                "history_window_unsupported", "no per-chat history window"
+            ),
+        ),
+    ):
+        with pytest.raises(sch_utils.SearchChatHistoryError) as re_exc:
+            sch_utils.search_chat_history_workflow(
+                chat_name="SomeFeed", category="all", query="budget"
+            )
+    assert re_exc.value.error_code == "search_interrupted"
+
+    # 2. Issue #63-B (Part 1): Frame-0 zero-popup date shortcut returns `oldest_first`
+    #    without touching `_select_earliest_active_date_in_range` when Frame 0 proves `< parsed_from`:
+    today_iso = date.today().isoformat()
+    frame0_boxes = [
+        _box("Leo", Rect(86.0, 180.0, 56.0, 16.0)),
+        _box("14:20", Rect(486.0, 180.0, 42.0, 16.0)),
+        _box("second message today", Rect(86.0, 204.0, 190.0, 16.0)),
+        _box("Leo", Rect(86.0, 260.0, 56.0, 16.0)),
+        _box("09:05", Rect(486.0, 260.0, 42.0, 16.0)),
+        _box("first message today", Rect(86.0, 284.0, 190.0, 16.0)),
+        _box("Leo", Rect(86.0, 340.0, 56.0, 16.0)),
+        _box("Yesterday 22:10", Rect(446.0, 340.0, 82.0, 16.0)),
+        _box("older message yesterday", Rect(86.0, 364.0, 190.0, 16.0)),
+    ]
+    with (
+        patch.object(wx_ax, "activate_wechat", return_value=999),
+        patch.object(wx_vis, "find_main_wechat_window", return_value=main_win),
+        patch.object(wx_vis, "list_wechat_windows", return_value=[main_win]),
+        patch.object(
+            wx_ax, "get_or_capture_main_window", return_value=(main_win, main_sn, main_ly)
+        ),
+        patch.object(wx_ax, "can_reuse_open_chat", return_value=(True, "Leo")),
+        patch.object(
+            sch_utils,
+            "_open_per_chat_history_window_from_open_chat",
+            return_value=(p_win, p_sn_0, True, "Leo"),
+        ),
+        patch.object(sch_utils, "_close_per_chat_history_window"),
+        patch.object(sch_utils, "_is_per_chat_search_bar_unfiltered", return_value=True),
+        patch.object(wx_vis, "ocr_region", return_value=frame0_boxes),
+        patch.object(
+            sch_utils,
+            "_select_earliest_active_date_in_range",
+            side_effect=AssertionError("must not open date picker on Frame-0 proven range"),
+        ),
+    ):
+        f0_res = sch_utils.search_chat_history_workflow(
+            chat_name="Leo",
+            category="all",
+            date_from=today_iso,
+            date_to=today_iso,
+        )
+    assert f0_res["ok"] is True
+    assert f0_res["order"] == "oldest_first"
+    assert [it["text"] for it in f0_res["items"]] == [
+        "first message today",
+        "second message today",
+    ]
+
+    # 3. Issue #63-B (Part 2): Multi-screen `date_picker_unavailable` falls back to background
+    #    newest-first scan and reverses to `oldest_first` iff `fb_exhausted` is True:
+    fb_step = {"i": 0}
+    yest = date.today() - timedelta(days=1)
+    two_days_ago = date.today() - timedelta(days=2)
+    yest_slash = f"{yest.year}/{yest.month:02d}/{yest.day:02d}"
+    older_slash = f"{two_days_ago.year}/{two_days_ago.month:02d}/{two_days_ago.day:02d}"
+
+    def _fb_ocr(sn: WindowSnapshot, *_a: Any, **_kw: Any) -> list[OCRTextBox]:
+        if sn is p_sn_0:
+            return [
+                _box("Leo", Rect(86.0, 188.0, 56.0, 16.0)),
+                _box(yest_slash, Rect(462.0, 188.0, 68.0, 16.0)),
+                _box("afternoon note", Rect(86.0, 212.0, 180.0, 16.0)),
+            ]
+        return [
+            _box("Leo", Rect(86.0, 188.0, 56.0, 16.0)),
+            _box(yest_slash, Rect(462.0, 188.0, 68.0, 16.0)),
+            _box("morning note", Rect(86.0, 212.0, 180.0, 16.0)),
+            _box("Leo", Rect(86.0, 280.0, 56.0, 16.0)),
+            _box(older_slash, Rect(462.0, 280.0, 68.0, 16.0)),
+            _box("two days ago cutoff", Rect(86.0, 304.0, 180.0, 16.0)),
+        ]
+
+    with (
+        patch.object(wx_ax, "activate_wechat", return_value=999),
+        patch.object(wx_vis, "find_main_wechat_window", return_value=main_win),
+        patch.object(wx_vis, "list_wechat_windows", return_value=[main_win]),
+        patch.object(
+            wx_ax, "get_or_capture_main_window", return_value=(main_win, main_sn, main_ly)
+        ),
+        patch.object(wx_ax, "can_reuse_open_chat", return_value=(True, "Leo")),
+        patch.object(
+            sch_utils,
+            "_open_per_chat_history_window_from_open_chat",
+            return_value=(p_win, p_sn_0, True, "Leo"),
+        ),
+        patch.object(sch_utils, "_close_per_chat_history_window"),
+        patch.object(sch_utils, "_is_per_chat_search_bar_unfiltered", return_value=True),
+        patch.object(
+            sch_utils,
+            "_select_earliest_active_date_in_range",
+            side_effect=sch_utils.SearchChatHistoryError(
+                "date_picker_unavailable",
+                "Clicked 'Date' tab, but WeChat's 'Select send date' dialog did not appear",
+            ),
+        ),
+        patch.object(sch_utils, "_get_calibrated_upward_sign", return_value=1),
+        patch.object(
+            wx_ax,
+            "post_scroll",
+            side_effect=lambda *_a: fb_step.__setitem__("i", 1),
+        ),
+        patch.object(
+            sch_utils,
+            "_capture_live_per_chat_window",
+            side_effect=lambda *_a, **_kw: (
+                p_win,
+                p_sn_0 if fb_step["i"] == 0 else p_sn_1,
+            ),
+        ),
+        patch.object(wx_vis, "ocr_region", side_effect=_fb_ocr),
+    ):
+        fb_res = sch_utils.search_chat_history_workflow(
+            chat_name="Leo",
+            category="all",
+            date_from=yest.isoformat(),
+            date_to=yest.isoformat(),
+        )
+    assert fb_res["ok"] is True
+    assert fb_res["order"] == "oldest_first"
+    assert [it["text"] for it in fb_res["items"]] == [
+        "morning note",
+        "afternoon note",
+    ]
+
+    # When scroll budget is exhausted before reaching `< parsed_from` (`fb_exhausted=False`),
+    # workflow re-raises `date_picker_unavailable` instead of reversing an incomplete prefix:
+    fb_step["i"] = 0
+    with (
+        patch.object(sch_utils, "MAX_HISTORY_SCROLLS", 0),
+        patch.object(wx_ax, "activate_wechat", return_value=999),
+        patch.object(wx_vis, "find_main_wechat_window", return_value=main_win),
+        patch.object(wx_vis, "list_wechat_windows", return_value=[main_win]),
+        patch.object(
+            wx_ax, "get_or_capture_main_window", return_value=(main_win, main_sn, main_ly)
+        ),
+        patch.object(wx_ax, "can_reuse_open_chat", return_value=(True, "Leo")),
+        patch.object(
+            sch_utils,
+            "_open_per_chat_history_window_from_open_chat",
+            return_value=(p_win, p_sn_0, True, "Leo"),
+        ),
+        patch.object(sch_utils, "_close_per_chat_history_window"),
+        patch.object(sch_utils, "_is_per_chat_search_bar_unfiltered", return_value=True),
+        patch.object(
+            sch_utils,
+            "_select_earliest_active_date_in_range",
+            side_effect=sch_utils.SearchChatHistoryError(
+                "date_picker_unavailable", "dialog did not appear"
+            ),
+        ),
+        patch.object(
+            sch_utils,
+            "_capture_live_per_chat_window",
+            return_value=(p_win, p_sn_0),
+        ),
+        patch.object(wx_vis, "ocr_region", side_effect=_fb_ocr),
+    ):
+        with pytest.raises(sch_utils.SearchChatHistoryError) as unexh_exc:
+            sch_utils.search_chat_history_workflow(
+                chat_name="Leo",
+                category="all",
+                date_from=yest.isoformat(),
+                date_to=yest.isoformat(),
+            )
+    assert unexh_exc.value.error_code == "date_picker_unavailable"
+
+    # 4. Live WeChat self-activation guard (`activate_on_enter=False`) wraps
+    #    `_open_per_chat_history_window_from_open_chat` so `UniqueChatSearchMsgWindow`
+    #    self-activation restores the user's prior frontmost app on exit:
+    guard_calls: list[tuple[str, bool]] = []
+
+    @contextmanager
+    def _spy_fg_guard(_pid: Any, *, reason: str, activate_on_enter: bool = True, **_kw: Any) -> Any:
+        guard_calls.append((reason, activate_on_enter))
+        yield
+
+    with (
+        patch.object(wx_ax, "activate_wechat", return_value=888),
+        patch.object(wx_ax, "is_live_wechat_pid", return_value=True),
+        patch.object(wx_vis, "find_main_wechat_window", return_value=main_win),
+        patch.object(wx_vis, "list_wechat_windows", return_value=[main_win]),
+        patch.object(
+            wx_ax, "get_or_capture_main_window", return_value=(main_win, main_sn, main_ly)
+        ),
+        patch.object(wx_ax, "can_reuse_open_chat", return_value=(True, "Leo")),
+        patch.object(sch_utils, "require_foreground_session", side_effect=_spy_fg_guard),
+        patch.object(
+            sch_utils,
+            "_open_per_chat_history_window_from_open_chat",
+            return_value=(p_win, p_sn_0, True, "Leo"),
+        ),
+        patch.object(sch_utils, "_close_per_chat_history_window"),
+        patch.object(sch_utils, "_is_per_chat_search_bar_unfiltered", return_value=True),
+        patch.object(wx_vis, "ocr_region", return_value=frame0_boxes),
+    ):
+        g_res = sch_utils.search_chat_history_workflow(
+            chat_name="Leo",
+            category="all",
+            date_from=today_iso,
+            date_to=today_iso,
+        )
+    assert g_res["ok"] is True
+    assert ("guard_per_chat_history_self_activation", False) in guard_calls
+
+    # 5. Locked macOS screen (`is_macos_screen_locked=True`) skips 2.15s `'Date'` popup waits:
+    #    - Completes in background when `fb_exhausted=True`
+    #    - Surfaces `screen_locked=True` + unlock hint via MCP payload when `MAX_HISTORY_SCROLLS=0` (`fb_exhausted=False`)
+    fb_step["i"] = 0
+    with (
+        patch.object(sch_utils, "is_macos_screen_locked", return_value=True),
+        patch.object(wx_ax, "activate_wechat", return_value=999),
+        patch.object(wx_vis, "find_main_wechat_window", return_value=main_win),
+        patch.object(wx_vis, "list_wechat_windows", return_value=[main_win]),
+        patch.object(
+            wx_ax, "get_or_capture_main_window", return_value=(main_win, main_sn, main_ly)
+        ),
+        patch.object(wx_ax, "can_reuse_open_chat", return_value=(True, "Leo")),
+        patch.object(
+            sch_utils,
+            "_open_per_chat_history_window_from_open_chat",
+            return_value=(p_win, p_sn_0, True, "Leo"),
+        ),
+        patch.object(sch_utils, "_close_per_chat_history_window"),
+        patch.object(sch_utils, "_is_per_chat_search_bar_unfiltered", return_value=True),
+        patch.object(sch_utils, "_get_calibrated_upward_sign", return_value=1),
+        patch.object(
+            wx_ax,
+            "post_scroll",
+            side_effect=lambda *_a: fb_step.__setitem__("i", 1),
+        ),
+        patch.object(
+            sch_utils,
+            "_capture_live_per_chat_window",
+            side_effect=lambda *_a, **_kw: (
+                p_win,
+                p_sn_0 if fb_step["i"] == 0 else p_sn_1,
+            ),
+        ),
+        patch.object(wx_vis, "ocr_region", side_effect=_fb_ocr),
+    ):
+        locked_ok = mcp_server.search_chat_history(
+            chat_name="Leo",
+            category="all",
+            date_from=yest.isoformat(),
+            date_to=yest.isoformat(),
+        )
+    assert locked_ok["ok"] is True
+    assert [it["text"] for it in locked_ok["items"]] == [
+        "morning note",
+        "afternoon note",
+    ]
+
+    with (
+        patch.object(sch_utils, "is_macos_screen_locked", return_value=True),
+        patch.object(sch_utils, "MAX_HISTORY_SCROLLS", 0),
+        patch.object(wx_ax, "activate_wechat", return_value=999),
+        patch.object(wx_vis, "find_main_wechat_window", return_value=main_win),
+        patch.object(wx_vis, "list_wechat_windows", return_value=[main_win]),
+        patch.object(
+            wx_ax, "get_or_capture_main_window", return_value=(main_win, main_sn, main_ly)
+        ),
+        patch.object(wx_ax, "can_reuse_open_chat", return_value=(True, "Leo")),
+        patch.object(
+            sch_utils,
+            "_open_per_chat_history_window_from_open_chat",
+            return_value=(p_win, p_sn_0, True, "Leo"),
+        ),
+        patch.object(sch_utils, "_close_per_chat_history_window"),
+        patch.object(sch_utils, "_is_per_chat_search_bar_unfiltered", return_value=True),
+        patch.object(
+            sch_utils,
+            "_capture_live_per_chat_window",
+            return_value=(p_win, p_sn_0),
+        ),
+        patch.object(wx_vis, "ocr_region", side_effect=_fb_ocr),
+    ):
+        locked_err = mcp_server.search_chat_history(
+            chat_name="Leo",
+            category="all",
+            date_from=yest.isoformat(),
+            date_to=yest.isoformat(),
+        )
+    assert locked_err["ok"] is False
+    assert locked_err["error_code"] == "date_picker_unavailable"
+    assert locked_err.get("screen_locked") is True
+    assert "locked" in locked_err["error"].lower()
+
+    # 6. `fast_path_errors` re-raised when `history_window_unsupported` preserves
+    #    both `screen_locked=True` and `hint` from `WeChatOperationError.to_error_fields()`:
+    with (
+        patch.object(wx_ax, "activate_wechat", return_value=999),
+        patch.object(wx_vis, "find_main_wechat_window", return_value=main_win),
+        patch.object(wx_vis, "list_wechat_windows", return_value=[main_win]),
+        patch.object(
+            wx_ax, "get_or_capture_main_window", return_value=(main_win, main_sn, main_ly)
+        ),
+        patch.object(wx_ax, "can_reuse_open_chat", return_value=(True, "Leo")),
+        patch.object(
+            wx_ax,
+            "focus_and_type_search",
+            side_effect=wx_ax.WeChatOperationError(
+                "search_interrupted",
+                "WeChat global search cannot open while the macOS screen is locked.",
+                hint="Unlock the macOS screen (or disable screen auto-lock) and retry.",
+                extra={"screen_locked": True},
+            ),
+        ),
+        patch.object(
+            sch_utils,
+            "_open_per_chat_history_window_from_open_chat",
+            side_effect=sch_utils.SearchChatHistoryError(
+                "history_window_unsupported",
+                "Session has no per-chat history window.",
+            ),
+        ),
+    ):
+        fp_locked = mcp_server.search_chat_history(chat_name="Leo", query="invoice")
+    assert fp_locked["ok"] is False
+    assert fp_locked["error_code"] == "search_interrupted"
+    assert fp_locked.get("screen_locked") is True
+    assert "unlock" in str(fp_locked.get("hint") or "").lower()
+
+    # Future `date_from > today` on an unsupported session (`"File Transfer"`) also
+    # re-raises `fast_path_errors[0]` instead of swallowing `screen_locked` + `hint`:
+    with (
+        patch.object(wx_ax, "activate_wechat", return_value=999),
+        patch.object(wx_vis, "find_main_wechat_window", return_value=main_win),
+        patch.object(wx_vis, "list_wechat_windows", return_value=[main_win]),
+        patch.object(
+            wx_ax, "get_or_capture_main_window", return_value=(main_win, main_sn, main_ly)
+        ),
+        patch.object(wx_ax, "can_reuse_open_chat", return_value=(True, "File Transfer")),
+        patch.object(
+            sch_utils,
+            "verify_chat_exists_zero_click",
+            side_effect=wx_ax.WeChatOperationError(
+                "search_interrupted",
+                "WeChat global search cannot open while the macOS screen is locked.",
+                hint="Unlock the macOS screen (or disable screen auto-lock) and retry.",
+                extra={"screen_locked": True},
+            ),
+        ),
+        patch.object(
+            sch_utils,
+            "_session_supports_per_chat_history_window",
+            return_value=False,
+        ),
+    ):
+        fp_future_locked = mcp_server.search_chat_history(
+            chat_name="File Transfer",
+            query="invoice",
+            date_from="2099-01-01",
+        )
+    assert fp_future_locked["ok"] is False
+    assert fp_future_locked["error_code"] == "search_interrupted"
+    assert fp_future_locked.get("screen_locked") is True
+    assert "unlock" in str(fp_future_locked.get("hint") or "").lower()
+
+
+
 
 
 
