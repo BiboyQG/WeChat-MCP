@@ -127,9 +127,20 @@ VALID_HISTORY_CATEGORIES: tuple[str, ...] = (
     "channels",
 )
 
-MAX_HISTORY_SCROLLS = 35
+_DEFAULT_MAX_HISTORY_SCROLLS = 35
+MAX_HISTORY_SCROLLS = _DEFAULT_MAX_HISTORY_SCROLLS
+MAX_HISTORY_SCROLLS_CAP = 250
 MAX_FASTFORWARD_SCROLLS = 60
 MAX_CALENDAR_MONTHS_SCAN = 36
+
+
+def _compute_history_max_scrolls(needed_count: int) -> int:
+    """Scale per-chat history scroll budget with `needed_count` (`offset + limit + 1`)."""
+    base = max(0, int(MAX_HISTORY_SCROLLS))
+    if base < _DEFAULT_MAX_HISTORY_SCROLLS:
+        return base
+    cap = max(MAX_HISTORY_SCROLLS_CAP, base)
+    return min(cap, max(base, math.ceil(max(1, needed_count) * 0.85) + 16))
 
 _HISTORY_EMPTY_RE = re.compile(
     r"^(?:"
@@ -2715,6 +2726,7 @@ def _collect_date_timeline_oldest_first(
     unchanged = 0
     scrolls = 0
     hit_end = False
+    eff_max_scrolls = _compute_history_max_scrolls(needed_count)
 
     while True:
         check_cancelled()
@@ -2743,7 +2755,7 @@ def _collect_date_timeline_oldest_first(
         if last_sig is None or not same_frame or at_bottom:
             raw_boxes = _wx_vis.ocr_region(snap, list_area)
             if _is_history_empty_boxes(raw_boxes) and not collected_subs:
-                return ([], False)
+                return ([], True)
 
             banners: list[tuple[float, date]] = []
             content_boxes: list[OCRTextBox] = []
@@ -2835,7 +2847,7 @@ def _collect_date_timeline_oldest_first(
         if same_frame and (not moved_any or unchanged >= 2):
             hit_end = True
             break
-        if scrolls >= MAX_HISTORY_SCROLLS:
+        if scrolls >= eff_max_scrolls:
             break
 
         last_sig = cur_sig
@@ -2957,6 +2969,9 @@ def _collect_all_messages_newest_first(
         return (kept, consec_older, stop_early)
 
     kept_items: list[dict[str, Any]] = []
+    eff_collect_cap = _compute_history_max_scrolls(needed_count)
+    ff_scrolls = 0
+    collect_scrolls = 0
     while True:
         check_cancelled()
         detail_area: Rect = detail_area_fn(snap)
@@ -2972,7 +2987,7 @@ def _collect_all_messages_newest_first(
                 moved_any = True
 
         at_bottom = same_frame and (not moved_any or unchanged >= 2)
-        at_top = scrolls == 0 and not moved_any
+        at_top = (ff_scrolls + collect_scrolls) == 0 and not moved_any
 
         if last_sig is None or not same_frame or at_bottom:
             boxes = _wx_vis.ocr_region(snap, detail_area)
@@ -3007,12 +3022,11 @@ def _collect_all_messages_newest_first(
         if same_frame and (not moved_any or unchanged >= 2):
             hit_bottom = True
             break
-        max_sc = (
-            MAX_FASTFORWARD_SCROLLS
-            if (date_to is not None and not kept_items)
-            else MAX_HISTORY_SCROLLS
-        )
-        if scrolls >= max_sc:
+        in_fastforward = date_to is not None and not kept_items
+        if in_fastforward:
+            if ff_scrolls >= max(0, int(MAX_FASTFORWARD_SCROLLS)):
+                break
+        elif collect_scrolls >= eff_collect_cap:
             break
 
         last_sig = cur_sig
@@ -3029,7 +3043,11 @@ def _collect_all_messages_newest_first(
         with target_window_context(pid, win_id):
             _wx_ax.post_scroll(scroll_pt, down_sign * step_units)
         time.sleep(0.18)
-        scrolls += 1
+        if in_fastforward:
+            ff_scrolls += 1
+        else:
+            collect_scrolls += 1
+        scrolls = ff_scrolls + collect_scrolls
         report_progress(
             float(min(len(kept_items), needed_count)),
             float(needed_count),
@@ -3050,11 +3068,7 @@ def _collect_all_messages_newest_first(
             snap = _wx_vis.capture_window(live)
 
     exhausted = hit_bottom or reached_before_from
-    truncated = (
-        not exhausted
-        and len(kept_items) < needed_count
-        and (date_from is not None or date_to is not None)
-    )
+    truncated = not exhausted and len(kept_items) < needed_count
     return (
         kept_items,
         exhausted,
@@ -3360,6 +3374,9 @@ def _collect_category_cards_newest_first(
         return (kept, False)
 
     kept_items: list[dict[str, Any]] = []
+    eff_collect_cap = _compute_history_max_scrolls(needed_count)
+    ff_scrolls = 0
+    collect_scrolls = 0
     while True:
         check_cancelled()
         la = cur_layout.list_area
@@ -3375,7 +3392,7 @@ def _collect_category_cards_newest_first(
                 moved_any = True
 
         at_bottom = same_frame and (not moved_any or unchanged >= 2)
-        at_top = scrolls == 0 and not moved_any
+        at_top = (ff_scrolls + collect_scrolls) == 0 and not moved_any
 
         if last_sig is None or not same_frame or at_bottom:
             boxes = _wx_vis.ocr_region(snap, la)
@@ -3401,12 +3418,11 @@ def _collect_category_cards_newest_first(
         if same_frame and (not moved_any or unchanged >= 2):
             hit_bottom = True
             break
-        max_sc = (
-            MAX_FASTFORWARD_SCROLLS
-            if (date_to is not None and not kept_items)
-            else MAX_HISTORY_SCROLLS
-        )
-        if scrolls >= max_sc:
+        in_fastforward = date_to is not None and not kept_items
+        if in_fastforward:
+            if ff_scrolls >= max(0, int(MAX_FASTFORWARD_SCROLLS)):
+                break
+        elif collect_scrolls >= eff_collect_cap:
             break
 
         last_sig = cur_sig
@@ -3420,7 +3436,11 @@ def _collect_category_cards_newest_first(
         with target_window_context(pid, pwid):
             _wx_ax.post_scroll(scroll_pt, down_sign * step_units)
         time.sleep(0.18)
-        scrolls += 1
+        if in_fastforward:
+            ff_scrolls += 1
+        else:
+            collect_scrolls += 1
+        scrolls = ff_scrolls + collect_scrolls
         report_progress(
             float(min(len(kept_items), needed_count)),
             float(needed_count),
@@ -3443,11 +3463,7 @@ def _collect_category_cards_newest_first(
             cur_layout = detect_per_chat_history_layout(snap.image_1x)
 
     exhausted = hit_bottom or reached_before_from
-    truncated = (
-        not exhausted
-        and len(kept_items) < needed_count
-        and (date_from is not None or date_to is not None)
-    )
+    truncated = not exhausted and len(kept_items) < needed_count
     return (
         kept_items,
         exhausted,
@@ -3701,6 +3717,9 @@ def _collect_media_items_newest_first(
         return (out, False)
 
     kept: list[dict[str, Any]] = []
+    eff_collect_cap = _compute_history_max_scrolls(needed_count)
+    ff_scrolls = 0
+    collect_scrolls = 0
     while True:
         check_cancelled()
         la = cur_layout.list_area
@@ -3752,7 +3771,11 @@ def _collect_media_items_newest_first(
         if same_frame and (not moved_any or unchanged >= 2):
             hit_end = True
             break
-        if scrolls >= MAX_HISTORY_SCROLLS:
+        in_fastforward = date_to is not None and not kept
+        if in_fastforward:
+            if ff_scrolls >= max(0, int(MAX_FASTFORWARD_SCROLLS)):
+                break
+        elif collect_scrolls >= eff_collect_cap:
             break
 
         last_sig = cur_sig
@@ -3766,7 +3789,11 @@ def _collect_media_items_newest_first(
         with target_window_context(pid, pwid):
             _wx_ax.post_scroll(scroll_pt, down_sign * step_units)
         time.sleep(0.18)
-        scrolls += 1
+        if in_fastforward:
+            ff_scrolls += 1
+        else:
+            collect_scrolls += 1
+        scrolls = ff_scrolls + collect_scrolls
         report_progress(
             float(min(len(kept), needed_count)),
             float(needed_count),
@@ -4073,9 +4100,7 @@ def _try_zero_switch_global_keyword_fast_path(
                         )
                     )
                     page = items_all[offset : offset + limit]
-                    has_more = (len(items_all) > offset + limit) or (
-                        bool(page) and (not exhausted or truncated)
-                    )
+                    has_more = len(items_all) > offset + limit
                     payload: dict[str, Any] = {
                         "ok": True,
                         "chat_name": resolved_name,
@@ -4896,7 +4921,7 @@ def search_chat_history_workflow(
                             needed_count=needed,
                             capture_live_fn=_refresh_pwin_snap,
                         )
-                        truncated = False
+                        truncated = (not exhausted) and (len(all_items) < needed)
                         oldest_dt = None
 
         elif norm_cat == "all":
@@ -4961,7 +4986,7 @@ def search_chat_history_workflow(
                 needed_count=needed,
                 capture_live_fn=_refresh_pwin_snap,
             )
-            truncated = False
+            truncated = (not exhausted) and (len(all_items) < needed)
             oldest_dt = None
 
         else:
@@ -5004,9 +5029,7 @@ def search_chat_history_workflow(
             )
 
         page_items = all_items[norm_offset : norm_offset + norm_limit]
-        has_more = (len(all_items) > norm_offset + norm_limit) or (
-            bool(page_items) and (not exhausted or truncated)
-        )
+        has_more = len(all_items) > norm_offset + norm_limit
         result: dict[str, Any] = {
             "ok": True,
             "chat_name": resolved_chat,
@@ -5028,6 +5051,10 @@ def search_chat_history_workflow(
             result["scan_truncated"] = True
             if oldest_dt is not None:
                 result["oldest_scanned_date"] = oldest_dt
+            elif order == "oldest_first" and all_items:
+                newest_dt_str = all_items[-1].get("date")
+                if newest_dt_str is not None:
+                    result["newest_scanned_date"] = newest_dt_str
         return result
     finally:
         with uninterruptible_cleanup():

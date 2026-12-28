@@ -78,9 +78,20 @@ from .wechat_vision import (
     signatures_match,
 )
 
-MAX_SEARCH_DETAIL_SCROLLS = 25
+_DEFAULT_MAX_SEARCH_DETAIL_SCROLLS = 25
+MAX_SEARCH_DETAIL_SCROLLS = _DEFAULT_MAX_SEARCH_DETAIL_SCROLLS
+MAX_SEARCH_DETAIL_SCROLLS_CAP = 250
 MAX_SEARCH_LEFT_SCROLLS = 8
 MAX_GLOBAL_LEFT_CHATS_SCAN = 20
+
+
+def _compute_search_detail_max_scrolls(needed_count: int) -> int:
+    """Scale `SearchMsgWindow` detail scroll budget with `needed_count` (`offset + limit + 1`)."""
+    base = max(0, int(MAX_SEARCH_DETAIL_SCROLLS))
+    if base < _DEFAULT_MAX_SEARCH_DETAIL_SCROLLS:
+        return base
+    cap = max(MAX_SEARCH_DETAIL_SCROLLS_CAP, base)
+    return min(cap, max(base, math.ceil(max(1, needed_count) * 0.85) + 12))
 
 _ENTER_CHAT_LABELS = frozenset({"enter", "进入聊天", "進入聊天"})
 _FIND_IN_CHAT_RE = re.compile(
@@ -2303,6 +2314,7 @@ def _collect_right_pane_messages(
     *,
     allow_scroll: bool,
     max_scrolls: int = MAX_SEARCH_DETAIL_SCROLLS,
+    truncated_out: list[bool] | None = None,
 ) -> tuple[WindowSnapshot, SearchMsgWindowLayout, int | None, list[dict[str, Any]], bool]:
     """
     Extract up to `needed_count` newest-first matched messages from `SearchMsgWindow`'s
@@ -2310,6 +2322,9 @@ def _collect_right_pane_messages(
 
     Returns `(latest_snap, latest_layout, header_total_matches, message_dicts, has_more_in_chat)`.
     """
+    if truncated_out is not None:
+        truncated_out.clear()
+        truncated_out.append(False)
     snap = initial_snap
     cur_layout = layout
     hdr_boxes = _wx_vis.ocr_region(snap, cur_layout.right_header)
@@ -2635,6 +2650,12 @@ def _collect_right_pane_messages(
         if total_matches is not None
         else needed_count
     )
+    was_truncated = bool(
+        allow_scroll and not hit_bottom and len(collected) < cap_limit
+    )
+    if truncated_out is not None:
+        truncated_out.clear()
+        truncated_out.append(was_truncated)
     sliced = collected[:cap_limit]
     if len(collected) > cap_limit:
         has_more_in_chat = True
@@ -2643,7 +2664,7 @@ def _collect_right_pane_messages(
     elif total_matches is not None:
         has_more_in_chat = total_matches > len(sliced)
     else:
-        has_more_in_chat = len(collected) >= cap_limit
+        has_more_in_chat = (len(collected) >= cap_limit) or was_truncated
     msg_dicts = [
         {
             "chat_name": chat_label,
@@ -3280,7 +3301,8 @@ def _execute_single_chat_search(
         clicker,
         allow_skip_if_selected=(not scrolled_left),
     )
-    needed = offset + limit
+    needed = offset + limit + 1
+    trunc_box: list[bool] = []
     _, _, hdr_total, all_msgs, has_more_raw = _collect_right_pane_messages(
         pid=pid,
         search_wid=search_wid,
@@ -3290,16 +3312,19 @@ def _execute_single_chat_search(
         needed_count=needed,
         upward_sign=_wx_ax._CACHED_UPWARD_SCROLL_SIGN or 1,
         allow_scroll=True,
+        max_scrolls=_compute_search_detail_max_scrolls(needed),
+        truncated_out=trunc_box,
     )
     total_matches = hdr_total if hdr_total is not None else matched_row.match_count
     page_msgs = all_msgs[offset : offset + limit]
-    has_more = bool(page_msgs) and has_more_raw
+    has_more = bool(page_msgs) and (len(all_msgs) > offset + limit)
+    scan_truncated = bool(trunc_box and trunc_box[0]) and not has_more
 
     matched_row.chat_name = resolved_name
     if total_matches is not None:
         matched_row.match_count = total_matches
 
-    return {
+    out_res: dict[str, Any] = {
         "ok": True,
         "query": cleaned_query,
         "scope": "chat",
@@ -3316,6 +3341,9 @@ def _execute_single_chat_search(
         "has_more": has_more,
         "next_offset": (offset + len(page_msgs)) if has_more else None,
     }
+    if scan_truncated:
+        out_res["scan_truncated"] = True
+    return out_res
 
 
 def _execute_global_search(
@@ -3500,7 +3528,7 @@ def _execute_global_search(
                 allow_skip_if_selected=(idx == 0 and left_at_top),
             )
             detail_max_scrolls = (
-                MAX_SEARCH_DETAIL_SCROLLS
+                _compute_search_detail_max_scrolls(chat_cap + 1)
                 if expand_k == 1
                 else min(MAX_SEARCH_DETAIL_SCROLLS, max(3, chat_cap + 1))
             )

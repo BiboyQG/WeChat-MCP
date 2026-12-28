@@ -3342,6 +3342,130 @@ def test_cjk_glyph_similarity_sibling_isolation_and_wecom_peel_guards(
     assert sc_state["clicks"] == 1
 
 
+def test_offset_scaled_history_scroll_budget_and_honest_scan_truncation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import wechat_mcp.search_chat_messages_utils as scm_utils
+
+    # 1. Dynamic scroll budget scales with `needed_count` (`offset=100, limit=100 -> >=180` screens)
+    #    while respecting monkeypatched smaller caps (`MAX_HISTORY_SCROLLS = 2`):
+    assert sch_utils._compute_history_max_scrolls(21) == 35
+    assert sch_utils._compute_history_max_scrolls(101) >= 100
+    assert sch_utils._compute_history_max_scrolls(201) >= 180
+    assert scm_utils._compute_search_detail_max_scrolls(21) >= 25
+    assert scm_utils._compute_search_detail_max_scrolls(201) >= 180
+
+    # 2. High-volume single-day timeline (`>40` screens, `210` items total) returns a full
+    #    100-item page at `offset=100, limit=100` (`has_more=True, next_offset=200`), NOT 15 or 0!
+    base_lay = sch_utils.detect_per_chat_history_layout(Image.new("RGB", (562, 640), (25, 25, 25)))
+    frame_idx = {"i": 0}
+
+    def _make_distinct_frame(idx: int) -> WindowSnapshot:
+        im = Image.new("RGB", (562, 640), (25, 25, 25))
+        dr = ImageDraw.Draw(im)
+        # Unique pixel block inside `sig_area` so every scroll frame has a distinct signature:
+        bx = 40 + (idx * 37) % 420
+        by = 200 + (idx * 29) % 360
+        dr.rectangle((bx, by, bx + 44, by + 24), fill=(180 + (idx % 60), 190, 210))
+        for ry in (196, 268, 340, 412):
+            dr.rectangle((86, ry, 280, ry + 16), fill=(230, 230, 230))
+        return make_snapshot(im, window_id=501, title='Chat history of "BusyGroup"(99)')
+
+    def _ocr_four_per_frame(_sn: WindowSnapshot, _la: Rect, **_kw: Any) -> list[OCRTextBox]:
+        k = frame_idx["i"] * 4
+        if k >= 210:
+            return [_box("2026-12-28", Rect(23.0, 150.0, 88.0, 18.0))]
+        out = [_box("2026-12-27", Rect(23.0, 150.0, 88.0, 18.0))]
+        for j, ry in enumerate((196.0, 268.0, 340.0, 412.0)):
+            if k + j >= 210:
+                break
+            hh = 8 + ((k + j) // 60)
+            mm = (k + j) % 60
+            out.extend(
+                [
+                    _box(f"User{k + j}", Rect(86.0, ry, 64.0, 16.0)),
+                    _box(f"{hh:02d}:{mm:02d}", Rect(486.0, ry, 42.0, 16.0)),
+                    _box(f"msg-payload-{k + j}", Rect(86.0, ry + 24.0, 180.0, 16.0)),
+                ]
+            )
+        return out
+
+    monkeypatch.setattr(sch_utils.time, "sleep", lambda _s: None)
+    with (
+        patch.object(wx_vis, "ocr_region", side_effect=_ocr_four_per_frame),
+        patch.object(sch_utils, "_get_calibrated_upward_sign", return_value=1),
+        patch.object(
+            wx_ax,
+            "post_scroll",
+            side_effect=lambda *_a: frame_idx.__setitem__("i", frame_idx["i"] + 1),
+        ),
+    ):
+        items_201, hit_end_201 = sch_utils._collect_date_timeline_oldest_first(
+            pid=999,
+            pwid=501,
+            initial_snap=_make_distinct_frame(0),
+            layout=base_lay,
+            chat_label="BusyGroup",
+            date_from=date(2026, 12, 27),
+            eff_to=date(2026, 12, 27),
+            today=date(2026, 12, 28),
+            needed_count=201,
+            capture_live_fn=lambda: _make_distinct_frame(frame_idx["i"]),
+        )
+    assert len(items_201) >= 201
+    assert hit_end_201 is False
+    assert len(items_201[100:200]) == 100
+
+    # 3. When scroll cap IS hit (`MAX_HISTORY_SCROLLS = 2`, collecting 12 items for `limit=20, offset=0`),
+    #    workflow marks `scan_truncated=True, has_more=False, next_offset=None` (never promising an empty next page):
+    frame_idx["i"] = 0
+    monkeypatch.setattr(sch_utils, "MAX_HISTORY_SCROLLS", 2)
+    main_im = make_dark_wechat_window(960, 680)
+    _paint_header_history_bubble_and_chevron(ImageDraw.Draw(main_im), 960 - 65, 26, (190, 190, 194))
+    main_sn = make_snapshot(main_im, window_id=100, title="Weixin")
+    main_ly = wx_vis.detect_main_window_layout(main_im)
+    p_win_d = {"window_id": 501, "title": 'Chat history of "BusyGroup"(99)', "bounds": Rect(100, 100, 562, 640)}
+
+    with (
+        patch.object(wx_ax, "activate_wechat", return_value=999),
+        patch.object(wx_vis, "find_main_wechat_window", return_value={"window_id": 100, "title": "Weixin", "bounds": main_sn.bounds}),
+        patch.object(sch_utils, "_find_existing_per_chat_window", return_value=(p_win_d, "BusyGroup")),
+        patch.object(sch_utils, "_reset_reused_per_chat_window", side_effect=lambda _p, _w, sn, *_a, **_kw: sn),
+        patch.object(sch_utils, "_select_earliest_active_date_in_range", return_value=True),
+        patch.object(sch_utils, "_is_per_chat_search_bar_unfiltered", return_value=False),
+        patch.object(
+            sch_utils,
+            "_capture_live_per_chat_window",
+            side_effect=lambda *_a, **_kw: (p_win_d, _make_distinct_frame(frame_idx["i"])),
+        ),
+        patch.object(wx_vis, "capture_window", side_effect=lambda *_a: _make_distinct_frame(frame_idx["i"])),
+        patch.object(wx_vis, "ocr_region", side_effect=_ocr_four_per_frame),
+        patch.object(sch_utils, "_get_calibrated_upward_sign", return_value=1),
+        patch.object(
+            wx_ax,
+            "post_scroll",
+            side_effect=lambda *_a: frame_idx.__setitem__("i", frame_idx["i"] + 1),
+        ),
+    ):
+        trunc_res = sch_utils.search_chat_history_workflow(
+            chat_name="BusyGroup",
+            category="all",
+            query=None,
+            date_from="2026-12-27",
+            date_to="2026-12-27",
+            limit=20,
+            offset=0,
+        )
+    assert trunc_res["ok"] is True
+    assert trunc_res["returned_count"] == 12
+    assert trunc_res["has_more"] is False
+    assert trunc_res["next_offset"] is None
+    assert trunc_res["scan_truncated"] is True
+    assert trunc_res["newest_scanned_date"] == "2026-12-27"
+    _ = main_ly
+
+
+
 
 
 
