@@ -1733,6 +1733,326 @@ def test_sidebar_subview_auto_recovery_and_folder_aggregator_filtering(
     ]
 
 
+def test_issue61_chroma_wecom_glued_time_gap_outlier_stitch_and_frame_dedup() -> None:
+    # 1. Chroma-aware colored WeCom `@Org` glued timestamp peeling:
+    #    Primary white title + vivid orange `@华住会` (`#FA9D3B`) + neutral gray `2025/12/10`
+    wecom_img = make_dark_wechat_window(
+        960, 260, nav_x=60, sidebar_x=300, header_y=52, composer_y=200
+    )
+    wecom_sb = Rect(60.0, 52.0, 240.0, 208.0)
+    # Primary title "汉庭杭…." (5.5 visual units -> ~62px)
+    paint_text_box(wecom_img, Rect(118.0, 68.0, 58.0, 14.0), (228, 228, 232))
+    # Colored orange WeCom badge "＠华住会" (4 visual units -> ~44px, medium gray lum but high chroma!)
+    paint_text_box(wecom_img, Rect(180.0, 69.0, 44.0, 13.0), (250, 157, 59))
+    # Neutral dim gray right-aligned timestamp "2025/12/10" (~54px)
+    paint_text_box(wecom_img, Rect(236.0, 70.0, 54.0, 11.0), (118, 118, 122))
+
+    wecom_rows = lrc_mod.extract_sidebar_chat_rows(
+        make_snapshot(wecom_img),
+        wecom_sb,
+        ocr_fn=lambda _s, _r: [
+            OCRTextBox(
+                "汉庭杭….＠华住会 2025/12/10",
+                Rect(118.0, 68.0, 172.0, 14.0),
+                0.97,
+            )
+        ],
+    )
+    assert len(wecom_rows) == 1
+    assert wecom_rows[0].chat_name == "汉庭杭….＠华住会"
+    assert wecom_rows[0].time == "2025/12/10"
+
+    # Multi-box split variant (`["汉庭杭….", "＠华住会 2025/12/10"]` where `len(rem) == 2`):
+    wecom_rows_split = lrc_mod.extract_sidebar_chat_rows(
+        make_snapshot(wecom_img),
+        wecom_sb,
+        ocr_fn=lambda _s, _r: [
+            OCRTextBox("汉庭杭….", Rect(118.0, 68.0, 58.0, 14.0), 0.98),
+            OCRTextBox("＠华住会 2025/12/10", Rect(180.0, 69.0, 110.0, 13.0), 0.96),
+        ],
+    )
+    assert len(wecom_rows_split) == 1
+    assert wecom_rows_split[0].chat_name == "汉庭杭….＠华住会"
+    assert wecom_rows_split[0].time == "2025/12/10"
+
+    # 2. `_stitch_title_fold` unifies middle-dot, ellipsis, and single-dot WeCom variants:
+    assert (
+        lrc_mod._stitch_title_fold("张三・李四")
+        == lrc_mod._stitch_title_fold("张三•李四")
+        == lrc_mod._stitch_title_fold("张三·李四")
+    )
+    assert (
+        lrc_mod._stitch_title_fold("汉庭杭….＠华住会")
+        == lrc_mod._stitch_title_fold("汉庭杭…@华住会")
+        == lrc_mod._stitch_title_fold("汉庭杭.@华住会")
+    )
+    assert (
+        lrc_mod._stitch_title_fold("Math|CS, Mus...")
+        == lrc_mod._stitch_title_fold("Math|CS, Mus…")
+        == lrc_mod._stitch_title_fold("Math|CS, Mus.••")
+    )
+
+    dummy_t = wx_ax.ScreenTarget(180.0, 120.0, Rect(116.0, 80.0, 80.0, 16.0), "x")
+
+    # 3. 2-char CJK 1-diff ("王利" vs "王莉") + Tier-2a 1-outlier overlap:
+    acc_t2a = [
+        lrc_mod.SidebarChatRow("Pinned A", Rect(116, 68, 80, 16), dummy_t, time="12:00"),
+        lrc_mod.SidebarChatRow("王利", Rect(116, 130, 60, 16), dummy_t, time="11:30", preview="ok"),
+        lrc_mod.SidebarChatRow("Math|CS, Mus...", Rect(116, 192, 110, 16), dummy_t, time="11:10", preview="hw"),
+        lrc_mod.SidebarChatRow("有点意思", Rect(116, 254, 80, 16), dummy_t, time="10:50", preview="link"),
+    ]
+    cur_t2a = [
+        # Corrupted boundary OCR outlier at index 0, followed by 2 solid matching rows + 1 new row:
+        lrc_mod.SidebarChatRow("乱码噪声X", Rect(116, 68, 80, 16), dummy_t, time="11:30"),
+        lrc_mod.SidebarChatRow("Math|CS, Mus…", Rect(116, 130, 110, 16), dummy_t, time="11:10", preview="hw"),
+        lrc_mod.SidebarChatRow("有点意思", Rect(116, 192, 80, 16), dummy_t, time="10:50", preview="link"),
+        lrc_mod.SidebarChatRow("New Tail", Rect(116, 254, 80, 16), dummy_t, time="09:40", preview="hi"),
+    ]
+    assert lrc_mod._pair_overlap_score(
+        acc_t2a[1],
+        lrc_mod.SidebarChatRow("王莉", Rect(116, 68, 60, 16), dummy_t, time="11:30", preview="ok"),
+    ) >= 2.0
+    added_2a, _ = lrc_mod._merge_sidebar_rows(acc_t2a, cur_t2a)
+    assert added_2a == 1
+    assert [r.chat_name for r in acc_t2a] == [
+        "Pinned A",
+        "王利",
+        "Math|CS, Mus...",
+        "有点意思",
+        "New Tail",
+    ]
+
+    # 4. Tier-2b dropped-row vertical gap anchor (`dy = 196.4pt` between "sgds" and "Rick"):
+    acc_t2b = [
+        lrc_mod.SidebarChatRow("sgds", Rect(116, 154, 70, 16), dummy_t, time="2025/11/01", preview="a"),
+        lrc_mod.SidebarChatRow("Dropped Middle", Rect(116, 216, 90, 16), dummy_t, time="2025/10/29", preview="b"),
+        lrc_mod.SidebarChatRow("Rick", Rect(116, 278, 70, 16), dummy_t, time="2025/10/20", preview="c"),
+        lrc_mod.SidebarChatRow("Salad", Rect(116, 340, 70, 16), dummy_t, time="2025/10/18", preview="d"),
+    ]
+    cur_t2b = [
+        lrc_mod.SidebarChatRow("sgds", Rect(116, 81.6, 70, 16), dummy_t, time="2025/11/01", preview="a"),
+        # Vision dropped "Dropped Middle" -> 196.4pt vertical gap to "Rick"!
+        lrc_mod.SidebarChatRow("Rick", Rect(116, 278.0, 70, 16), dummy_t, time="2025/10/20", preview="c"),
+        lrc_mod.SidebarChatRow("Salad", Rect(116, 340.0, 70, 16), dummy_t, time="2025/10/18", preview="d"),
+        lrc_mod.SidebarChatRow("After Salad", Rect(116, 402.0, 90, 16), dummy_t, time="2025/10/12", preview="e"),
+    ]
+    added_2b, _ = lrc_mod._merge_sidebar_rows(acc_t2b, cur_t2b)
+    assert added_2b == 1
+    assert [r.chat_name for r in acc_t2b] == [
+        "sgds",
+        "Dropped Middle",
+        "Rick",
+        "Salad",
+        "After Salad",
+    ]
+
+    # 5. Frame-tagged bounded local dedup collapses adjacent-frame boundary duplicates
+    #    while strictly preserving same-frame duplicates and distant distinct "babe" contacts:
+    rows_for_dedup = [
+        lrc_mod.SidebarChatRow("babe", Rect(116, 68, 60, 16), dummy_t, time="00:00", preview="gn", _frame_idx=0),
+        lrc_mod.SidebarChatRow("SameFrameDup", Rect(116, 130, 80, 16), dummy_t, time="12:00", preview="hi", _frame_idx=0),
+        lrc_mod.SidebarChatRow("SameFrameDup", Rect(116, 192, 80, 16), dummy_t, time="12:00", preview="hi", _frame_idx=0),
+        lrc_mod.SidebarChatRow("汉庭杭….＠华住会 2025/12/10", Rect(116, 254, 150, 16), dummy_t, time=None, preview="退房", _frame_idx=1),
+        lrc_mod.SidebarChatRow("Other Row", Rect(116, 316, 80, 16), dummy_t, time="2025/12/09", preview="x", _frame_idx=2),
+        lrc_mod.SidebarChatRow("汉庭杭…＠华住会", Rect(116, 120, 120, 16), dummy_t, time="2025/12/10", preview="退房", _frame_idx=2),
+    ]
+    for k in range(12):
+        rows_for_dedup.append(
+            lrc_mod.SidebarChatRow(f"Filler_{k}", Rect(116, 180, 80, 16), dummy_t, time="2025/06/01", _frame_idx=3 + k // 3)
+        )
+    rows_for_dedup.append(
+        lrc_mod.SidebarChatRow("babe", Rect(116, 240, 60, 16), dummy_t, time="2025/03/09", preview="hello", _frame_idx=8)
+    )
+    deduped = lrc_mod._dedup_cross_frame_sidebar_rows(rows_for_dedup)
+    names_times = [(r.chat_name, r.time) for r in deduped]
+    # Glued-time frame-1 WeCom row merged & upgraded from clean frame-2 row:
+    assert ("汉庭杭…＠华住会", "2025/12/10") in names_times
+    assert not any("2025/12/10" in n for n, _ in names_times)
+    # Same-frame duplicate preserved (count == 2):
+    assert sum(1 for n, _ in names_times if n == "SameFrameDup") == 2
+    # Both distant distinct "babe" contacts preserved (count == 2):
+    assert [t for n, t in names_times if n == "babe"] == ["00:00", "2025/03/09"]
+
+
+def test_issue61_live_bottom_scrolled_sidebar_rewinds_to_top_before_paged_scan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(wx_ax.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(lrc_mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(wx_ax, "dismiss_search_popup_if_open", lambda: None)
+    monkeypatch.setattr(lrc_mod, "ensure_main_window_frontmost", lambda *_a, **_kw: False)
+    monkeypatch.setattr(wx_ax, "is_live_wechat_pid", lambda _p: True)
+    monkeypatch.setattr(wx_ax, "_CACHED_UPWARD_SCROLL_SIGN", 1)
+
+    top_snap, f_layout, top_boxes = _build_sidebar_frame(
+        [
+            {"name": "Top_0", "y": 68.0, "time": "14:00", "preview": "a", "color": (70, 120, 190)},
+            {"name": "Top_1", "y": 134.0, "time": "13:00", "preview": "b", "color": (90, 140, 100)},
+            {"name": "Top_2", "y": 200.0, "time": "12:00", "preview": "c", "color": (150, 110, 170)},
+            {"name": "Top_3", "y": 266.0, "time": "11:00", "preview": "d", "color": (110, 150, 130)},
+        ],
+        win_h=340,
+    )
+    bot_short, _, bot_short_boxes = _build_sidebar_frame(
+        [
+            {"name": "Top_3", "y": 68.0, "time": "11:00", "preview": "d", "color": (110, 150, 130)},
+            {"name": "Old_Bottom", "y": 134.0, "time": "2024/01/01", "preview": "z", "color": (180, 90, 80)},
+        ],
+        win_h=340,
+    )
+    monkeypatch.setattr(
+        wx_ax,
+        "ocr_region",
+        lambda sn, reg=None: [
+            b
+            for b in (top_boxes if sn is top_snap else bot_short_boxes)
+            if reg is None or (b.rect.y >= reg.y - 2 and b.rect.x >= reg.x - 2)
+        ],
+    )
+    bot_extracted = lrc_mod.extract_sidebar_chat_rows(
+        bot_short, f_layout.sidebar_list, detect_badges=False
+    )
+    assert (
+        lrc_mod._is_sidebar_bottom_visible(
+            bot_short.image_1x, f_layout.sidebar_list, bot_extracted
+        )
+        is True
+    )
+
+    st = {"at_top": False}  # starts scrolled at bottom!
+
+    monkeypatch.setattr(
+        wx_ax,
+        "get_or_capture_main_window",
+        lambda **_kw: (888, top_snap if st["at_top"] else bot_short, f_layout),
+    )
+    monkeypatch.setattr(
+        wx_ax,
+        "find_main_wechat_window",
+        lambda _p: {"window_id": 1, "title": "Weixin", "bounds": top_snap.bounds},
+    )
+    monkeypatch.setattr(
+        wx_ax,
+        "capture_window",
+        lambda _w: top_snap if st["at_top"] else bot_short,
+    )
+    monkeypatch.setattr(
+        wx_ax,
+        "post_scroll",
+        lambda _c, d: st.__setitem__("at_top", d > 0),
+    )
+
+    out = wx_ax.inspect_recent_chats(limit=5)
+    assert [r["chat_name"] for r in out["recent_chats"]] == [
+        "Top_0",
+        "Top_1",
+        "Top_2",
+        "Top_3",
+        "Old_Bottom",
+    ]
+    assert st["at_top"] is True
+
+    # Tall-window 14-row cold-start calibration (`rows0` 14 rows vs `cal_rows` 13 rows with 1 OCR glitch)
+    # AND plain-`@`-clipped / space-after-`@` 14-row cross-frame dedup (`j - i == 14 > 8`, `df == 1`):
+    dummy_t = wx_ax.ScreenTarget(180.0, 120.0, Rect(116.0, 80.0, 80.0, 16.0), "x")
+    assert (
+        lrc_mod._stitch_title_fold("某某群..@")
+        == lrc_mod._stitch_title_fold("某某群…＠")
+        == lrc_mod._stitch_title_fold("某某群.•• @")
+        == "某某群…@"
+    )
+    assert (
+        lrc_mod._stitch_title_fold("福利群…@  饭团外卖")
+        == lrc_mod._stitch_title_fold("福利群..＠饭团外卖")
+    )
+    assert lrc_mod._is_clipped_wecom_at_stitch_variant(
+        lrc_mod._stitch_title_fold("某企微外部群…"),
+        lrc_mod._stitch_title_fold("某企微外部群…＠"),
+    )
+
+    tall_rows0 = [
+        lrc_mod.SidebarChatRow(
+            f"TallRow_{idx:02d}",
+            Rect(116.0, 68.0 + idx * 58.0, 100.0, 16.0),
+            dummy_t,
+            time="12:00",
+            preview=f"p-{idx}",
+            _frame_idx=0,
+        )
+        for idx in range(14)
+    ]
+    tall_cal13 = [
+        lrc_mod.SidebarChatRow(
+            "OCR_GLITCH_OUTLIER" if idx == 6 else f"TallRow_{idx:02d}",
+            Rect(116.0, 68.0 + idx * 58.0, 100.0, 16.0),
+            dummy_t,
+            time="12:00",
+            preview="corrupted" if idx == 6 else f"p-{idx}",
+            _frame_idx=1,
+        )
+        for idx in range(13)
+    ]
+    added_tall_cal, _ = lrc_mod._merge_sidebar_rows(tall_rows0, tall_cal13)
+    assert added_tall_cal == 0
+    assert len(tall_rows0) == 14
+
+    # Cross-frame dedup across a 14-row window (`j - i == 14`, `df == 1`) merges plain-`@` / space-`@` pairs:
+    tall_cross = [
+        lrc_mod.SidebarChatRow("客户对接..@", Rect(116, 68, 90, 16), dummy_t, _frame_idx=0),
+        lrc_mod.SidebarChatRow("企业福利…@ 华住会", Rect(116, 126, 120, 16), dummy_t, _frame_idx=0),
+        *[
+            lrc_mod.SidebarChatRow(f"Mid_{m}", Rect(116, 184, 80, 16), dummy_t, _frame_idx=0)
+            for m in range(12)
+        ],
+        lrc_mod.SidebarChatRow("客户对接…＠", Rect(116, 68, 90, 16), dummy_t, _frame_idx=1),
+        lrc_mod.SidebarChatRow("企业福利…＠华住会", Rect(116, 126, 120, 16), dummy_t, _frame_idx=1),
+    ]
+    dedup_tall = lrc_mod._dedup_cross_frame_sidebar_rows(tall_cross)
+    assert len(dedup_tall) == 14
+
+    # CJK numeral/ordinal, paired-antonym, circled-numeral, and elided-prefix sibling
+    # groups MUST NEVER false-merge, even when sharing identical time and preview:
+    for sib_a, sib_b in (
+        ("房产租群", "房产售群"),
+        ("左区群", "右区群"),
+        ("十组", "千组"),
+        ("甲班", "申班"),
+        ("测试二群", "测试三群"),
+        ("项目三群", "项目五群"),
+        ("人工智能课程一群", "人工智能课程二群"),
+        ("人工智能课程①群", "人工智能课程②群"),
+        ("项目二讨论…", "项目三讨论群"),
+        ("项目1讨论…", "项目2讨论群"),
+    ):
+        ra = lrc_mod.SidebarChatRow(
+            sib_a, Rect(116, 68, 90, 16), dummy_t, time="12:00", preview="ok", _frame_idx=0
+        )
+        rb = lrc_mod.SidebarChatRow(
+            sib_b, Rect(116, 126, 90, 16), dummy_t, time="12:00", preview="ok", _frame_idx=1
+        )
+        assert lrc_mod._pair_overlap_score(ra, rb) < 0.0, (sib_a, sib_b)
+        assert len(lrc_mod._dedup_cross_frame_sidebar_rows([ra, rb])) == 2, (sib_a, sib_b)
+
+    # Conversely, genuine single-circled OCR flip (`⑤` vs `®`) and non-conflicting elided prefix still align:
+    r_circ = lrc_mod.SidebarChatRow(
+        "相亲相爱一家人⑤", Rect(116, 68, 120, 16), dummy_t, time="12:00", preview="hi", _frame_idx=0
+    )
+    r_reg = lrc_mod.SidebarChatRow(
+        "相亲相愛一家人®", Rect(116, 68, 120, 16), dummy_t, time="12:00", preview="hi", _frame_idx=1
+    )
+    assert lrc_mod._pair_overlap_score(r_circ, r_reg) >= 2.0
+    r_el_ok = lrc_mod.SidebarChatRow(
+        "人工智能课程…", Rect(116, 68, 110, 16), dummy_t, time="12:00", preview="hi", _frame_idx=0
+    )
+    r_full_ok = lrc_mod.SidebarChatRow(
+        "人工智能课程二群", Rect(116, 68, 120, 16), dummy_t, time="12:00", preview="hi", _frame_idx=1
+    )
+    assert lrc_mod._pair_overlap_score(r_el_ok, r_full_ok) >= 2.0
+
+
+
+
+
 
 
 

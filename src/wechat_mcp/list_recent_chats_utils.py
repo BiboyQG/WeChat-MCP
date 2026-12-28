@@ -13,10 +13,15 @@ import Vision
 
 from .chat_title_utils import (
     EmojiEdgeFlags,
+    _HARD_SIBLING_DISCRIMINATOR_CHARS,
+    _PAIRED_DISCRIMINATOR_GROUPS,
+    _cjk_glyph_similarity,
+    _is_cjk_ideograph,
     _script_compact_fold,
     canonicalize_chat_title,
     detect_title_edge_emoji_pixels,
     is_sidebar_aggregator_name,
+    split_elided_chat_title,
     split_wecom_org_suffix,
 )
 from .forwarded_messages_utils import ensure_main_window_frontmost
@@ -109,6 +114,7 @@ class SidebarChatRow:
     raw_ocr_title: str = ""
     emoji_edges: EmojiEdgeFlags = EmojiEdgeFlags()
     is_non_chat_folder: bool = False
+    _frame_idx: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -370,7 +376,7 @@ def _measure_box_bright_and_dim_spans(
                 best = c
         col_c.append(max(0.0, best))
 
-    runs: list[tuple[int, int, float]] = []
+    runs: list[tuple[int, int, float, float]] = []
     idx = 0
     n_cols = len(col_c)
     while idx < n_cols:
@@ -384,7 +390,23 @@ def _measure_box_bright_and_dim_spans(
             if col_c[idx] > peak:
                 peak = col_c[idx]
             idx += 1
-        runs.append((start, idx - 1, peak))
+        end = idx - 1
+        fg_thr = max(12.0, peak * 0.45)
+        peak_chroma = 0.0
+        for rx in range(x0 + start, x0 + end + 1):
+            for ry in range(y0, y1):
+                r, g, b = px[rx, ry]
+                if is_light:
+                    c = bg_lum - float(min(r, g, b))
+                elif is_green_selected:
+                    c = ((r + g + b) / 3.0) - bg_lum
+                else:
+                    c = float(max(r, g, b)) - bg_lum
+                if c >= fg_thr:
+                    ch = float(max(r, g, b) - min(r, g, b))
+                    if ch > peak_chroma:
+                        peak_chroma = ch
+        runs.append((start, end, peak, peak_chroma))
 
     if len(runs) < 2:
         return None
@@ -395,10 +417,17 @@ def _measure_box_bright_and_dim_spans(
     if head_c <= 20.0 or tail_c > head_c * 0.78:
         return None
 
+    tail_chroma = runs[-1][3]
+    min_color_chroma = max(34.0, tail_chroma + 22.0)
     split_thr = min(head_c * 0.78, max(tail_c * 1.15, 0.5 * (head_c + tail_c)))
     last_title_run = -1
     for r_idx in range(len(runs) - 1):
-        if runs[r_idx][2] > split_thr:
+        is_vivid_org_badge = (
+            not is_green_selected
+            and runs[r_idx][2] >= 22.0
+            and runs[r_idx][3] >= min_color_chroma
+        )
+        if runs[r_idx][2] > split_thr or is_vivid_org_badge:
             last_title_run = r_idx
     if last_title_run < 0:
         return None
@@ -461,7 +490,7 @@ _ALLOWED_ASCII_TIME_WORDS = frozenset(
 _SHORT_ASCII_WEEKDAYS = frozenset(
     {"mon", "tue", "wed", "thu", "fri", "sat", "sun"}
 )
-_GLUED_DOT_CHARS = frozenset(".…⋯•·")
+_GLUED_DOT_CHARS = frozenset(".…⋯•·・∙‧･")
 
 
 def _iter_glued_time_candidates(
@@ -713,10 +742,7 @@ def _parse_title_line_candidate(
             elided_time = True
 
     glued_time: str | None = None
-    if len(rem) == 1 and not peeled_rev:
-        rem_box, glued_time = _split_glued_trailing_time(snapshot.image_1x, sb, rem[0])
-        rem = [rem_box]
-    elif (
+    if (
         rem
         and peeled_rev
         and not elided_time
@@ -742,6 +768,10 @@ def _parse_title_line_candidate(
     if not merged_segments:
         return None
     title_box = merged_segments[0]
+    if not peeled_rev and glued_time is None:
+        title_box, glued_time = _split_glued_trailing_time(
+            snapshot.image_1x, sb, title_box
+        )
     if title_box.rect.x > title_max_start_x:
         return None
     if not is_primary_text_box(
@@ -2086,8 +2116,148 @@ def _sidebar_signature(image_1x: Image.Image, sb: Rect) -> bytes:
     )
 
 
+_STITCH_ELLIPSIS_RUN_RE = re.compile(
+    r"(?:[…⋯]+[.…•·・∙‧･⋯]*|(?:[.…•·・∙‧･⋯]\s*){2,})"
+)
+_STITCH_SINGLE_DOT_AT_RE = re.compile(
+    r"(?<=[^\x00-\x7f\s.…•·・∙‧･⋯])[.·•・∙‧･](?=\s*[@＠])"
+)
+
+
+def _stitch_title_fold(name: str) -> str:
+    """Fold OCR ellipsis, WeCom `.@Org` / `…@Org` / clipped `..@`, middle-dot, and CJK variants."""
+    cleaned = name.strip()
+    if not cleaned:
+        return ""
+    pref, is_el, org = split_elided_chat_title(cleaned)
+    if is_el and org is not None:
+        return f"{_script_compact_fold(pref)}…@{_script_compact_fold(org)}"
+    if is_el:
+        return f"{_script_compact_fold(pref)}…"
+    base, ne_org, _ = split_wecom_org_suffix(cleaned)
+    if ne_org is not None:
+        return f"{_script_compact_fold(base)}@{_script_compact_fold(ne_org)}"
+    unified = _STITCH_ELLIPSIS_RUN_RE.sub("…", cleaned)
+    unified = _STITCH_SINGLE_DOT_AT_RE.sub("…", unified)
+    return _script_compact_fold(unified)
+
+
+def _is_clipped_wecom_at_stitch_variant(lhs_key: str, rhs_key: str) -> bool:
+    """Match `'某某群…'` against right-edge-clipped `'某某群…@'` across adjacent frames."""
+    if not lhs_key or not rhs_key or lhs_key == rhs_key:
+        return False
+    l_base = lhs_key[:-1] if lhs_key.endswith("…@") else lhs_key
+    r_base = rhs_key[:-1] if rhs_key.endswith("…@") else rhs_key
+    return (
+        l_base == r_base
+        and l_base.endswith("…")
+        and len(l_base) >= 5
+    )
+
+
+def _peel_matching_glued_time(raw_title: str, other_time: str | None) -> str | None:
+    """If `raw_title` still has an unsplit trailing timestamp matching `other_time`, return peeled title."""
+    if not raw_title or not other_time:
+        return None
+    norm_other = other_time.strip().replace(".", ":")
+    if not norm_other:
+        return None
+    for cand_title, _norm_tail, full_cand in _iter_glued_time_candidates(raw_title):
+        if full_cand.strip().replace(".", ":") == norm_other:
+            return cand_title
+    return None
+
+
+def _has_cjk_discriminator_conflict(lhs: str, rhs: str) -> bool:
+    """Return True when `lhs` and `rhs` differ on numeral/ordinal or paired-antonym discriminators."""
+    if not lhs or not rhs or lhs == rhs:
+        return False
+    l_elided = "…" in lhs
+    r_elided = "…" in rhs
+    if l_elided or r_elided:
+        l_pre = lhs.split("…", 1)[0]
+        r_pre = rhs.split("…", 1)[0]
+        n_pre = min(len(l_pre), len(r_pre))
+        if n_pre > 0 and _has_cjk_discriminator_conflict(
+            l_pre[:n_pre], r_pre[:n_pre]
+        ):
+            return True
+        l_org = lhs.split("@", 1)[1] if "@" in lhs else ""
+        r_org = rhs.split("@", 1)[1] if "@" in rhs else ""
+        if (
+            l_org
+            and r_org
+            and "…" not in l_org
+            and "…" not in r_org
+            and _has_cjk_discriminator_conflict(l_org, r_org)
+        ):
+            return True
+        return False
+
+    lhs_digits = [c for c in lhs if c.isascii() and c.isdigit()]
+    rhs_digits = [c for c in rhs if c.isascii() and c.isdigit()]
+    if lhs_digits != rhs_digits:
+        return True
+
+    lhs_circ = [
+        c
+        for c in lhs
+        if ("\u2460" <= c <= "\u24ff") or ("\u3251" <= c <= "\u32bf")
+    ]
+    rhs_circ = [
+        c
+        for c in rhs
+        if ("\u2460" <= c <= "\u24ff") or ("\u3251" <= c <= "\u32bf")
+    ]
+    if lhs_circ and rhs_circ and lhs_circ != rhs_circ:
+        return True
+    if len(lhs) == len(rhs):
+        for a, b in zip(lhs, rhs):
+            if a == b:
+                continue
+            if (
+                a in _HARD_SIBLING_DISCRIMINATOR_CHARS
+                or b in _HARD_SIBLING_DISCRIMINATOR_CHARS
+            ):
+                return True
+            if any(a in grp and b in grp for grp in _PAIRED_DISCRIMINATOR_GROUPS):
+                return True
+        return False
+    for tag, i1, i2, j1, j2 in SequenceMatcher(None, lhs, rhs).get_opcodes():
+        if tag == "equal":
+            continue
+        seg_a = lhs[i1:i2]
+        seg_b = rhs[j1:j2]
+        if any(c in _HARD_SIBLING_DISCRIMINATOR_CHARS for c in seg_a + seg_b):
+            return True
+        if tag == "replace" and any(
+            any(a in grp for a in seg_a) and any(b in grp for b in seg_b)
+            for grp in _PAIRED_DISCRIMINATOR_GROUPS
+        ):
+            return True
+    return False
+
+
+def _short_cjk_1diff_similarity(lhs: str, rhs: str) -> float:
+    if (
+        len(lhs) != len(rhs)
+        or not (2 <= len(lhs) <= 4)
+        or not all(_is_cjk_ideograph(c) for c in lhs)
+        or not all(_is_cjk_ideograph(c) for c in rhs)
+    ):
+        return 0.0
+    if _has_cjk_discriminator_conflict(lhs, rhs):
+        return 0.0
+    diffs = [(a, b) for a, b in zip(lhs, rhs) if a != b]
+    if len(diffs) != 1:
+        return 0.0
+    return _cjk_glyph_similarity(diffs[0][0], diffs[0][1])
+
+
 def _pair_overlap_score(old: SidebarChatRow, new: SidebarChatRow) -> float:
-    same_time = bool(old.time and new.time and old.time == new.time)
+    old_t_norm = old.time.replace(".", ":") if old.time else None
+    new_t_norm = new.time.replace(".", ":") if new.time else None
+    same_time = bool(old_t_norm and new_t_norm and old_t_norm == new_t_norm)
     same_preview = False
     if old.preview and new.preview:
         same_preview = (
@@ -2097,26 +2267,62 @@ def _pair_overlap_score(old: SidebarChatRow, new: SidebarChatRow) -> float:
             or SequenceMatcher(None, old.preview, new.preview).ratio() >= 0.85
         )
 
-    old_fold = _script_compact_fold(old.chat_name)
-    new_fold = _script_compact_fold(new.chat_name)
-    old_base, old_org, _ = split_wecom_org_suffix(old.chat_name)
-    new_base, new_org, _ = split_wecom_org_suffix(new.chat_name)
+    eff_old_name = old.chat_name
+    eff_new_name = new.chat_name
+    if old.time is None and new.time is not None:
+        peeled_old = _peel_matching_glued_time(old.chat_name, new.time)
+        if peeled_old:
+            eff_old_name = peeled_old
+            same_time = True
+    elif new.time is None and old.time is not None:
+        peeled_new = _peel_matching_glued_time(new.chat_name, old.time)
+        if peeled_new:
+            eff_new_name = peeled_new
+            same_time = True
+
+    old_fold = _stitch_title_fold(eff_old_name)
+    new_fold = _stitch_title_fold(eff_new_name)
+    old_base, old_org, _ = split_wecom_org_suffix(eff_old_name)
+    new_base, new_org, _ = split_wecom_org_suffix(eff_new_name)
     same_wecom_fold = (
         old_org is not None
         and new_org is not None
         and _script_compact_fold(old_base) == _script_compact_fold(new_base)
         and _script_compact_fold(old_org) == _script_compact_fold(new_org)
     )
-    if old.chat_name == new.chat_name or (old_fold and old_fold == new_fold) or same_wecom_fold:
+    if (
+        eff_old_name == eff_new_name
+        or (old_fold and old_fold == new_fold)
+        or same_wecom_fold
+    ):
         score = 3.0
+    elif _is_clipped_wecom_at_stitch_variant(old_fold, new_fold):
+        score = 2.6
     else:
-        lhs = old_fold or old.chat_name.casefold()
-        rhs = new_fold or new.chat_name.casefold()
+        lhs = old_fold or eff_old_name.casefold()
+        rhs = new_fold or eff_new_name.casefold()
+        lhs_digits = [c for c in lhs if c.isascii() and c.isdigit()]
+        rhs_digits = [c for c in rhs if c.isascii() and c.isdigit()]
+        sibling_conflict = (
+            (
+                lhs_digits != rhs_digits
+                and not lhs.endswith("…")
+                and not rhs.endswith("…")
+            )
+            or _has_cjk_discriminator_conflict(lhs, rhs)
+        )
+        cjk_sim = _short_cjk_1diff_similarity(lhs, rhs)
         ratio = SequenceMatcher(None, lhs, rhs).ratio()
-        if min(len(lhs), len(rhs)) >= 5 and ratio >= 0.86:
+        if not sibling_conflict and min(len(lhs), len(rhs)) >= 5 and ratio >= 0.86:
             score = 2.0
-        elif ratio >= 0.65 and (same_time or same_preview):
+        elif not sibling_conflict and ratio >= 0.65 and (same_time or same_preview):
             score = 1.6
+        elif cjk_sim >= 0.68:
+            score = (
+                2.0
+                if (same_time and same_preview)
+                else (1.6 if (same_time or same_preview) else 1.2)
+            )
         else:
             return -5.0
 
@@ -2138,6 +2344,12 @@ def _merge_overlapping_row_in_place(
     """Fill in clipped fields on `target` from `incoming` without losing unclipped badges."""
     changed = False
     if target.time is None and incoming.time is not None:
+        peeled_t = _peel_matching_glued_time(target.chat_name, incoming.time)
+        if peeled_t and _stitch_title_fold(peeled_t) == _stitch_title_fold(
+            incoming.chat_name
+        ):
+            target.chat_name = incoming.chat_name
+            target.raw_ocr_title = incoming.raw_ocr_title or incoming.chat_name
         target.time = incoming.time
         changed = True
     if (target.preview is None or target.bottom_clipped) and incoming.preview is not None:
@@ -2295,11 +2507,269 @@ def _merge_sidebar_rows(
                     updated += 1
             return 0, updated
 
-        tail_start = 1 if (n_cur > 1 and cur_rows[0].top_clipped) else 0
+        # 1-outlier internal sub-block containment (`m >= 4`) for tall-window
+        # cold-start calibration (`rows0` vs `cal_rows`) when 1 row suffered an OCR flip.
+        if n_cur >= 4:
+            best_sub_1bad_score = -1.0
+            best_sub_1bad: tuple[int, int, int, int] | None = None
+            for f_start in (0, 1):
+                if f_start >= n_cur:
+                    continue
+                if f_start == 1 and not cur_rows[0].top_clipped:
+                    continue
+                for cur_trim in cur_trims:
+                    m = n_cur - cur_trim - f_start
+                    if m < 4 or m > n_acc:
+                        continue
+                    eff_min_start = max(min_start, 1 if f_start == 1 else 0)
+                    max_start_incl = (
+                        (n_acc - m - 1) if cur_trim == 1 else (n_acc - m)
+                    )
+                    for start_idx in range(eff_min_start, max_start_incl + 1):
+                        p_scores = [
+                            _pair_overlap_score(
+                                accumulated[start_idx + i],
+                                cur_rows[f_start + i],
+                            )
+                            for i in range(m)
+                        ]
+                        bad_idxs = [
+                            i for i, sc in enumerate(p_scores) if sc < 0.0
+                        ]
+                        if len(bad_idxs) != 1:
+                            continue
+                        good_scores = [sc for sc in p_scores if sc >= 0.0]
+                        if len(good_scores) < 3 or any(
+                            sc < 2.0 for sc in good_scores
+                        ):
+                            continue
+                        good_sum = sum(good_scores)
+                        if (
+                            good_sum / len(good_scores)
+                        ) >= 2.5 and good_sum > best_sub_1bad_score:
+                            best_sub_1bad_score = good_sum
+                            best_sub_1bad = (
+                                start_idx,
+                                f_start,
+                                m,
+                                bad_idxs[0],
+                            )
+            if best_sub_1bad is not None:
+                start_idx, f_start, m, bad_i = best_sub_1bad
+                for i in range(m):
+                    if (
+                        i == bad_i
+                        and not accumulated[start_idx + i].bottom_clipped
+                    ):
+                        continue
+                    if _merge_overlapping_row_in_place(
+                        accumulated[start_idx + i], cur_rows[f_start + i]
+                    ):
+                        updated += 1
+                return 0, updated
+
+        # Tier 2a: 1-outlier contiguous suffix-prefix overlap (`k >= 3`), tolerating
+        # a single corrupted boundary/middle OCR row when >=2 remaining rows align cleanly.
+        best_t2a_score = -1.0
+        best_t2a: tuple[int, int, int, int] | None = None  # (acc_trim, f_start, k, bad_i)
+        for acc_trim in acc_trims:
+            eff_n_acc = n_acc - acc_trim
+            for f_start in (0, 1):
+                if f_start >= n_cur:
+                    continue
+                if (
+                    f_start == 1
+                    and not cur_rows[0].top_clipped
+                    and cur_rows[0].title_rect.y >= 78.0
+                ):
+                    continue
+                max_k = min(eff_n_acc, n_cur - f_start)
+                for k in range(3, max_k + 1):
+                    p_scores = [
+                        _pair_overlap_score(
+                            accumulated[eff_n_acc - k + i], cur_rows[f_start + i]
+                        )
+                        for i in range(k)
+                    ]
+                    bad_idxs = [i for i, sc in enumerate(p_scores) if sc < 0.0]
+                    if len(bad_idxs) != 1 or bad_idxs[0] >= k - 1:
+                        continue
+                    good_scores = [sc for sc in p_scores if sc >= 0.0]
+                    if len(good_scores) < 2 or any(sc < 2.0 for sc in good_scores):
+                        continue
+                    good_sum = sum(good_scores)
+                    if (good_sum / len(good_scores)) >= 2.5 and good_sum > best_t2a_score:
+                        best_t2a_score = good_sum
+                        best_t2a = (acc_trim, f_start, k, bad_idxs[0])
+
+        if best_t2a is not None:
+            acc_trim, f_start, k, bad_i = best_t2a
+            if acc_trim == 1:
+                accumulated.pop()
+                n_acc -= 1
+                updated += 1
+            for i in range(k):
+                if i == bad_i and not accumulated[n_acc - k + i].bottom_clipped:
+                    continue
+                if _merge_overlapping_row_in_place(
+                    accumulated[n_acc - k + i], cur_rows[f_start + i]
+                ):
+                    updated += 1
+            tail_start = f_start + k
+        else:
+            # Tier 2b: Dropped-row / upper-noise gap anchor (`f_start in 1..4`, `k >= 2`),
+            # handling frames where Vision dropped 1-2 upper rows (`dy >= 1.55 * pitch`)
+            # while the remaining suffix aligns with >=2 rows of `accumulated`.
+            adj_dys = sorted(
+                cur_rows[idx + 1].title_rect.y - cur_rows[idx].title_rect.y
+                for idx in range(n_cur - 1)
+                if 44.0
+                <= (cur_rows[idx + 1].title_rect.y - cur_rows[idx].title_rect.y)
+                <= 88.0
+            )
+            row_pitch = adj_dys[len(adj_dys) // 2] if adj_dys else 62.0
+            min_gap_dy = 1.55 * row_pitch
+
+            best_t2b_score = -1.0
+            best_t2b: tuple[int, int, int] | None = None
+            for acc_trim in acc_trims:
+                eff_n_acc = n_acc - acc_trim
+                for f_start in range(1, min(n_cur - 1, 5)):
+                    max_k = min(eff_n_acc, n_cur - f_start)
+                    if max_k < 2:
+                        continue
+                    has_vertical_gap = (
+                        cur_rows[0].title_rect.y - 58.0 >= min_gap_dy
+                        or any(
+                            (cur_rows[j + 1].title_rect.y - cur_rows[j].title_rect.y)
+                            >= min_gap_dy
+                            for j in range(f_start)
+                        )
+                    )
+                    for k in range(2, max_k + 1):
+                        if eff_n_acc - k < 1:
+                            continue
+                        p_scores = [
+                            _pair_overlap_score(
+                                accumulated[eff_n_acc - k + i], cur_rows[f_start + i]
+                            )
+                            for i in range(k)
+                        ]
+                        if any(sc < 2.0 for sc in p_scores):
+                            continue
+                        tot_sc = sum(p_scores)
+                        if (tot_sc / k) < 2.5:
+                            continue
+                        up_lo = max(0, eff_n_acc - k - f_start - 3)
+                        up_hi = eff_n_acc - k
+                        upstream_slot_hit = any(
+                            _pair_overlap_score(accumulated[u_idx], cur_rows[s_idx])
+                            >= 2.0
+                            for s_idx in range(f_start)
+                            for u_idx in range(up_lo, up_hi)
+                        )
+                        if (
+                            has_vertical_gap
+                            or cur_rows[0].top_clipped
+                            or upstream_slot_hit
+                        ) and tot_sc > best_t2b_score:
+                            best_t2b_score = tot_sc
+                            best_t2b = (acc_trim, f_start, k)
+
+            if best_t2b is not None:
+                acc_trim, f_start, k = best_t2b
+                if acc_trim == 1:
+                    accumulated.pop()
+                    n_acc -= 1
+                    updated += 1
+                for i in range(k):
+                    if _merge_overlapping_row_in_place(
+                        accumulated[n_acc - k + i], cur_rows[f_start + i]
+                    ):
+                        updated += 1
+                tail_start = f_start + k
+            else:
+                tail_start = 1 if (n_cur > 1 and cur_rows[0].top_clipped) else 0
 
     new_rows = cur_rows[tail_start:]
     accumulated.extend(new_rows)
     return len(new_rows), updated
+
+
+def _dedup_cross_frame_sidebar_rows(
+    rows: list[SidebarChatRow],
+) -> list[SidebarChatRow]:
+    """
+    Collapse bounded cross-frame stitch-boundary duplicate rows (`1 <= j - i <= 24`,
+    `1 <= abs(df) <= 2`) while preserving genuinely distinct same-nickname contacts
+    visible on the same frame (`df == 0`) or far apart in the conversation list.
+    """
+    if len(rows) < 2:
+        return rows
+    out: list[SidebarChatRow] = []
+    for cand in rows:
+        if cand.is_non_chat_folder:
+            out.append(cand)
+            continue
+        cand_canon = (
+            canonicalize_chat_title(cand.chat_name, edges=cand.emoji_edges)
+            or cand.chat_name
+        )
+        merged_into_prev = False
+        win_lo = max(0, len(out) - 24)
+        for prev in reversed(out[win_lo:]):
+            if prev.is_non_chat_folder:
+                continue
+            df = abs(int(cand._frame_idx) - int(prev._frame_idx))
+            if not (1 <= df <= 2):
+                continue
+            if prev.time and cand.time:
+                if prev.time.replace(".", ":") != cand.time.replace(".", ":"):
+                    continue
+            same_prev = False
+            if prev.preview and cand.preview:
+                p1 = " ".join(prev.preview.split()).casefold()
+                p2 = " ".join(cand.preview.split()).casefold()
+                same_prev = (
+                    p1 == p2
+                    or p1.startswith(p2)
+                    or p2.startswith(p1)
+                    or SequenceMatcher(None, p1, p2).ratio() >= 0.72
+                )
+                if not same_prev:
+                    continue
+            prev_canon = (
+                canonicalize_chat_title(prev.chat_name, edges=prev.emoji_edges)
+                or prev.chat_name
+            )
+            eff_prev = _peel_matching_glued_time(prev_canon, cand.time) or prev_canon
+            eff_cand = _peel_matching_glued_time(cand_canon, prev.time) or cand_canon
+            prev_key = _stitch_title_fold(eff_prev)
+            cand_key = _stitch_title_fold(eff_cand)
+            same_meta = bool(
+                (
+                    prev.time
+                    and cand.time
+                    and prev.time.replace(".", ":") == cand.time.replace(".", ":")
+                )
+                or same_prev
+            )
+            title_ok = (
+                bool(prev_key and prev_key == cand_key)
+                or _is_clipped_wecom_at_stitch_variant(prev_key, cand_key)
+                or (
+                    same_meta
+                    and _short_cjk_1diff_similarity(prev_key, cand_key) >= 0.72
+                )
+            )
+            if not title_ok:
+                continue
+            _merge_overlapping_row_in_place(prev, cand)
+            merged_into_prev = True
+            break
+        if not merged_into_prev:
+            out.append(cand)
+    return out
 
 
 def inspect_recent_chats(
@@ -2361,18 +2831,30 @@ def inspect_recent_chats(
         r for r in rows0 if not r.bottom_clipped and not r.is_non_chat_folder
     ]
     complete_unread0 = [r for r in complete0 if r.unread]
+    is_live_pid = hasattr(_wx_ax, "is_live_wechat_pid") and bool(
+        _wx_ax.is_live_wechat_pid(pid)
+    )
+    wanted_more_than_frame0 = (
+        (not unread_only and limit is not None and len(complete0) < limit)
+        or (unread_only and limit is not None and len(complete_unread0) < limit)
+        or (
+            unread_only
+            and limit is None
+            and len(complete0) < _DEFAULT_UNREAD_SCAN_WINDOW
+        )
+    )
 
     need_scroll = True
-    if default_single_frame or exhausted or max_scrolls == 0:
+    if default_single_frame or max_scrolls == 0:
         need_scroll = False
-    elif not unread_only and limit is not None and len(complete0) >= limit:
+    elif exhausted and not (is_live_pid and wanted_more_than_frame0):
         need_scroll = False
-    elif unread_only and limit is not None and len(complete_unread0) >= limit:
-        need_scroll = False
-    elif unread_only and limit is None and len(complete0) >= _DEFAULT_UNREAD_SCAN_WINDOW:
+    elif not wanted_more_than_frame0:
         need_scroll = False
 
     accumulated = list(rows0)
+    frame_seq = 0
+    scrolled_steps = 0
     if need_scroll:
         if not unread_only and limit is not None:
             target_complete: int | None = limit
@@ -2438,7 +2920,67 @@ def inspect_recent_chats(
                         cal_rows = extract_sidebar_chat_rows(
                             snapshot, sb, detect_badges=True
                         )
+                        frame_seq += 1
+                        for cr in cal_rows:
+                            cr._frame_idx = frame_seq
                         _merge_sidebar_rows(accumulated, cal_rows)
+                        accumulated[:] = _dedup_cross_frame_sidebar_rows(accumulated)
+
+            if is_live_pid and sb.width >= 110.0 and upward_sign is not None:
+                check_cancelled()
+                center = snapshot.rect_to_screen_center(sb)
+                for b_i in range(3):
+                    _wx_ax.post_scroll(center, upward_sign * 90)
+                    if b_i < 2:
+                        time.sleep(0.015)
+                time.sleep(0.10)
+                main_win = _wx_ax.find_main_wechat_window(pid)
+                probe_snap = _wx_ax.capture_window(main_win)
+                if (probe_snap.bounds.width, probe_snap.bounds.height) != (
+                    snapshot.bounds.width,
+                    snapshot.bounds.height,
+                ):
+                    layout = _wx_ax.detect_main_window_layout(probe_snap.image_1x)
+                    sb = layout.sidebar_list
+                snapshot = probe_snap
+                if sb.width >= 110.0:
+                    probe_sig = _sidebar_signature(snapshot.image_1x, sb)
+                    if last_sig is None or not signatures_match(probe_sig, last_sig):
+                        needs_rewind = True
+                        prev_p = probe_sig
+                        p_stat = 0
+                        for _ in range(max(12, eff_max_scrolls)):
+                            check_cancelled()
+                            center = snapshot.rect_to_screen_center(sb)
+                            for b_i in range(3):
+                                _wx_ax.post_scroll(center, upward_sign * 90)
+                                if b_i < 2:
+                                    time.sleep(0.015)
+                            time.sleep(0.10)
+                            main_win = _wx_ax.find_main_wechat_window(pid)
+                            snapshot = _wx_ax.capture_window(main_win)
+                            p_sig = _sidebar_signature(snapshot.image_1x, sb)
+                            if signatures_match(p_sig, prev_p):
+                                p_stat += 1
+                                if p_stat >= 2:
+                                    probe_sig = p_sig
+                                    break
+                            else:
+                                p_stat = 0
+                            prev_p = p_sig
+                            probe_sig = p_sig
+                        top_sig_0 = probe_sig
+                        last_sig = probe_sig
+                        rows0 = extract_sidebar_chat_rows(
+                            snapshot, sb, detect_badges=True
+                        )
+                        exhausted = _is_sidebar_bottom_visible(
+                            snapshot.image_1x, sb, rows0
+                        )
+                        if exhausted and rows0:
+                            rows0[-1].bottom_clipped = False
+                        accumulated = list(rows0)
+                        frame_seq = 0
 
             while scrolled_steps < eff_max_scrolls and sb.width >= 110.0:
                 check_cancelled()
@@ -2504,7 +3046,12 @@ def inspect_recent_chats(
                 stationary_count = 0
                 last_sig = cur_sig
                 cur_rows = extract_sidebar_chat_rows(snapshot, sb, detect_badges=True)
+                frame_seq += 1
+                for cr in cur_rows:
+                    cr._frame_idx = frame_seq
                 added, updated = _merge_sidebar_rows(accumulated, cur_rows)
+                if frame_seq > 0:
+                    accumulated[:] = _dedup_cross_frame_sidebar_rows(accumulated)
                 if _is_sidebar_bottom_visible(snapshot.image_1x, sb, cur_rows):
                     if accumulated:
                         accumulated[-1].bottom_clipped = False
@@ -2570,6 +3117,8 @@ def inspect_recent_chats(
                         _wx_ax.invalidate_main_window_cache()
                 sidebar_ctx.__exit__(None, None, None)
 
+    if frame_seq > 0:
+        accumulated[:] = _dedup_cross_frame_sidebar_rows(accumulated)
     chat_accumulated = [r for r in accumulated if not r.is_non_chat_folder]
     if default_single_frame or exhausted:
         usable = chat_accumulated
@@ -2586,11 +3135,11 @@ def inspect_recent_chats(
     ]
     norm_counts: dict[str, int] = {}
     for nt in cand_norm_titles:
-        k = "".join(nt.split()).casefold()
+        k = _stitch_title_fold(nt)
         if k:
             norm_counts[k] = norm_counts.get(k, 0) + 1
     for r, nt in zip(usable, cand_norm_titles):
-        k = "".join(nt.split()).casefold()
+        k = _stitch_title_fold(nt)
         if nt != r.chat_name and norm_counts.get(k, 0) == 1:
             r.chat_name = nt
 
