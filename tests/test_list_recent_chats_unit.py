@@ -1661,6 +1661,78 @@ def test_sidebar_subview_auto_recovery_and_folder_aggregator_filtering(
     assert out_snap is root_snap
     assert slps_retry_state["intents"] == ["plain", "focus"]
 
+    # 5. Cold-start calibration restoring to top with 1 fewer bottom row (`[0..8]` vs `[0..9]`)
+    #    must deduplicate in-place via contiguous sub-block alignment without swallowing real new rows:
+    dummy_t = wx_ax.ScreenTarget(180.0, 120.0, Rect(116.0, 80.0, 80.0, 16.0), "x")
+    top10 = [
+        lrc_mod.SidebarChatRow(
+            f"Pinned_{idx}",
+            Rect(116.0, 68.0 + idx * 56.0, 90.0, 16.0),
+            dummy_t,
+            time=f"00:0{idx}",
+            preview=f"msg-{idx}",
+        )
+        for idx in range(10)
+    ]
+    cal9 = [
+        lrc_mod.SidebarChatRow(
+            f"Pinned_{idx}",
+            Rect(116.0, 68.0 + idx * 56.0, 90.0, 16.0),
+            dummy_t,
+            time=f"00:0{idx}",
+            preview=f"msg-{idx}",
+        )
+        for idx in range(9)
+    ]
+    added_cal, _ = lrc_mod._merge_sidebar_rows(top10, cal9)
+    assert added_cal == 0
+    assert [r.chat_name for r in top10] == [f"Pinned_{idx}" for idx in range(10)]
+
+    # Unclipped top new row (`title_rect.y=68`, `top_clipped=False`) followed by an identical-named
+    # distinct group row MUST NOT be swallowed via false `f_start=1` containment:
+    acc_dup = [
+        lrc_mod.SidebarChatRow(
+            "Course Group",
+            Rect(116.0, 68.0, 90.0, 16.0),
+            dummy_t,
+            time="Yesterday",
+            preview="[Photo]",
+        ),
+        lrc_mod.SidebarChatRow(
+            "Lab Sync",
+            Rect(116.0, 134.0, 90.0, 16.0),
+            dummy_t,
+            time="12:10",
+            preview="slides",
+        ),
+    ]
+    next_unclipped_pair = [
+        lrc_mod.SidebarChatRow(
+            "Brand New Row",
+            Rect(116.0, 68.0, 90.0, 16.0),
+            dummy_t,
+            time="11:40",
+            preview="hello",
+            top_clipped=False,
+        ),
+        lrc_mod.SidebarChatRow(
+            "Course Group",
+            Rect(116.0, 134.0, 90.0, 16.0),
+            dummy_t,
+            time="Yesterday",
+            preview="[Photo]",
+        ),
+    ]
+    added_new, _ = lrc_mod._merge_sidebar_rows(acc_dup, next_unclipped_pair)
+    assert added_new == 2
+    assert [r.chat_name for r in acc_dup] == [
+        "Course Group",
+        "Lab Sync",
+        "Brand New Row",
+        "Course Group",
+    ]
+
+
 
 
 

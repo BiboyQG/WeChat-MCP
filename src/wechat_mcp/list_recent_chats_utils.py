@@ -2246,6 +2246,55 @@ def _merge_sidebar_rows(
                 updated += 1
         tail_start = f_start + k
     else:
+        # Contiguous internal sub-block containment alignment (e.g. after cold-start
+        # scroll calibration restores to the top with 1 fewer bottom row visible).
+        best_sub_score = -1.0
+        best_sub: tuple[int, int, int] | None = None  # (start_idx, f_start, m)
+        min_start = max(0, n_acc - max(20, 2 * n_cur))
+        cur_trims = (0, 1) if (n_cur >= 2 and cur_rows[-1].bottom_clipped) else (0,)
+        for f_start in (0, 1):
+            if f_start >= n_cur:
+                continue
+            if f_start == 1 and not cur_rows[0].top_clipped:
+                continue
+            for cur_trim in cur_trims:
+                m = n_cur - cur_trim - f_start
+                if m <= 0 or m > n_acc:
+                    continue
+                if n_cur >= 3 and m < 2:
+                    continue
+                eff_min_start = max(min_start, 1 if f_start == 1 else 0)
+                max_start_incl = (
+                    (n_acc - m - 1) if cur_trim == 1 else (n_acc - m)
+                )
+                for start_idx in range(eff_min_start, max_start_incl + 1):
+                    total = 0.0
+                    valid = True
+                    for i in range(m):
+                        sc = _pair_overlap_score(
+                            accumulated[start_idx + i], cur_rows[f_start + i]
+                        )
+                        if sc < 0.0:
+                            valid = False
+                            break
+                        total += sc
+                    if not valid:
+                        continue
+                    mean_sc = total / m
+                    req_mean = 2.0 if m >= 2 else 3.5
+                    if mean_sc >= req_mean and total > best_sub_score:
+                        best_sub_score = total
+                        best_sub = (start_idx, f_start, m)
+
+        if best_sub is not None:
+            start_idx, f_start, m = best_sub
+            for i in range(m):
+                if _merge_overlapping_row_in_place(
+                    accumulated[start_idx + i], cur_rows[f_start + i]
+                ):
+                    updated += 1
+            return 0, updated
+
         tail_start = 1 if (n_cur > 1 and cur_rows[0].top_clipped) else 0
 
     new_rows = cur_rows[tail_start:]
