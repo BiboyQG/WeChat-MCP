@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from contextlib import contextmanager
+from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
 import logging
 import threading
@@ -149,7 +151,10 @@ _SERVER_INSTRUCTIONS = (
     "like/unlike, comment, or reply to another user's comment — always run with `confirm=False` first "
     "to dry-run-verify `matched_moment` (and `already_liked` / `matched_comment`) before re-calling with "
     "`confirm=True`, and use publish_moment(content=..., media_paths=..., publish=False) to draft or "
-    "publish new Moments posts."
+    "publish new Moments posts. "
+    "Note: All WeChat tools share a single physical macOS WeChat GUI process and execute in strict FIFO "
+    "order on the server; issue multi-chat batch queries sequentially rather than concurrently so queued "
+    "wait times do not hit client-side request timeouts."
 )
 
 _TASKS_EXTENSION = WeChatTasksExtension()
@@ -162,9 +167,156 @@ mcp = MCPServer(
     middleware=[_TASKS_EXTENSION.subscriptions_middleware],
     lifespan=build_tasks_lifespan(_TASKS_EXTENSION),
 )
+
+
+@dataclass(eq=False, slots=True)
+class _GuiLockWaiter:
+    tid: int
+    event: threading.Event
+    granted: bool = False
+    cancelled: bool = False
+
+
+class _FairReentrantLock:
+    """
+    Strictly FIFO, baton-passing re-entrant lock for WeChat GUI serialization.
+
+    Eliminates LIFO lock barging and waiter starvation under concurrent MCP tool pools
+    while preserving `threading.RLock` context-manager/acquire/release semantics and
+    persistent-slot cooperative cancellation while queued.
+    """
+
+    def __init__(self) -> None:
+        self._mutex = threading.Lock()
+        self._owner: int | None = None
+        self._count = 0
+        self._waiters: deque[_GuiLockWaiter] = deque()
+
+    def _release_locked(self) -> None:
+        while self._waiters:
+            nxt = self._waiters.popleft()
+            if nxt.cancelled:
+                continue
+            self._owner = nxt.tid
+            self._count = 1
+            nxt.granted = True
+            nxt.event.set()
+            return
+        self._owner = None
+        self._count = 0
+
+    def acquire(self, blocking: bool = True, timeout: float = -1.0) -> bool:
+        if not blocking and timeout != -1.0:
+            raise ValueError("can't specify a timeout for a non-blocking acquire")
+        if blocking and timeout < 0.0 and timeout != -1.0:
+            raise ValueError("timeout value must be a non-negative number")
+
+        tid = threading.get_ident()
+        with self._mutex:
+            if self._owner == tid:
+                self._count += 1
+                return True
+            if self._owner is None and not self._waiters:
+                self._owner = tid
+                self._count = 1
+                return True
+            if not blocking or timeout == 0.0:
+                return False
+            waiter = _GuiLockWaiter(tid=tid, event=threading.Event())
+            self._waiters.append(waiter)
+
+        wait_timeout: float | None = None if timeout < 0.0 else float(timeout)
+        try:
+            if waiter.event.wait(wait_timeout):
+                return True
+            with self._mutex:
+                if waiter.granted:
+                    return True
+                waiter.cancelled = True
+                try:
+                    self._waiters.remove(waiter)
+                except ValueError:
+                    pass
+                return False
+        except BaseException:
+            with self._mutex:
+                if waiter.granted:
+                    self._release_locked()
+                else:
+                    waiter.cancelled = True
+                    try:
+                        self._waiters.remove(waiter)
+                    except ValueError:
+                        pass
+            raise
+
+    def acquire_cancellable(
+        self,
+        *,
+        check_cancel: Callable[[], None],
+        on_contended: Callable[[], None],
+        on_heartbeat: Callable[[float], None],
+        poll_interval: float = 0.10,
+        heartbeat_interval: float = 5.0,
+    ) -> None:
+        tid = threading.get_ident()
+        with self._mutex:
+            if self._owner == tid:
+                self._count += 1
+                return
+            if self._owner is None and not self._waiters:
+                self._owner = tid
+                self._count = 1
+                return
+            waiter = _GuiLockWaiter(tid=tid, event=threading.Event())
+            self._waiters.append(waiter)
+
+        wait_start = time.monotonic()
+        last_heartbeat = wait_start
+        try:
+            on_contended()
+            while not waiter.event.wait(poll_interval):
+                if waiter.event.is_set():
+                    return
+                check_cancel()
+                if waiter.event.is_set():
+                    return
+                now = time.monotonic()
+                if (now - last_heartbeat) >= heartbeat_interval:
+                    last_heartbeat = now
+                    on_heartbeat(now - wait_start)
+        except BaseException:
+            with self._mutex:
+                if waiter.granted:
+                    self._release_locked()
+                else:
+                    waiter.cancelled = True
+                    try:
+                        self._waiters.remove(waiter)
+                    except ValueError:
+                        pass
+            raise
+
+    def release(self) -> None:
+        tid = threading.get_ident()
+        with self._mutex:
+            if self._owner != tid or self._count <= 0:
+                raise RuntimeError("cannot release un-acquired lock")
+            self._count -= 1
+            if self._count == 0:
+                self._release_locked()
+
+    def __enter__(self) -> _FairReentrantLock:
+        self.acquire()
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.release()
+
+
 # mcp 2.x dispatches sync tools onto AnyIO worker threads; serialize physical
-# WeChat window/clipboard interactions across concurrent tool invocations.
-_WECHAT_GUI_LOCK = threading.RLock()
+# WeChat window/clipboard interactions across concurrent tool invocations in strict FIFO order.
+_WECHAT_GUI_LOCK = _FairReentrantLock()
 
 _READ_ONLY_ANNOTATIONS = ToolAnnotations(
     read_only_hint=True,
@@ -207,34 +359,25 @@ _GROUP_EDIT_ANNOTATIONS = ToolAnnotations(
 @contextmanager
 def _run_serialized() -> Iterator[None]:
     """
-    Serialize physical WeChat GUI operations and enable turn-scoped frame caching,
-    while allowing queued requests to respond to cancellation and emit keepalive progress.
+    Serialize physical WeChat GUI operations in strict FIFO order and enable turn-scoped
+    frame caching, while allowing queued requests to cancel cleanly and emit keepalive progress.
     """
     check_cancelled()
-    acquired = _WECHAT_GUI_LOCK.acquire(blocking=False)
-    if not acquired:
-        wait_start = time.monotonic()
-        last_heartbeat = wait_start
-        report_progress(
+    _WECHAT_GUI_LOCK.acquire_cancellable(
+        check_cancel=check_cancelled,
+        on_contended=lambda: report_progress(
             0.0,
             None,
             "Waiting for active WeChat GUI operation to finish...",
             force=True,
-        )
-        while not acquired:
-            check_cancelled()
-            acquired = _WECHAT_GUI_LOCK.acquire(blocking=True, timeout=0.10)
-            if not acquired:
-                now = time.monotonic()
-                if (now - last_heartbeat) >= 5.0:
-                    last_heartbeat = now
-                    waited = now - wait_start
-                    report_progress(
-                        0.0,
-                        None,
-                        f"Waiting for active WeChat GUI operation ({waited:.0f}s)...",
-                        force=True,
-                    )
+        ),
+        on_heartbeat=lambda waited: report_progress(
+            0.0,
+            None,
+            f"Waiting for active WeChat GUI operation ({waited:.0f}s)...",
+            force=True,
+        ),
+    )
     try:
         check_cancelled()
         with wechat_turn_cache():

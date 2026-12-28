@@ -77,7 +77,11 @@ from .chat_title_utils import (
 )
 from . import wechat_vision as _wx_vis
 from .logging_config import logger
-from .operation_monitor import uninterruptible_cleanup
+from .operation_monitor import (
+    OperationCancelledError,
+    check_cancelled,
+    uninterruptible_cleanup,
+)
 from .wechat_errors import WeChatOperationError, find_wechat_operation_error
 from .wechat_input import (
     _get_live_frontmost_pid,
@@ -2749,6 +2753,7 @@ def get_search_list(timeout: float = 2.5) -> dict[str, Any]:
 
     def _probe_popup() -> dict[str, Any] | None:
         nonlocal polls
+        check_cancelled()
         _check_search_focus(pid)
         popup = _find_search_results_popup(pid, bounds)
         if popup is not None:
@@ -2762,11 +2767,19 @@ def get_search_list(timeout: float = 2.5) -> dict[str, Any]:
                 return {**short_popup, "no_results": True}
         return None
 
-    popup = poll_until(
-        _probe_popup,
-        timeout=timeout,
-        interval=0.1,
-    )
+    try:
+        popup = poll_until(
+            _probe_popup,
+            timeout=timeout,
+            interval=0.1,
+        )
+    except OperationCancelledError:
+        with uninterruptible_cleanup():
+            try:
+                dismiss_search_popup_if_open()
+            except Exception:  # noqa: BLE001
+                pass
+        raise
     if popup is not None:
         return popup
 
@@ -3296,6 +3309,7 @@ def _expand_section_in_entries(
             continue
         section = _classify_section(entry, headers, default_section=default_section)
         if section == section_title:
+            check_cancelled()
             logger.info("Expanding %s section via %r", section_title, entry.text)
             click_element_center(entry.element)
             time.sleep(0.35)
@@ -3482,6 +3496,28 @@ def _select_contact_from_search_results_ex(
     Extended `_select_contact_from_search_results` returning
     `(matched_chat_title_or_none, candidates, saw_ambiguous_collision)`.
     """
+    check_cancelled()
+    try:
+        return _select_contact_from_search_results_inner(
+            contact_name,
+            expected_kind=expected_kind,
+            require_emoji_evidence=require_emoji_evidence,
+        )
+    except BaseException:
+        with uninterruptible_cleanup():
+            try:
+                dismiss_search_popup_if_open()
+            except Exception:  # noqa: BLE001
+                pass
+        raise
+
+
+def _select_contact_from_search_results_inner(
+    contact_name: str,
+    expected_kind: Literal["contact", "group"] | None = None,
+    *,
+    require_emoji_evidence: bool = False,
+) -> tuple[str | None, dict[str, list[str]], bool]:
     search_list = get_search_list()
 
     aggregated_contacts: list[str] = []
@@ -3561,6 +3597,7 @@ def _select_contact_from_search_results_ex(
         require_emoji_evidence=require_emoji_evidence,
     )
     if p12_el is not None:
+        check_cancelled()
         logger.info("Found exact match for %s in initial search results", contact_name)
         click_element_center(p12_el)
         return (
@@ -3587,6 +3624,7 @@ def _select_contact_from_search_results_ex(
         if amb0:
             saw_ambiguous = True
         elif p34_el is not None:
+            check_cancelled()
             logger.info("Found unique stem/elided match for %s in initial search results", contact_name)
             click_element_center(p34_el)
             return (
@@ -3616,6 +3654,7 @@ def _select_contact_from_search_results_ex(
     # Anchor top-of-scroll default to the topmost known section in case expanding clips y=0.
     prev_bottom_section = seen_sections[0] if seen_sections else None
     for sec in target_sections:
+        check_cancelled()
         if sec not in expanded_sections and _expand_section_in_entries(
             entries, sec, default_section=top_sec
         ):
@@ -3639,6 +3678,7 @@ def _select_contact_from_search_results_ex(
             if amb_exp:
                 saw_ambiguous = True
             elif element is not None and not saw_ambiguous:
+                check_cancelled()
                 logger.info(
                     "Found match for %s after expanding %s",
                     contact_name,
@@ -3660,6 +3700,7 @@ def _select_contact_from_search_results_ex(
     scrolled_steps = 0
 
     for step in range(80):
+        check_cancelled()
         if step > 0:
             entries = _collect_search_entries(search_list)
             if not entries:
@@ -3672,6 +3713,7 @@ def _select_contact_from_search_results_ex(
 
             expanded_now = False
             for sec in target_sections:
+                check_cancelled()
                 if sec not in expanded_sections and _expand_section_in_entries(
                     entries, sec, default_section=top_sec
                 ):
@@ -3703,6 +3745,7 @@ def _select_contact_from_search_results_ex(
             if amb_sc:
                 saw_ambiguous = True
             elif element is not None and not saw_ambiguous:
+                check_cancelled()
                 logger.info(
                     "Found match for %s while scrolling search results",
                     contact_name,
@@ -3732,6 +3775,7 @@ def _select_contact_from_search_results_ex(
             last_signature = sig
             stable = 0
 
+        check_cancelled()
         prev_bottom_section = bottom_sec
         scroll_popup_down(search_list, center=center)
         scrolled_steps += 1
@@ -3753,6 +3797,7 @@ def _select_contact_from_search_results_ex(
         if scrolled_steps > 0:
             prev_top_sig: tuple[tuple[str, float], ...] | None = None
             for _ in range(max(12, scrolled_steps + 4)):
+                check_cancelled()
                 scroll_popup_up(search_list, center=center)
                 top_entries = _collect_search_entries(search_list)
                 if not top_entries:
@@ -3774,6 +3819,7 @@ def _select_contact_from_search_results_ex(
                 live_most_used = None
                 saw_ambiguous = True
         if live_most_used is not None:
+            check_cancelled()
             logger.info(
                 "Using unambiguous 'Most used' fallback for %s (expected_kind=%s)",
                 contact_name,
@@ -4078,6 +4124,7 @@ def _open_chat_via_background_sidebar_scroll(
     """
     if is_sidebar_aggregator_name(chat_name):
         return None
+    check_cancelled()
     pid, snapshot, layout = get_or_capture_main_window()
     snapshot, layout = ensure_sidebar_root_view(pid, snapshot, layout)
     sb = layout.sidebar_list
@@ -4147,6 +4194,7 @@ def _open_chat_via_background_sidebar_scroll(
         _targets_from_sidebar_rows(rows0), chat_name, allow_elided=False
     )
     if initial_hit is not None:
+        check_cancelled()
         return _click_and_verify_sidebar_target(
             initial_hit[1],
             chat_name,
@@ -4160,6 +4208,7 @@ def _open_chat_via_background_sidebar_scroll(
         if len(top_elided_rows) == 1 and (
             req_was_elided or not top_elided_rows[0].unread
         ):
+            check_cancelled()
             return _click_and_verify_sidebar_target(
                 top_elided_rows[0].screen_target,
                 chat_name,
@@ -4199,9 +4248,13 @@ def _open_chat_via_background_sidebar_scroll(
 
     with target_window_context(pid, snapshot.window_id):
         try:
+            check_cancelled()
+            _sync_scroll_calibration_transport()
+            if _CACHED_UPWARD_SCROLL_SIGN is None:
+                needs_rewind = True
             upward_sign = get_upward_scroll_sign(main_win, sb)
-            needs_rewind = True
             while scrolled_steps < max_scrolls and sb.width >= 110.0:
+                check_cancelled()
                 step_px = (
                     max(60.0, sb.height * 0.45)
                     if sb.height < 260.0
@@ -4209,9 +4262,11 @@ def _open_chat_via_background_sidebar_scroll(
                 )
                 step_lines = compute_scroll_lines(step_px, min_lines=3, max_lines=36)
                 center = snapshot.rect_to_screen_center(sb)
+                needs_rewind = True
                 post_scroll(center, -upward_sign * step_lines)
                 scrolled_steps += 1
                 time.sleep(0.16)
+                check_cancelled()
 
                 main_win = find_main_wechat_window(pid)
                 prev_bounds = snapshot.bounds
@@ -4244,6 +4299,7 @@ def _open_chat_via_background_sidebar_scroll(
                     targets, chat_name, allow_elided=False
                 )
                 if hit is not None:
+                    check_cancelled()
                     matched_title, target_el = hit
                     logger.info(
                         "Found chat %r in sidebar after %d background scroll step(s)",
@@ -4299,6 +4355,7 @@ def _open_chat_via_background_sidebar_scroll(
                 attempted_fuzzy_click = True
                 found_step, found_row, _ = matched_fuzzy
                 if found_step == scrolled_steps:
+                    check_cancelled()
                     logger.info(
                         "Using unique scrolled sidebar match %r for %r on step %d",
                         found_row.chat_name,
@@ -4326,10 +4383,12 @@ def _open_chat_via_background_sidebar_scroll(
                         step_px_up, min_lines=3, max_lines=36
                     )
                     for _ in range(scrolled_steps - found_step + 2):
+                        check_cancelled()
                         post_scroll(
                             snapshot.rect_to_screen_center(sb), eff_up * up_lines
                         )
                         time.sleep(0.16)
+                        check_cancelled()
                         main_win = find_main_wechat_window(pid)
                         snapshot = capture_window(main_win)
                         up_rows = extract_sidebar_chat_rows(
@@ -4337,6 +4396,7 @@ def _open_chat_via_background_sidebar_scroll(
                         )
                         up_hits = [r for r in up_rows if _is_fuzzy_sidebar_row(r)]
                         if len(up_hits) == 1:
+                            check_cancelled()
                             clicked = _click_and_verify_sidebar_target(
                                 up_hits[0].screen_target,
                                 chat_name,
@@ -4359,46 +4419,51 @@ def _open_chat_via_background_sidebar_scroll(
                         ):
                             break
         finally:
-            if needs_rewind and sb.width >= 110.0:
-                try:
-                    eff_sign = upward_sign if upward_sign is not None else 1
-                    prev_rew = last_sig
-                    rew_stat = 0
-                    for _ in range(max(10, scrolled_steps + 4)):
-                        center = snapshot.rect_to_screen_center(sb)
-                        for burst_i in range(3):
-                            post_scroll(center, eff_sign * 90)
-                            if burst_i < 2:
-                                time.sleep(0.015)
-                        time.sleep(0.10)
-                        main_win = find_main_wechat_window(pid)
-                        snapshot = capture_window(main_win)
-                        rew_sig = compute_region_signature(
-                            snapshot.image_1x,
-                            sb,
-                            grid_size=(48, 72),
-                            insets=(4, 4, 14, 4),
+            with uninterruptible_cleanup():
+                if needs_rewind and sb.width >= 110.0:
+                    try:
+                        eff_sign = (
+                            upward_sign
+                            if upward_sign is not None
+                            else (_CACHED_UPWARD_SCROLL_SIGN or 1)
                         )
-                        if top_sig_0 and signatures_match(rew_sig, top_sig_0):
-                            rewound_to_top = True
-                            break
-                        if prev_rew and signatures_match(rew_sig, prev_rew):
-                            rew_stat += 1
-                            if rew_stat >= 2:
-                                rewound_to_top = bool(
-                                    top_sig_0 and signatures_match(rew_sig, top_sig_0)
-                                )
+                        prev_rew = last_sig
+                        rew_stat = 0
+                        for _ in range(max(10, scrolled_steps + 4)):
+                            center = snapshot.rect_to_screen_center(sb)
+                            for burst_i in range(3):
+                                post_scroll(center, eff_sign * 90)
+                                if burst_i < 2:
+                                    time.sleep(0.015)
+                            time.sleep(0.10)
+                            main_win = find_main_wechat_window(pid)
+                            snapshot = capture_window(main_win)
+                            rew_sig = compute_region_signature(
+                                snapshot.image_1x,
+                                sb,
+                                grid_size=(48, 72),
+                                insets=(4, 4, 14, 4),
+                            )
+                            if top_sig_0 and signatures_match(rew_sig, top_sig_0):
+                                rewound_to_top = True
                                 break
-                        else:
-                            rew_stat = 0
-                        prev_rew = rew_sig
-                except Exception as exc:  # noqa: BLE001
-                    logger.debug(
-                        "Failed to rewind sidebar after background chat lookup: %s",
-                        exc,
-                    )
-                finally:
-                    invalidate_main_window_cache()
+                            if prev_rew and signatures_match(rew_sig, prev_rew):
+                                rew_stat += 1
+                                if rew_stat >= 2:
+                                    rewound_to_top = bool(
+                                        top_sig_0 and signatures_match(rew_sig, top_sig_0)
+                                    )
+                                    break
+                            else:
+                                rew_stat = 0
+                            prev_rew = rew_sig
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug(
+                            "Failed to rewind sidebar after background chat lookup: %s",
+                            exc,
+                        )
+                    finally:
+                        invalidate_main_window_cache()
 
     if (
         len(top_elided_rows) == 1
@@ -4407,6 +4472,7 @@ def _open_chat_via_background_sidebar_scroll(
         and rewound_to_top
         and (req_was_elided or not top_elided_rows[0].unread)
     ):
+        check_cancelled()
         logger.info(
             "Using unique top-sidebar elided match %r for %r after exact sidebar scan",
             top_elided_rows[0].chat_name,
@@ -4460,6 +4526,7 @@ def open_chat_for_contact(
             "chat_name": chat_name.strip(),
             "candidates": {"contacts": [], "group_chats": []},
         }
+    check_cancelled()
 
     can_scroll_sidebar = False
     if not force_search:
@@ -4473,6 +4540,7 @@ def open_chat_for_contact(
         else:
             element = find_chat_element_by_name(chat_name)
         if element is not None:
+            check_cancelled()
             logger.info("Found chat %r in sidebar, clicking center", chat_name)
             cached = getattr(_TURN_CACHE, "entry", None)
             target_ctx = (
@@ -4503,6 +4571,7 @@ def open_chat_for_contact(
             if scrolled_open is not None:
                 return scrolled_open
 
+    check_cancelled()
     logger.info("Chat %r not used from sidebar, using global search", chat_name)
     in_pytest = "PYTEST_CURRENT_TEST" in os.environ
     pid_mocked = _get_running_wechat_pid is not _ORIG_GET_RUNNING_WECHAT_PID
@@ -4519,18 +4588,21 @@ def open_chat_for_contact(
         reason="global_search_popup",
         extra={"chat_name": chat_name},
     ):
+        check_cancelled()
         if can_scroll_sidebar and search_pid is not None and is_live_wechat_pid(search_pid):
             # A fully covered Qt window may accept the click or wheel but keep
             # returning pre-input pixels. Recheck once inside the existing lease.
             main_win = find_main_wechat_window(search_pid)
             _raise_main_for_search(search_pid, main_win)
             time.sleep(0.12)
+            check_cancelled()
             _check_search_focus(search_pid)
             same, title = can_reuse_open_chat(chat_name)
             if same and title:
                 return {"chat_name": title}
             fresh = find_chat_element_by_name(chat_name, allow_elided=False)
             if fresh is not None:
+                check_cancelled()
                 _check_search_focus(search_pid)
                 fresh_cached = getattr(_TURN_CACHE, "entry", None)
                 verified = _click_and_verify_sidebar_target(
@@ -4574,9 +4646,10 @@ def open_chat_for_contact(
             chat_name, zero_candidates_on_first=False
         )
         first_q = initial_queries[0][0] if initial_queries else search_query_for_chat_name(chat_name)
-        focus_and_type_search(first_q)
 
         try:
+            check_cancelled()
+            focus_and_type_search(first_q)
             if use_ex:
                 matched_title, candidates, saw_amb = _select_contact_from_search_results_ex(
                     chat_name, expected_kind=expected_kind, require_emoji_evidence=False
@@ -4595,8 +4668,10 @@ def open_chat_for_contact(
                     chat_name, zero_candidates_on_first=zero_first
                 )[1:]
                 for fb_q, req_ev in fb_queries:
+                    check_cancelled()
                     dismiss_search_popup_if_open()
                     time.sleep(0.12)
+                    check_cancelled()
                     focus_and_type_search(fb_q)
                     matched_title, fb_cands, fb_amb = _select_contact_from_search_results_ex(
                         chat_name,
@@ -4621,10 +4696,12 @@ def open_chat_for_contact(
                 and chat_name.strip().lower() in FILE_TRANSFER_NAMES
             ):
                 for alt_query in ("File", "文件传输助手"):
+                    check_cancelled()
                     if alt_query.lower() == chat_name.strip().lower():
                         continue
                     dismiss_search_popup_if_open()
                     time.sleep(0.12)
+                    check_cancelled()
                     focus_and_type_search(alt_query)
                     matched_title, _ = _select_contact_from_search_results(chat_name)
                     if matched_title is not None:
@@ -4646,6 +4723,7 @@ def open_chat_for_contact(
 
                     def _verify_selected_header() -> str | None:
                         nonlocal popup_closed, last_hdr, last_snap, last_lay, saw_open_pane
+                        check_cancelled()
                         _check_search_focus(search_pid)
                         invalidate_main_window_cache()
                         if get_current_chat_name is not _ORIG_GET_CURRENT_CHAT_NAME:
@@ -4787,7 +4865,11 @@ def open_chat_for_contact(
                 "candidates": candidates,
             }
         except Exception as exc:
-            dismiss_search_popup_if_open()
+            with uninterruptible_cleanup():
+                try:
+                    dismiss_search_popup_if_open()
+                except Exception:  # noqa: BLE001
+                    pass
             logger.exception(
                 "Error while selecting chat %s from search results: %s",
                 chat_name,
@@ -4795,7 +4877,11 @@ def open_chat_for_contact(
             )
             raise
         except BaseException:
-            dismiss_search_popup_if_open()
+            with uninterruptible_cleanup():
+                try:
+                    dismiss_search_popup_if_open()
+                except Exception:  # noqa: BLE001
+                    pass
             raise
 
 

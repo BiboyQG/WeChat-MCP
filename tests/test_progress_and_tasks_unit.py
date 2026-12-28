@@ -1078,3 +1078,196 @@ async def test_overlapping_shutdown_and_reconnect_preserves_new_connection_tasks
     await j_new.done_event.wait()
     assert mgr.exit_lifespan() is True
     await mgr.shutdown()
+
+
+def test_fair_reentrant_gui_lock_strict_fifo_no_barging_and_cancel_handoff() -> None:
+    lock = srv._FairReentrantLock()
+
+    # 1. Re-entrancy and RLock error contract:
+    with pytest.raises(ValueError):
+        lock.acquire(blocking=False, timeout=0.5)
+    with pytest.raises(ValueError):
+        lock.acquire(blocking=True, timeout=-2.0)
+    with pytest.raises(RuntimeError):
+        lock.release()
+
+    with lock:
+        assert lock.acquire(blocking=False) is True
+        lock.release()
+
+    # 2. Strict FIFO across 8 queued threads + blocking=False bargers + cancelled mid-queue waiter:
+    hold_initial = threading.Event()
+    release_initial = threading.Event()
+    entered_order: list[int] = []
+    order_lock = threading.Lock()
+    enqueued_events = [threading.Event() for _ in range(7)]
+    cancel_mid = OperationMonitor(mode="inline")
+
+    def _holder() -> None:
+        with lock:
+            hold_initial.set()
+            release_initial.wait(timeout=3.0)
+
+    t0 = threading.Thread(target=_holder, daemon=True)
+    t0.start()
+    assert hold_initial.wait(timeout=1.0)
+
+    stop_barger = threading.Event()
+
+    def _queued_worker(idx: int) -> None:
+        mon = cancel_mid if idx == 2 else OperationMonitor(mode="inline")
+        with bind_monitor(mon):
+            try:
+                lock.acquire_cancellable(
+                    check_cancel=check_cancelled,
+                    on_contended=lambda: enqueued_events[idx].set(),
+                    on_heartbeat=lambda _w: None,
+                    poll_interval=0.04,
+                    heartbeat_interval=5.0,
+                )
+            except OperationCancelledError:
+                return
+            try:
+                with order_lock:
+                    entered_order.append(idx)
+                time.sleep(0.015)
+                if idx == 6:
+                    stop_barger.set()
+            finally:
+                lock.release()
+
+    workers: list[threading.Thread] = []
+    for idx in range(7):
+        tw = threading.Thread(target=_queued_worker, args=(idx,), daemon=True)
+        tw.start()
+        assert enqueued_events[idx].wait(timeout=1.0)
+        workers.append(tw)
+
+    # Cancel waiter #2 while queued, and have an aggressive barger spin `acquire(blocking=False)`:
+    cancel_mid.request_cancel("mid_queue_abort")
+    time.sleep(0.08)
+    barger_stole = [False]
+
+    def _barger() -> None:
+        while not stop_barger.is_set():
+            if lock.acquire(blocking=False):
+                try:
+                    if not stop_barger.is_set():
+                        barger_stole[0] = True
+                finally:
+                    lock.release()
+                return
+            time.sleep(0.002)
+
+    tb = threading.Thread(target=_barger, daemon=True)
+    tb.start()
+
+    release_initial.set()
+    for tw in workers:
+        tw.join(timeout=3.0)
+    stop_barger.set()
+    tb.join(timeout=1.0)
+    t0.join(timeout=1.0)
+
+    assert entered_order == [0, 1, 3, 4, 5, 6]
+    assert barger_stole[0] is False
+
+
+def test_navigation_scroll_cancellation_rewinds_sidebar_and_dismisses_search_popup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from conftest import make_dark_wechat_window, make_snapshot, paint_text_box
+    import wechat_mcp.list_recent_chats_utils as lrc_utils
+    import wechat_mcp.wechat_accessibility as wx_ax
+
+    # 1. `_open_chat_via_background_sidebar_scroll` cancelled mid-scroll rewinds to top & never clicks:
+    img_top = make_dark_wechat_window(900, 620)
+    img_mid = make_dark_wechat_window(900, 620)
+    paint_text_box(img_top, Rect(116.0, 84.0, 110.0, 16.0), (232, 232, 236))
+    paint_text_box(img_mid, Rect(116.0, 210.0, 110.0, 16.0), (232, 232, 236))
+    snap_top = make_snapshot(img_top, window_id=77, x=100.0, y=100.0)
+    snap_mid = make_snapshot(img_mid, window_id=77, x=100.0, y=100.0)
+    lay = wx_ax.detect_main_window_layout(img_top)
+
+    mon1 = OperationMonitor(mode="inline")
+    scroll_state = {"pos": 0, "rewound_bursts": 0}
+
+    def _fake_cap(_w: Any) -> WindowSnapshot:
+        return snap_top if scroll_state["pos"] == 0 else snap_mid
+
+    def _fake_scroll(_pt: Any, delta: int) -> None:
+        if delta < 0:
+            scroll_state["pos"] = 1
+            mon1.request_cancel("sidebar_timeout")
+        else:
+            scroll_state["rewound_bursts"] += 1
+            scroll_state["pos"] = 0
+
+    def _fake_rows(s_arg: WindowSnapshot, _sb: Rect, **_kw: Any) -> list[Any]:
+        r = Rect(116.0, 84.0 if s_arg is snap_top else 210.0, 110.0, 16.0)
+        return [
+            lrc_utils.SidebarChatRow(
+                chat_name="華夏香檳店客…",
+                title_rect=r,
+                screen_target=wx_ax.ScreenTarget(271.0, 192.0, r, "華夏香檳店客…"),
+                raw_ocr_title="華夏香檳店客…",
+            )
+        ]
+
+    monkeypatch.setattr(wx_ax.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(wx_ax, "_CACHED_UPWARD_SCROLL_SIGN", 1)
+    monkeypatch.setattr(wx_ax, "get_or_capture_main_window", lambda **_kw: (321, _fake_cap(None), lay))
+    monkeypatch.setattr(wx_ax, "find_main_wechat_window", lambda _p: {"window_id": 77, "title": "Weixin", "bounds": snap_top.bounds})
+    monkeypatch.setattr(wx_ax, "capture_window", _fake_cap)
+    monkeypatch.setattr(wx_ax, "get_upward_scroll_sign", lambda *_a: 1)
+    monkeypatch.setattr(wx_ax, "post_scroll", _fake_scroll)
+    monkeypatch.setattr(lrc_utils, "extract_sidebar_chat_rows", _fake_rows)
+    monkeypatch.setattr(lrc_utils, "_is_sidebar_bottom_visible", lambda *_a: False)
+    monkeypatch.setattr(
+        wx_ax, "_click_and_verify_sidebar_target", lambda *_a, **_kw: pytest.fail("must not click after cancel")
+    )
+
+    with bind_monitor(mon1):
+        with pytest.raises(OperationCancelledError, match="sidebar_timeout"):
+            wx_ax._open_chat_via_background_sidebar_scroll("華夏香檳店客…")
+    assert scroll_state["pos"] == 0
+    assert scroll_state["rewound_bursts"] >= 3
+
+    # 2. `_select_contact_from_search_results_ex` cancelled mid-scroll dismisses search popup:
+    real_get_search_list = wx_ax.get_search_list
+    mon2 = OperationMonitor(mode="inline")
+    dismissed = {"n": 0}
+    popup_meta = {"window_id": 88, "bounds": Rect(120.0, 52.0, 340.0, 420.0)}
+    monkeypatch.setattr(wx_ax, "get_search_list", lambda **_kw: popup_meta)
+    monkeypatch.setattr(
+        wx_ax,
+        "_collect_search_entries",
+        lambda _s: [
+            wx_ax.SearchEntry(wx_ax.ScreenTarget(160, 80, Rect(20, 80, 80, 14), "Contacts"), "Contacts", 80.0, is_header=True),
+            wx_ax.SearchEntry(wx_ax.ScreenTarget(200, 120, Rect(80, 120, 90, 16), "OtherUser"), "OtherUser", 120.0),
+        ],
+    )
+    monkeypatch.setattr(
+        wx_ax,
+        "scroll_popup_down",
+        lambda *_a, **_kw: mon2.request_cancel("popup_timeout"),
+    )
+    monkeypatch.setattr(
+        wx_ax,
+        "dismiss_search_popup_if_open",
+        lambda: dismissed.__setitem__("n", dismissed["n"] + 1),
+    )
+    with bind_monitor(mon2):
+        with pytest.raises(OperationCancelledError, match="popup_timeout"):
+            wx_ax._select_contact_from_search_results_ex("MissingTarget")
+    assert dismissed["n"] == 1
+
+    # 3. Direct `get_search_list()` cancellation (e.g. from `add_contact_by_wechat_id`) also dismisses popup:
+    mon3 = OperationMonitor(mode="inline")
+    mon3.request_cancel("search_list_poll_cancelled")
+    monkeypatch.setattr(wx_ax, "_get_running_wechat_pid", lambda **_kw: 321)
+    with bind_monitor(mon3):
+        with pytest.raises(OperationCancelledError, match="search_list_poll_cancelled"):
+            real_get_search_list(timeout=0.5)
+    assert dismissed["n"] == 2
+
