@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from functools import lru_cache
 import math
 import re
@@ -25,16 +26,20 @@ EMOJI_ATOM_PATTERN = (
 EMOJI_CLUSTER_RE = re.compile(EMOJI_ATOM_PATTERN)
 EMOJI_GROUP_RE = re.compile(rf"{EMOJI_ATOM_PATTERN}(?:\s*{EMOJI_ATOM_PATTERN})*")
 _EMOJI_SUFFIX_SUB_RE = re.compile(
-    r"(?:[…⋯]|(?:[.…•·⋯]\s*){2,}|[(\[（［]\s*\d+\s*[)\]）］]|[-_－]\s*\d)"
+    r"(?:[…⋯]|(?:[.…•·・∙‧･⋯]\s*){2,}|[(\[（［]\s*\d+\s*[)\]）］]|[-_－]\s*\d)"
 )
 _TRAILING_OCR_ELLIPSIS_RE = re.compile(
-    r"(?:[…⋯]+|(?:[.…•·⋯]\s*){2,})\s*$"
+    r"(?:[…⋯]+|(?:[.…•·・∙‧･⋯]\s*){2,})\s*$"
 )
 _INTERNAL_WECOM_ELLIPSIS_RE = re.compile(
-    r"(?:[…⋯]+|(?:[.…•·⋯]\s*){2,})\s*[@＠]([^\s@＠]{1,24})\s*$"
+    r"(?:"
+    r"(?:[…⋯]+[.…•·・∙‧･⋯]*|(?:[.…•·・∙‧･⋯]\s*){2,})\s*[@＠]\s*([^\s@＠]{1,24})"
+    r"|(?<=[^\x00-\x7f\s.…•·・∙‧･⋯])[.·•・∙‧･]\s*[@＠]\s*([^\s@＠]{1,24})"
+    r"|(?<=[A-Za-z0-9]{5})(?<![Ii][Nn][Cc])(?<![Ll][Tt][Dd])(?<![Ll][Ll][Cc])(?<![Cc][Oo][Rr][Pp])[.·•・∙‧･]\s*[@＠]\s*(?=[^\s@＠]*[\u2e80-\u9fff\uf900-\ufaff])([^\s@＠]{2,24})"
+    r")\s*$"
 )
 _NON_ELIDED_WECOM_ORG_RE = re.compile(
-    r"^(.+?)\s*[@＠]((?=[A-Za-z0-9·•\-_]*[\u2e80-\u9fff\uf900-\ufaff])[A-Za-z0-9·•\-_\u2e80-\u9fff\uf900-\ufaff]{2,24})\s*$"
+    r"^(.+?)\s*[@＠]\s*((?=[A-Za-z0-9·•・∙‧･\-_]*[\u2e80-\u9fff\uf900-\ufaff])[A-Za-z0-9·•・∙‧･\-_\u2e80-\u9fff\uf900-\ufaff]{2,24})\s*$"
 )
 _ANY_TRAILING_AT_ORG_RE = re.compile(
     r"^(.+?)\s*[@＠]\s*([^\s@＠](?:[^@＠]{0,22}[^\s@＠])?)\s*$"
@@ -175,8 +180,27 @@ def normalize_cjk_script(text: str) -> str:
     return out.translate(_CJK_CHAR_TRANSLATION_MAP)
 
 
+_MIDDLE_DOT_FOLD_MAP = str.maketrans(
+    {
+        "・": "·",
+        "•": "·",
+        "∙": "·",
+        "‧": "·",
+        "･": "·",
+        "⋅": "·",
+    }
+)
+
+
+def fold_middle_dots(text: str) -> str:
+    """Unify middle-dot / interpunct OCR glyph variants (`・`, `•`, `∙`, `‧`, `･`) to `'·'`."""
+    return text.translate(_MIDDLE_DOT_FOLD_MAP) if text else text
+
+
 def _script_compact_fold(text: str) -> str:
-    return re.sub(r"\s+", "", normalize_cjk_script(text).strip()).casefold()
+    return re.sub(
+        r"\s+", "", fold_middle_dots(normalize_cjk_script(text)).strip()
+    ).casefold()
 
 
 def classify_non_chat_folder_name(
@@ -287,7 +311,8 @@ def split_elided_chat_title(title: str) -> tuple[str, bool, str | None]:
     m_wecom = _INTERNAL_WECOM_ELLIPSIS_RE.search(cleaned)
     if m_wecom is not None and m_wecom.start() > 0:
         pref = cleaned[: m_wecom.start()].rstrip()
-        org = m_wecom.group(1).strip() or None
+        raw_org = m_wecom.group(1) or m_wecom.group(2) or m_wecom.group(3) or ""
+        org = raw_org.strip() or None
         if pref:
             return (pref, True, org)
     m = _TRAILING_OCR_ELLIPSIS_RE.search(cleaned)
@@ -486,6 +511,185 @@ def matches_cjk_ocr_drift(
         if best_sim < 0.75:
             return False
     return True
+
+
+_WECOM_ORG_INSERT_DELETE_GUARD = _CJK_SIBLING_DISCRIMINATOR_CHARS | frozenset(
+    "云网银集团科技国际控股中国"
+)
+
+
+def _extract_wecom_parts_for_header(title: str) -> tuple[str, str | None, bool]:
+    norm = normalize_chat_title(title) or title.strip()
+    if not norm:
+        return ("", None, False)
+    base, org, is_el = split_wecom_org_suffix(norm)
+    if org is None:
+        clean = split_emoji_ocr_noise(norm)[0] or norm
+        m_any = _ANY_TRAILING_AT_ORG_RE.match(clean)
+        if m_any is not None:
+            cand_base = m_any.group(1).rstrip()
+            cand_org = m_any.group(2).strip()
+            pref_b, el_b, _ = split_elided_chat_title(cand_base)
+            if el_b and pref_b:
+                cand_base, is_el = pref_b, True
+            if (
+                len(_script_compact_fold(cand_base)) >= 3
+                and cand_org
+                and sum(
+                    1
+                    for ch in normalize_cjk_script(cand_org)
+                    if _is_cjk_ideograph(ch)
+                )
+                >= 2
+            ):
+                base, org = cand_base, cand_org
+    return (base, org, is_el)
+
+
+def _matches_aligned_wecom_org_blur(
+    ho: str,
+    eo: str,
+    *,
+    ho_raw: str = "",
+    eo_raw: str = "",
+    min_exact_cjk: int = 1,
+) -> bool:
+    if len(ho) != len(eo) or not ho:
+        return False
+    if ho == eo:
+        return True
+    exact_cjk = 0
+    exact_total = 0
+    sims: list[float] = []
+    aligned_raw = len(ho_raw) == len(ho) and len(eo_raw) == len(eo)
+    for idx, (xa, xb) in enumerate(zip(ho, eo)):
+        if xa == xb:
+            exact_total += 1
+            if _is_cjk_ideograph(xa):
+                exact_cjk += 1
+            continue
+        if not (_is_cjk_ideograph(xa) and _is_cjk_ideograph(xb)):
+            return False
+        if (
+            xa in _HARD_SIBLING_DISCRIMINATOR_CHARS
+            or xb in _HARD_SIBLING_DISCRIMINATOR_CHARS
+        ):
+            return False
+        if any(xa in grp and xb in grp for grp in _PAIRED_DISCRIMINATOR_GROUPS):
+            return False
+        best_sim = _cjk_glyph_similarity(xa, xb)
+        if aligned_raw:
+            best_sim = max(best_sim, _cjk_glyph_similarity(ho_raw[idx], eo_raw[idx]))
+        if best_sim < 0.70:
+            return False
+        sims.append(best_sim)
+    if exact_cjk < min_exact_cjk or exact_total < 1:
+        return False
+    whole_sim = (float(exact_total) + sum(sims)) / float(len(eo))
+    return whole_sim >= 0.78
+
+
+def matches_wecom_header_org_blur(header_title: str, expected_title: str) -> bool:
+    """
+    Post-click / open-header verifier for WeCom external-group headers whose main black
+    title stem matches with 0 errors (`'饭团福利官'` vs `'饭团福…'`) while the smaller
+    low-contrast colored `@Org` badge suffered `@1x` CJK glyph blur (`'@仮因外变'` vs `'@饭团外卖'`).
+
+    Must NEVER be used during pre-click sidebar or global-search candidate selection.
+    """
+    hdr_base, hdr_org, hdr_elided = _extract_wecom_parts_for_header(header_title)
+    exp_base, exp_org, exp_elided = _extract_wecom_parts_for_header(expected_title)
+    if hdr_org is None or exp_org is None or hdr_elided:
+        return False
+
+    clean_hdr_base = split_emoji_ocr_noise(hdr_base)[0] or hdr_base
+    clean_exp_base = split_emoji_ocr_noise(exp_base)[0] or exp_base
+    fh = _script_compact_fold(clean_hdr_base)
+    fe = _script_compact_fold(clean_exp_base)
+    if len(fe) < 3 or len(fh) < len(fe):
+        return False
+    if exp_elided:
+        if not fh.startswith(fe):
+            return False
+        if not has_meaningful_elided_prefix(clean_exp_base, wecom_org=exp_org):
+            return False
+    elif fh != fe:
+        return False
+
+    ho = _script_compact_fold(hdr_org)
+    eo = _script_compact_fold(exp_org)
+    if not ho or not eo:
+        return False
+    if ho == eo:
+        return True
+    if (
+        sum(1 for ch in ho if _is_cjk_ideograph(ch)) < 2
+        or sum(1 for ch in eo if _is_cjk_ideograph(ch)) < 2
+    ):
+        return False
+    if abs(len(ho) - len(eo)) > 1:
+        return False
+
+    ho_raw = re.sub(r"\s+", "", fold_middle_dots(hdr_org.strip())).casefold()
+    eo_raw = re.sub(r"\s+", "", fold_middle_dots(exp_org.strip())).casefold()
+    if len(ho) == len(eo):
+        return _matches_aligned_wecom_org_blur(
+            ho, eo, ho_raw=ho_raw, eo_raw=eo_raw, min_exact_cjk=1
+        )
+
+    if min(len(ho), len(eo)) < 4:
+        return False
+    long_s, short_s = (ho, eo) if len(ho) > len(eo) else (eo, ho)
+    sm_exact_cjk = sum(
+        sum(1 for ch in ho[i1:i2] if _is_cjk_ideograph(ch))
+        for tag, i1, i2, _j1, _j2 in SequenceMatcher(None, ho, eo).get_opcodes()
+        if tag == "equal"
+    )
+    if sm_exact_cjk < 3:
+        return False
+    for drop_idx in range(1, len(long_s)):
+        dropped = long_s[drop_idx]
+        if (dropped.isascii() and dropped.isalnum()) or (
+            dropped in _WECOM_ORG_INSERT_DELETE_GUARD
+        ):
+            continue
+        trimmed = long_s[:drop_idx] + long_s[drop_idx + 1 :]
+        cand_ho, cand_eo = (trimmed, short_s) if len(ho) > len(eo) else (short_s, trimmed)
+        if _matches_aligned_wecom_org_blur(cand_ho, cand_eo, min_exact_cjk=3):
+            return True
+    return False
+
+
+def canonicalize_wecom_header_title(
+    header_title: str,
+    requested_title: str,
+    *,
+    strip_group_count: bool = False,
+) -> str:
+    """
+    Combine the full non-elided primary stem from `header_title` (`'饭团福利官'`) with
+    the clean normalized `@Org` suffix from `requested_title` (`'饭团外卖'`) when
+    `matches_wecom_header_org_blur(header_title, requested_title)` holds.
+    """
+    raw_s = header_title.strip()
+    if not raw_s:
+        return ""
+    m_cnt = _TRAILING_GROUP_COUNT_RE.search(raw_s)
+    core_hdr = normalize_chat_title(raw_s) or raw_s
+    if not matches_wecom_header_org_blur(core_hdr, requested_title):
+        return core_hdr if strip_group_count else raw_s
+    hdr_base, _hdr_org, _ = _extract_wecom_parts_for_header(core_hdr)
+    _exp_base, exp_org, _ = _extract_wecom_parts_for_header(requested_title)
+    clean_hdr_base = (split_emoji_ocr_noise(hdr_base)[0] or hdr_base).strip()
+    clean_exp_org = re.sub(
+        r"\s+", "", normalize_cjk_script((exp_org or "").strip())
+    )
+    if not clean_hdr_base or not clean_exp_org:
+        return core_hdr if strip_group_count else raw_s
+    rebuilt = f"{clean_hdr_base}@{clean_exp_org}"
+    if not strip_group_count and m_cnt is not None:
+        rebuilt = f"{rebuilt}{m_cnt.group(0)}"
+    return rebuilt
 
 
 def _is_emoji_word_char(ch: str) -> bool:
@@ -1424,6 +1628,14 @@ def canonicalize_chat_title(
             )
         ):
             return norm_req
+        if not split_elided_chat_prefix(norm_raw)[1] and matches_wecom_header_org_blur(
+            norm_raw, norm_req
+        ):
+            return canonicalize_wecom_header_title(
+                raw_title,
+                requested_name,
+                strip_group_count=strip_group_count,
+            )
 
     if split_elided_chat_prefix(norm_raw)[1]:
         return norm_raw
