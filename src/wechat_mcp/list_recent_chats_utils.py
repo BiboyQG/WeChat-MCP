@@ -13,8 +13,11 @@ import Vision
 
 from .chat_title_utils import (
     EmojiEdgeFlags,
+    _script_compact_fold,
     canonicalize_chat_title,
     detect_title_edge_emoji_pixels,
+    is_sidebar_aggregator_name,
+    split_wecom_org_suffix,
 )
 from .forwarded_messages_utils import ensure_main_window_frontmost
 from .logging_config import logger
@@ -105,6 +108,7 @@ class SidebarChatRow:
     bottom_clipped: bool = False
     raw_ocr_title: str = ""
     emoji_edges: EmojiEdgeFlags = EmojiEdgeFlags()
+    is_non_chat_folder: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -337,12 +341,19 @@ def _measure_box_bright_and_dim_spans(
         return None
 
     bgs: list[float] = []
+    bg_rs: list[int] = []
+    bg_gs: list[int] = []
     for sy in (max(0, y0 - 2), min(h - 1, y1 + 1)):
         for sx in range(x0, x1, max(1, (x1 - x0) // 12)):
             r, g, b = px[sx, sy]
             bgs.append((r + g + b) / 3.0)
+            bg_rs.append(r)
+            bg_gs.append(g)
     bg_lum = sorted(bgs)[len(bgs) // 2] if bgs else 48.0
+    med_r = sorted(bg_rs)[len(bg_rs) // 2] if bg_rs else 48
+    med_g = sorted(bg_gs)[len(bg_gs) // 2] if bg_gs else 48
     is_light = bg_lum >= 140.0
+    is_green_selected = (not is_light) and (med_g - med_r >= 40)
 
     col_c: list[float] = []
     for x in range(x0, x1):
@@ -351,6 +362,8 @@ def _measure_box_bright_and_dim_spans(
             r, g, b = px[x, y]
             if is_light:
                 c = bg_lum - float(min(r, g, b))
+            elif is_green_selected:
+                c = ((r + g + b) / 3.0) - bg_lum
             else:
                 c = float(max(r, g, b)) - bg_lum
             if c > best:
@@ -404,7 +417,12 @@ def _measure_box_bright_and_dim_spans(
         probe_end += 1
         max_cluster_gap = max(max_cluster_gap, cand_gap)
         gap_after = runs[probe_end + 1][0] - runs[probe_end][1] - 1
-        if gap_after >= max(6, max_cluster_gap + 4):
+        min_gap_after = (
+            max(4, max_cluster_gap + 2)
+            if cand_w <= 3
+            else max(6, max_cluster_gap + 4)
+        )
+        if gap_after >= min_gap_after:
             last_title_run = probe_end
 
     dim_runs = runs[last_title_run + 1 :]
@@ -427,6 +445,103 @@ def _measure_box_bright_and_dim_spans(
     return bright_span_w, dim_span_w, head_c
 
 
+_ALLOWED_ASCII_TIME_WORDS = frozenset(
+    {
+        "yesterday",
+        "today",
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+    }
+)
+_SHORT_ASCII_WEEKDAYS = frozenset(
+    {"mon", "tue", "wed", "thu", "fri", "sat", "sun"}
+)
+_GLUED_DOT_CHARS = frozenset(".…⋯•·")
+
+
+def _iter_glued_time_candidates(
+    txt: str,
+    *,
+    already_peeled_suffix: str | None = None,
+) -> list[tuple[str, str, str]]:
+    """
+    Yield `(cand_title, norm_raw_tail, full_time_str)` candidates for splitting a
+    glued right-aligned timestamp off `txt`, covering both whitespace boundaries
+    and punctuation/ellipsis/CJK boundaries (`'UIUC 二手.Yesterday 08:56'`,
+    `'cuda自制大模型推..12/20'`).
+    """
+    out: list[tuple[str, str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    parts = txt.split()
+
+    def _try_add(cand_title: str, raw_tail_str: str, first_tok: str | None = None) -> None:
+        ct = cand_title.strip()
+        if not ct:
+            return
+        norm_tail = _normalize_time_text(raw_tail_str)
+        if not norm_tail:
+            return
+        full_cand = (
+            _normalize_time_text(f"{norm_tail} {already_peeled_suffix}")
+            if already_peeled_suffix is not None
+            else norm_tail
+        )
+        if not _wx_ax._TIME_LIKE_RE.match(full_cand):
+            return
+        if (
+            _ASCII_WORD_RE.match(norm_tail)
+            and norm_tail.lower() not in _ALLOWED_ASCII_TIME_WORDS
+        ):
+            return
+        if (
+            already_peeled_suffix is None
+            and first_tok is not None
+            and _ASCII_WORD_RE.match(first_tok)
+            and first_tok.lower() in _SHORT_ASCII_WEEKDAYS
+        ):
+            return
+        key = (ct, full_cand)
+        if key not in seen:
+            seen.add(key)
+            out.append((ct, norm_tail, full_cand))
+
+    ks = (2, 1) if already_peeled_suffix is not None else (3, 2, 1)
+    for k in ks:
+        if len(parts) > k:
+            _try_add(
+                " ".join(parts[:-k]),
+                " ".join(parts[-k:]),
+                first_tok=parts[-k] if k >= 2 else None,
+            )
+
+    min_scan = max(1, len(txt) - 28)
+    for cut in range(min_scan, len(txt)):
+        prev_ch = txt[cut - 1]
+        cur_ch = txt[cut]
+        if prev_ch.isspace() or cur_ch.isspace() or cur_ch in _GLUED_DOT_CHARS:
+            continue
+        is_dot_boundary = prev_ch in _GLUED_DOT_CHARS and not (
+            prev_ch == "." and cut >= 2 and txt[cut - 2].isdigit()
+        )
+        is_cjk_boundary = ord(prev_ch) > 127 and not prev_ch.isdigit()
+        if not (is_dot_boundary or is_cjk_boundary):
+            continue
+        tail_sub = txt[cut:]
+        tail_parts = tail_sub.split()
+        _try_add(
+            txt[:cut],
+            tail_sub,
+            first_tok=tail_parts[0] if len(tail_parts) >= 2 else None,
+        )
+
+    return out
+
+
 def _split_glued_trailing_time(
     image_1x: Image.Image,
     sb: Rect,
@@ -437,13 +552,18 @@ def _split_glued_trailing_time(
     """
     Split a single OCR box when Vision glued a left-aligned title and a right-aligned
     timestamp across the middle blank gap (e.g. `'File Transfer Yesterday 20:08'`,
-    `'Alice 昨天 早上 8:15'`, or `'File Transfer Yesterday'` when `'20:08'` was peeled).
+    `'UIUC 二手.Yesterday 08:56'`, `'cuda自制大模型推..12/20'`, or partial peel
+    `'File Transfer Yesterday'` when `'20:08'` was peeled).
     """
     if already_peeled_suffix is None and box.rect.right < sb.right - 46.0:
         return box, None
     txt = box.text.strip()
-    parts = txt.split()
-    if len(parts) < 2:
+    if len(txt) < 4:
+        return box, None
+    candidates = _iter_glued_time_candidates(
+        txt, already_peeled_suffix=already_peeled_suffix
+    )
+    if not candidates:
         return box, None
 
     if already_peeled_suffix is not None:
@@ -459,30 +579,7 @@ def _split_glued_trailing_time(
         head_c = _region_fg_contrast(image_1x, head_probe)
         if head_c <= 20.0:
             return box, None
-        for k in (2, 1):
-            if len(parts) <= k:
-                continue
-            norm_raw_tail = _normalize_time_text(" ".join(parts[-k:]))
-            full_cand = _normalize_time_text(
-                f"{norm_raw_tail} {already_peeled_suffix}"
-            )
-            if not _wx_ax._TIME_LIKE_RE.match(full_cand):
-                continue
-            if _ASCII_WORD_RE.match(norm_raw_tail) and norm_raw_tail.lower() not in {
-                "yesterday",
-                "today",
-                "monday",
-                "tuesday",
-                "wednesday",
-                "thursday",
-                "friday",
-                "saturday",
-                "sunday",
-            }:
-                continue
-            cand_title = " ".join(parts[:-k]).strip()
-            if not cand_title:
-                continue
+        for cand_title, norm_raw_tail, full_cand in candidates:
             tail_u = max(1.0, _visual_text_units(norm_raw_tail))
             probe_w = min(
                 32.0,
@@ -515,34 +612,7 @@ def _split_glued_trailing_time(
         return box, None
 
     best_choice: tuple[float, OCRTextBox, str] | None = None
-    for k in (3, 2, 1):
-        if len(parts) <= k:
-            continue
-        norm_raw_tail = _normalize_time_text(" ".join(parts[-k:]))
-        if not _wx_ax._TIME_LIKE_RE.match(norm_raw_tail):
-            continue
-        if _ASCII_WORD_RE.match(norm_raw_tail) and norm_raw_tail.lower() not in {
-            "yesterday",
-            "today",
-            "monday",
-            "tuesday",
-            "wednesday",
-            "thursday",
-            "friday",
-            "saturday",
-            "sunday",
-        }:
-            continue
-        if (
-            k >= 2
-            and _ASCII_WORD_RE.match(parts[-k])
-            and parts[-k].lower() in {"mon", "tue", "wed", "thu", "fri", "sat", "sun"}
-        ):
-            continue
-        cand_title = " ".join(parts[:-k]).strip()
-        if not cand_title:
-            continue
-
+    for cand_title, norm_raw_tail, full_cand in candidates:
         title_u = max(0.8, _visual_text_units(cand_title))
         tail_u = max(0.8, _visual_text_units(norm_raw_tail))
         title_pt_per_u = bright_span_w / title_u
@@ -572,7 +642,7 @@ def _split_glued_trailing_time(
             confidence=box.confidence,
         )
         if best_choice is None or ratio_err < best_choice[0]:
-            best_choice = (ratio_err, new_box, norm_raw_tail)
+            best_choice = (ratio_err, new_box, full_cand)
 
     if best_choice is not None:
         return best_choice[1], best_choice[2]
@@ -1892,6 +1962,7 @@ def extract_sidebar_chat_rows(
                 top_clipped=top_clipped,
                 raw_ocr_title=chat_name,
                 emoji_edges=edges,
+                is_non_chat_folder=is_sidebar_aggregator_name(chat_name),
             )
         )
         row_preview_boxes.append([])
@@ -2026,13 +2097,23 @@ def _pair_overlap_score(old: SidebarChatRow, new: SidebarChatRow) -> float:
             or SequenceMatcher(None, old.preview, new.preview).ratio() >= 0.85
         )
 
-    if old.chat_name == new.chat_name:
+    old_fold = _script_compact_fold(old.chat_name)
+    new_fold = _script_compact_fold(new.chat_name)
+    old_base, old_org, _ = split_wecom_org_suffix(old.chat_name)
+    new_base, new_org, _ = split_wecom_org_suffix(new.chat_name)
+    same_wecom_fold = (
+        old_org is not None
+        and new_org is not None
+        and _script_compact_fold(old_base) == _script_compact_fold(new_base)
+        and _script_compact_fold(old_org) == _script_compact_fold(new_org)
+    )
+    if old.chat_name == new.chat_name or (old_fold and old_fold == new_fold) or same_wecom_fold:
         score = 3.0
     else:
-        ratio = SequenceMatcher(
-            None, old.chat_name.casefold(), new.chat_name.casefold()
-        ).ratio()
-        if min(len(old.chat_name), len(new.chat_name)) >= 5 and ratio >= 0.86:
+        lhs = old_fold or old.chat_name.casefold()
+        rhs = new_fold or new.chat_name.casefold()
+        ratio = SequenceMatcher(None, lhs, rhs).ratio()
+        if min(len(lhs), len(rhs)) >= 5 and ratio >= 0.86:
             score = 2.0
         elif ratio >= 0.65 and (same_time or same_preview):
             score = 1.6
@@ -2187,12 +2268,30 @@ def inspect_recent_chats(
     scrolls the sidebar downward and reliably rewinds it back to the top in `finally`.
     """
     pid, snapshot, layout = _wx_ax.get_or_capture_main_window(post_activate_sleep=0.08)
+    sb = layout.sidebar_list
+    if sb.width >= 110.0 and hasattr(_wx_ax, "ensure_sidebar_root_view"):
+        prev_snap = snapshot
+        snapshot, layout = _wx_ax.ensure_sidebar_root_view(pid, snapshot, layout)
+        sb = layout.sidebar_list
+        if snapshot is not prev_snap and sb.width < 110.0:
+            current_chat = (
+                _wx_ax.extract_chat_title_from_header(snapshot, layout.chat_header)
+                if layout.chat_header is not None
+                else None
+            )
+            return {
+                "current_chat": current_chat,
+                "sidebar_collapsed": True,
+                "recent_chats": [],
+                "returned_count": 0,
+                "scanned_count": 0,
+                "has_more": False,
+            }
     current_chat = (
         _wx_ax.extract_chat_title_from_header(snapshot, layout.chat_header)
         if layout.chat_header is not None
         else None
     )
-    sb = layout.sidebar_list
     if sb.width < 110.0:
         return {
             "current_chat": current_chat,
@@ -2209,7 +2308,9 @@ def inspect_recent_chats(
         rows0[-1].bottom_clipped = False
 
     default_single_frame = limit is None and not unread_only
-    complete0 = [r for r in rows0 if not r.bottom_clipped]
+    complete0 = [
+        r for r in rows0 if not r.bottom_clipped and not r.is_non_chat_folder
+    ]
     complete_unread0 = [r for r in complete0 if r.unread]
 
     need_scroll = True
@@ -2292,7 +2393,11 @@ def inspect_recent_chats(
 
             while scrolled_steps < eff_max_scrolls and sb.width >= 110.0:
                 check_cancelled()
-                comp = [r for r in accumulated if not r.bottom_clipped]
+                comp = [
+                    r
+                    for r in accumulated
+                    if not r.bottom_clipped and not r.is_non_chat_folder
+                ]
                 report_progress(
                     float(scrolled_steps),
                     float(eff_max_scrolls),
@@ -2416,10 +2521,13 @@ def inspect_recent_chats(
                         _wx_ax.invalidate_main_window_cache()
                 sidebar_ctx.__exit__(None, None, None)
 
+    chat_accumulated = [r for r in accumulated if not r.is_non_chat_folder]
     if default_single_frame or exhausted:
-        usable = accumulated
+        usable = chat_accumulated
     else:
-        usable = [r for r in accumulated if not r.bottom_clipped] or accumulated
+        usable = (
+            [r for r in chat_accumulated if not r.bottom_clipped] or chat_accumulated
+        )
 
     # Normalize unambiguous emoji-OCR noise on display titles after cross-frame stitching,
     # keeping raw titles untouched if >=2 distinct rows in `usable` would collide.

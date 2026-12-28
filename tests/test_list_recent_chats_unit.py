@@ -1476,3 +1476,191 @@ def test_real_apple_vision_cgimage_cropped_sidebar_and_batched_badge_digits() ->
     ]
 
 
+def test_glued_nonspace_dot_ellipsis_cjk_and_green_selected_timestamps() -> None:
+    from PIL import ImageFont
+
+    font_path = "/System/Library/Fonts/STHeiti Medium.ttc"
+    f_title_2x = ImageFont.truetype(font_path, 26)
+    f_sub_2x = ImageFont.truetype(font_path, 21)
+
+    img_2x = Image.new("RGB", (1200, 680), (38, 38, 40))
+    draw = ImageDraw.Draw(img_2x)
+    cases = [
+        ("UIUC 二手.", "Yesterday 08:56", 56, "UIUC 二手.Yesterday 08:56", False),
+        ("cuda自制大模型推..", "12/20", 124, "cuda自制大模型推..12/20", False),
+        ("项目交流群", "14:20", 192, "项目交流群14:20", True),
+    ]
+    boxes: list[OCRTextBox] = []
+    for title_s, tm_s, y_pt, full_s, green_sel in cases:
+        if green_sel:
+            draw.rectangle(
+                (60 * 2, (y_pt - 14) * 2, 300 * 2, (y_pt + 42) * 2),
+                fill=(22, 172, 113),
+            )
+            t_fill, m_fill = (255, 255, 255), (185, 230, 212)
+        else:
+            t_fill, m_fill = (232, 232, 236), (124, 124, 128)
+        draw.text((118 * 2, y_pt * 2), title_s, fill=t_fill, font=f_title_2x)
+        tb_tm = draw.textbbox((0, 0), tm_s, font=f_sub_2x)
+        draw.text(
+            (288 * 2 - (tb_tm[2] - tb_tm[0]), (y_pt + 2) * 2),
+            tm_s,
+            fill=m_fill,
+            font=f_sub_2x,
+        )
+        boxes.append(OCRTextBox(full_s, Rect(116.0, float(y_pt - 1), 174.0, 17.0), 0.98))
+
+    # All-bright version title `v1.12/20` must NOT be split into `v1.` + `12/20`.
+    draw.text((118 * 2, 260 * 2), "Release v1.12/20", fill=(232, 232, 236), font=f_title_2x)
+    boxes.append(OCRTextBox("Release v1.12/20", Rect(116.0, 259.0, 174.0, 17.0), 0.98))
+
+    img_1x = img_2x.resize((600, 340), Image.Resampling.BILINEAR)
+    rows = lrc_mod.extract_sidebar_chat_rows(
+        make_snapshot(img_1x),
+        Rect(60.0, 20.0, 240.0, 310.0),
+        ocr_fn=lambda _s, _r: boxes,
+    )
+    assert [(r.chat_name, r.time) for r in rows] == [
+        ("UIUC 二手.", "Yesterday 08:56"),
+        ("cuda自制大模型推..", "12/20"),
+        ("项目交流群", "14:20"),
+        ("Release v1.12/20", None),
+    ]
+
+
+def test_sidebar_subview_auto_recovery_and_folder_aggregator_filtering(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Pixel gate returns False on normal search-pill window (Dark & Light) and blank canvas:
+    dark_root = make_dark_wechat_window(900, 620)
+    sb_bar = Rect(60.0, 0.0, 240.0, 52.0)
+    assert not wx_ax._sidebar_search_bar_needs_subview_ocr(dark_root, sb_bar)
+
+    light_root = _make_light_sidebar_window(900, 620)
+    _paint_rect(light_root, Rect(74.0, 14.0, 174.0, 26.0), (252, 252, 252))
+    assert not wx_ax._sidebar_search_bar_needs_subview_ocr(light_root, sb_bar)
+
+    # 2. Sub-view header (`< Minimized Groups`) in Dark & Light Mode triggers detection & passive `<` exit:
+    dark_sub = Image.new("RGB", (900, 620), (38, 38, 40))
+    paint_text_box(dark_sub, Rect(74.0, 17.0, 132.0, 18.0), (230, 230, 234))
+    assert wx_ax._sidebar_search_bar_needs_subview_ocr(dark_sub, sb_bar) is True
+
+    sub_snap = make_snapshot(dark_sub, window_id=88, x=100.0, y=100.0)
+    root_img = make_dark_wechat_window(900, 620)
+    for ry in (76.0, 142.0, 208.0, 274.0, 340.0):
+        paint_text_box(root_img, Rect(116.0, ry, 110.0, 16.0), (232, 232, 236))
+    root_snap = make_snapshot(root_img, window_id=88, x=100.0, y=100.0)
+    lay = wx_ax.detect_main_window_layout(root_img)
+
+    state = {"in_subview": True, "clicks": []}
+
+    def fake_get_main(*_a, **_kw):
+        return (555, sub_snap if state["in_subview"] else root_snap, lay)
+
+    def fake_click(sx: float, sy: float) -> None:
+        state["clicks"].append((sx, sy))
+        if 160.0 <= sx <= 210.0 and 110.0 <= sy <= 145.0:
+            state["in_subview"] = False
+
+    def fake_ocr(snap_arg: WindowSnapshot, region: Rect | None = None, **_kw):
+        if snap_arg is sub_snap and region == sb_bar:
+            return [
+                OCRTextBox("<", Rect(72.0, 17.0, 12.0, 18.0), 0.99),
+                OCRTextBox("Minimized Groups", Rect(92.0, 17.0, 124.0, 18.0), 0.99),
+            ]
+        return [
+            OCRTextBox("Alice", Rect(116.0, 76.0, 60.0, 16.0), 0.99),
+            OCRTextBox("Minimized Groups", Rect(116.0, 142.0, 124.0, 16.0), 0.99),
+            OCRTextBox("Official Ac...", Rect(116.0, 208.0, 124.0, 16.0), 0.99),
+            OCRTextBox("Service Ac...", Rect(116.0, 274.0, 124.0, 16.0), 0.99),
+            OCRTextBox("订阅号消息", Rect(116.0, 340.0, 90.0, 16.0), 0.99),
+        ]
+
+    monkeypatch.setattr(wx_ax.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(lrc_mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(wx_ax, "get_or_capture_main_window", fake_get_main)
+    monkeypatch.setattr(wx_ax, "click_screen_point", fake_click)
+    monkeypatch.setattr(wx_ax, "ocr_region", fake_ocr)
+    monkeypatch.setattr(wx_ax, "extract_chat_title_from_header", lambda *_a: "Alice")
+
+    res = lrc_mod.inspect_recent_chats()
+    assert state["in_subview"] is False
+    assert len(state["clicks"]) == 1
+    assert [r["chat_name"] for r in res["recent_chats"]] == ["Alice", "订阅号消息"]
+    assert res["returned_count"] == 2
+    assert res["scanned_count"] == 2
+
+    # 3. Cross-frame CJK / shinjitai drift (`饭团福…@饭団外卖` vs `饭团福…@饭团外卖`) stitches without duplicating:
+    r_old = lrc_mod.SidebarChatRow(
+        chat_name="饭团福…@饭団外卖",
+        title_rect=Rect(116.0, 320.0, 140.0, 16.0),
+        screen_target=wx_ax.ScreenTarget(186.0, 328.0, Rect(116.0, 320.0, 140.0, 16.0), "饭团福…@饭団外卖"),
+        time="12:30",
+        preview="优惠券",
+    )
+    r_new = lrc_mod.SidebarChatRow(
+        chat_name="饭团福…@饭团外卖",
+        title_rect=Rect(116.0, 120.0, 140.0, 16.0),
+        screen_target=wx_ax.ScreenTarget(186.0, 128.0, Rect(116.0, 120.0, 140.0, 16.0), "饭团福…@饭团外卖"),
+        time="12:30",
+        preview="优惠券",
+    )
+    assert lrc_mod._pair_overlap_score(r_old, r_new) >= 4.5
+
+    # 4. Vision OCR sub-view chevron/title variants (`く`, flipped `>`, `@1x` `折群聊`, elided header)
+    #    and guarded SLPS focus retry on the 2nd `ensure_sidebar_root_view` attempt:
+    for sub_boxes, exp_sub_title in (
+        (
+            [OCRTextBox("く Minimized Groups", Rect(72.0, 17.0, 138.0, 18.0), 0.96)],
+            "Minimized Groups",
+        ),
+        (
+            [
+                OCRTextBox(">", Rect(71.0, 17.0, 11.0, 18.0), 0.92),
+                OCRTextBox("Minimized Groups", Rect(86.0, 17.0, 124.0, 18.0), 0.98),
+            ],
+            "Minimized Groups",
+        ),
+        (
+            [OCRTextBox("〈折群聊", Rect(72.0, 17.0, 74.0, 18.0), 0.93)],
+            "折群聊",
+        ),
+        (
+            [OCRTextBox("＜ Minimized Gro...", Rect(72.0, 17.0, 112.0, 18.0), 0.95)],
+            "Minimized Gro...",
+        ),
+        (
+            [OCRTextBox("＜折叠的群⋯", Rect(72.0, 17.0, 88.0, 18.0), 0.95)],
+            "折叠的群⋯",
+        ),
+    ):
+        det_sub = wx_ax.detect_sidebar_subview(
+            sub_snap, sb_bar, ocr_fn=lambda _s, _r, b=sub_boxes: b
+        )
+        assert det_sub is not None and det_sub[0] == exp_sub_title
+
+    import wechat_mcp.wechat_input as wx_in
+
+    slps_retry_state = {"clicks": 0, "intents": []}
+
+    def fake_get_main_retry(*_a, **_kw):
+        in_sub = slps_retry_state["clicks"] < 2
+        return (777, sub_snap if in_sub else root_snap, lay)
+
+    def fake_click_retry(_sx: float, _sy: float) -> None:
+        slps_retry_state["clicks"] += 1
+        slps_retry_state["intents"].append(
+            getattr(wx_in._INPUT_STATE, "click_intent", "focus")
+        )
+
+    monkeypatch.setattr(wx_ax, "get_or_capture_main_window", fake_get_main_retry)
+    monkeypatch.setattr(wx_ax, "click_screen_point", fake_click_retry)
+    monkeypatch.setattr(wx_ax, "is_live_wechat_pid", lambda _p: True)
+    monkeypatch.setattr(wx_ax, "_has_wechat_layer_overlay_at", lambda *_a, **_kw: False)
+    out_snap, _ = wx_ax.ensure_sidebar_root_view(777, sub_snap, lay)
+    assert out_snap is root_snap
+    assert slps_retry_state["intents"] == ["plain", "focus"]
+
+
+
+

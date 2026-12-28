@@ -52,20 +52,32 @@ from .chat_title_utils import (
     EMOJI_CLUSTER_RE as _EMOJI_CLUSTER_RE,
     EMOJI_GROUP_RE as _EMOJI_GROUP_RE,
     EmojiEdgeFlags,
+    SIDEBAR_SUBVIEW_FOLDER_NAMES,
+    _script_compact_fold,
     build_search_queries_for_chat_name,
     canonicalize_chat_title,
     detect_title_edge_emoji_pixels,
     emoji_stem_collision_key,
+    format_non_chat_folder_error,
     has_meaningful_elided_prefix,
+    is_meaningful_elided_title,
+    is_sidebar_aggregator_name,
+    is_sidebar_subview_folder_name,
+    matches_cjk_ocr_drift,
+    matches_corrupted_elided_interior_emoji,
     matches_elided_chat_prefix,
     matches_emoji_ocr_chat_title,
+    matches_emoji_ocr_chat_title_detail,
     matches_emoji_ocr_noise_stem,
     normalize_chat_title as _normalize_chat_title,
+    normalize_cjk_script,
     split_elided_chat_prefix,
+    split_elided_chat_title,
     split_emoji_ocr_noise,
 )
 from . import wechat_vision as _wx_vis
 from .logging_config import logger
+from .operation_monitor import uninterruptible_cleanup
 from .wechat_errors import WeChatOperationError, find_wechat_operation_error
 from .wechat_input import (
     _get_live_frontmost_pid,
@@ -457,19 +469,31 @@ def matches_menu_label(text: str, labels: frozenset[str]) -> bool:
     return bool(stripped_icon) and stripped_icon.casefold() in labels
 
 
+_CJK_OR_AT_ADJ_SPACE_RE = re.compile(
+    r"(?:(?<=[^\x00-\x7f])|(?<=@))\s+|\s+(?=[^\x00-\x7f]|@)"
+)
+
+
+def _fold_cjk_or_at_spaces(text: str) -> str:
+    return _CJK_OR_AT_ADJ_SPACE_RE.sub("", normalize_cjk_script(text)).casefold()
+
+
 def is_same_chat_name(
     current_title: str | None,
     target_name: str,
     *,
     allow_file_transfer_alias: bool = True,
     current_edges: EmojiEdgeFlags | None = None,
+    allow_cjk_drift: bool = False,
+    allow_current_elided: bool = False,
+    allow_cross_lookalike_peel: bool = False,
 ) -> bool:
     """
-    Return True when `current_title` matches `target_name` case-insensitively
-    (optionally treating `'File Transfer'` and `'文件传输助手'` as equivalent,
-    tolerating Vision OCR approximations/noise of color emoji runs, and matching
-    a full open header `current_title` when `target_name` is an ellipsis-truncated
-    sidebar title `'prefix…'` of >=4 CJK / >=6 compact chars).
+    Return True when `current_title` matches `target_name` case- and CJK-script-insensitively
+    (optionally treating `'File Transfer'` and `'文件传输助手'` as equivalent, tolerating
+    Vision OCR approximations/noise of color emoji runs, matching a full open header
+    `current_title` against an elided sidebar `target_name`, and—when opted in for header/window
+    verification—tolerating 1-char non-discriminator CJK OCR drift and narrow elided headers).
     """
     if current_title is None:
         return False
@@ -481,14 +505,45 @@ def is_same_chat_name(
     tgt_fold = tgt_clean.casefold()
     if cur_fold == tgt_fold:
         return True
+    _, cur_elided, _ = split_elided_chat_title(cur_clean)
+    tgt_pref, tgt_elided, tgt_org = split_elided_chat_title(tgt_clean)
+    if not cur_elided and not tgt_elided:
+        if _fold_cjk_or_at_spaces(cur_clean) == _fold_cjk_or_at_spaces(tgt_clean):
+            return True
     if matches_emoji_ocr_chat_title(cur_clean, tgt_clean) or matches_emoji_ocr_chat_title(
         tgt_clean, cur_clean
     ):
         return True
-    if matches_emoji_ocr_noise_stem(cur_clean, tgt_clean, cand_edges=current_edges):
+    if matches_emoji_ocr_noise_stem(
+        cur_clean,
+        tgt_clean,
+        cand_edges=current_edges,
+        allow_cross_lookalike_peel=allow_cross_lookalike_peel,
+    ):
         return True
-    tgt_pref, tgt_elided = split_elided_chat_prefix(tgt_clean)
-    if tgt_elided and matches_elided_chat_prefix(cur_clean, tgt_pref):
+    if allow_cjk_drift and not cur_elided and not tgt_elided and matches_cjk_ocr_drift(
+        cur_clean, tgt_clean, is_prefix=False, max_diffs=2
+    ):
+        return True
+    eff_cjk_diffs = 2 if allow_cjk_drift else 1
+    if tgt_elided and matches_elided_chat_prefix(
+        cur_clean,
+        tgt_pref,
+        full_edges=current_edges,
+        elided_org=tgt_org,
+        max_cjk_diffs=eff_cjk_diffs,
+    ):
+        return True
+    if matches_corrupted_elided_interior_emoji(
+        cur_clean, tgt_clean, full_edges=current_edges
+    ):
+        return True
+    if allow_current_elided and cur_elided and _row_matches_elided_request(
+        cur_clean,
+        tgt_clean,
+        row_edges=current_edges,
+        max_cjk_diffs=eff_cjk_diffs,
+    ):
         return True
     return (
         allow_file_transfer_alias
@@ -750,18 +805,27 @@ def _matches_opened_chat_header(
         return False
     for cur in candidates:
         cur_norm = _normalize_chat_title(cur) or cur
-        _, cur_elided = split_elided_chat_prefix(cur_norm)
-        cur_compact = re.sub(r"\s+", "", cur_norm).casefold()
+        _, cur_elided, _ = split_elided_chat_title(cur_norm)
+        cur_compact = _script_compact_fold(cur_norm)
         for tgt in targets:
-            if is_same_chat_name(cur, tgt, current_edges=hdr_edges):
+            if is_same_chat_name(
+                cur,
+                tgt,
+                current_edges=hdr_edges,
+                allow_cjk_drift=True,
+                allow_current_elided=True,
+                allow_cross_lookalike_peel=True,
+            ):
                 return True
-            if _row_matches_elided_request(cur, tgt):
+            if _row_matches_elided_request(
+                cur, tgt, row_edges=hdr_edges, max_cjk_diffs=2
+            ):
                 return True
             tgt_norm = _normalize_chat_title(tgt) or tgt
             if _is_same_builtin_chat_alias(cur_norm, tgt_norm):
                 return True
-            _, tgt_elided = split_elided_chat_prefix(tgt_norm)
-            tgt_compact = re.sub(r"\s+", "", tgt_norm).casefold()
+            _, tgt_elided, _ = split_elided_chat_title(tgt_norm)
+            tgt_compact = _script_compact_fold(tgt_norm)
             if (
                 not cur_elided
                 and not tgt_elided
@@ -1297,13 +1361,22 @@ def can_reuse_open_chat(
     without bypassing sibling-group disambiguation in the visible sidebar.
     """
     cleaned = target_name.strip()
-    if not cleaned:
+    if not cleaned or is_sidebar_aggregator_name(cleaned):
         return (False, None)
+    _, req_is_elided, _ = split_elided_chat_title(cleaned)
     eff_get_cur = get_current_fn or get_current_chat_name
     if eff_get_cur is not _ORIG_GET_CURRENT_CHAT_NAME:
         cur = eff_get_cur()
-        if cur is not None and is_same_chat_name(
-            cur, cleaned, allow_file_transfer_alias=allow_file_transfer_alias
+        if (
+            cur is not None
+            and not is_sidebar_aggregator_name(cur)
+            and is_same_chat_name(
+                cur,
+                cleaned,
+                allow_file_transfer_alias=allow_file_transfer_alias,
+                allow_cjk_drift=req_is_elided,
+                allow_current_elided=False,
+            )
         ):
             return (True, canonicalize_chat_title(cur, requested_name=cleaned) or cur)
         return (False, cur)
@@ -1318,11 +1391,15 @@ def can_reuse_open_chat(
         return (False, None)
 
     eff_raw = raw_hdr or canon_hdr or ""
+    if is_sidebar_aggregator_name(eff_raw):
+        return (False, canon_hdr)
     matched = is_same_chat_name(
         eff_raw,
         cleaned,
         allow_file_transfer_alias=allow_file_transfer_alias,
         current_edges=hdr_edges,
+        allow_cjk_drift=req_is_elided,
+        allow_current_elided=False,
     ) or (
         canon_hdr is not None
         and is_same_chat_name(
@@ -1330,6 +1407,8 @@ def can_reuse_open_chat(
             cleaned,
             allow_file_transfer_alias=allow_file_transfer_alias,
             current_edges=hdr_edges,
+            allow_cjk_drift=req_is_elided,
+            allow_current_elided=False,
         )
     )
     if not matched:
@@ -1337,11 +1416,14 @@ def can_reuse_open_chat(
 
     norm_req = _normalize_chat_title(cleaned) or cleaned
     is_p1_exact = (
-        eff_raw.casefold() == norm_req.casefold()
-        or (
-            allow_file_transfer_alias
-            and eff_raw.casefold() in FILE_TRANSFER_NAMES
-            and norm_req.casefold() in FILE_TRANSFER_NAMES
+        not split_elided_chat_title(norm_req)[1]
+        and (
+            _fold_cjk_or_at_spaces(eff_raw) == _fold_cjk_or_at_spaces(norm_req)
+            or (
+                allow_file_transfer_alias
+                and eff_raw.casefold() in FILE_TRANSFER_NAMES
+                and norm_req.casefold() in FILE_TRANSFER_NAMES
+            )
         )
     )
     if not is_p1_exact and layout.sidebar_list.width >= 110.0:
@@ -1354,13 +1436,21 @@ def can_reuse_open_chat(
             sb_matches = [
                 r
                 for r in sb_rows
-                if is_same_chat_name(
-                    r.raw_ocr_title or r.chat_name,
-                    cleaned,
-                    allow_file_transfer_alias=allow_file_transfer_alias,
-                    current_edges=r.emoji_edges,
+                if not getattr(r, "is_non_chat_folder", False)
+                and (
+                    is_same_chat_name(
+                        r.raw_ocr_title or r.chat_name,
+                        cleaned,
+                        allow_file_transfer_alias=allow_file_transfer_alias,
+                        current_edges=r.emoji_edges,
+                        allow_cjk_drift=req_is_elided,
+                    )
+                    or _row_matches_elided_request(
+                        r.raw_ocr_title or r.chat_name,
+                        cleaned,
+                        row_edges=r.emoji_edges,
+                    )
                 )
-                or _row_matches_elided_request(r.raw_ocr_title or r.chat_name, cleaned)
             ]
             if len(sb_matches) >= 2:
                 return (False, canon_hdr)
@@ -1444,39 +1534,253 @@ def _cluster_and_merge_lines(
 
 def _elided_stem_key(title: str) -> str | None:
     """Return normalized compact prefix key when `title` ends with an ellipsis, else None."""
-    pref, is_el = split_elided_chat_prefix(_normalize_chat_title(title))
+    pref, is_el, org = split_elided_chat_title(_normalize_chat_title(title))
     if not is_el or not pref:
         return None
-    return re.sub(r"\s+", "", pref).casefold()
+    return _script_compact_fold(f"{pref}@{org}" if org else pref)
 
 
 def search_query_for_chat_name(chat_name: str) -> str:
     """Strip trailing narrow-column ellipsis before pasting `chat_name` into WeChat `Cmd+F`."""
     cleaned = chat_name.strip()
-    pref, is_el = split_elided_chat_prefix(cleaned)
-    if is_el and has_meaningful_elided_prefix(pref):
+    pref, is_el, org = split_elided_chat_title(cleaned)
+    if is_el and has_meaningful_elided_prefix(pref, wecom_org=org):
         return pref
     return cleaned
+
+
+_SUBVIEW_CHEVRON_PREFIX_RE = re.compile(r"^[<‹＜«〈《←⟨❮くㄑ>›＞»〉》\s]+")
+_SUBVIEW_OCR_DROPPED_ALIASES = frozenset({"折群聊", "折叠群", "收纳群组", "收纳群聊"})
+
+
+def _matches_subview_header_title(text: str) -> bool:
+    if is_sidebar_subview_folder_name(text):
+        return True
+    folded = _script_compact_fold(text)
+    if folded in _SUBVIEW_OCR_DROPPED_ALIASES:
+        return True
+    pref, is_el, _ = split_elided_chat_title(text)
+    if is_el and pref:
+        p_fold = _script_compact_fold(pref)
+        cjk_n = sum(1 for ch in p_fold if ord(ch) > 127)
+        if len(p_fold) >= 6 or cjk_n >= 3:
+            for folder_name in SIDEBAR_SUBVIEW_FOLDER_NAMES:
+                if _script_compact_fold(folder_name).startswith(p_fold):
+                    return True
+    return False
+
+
+def _sidebar_search_bar_needs_subview_ocr(
+    image_1x: Image.Image | None, sb_bar: Rect
+) -> bool:
+    """
+    Zero-OCR pixel gate returning True only when `sidebar_search_bar` lacks WeChat's
+    normal search pill fill band and carries primary header contrast (`< Minimized Groups`).
+    """
+    if image_1x is None or sb_bar.width < 110.0 or sb_bar.height < 24.0:
+        return False
+    w, h = image_1x.size
+    if w <= 0 or h <= 0:
+        return False
+    rgb = image_1x if image_1x.mode == "RGB" else image_1x.convert("RGB")
+    px = rgb.load()
+    if px is None:
+        return False
+
+    clamped = sb_bar.clamp(float(w), float(h))
+    if clamped.width < 110.0 or clamped.height < 24.0:
+        return False
+
+    corner_pts = (
+        (min(w - 1, max(0, int(clamped.x + 5))), min(h - 1, max(0, int(clamped.y + 5)))),
+        (
+            min(w - 1, max(0, int(clamped.x + 5))),
+            min(h - 1, max(0, int(clamped.bottom - 5))),
+        ),
+        (
+            min(w - 1, max(0, int(clamped.right - 5))),
+            min(h - 1, max(0, int(clamped.y + 5))),
+        ),
+    )
+    mrs = sorted(px[cx, cy][0] for cx, cy in corner_pts)
+    mgs = sorted(px[cx, cy][1] for cx, cy in corner_pts)
+    mbs = sorted(px[cx, cy][2] for cx, cy in corner_pts)
+    mr, mg, mb = mrs[1], mgs[1], mbs[1]
+
+    # Sample glyph-free upper and lower inner search-pill padding bands (`y ~ 17, 38`).
+    band_x0 = max(0, int(clamped.x + 18.0))
+    band_x1 = min(w, int(max(clamped.x + 36.0, clamped.right - 54.0)))
+    band_ys = (
+        min(h - 1, max(0, int(round(clamped.y + clamped.height * 0.33)))),
+        min(h - 1, max(0, int(round(clamped.y + clamped.height * 0.73)))),
+    )
+    pill_hits = 0
+    pill_total = 0
+    for by in band_ys:
+        for bx in range(band_x0, band_x1, 3):
+            pill_total += 1
+            r, g, b = px[bx, by]
+            d = max(abs(r - mr), abs(g - mg), abs(b - mb))
+            if 5 <= d <= 38:
+                pill_hits += 1
+    if pill_total >= 6 and (pill_hits / pill_total) >= 0.65:
+        return False
+
+    lx0 = max(0, int(clamped.x + 8.0))
+    lx1 = min(w, int(min(clamped.right - 12.0, clamped.x + 155.0)))
+    ly0 = max(0, int(clamped.y + 10.0))
+    ly1 = min(h, int(clamped.bottom - 10.0))
+    max_left_c = 0
+    for ly in range(ly0, ly1, 2):
+        for lx in range(lx0, lx1, 2):
+            r, g, b = px[lx, ly]
+            d = max(abs(r - mr), abs(g - mg), abs(b - mb))
+            if d > max_left_c:
+                max_left_c = d
+                if max_left_c >= 72:
+                    return True
+    return False
+
+
+def detect_sidebar_subview(
+    snapshot: WindowSnapshot,
+    sb_bar: Rect,
+    *,
+    ocr_fn: Callable[..., list[OCRTextBox]] | None = None,
+) -> tuple[str, tuple[float, float]] | None:
+    """
+    Detect when WeChat's left sidebar is trapped inside a sub-view such as
+    `< Minimized Groups` (`< 折叠的群聊`), returning `(folder_title, back_button_local_xy)`.
+    """
+    if not _sidebar_search_bar_needs_subview_ocr(snapshot.image_1x, sb_bar):
+        return None
+    eff_ocr = ocr_fn if ocr_fn is not None else ocr_region
+    boxes = [
+        b
+        for b in eff_ocr(snapshot, sb_bar)
+        if (
+            sb_bar.x - 2.0 <= b.rect.x
+            and b.rect.right <= sb_bar.right + 8.0
+            and sb_bar.y - 2.0 <= b.rect.center[1] <= sb_bar.bottom + 2.0
+        )
+    ]
+    if not boxes:
+        return None
+
+    chevron_boxes = [
+        b
+        for b in boxes
+        if b.rect.x <= sb_bar.x + 36.0
+        and b.rect.width <= 24.0
+        and bool(_SUBVIEW_CHEVRON_PREFIX_RE.fullmatch(b.text.strip()))
+    ]
+    merged = _cluster_and_merge_lines(boxes, cy_tolerance=8.0, max_gap=24.0)
+    for ln in (*merged, *boxes):
+        cleaned = _SUBVIEW_CHEVRON_PREFIX_RE.sub("", ln.text.strip()).strip()
+        if cleaned and _matches_subview_header_title(cleaned):
+            if chevron_boxes:
+                cb = min(chevron_boxes, key=lambda b: b.rect.x)
+                back_pt = cb.rect.center
+            else:
+                back_pt = (sb_bar.x + 18.0, ln.rect.center[1])
+            return (cleaned, back_pt)
+    return None
+
+
+def ensure_sidebar_root_view(
+    pid: int | None,
+    snapshot: WindowSnapshot,
+    layout: MainWindowLayout,
+) -> tuple[WindowSnapshot, MainWindowLayout]:
+    """
+    Return to WeChat's root chat list if the left sidebar is currently inside a
+    sub-view (`< Minimized Groups`), performing zero OCR and zero clicks otherwise.
+    """
+    sub = detect_sidebar_subview(snapshot, layout.sidebar_search_bar)
+    if sub is None:
+        return (snapshot, layout)
+
+    sub_name, back_local = sub
+    logger.info(
+        "Sidebar is inside sub-view %r; clicking '<' back button to restore root chat list",
+        sub_name,
+    )
+
+    def _click_back(
+        snap_cur: WindowSnapshot,
+        local_pt: tuple[float, float],
+        *,
+        with_slps_focus: bool = False,
+    ) -> None:
+        sx, sy = snap_cur.to_screen_point(local_pt[0], local_pt[1])
+        if (
+            with_slps_focus
+            and pid is not None
+            and snap_cur.window_id > 0
+            and is_live_wechat_pid(pid)
+            and not is_in_foreground_lease()
+            and not _has_wechat_layer_overlay_at(pid, sx, sy)
+        ):
+            invalidate_slps_focus(pid, snap_cur.window_id)
+            with target_window_context(pid, snap_cur.window_id):
+                click_screen_point(sx, sy)
+            time.sleep(0.14)
+            return
+        with passive_click_context():
+            if pid is not None and snap_cur.window_id > 0:
+                with target_window_context(pid, snap_cur.window_id):
+                    click_screen_point(sx, sy)
+            else:
+                click_screen_point(sx, sy)
+
+    _click_back(snapshot, back_local)
+    retried = False
+    latest_pair: list[tuple[WindowSnapshot, MainWindowLayout]] = [(snapshot, layout)]
+
+    def _exited() -> tuple[WindowSnapshot, MainWindowLayout] | None:
+        nonlocal retried
+        invalidate_main_window_cache()
+        try:
+            _, s_now, lay_now = get_or_capture_main_window()
+        except Exception:  # noqa: BLE001
+            return None
+        latest_pair[0] = (s_now, lay_now)
+        cur_sub = detect_sidebar_subview(s_now, lay_now.sidebar_search_bar)
+        if cur_sub is None:
+            return (s_now, lay_now)
+        if not retried:
+            retried = True
+            sb_now = lay_now.sidebar_search_bar
+            _click_back(
+                s_now, (sb_now.x + 18.0, sb_now.center[1]), with_slps_focus=True
+            )
+        return None
+
+    recovered = poll_until(_exited, timeout=0.85, interval=0.12, sleep_first=True)
+    invalidate_main_window_cache()
+    return recovered if recovered is not None else latest_pair[0]
 
 
 def _targets_from_sidebar_rows(rows: Sequence[Any]) -> dict[str, ScreenTarget]:
     """
     Build a `chat_name -> ScreenTarget` map from `extract_sidebar_chat_rows` while
-    excluding duplicate elided stems, duplicate normalized titles, or colliding P3
-    emoji stems that appear >=2 times on the same sidebar frame so sibling groups
-    never silently overwrite each other.
+    excluding non-chat folder rows, duplicate elided stems, duplicate normalized titles,
+    or colliding P3 emoji stems that appear >=2 times on the same sidebar frame so
+    sibling groups never silently overwrite each other.
     """
     elided_counts: dict[str, int] = {}
     exact_counts: dict[str, int] = {}
     p3_counts: dict[str, int] = {}
     for row in rows:
         raw_t = str(getattr(row, "raw_ocr_title", "") or row.chat_name)
+        if getattr(row, "is_non_chat_folder", False) or is_sidebar_aggregator_name(raw_t):
+            continue
         edges = getattr(row, "emoji_edges", EmojiEdgeFlags())
         ekey = _elided_stem_key(raw_t)
         if ekey is not None:
             elided_counts[ekey] = elided_counts.get(ekey, 0) + 1
         else:
-            nkey = (_normalize_chat_title(raw_t) or raw_t).strip().casefold()
+            nkey = _script_compact_fold(_normalize_chat_title(raw_t) or raw_t)
             if nkey:
                 exact_counts[nkey] = exact_counts.get(nkey, 0) + 1
             pkey = emoji_stem_collision_key(raw_t, edges=edges)
@@ -1486,13 +1790,15 @@ def _targets_from_sidebar_rows(rows: Sequence[Any]) -> dict[str, ScreenTarget]:
     results: dict[str, ScreenTarget] = {}
     for row in rows:
         raw_t = str(getattr(row, "raw_ocr_title", "") or row.chat_name)
+        if getattr(row, "is_non_chat_folder", False) or is_sidebar_aggregator_name(raw_t):
+            continue
         edges = getattr(row, "emoji_edges", EmojiEdgeFlags())
         ekey = _elided_stem_key(raw_t)
         if ekey is not None:
             if elided_counts.get(ekey, 0) > 1:
                 continue
         else:
-            nkey = (_normalize_chat_title(raw_t) or raw_t).strip().casefold()
+            nkey = _script_compact_fold(_normalize_chat_title(raw_t) or raw_t)
             if nkey and exact_counts.get(nkey, 0) > 1:
                 continue
             pkey = emoji_stem_collision_key(raw_t, edges=edges)
@@ -1531,7 +1837,8 @@ def extract_sidebar_chat_targets(
 
 def collect_chat_elements() -> dict[str, ScreenTarget]:
     """Collect visible chat targets from the left session list keyed by display name."""
-    _, snapshot, layout = get_or_capture_main_window()
+    pid, snapshot, layout = get_or_capture_main_window()
+    snapshot, layout = ensure_sidebar_root_view(pid, snapshot, layout)
     return extract_sidebar_chat_targets(snapshot, layout.sidebar_list)
 
 
@@ -1557,43 +1864,98 @@ def inspect_recent_chats(
     )
 
 
-def _row_matches_elided_request(row_title: str, requested_name: str) -> bool:
+def _row_matches_elided_request(
+    row_title: str,
+    requested_name: str,
+    *,
+    row_edges: EmojiEdgeFlags | None = None,
+    max_cjk_diffs: int = 1,
+) -> bool:
     """
-    Match a narrow-column elided WeChat row (`'<prefix>…'`) against `requested_name`
-    (full untruncated title, ellipsis-stripped prefix, or differently elided title).
+    Match a narrow-column elided WeChat row (`'<prefix>…'` or WeCom `'<prefix>…@Org'`)
+    against `requested_name` (full untruncated title, ellipsis-stripped prefix, or
+    differently elided title).
     """
-    norm_row = _normalize_chat_title(row_title)
-    norm_req = _normalize_chat_title(requested_name)
-    row_pref, row_elided = split_elided_chat_prefix(norm_row)
-    req_pref, req_elided = split_elided_chat_prefix(norm_req)
-    if row_elided and has_meaningful_elided_prefix(row_pref):
+    norm_row = _normalize_chat_title(row_title) or row_title.strip()
+    norm_req = _normalize_chat_title(requested_name) or requested_name.strip()
+    row_pref, row_elided, row_org = split_elided_chat_title(norm_row)
+    req_pref, req_elided, req_org = split_elided_chat_title(norm_req)
+    if row_elided and has_meaningful_elided_prefix(row_pref, wecom_org=row_org):
         if not req_elided:
-            if matches_elided_chat_prefix(norm_req, row_pref):
-                return True
-            if (
-                re.sub(r"\s+", "", row_pref).casefold()
-                == re.sub(r"\s+", "", norm_req).casefold()
+            if matches_elided_chat_prefix(
+                norm_req,
+                row_pref,
+                full_edges=row_edges,
+                elided_org=row_org,
+                max_cjk_diffs=max_cjk_diffs,
             ):
                 return True
-        elif has_meaningful_elided_prefix(req_pref):
-            return matches_elided_chat_prefix(
-                row_pref, req_pref
-            ) or matches_elided_chat_prefix(req_pref, row_pref)
-    elif req_elided and has_meaningful_elided_prefix(req_pref):
-        return matches_elided_chat_prefix(norm_row, req_pref)
+            if (
+                row_org is None
+                and _script_compact_fold(row_pref) == _script_compact_fold(norm_req)
+            ):
+                return True
+        elif has_meaningful_elided_prefix(req_pref, wecom_org=req_org):
+            if (
+                row_org is not None
+                and req_org is not None
+                and _script_compact_fold(row_org) != _script_compact_fold(req_org)
+                and not matches_cjk_ocr_drift(row_org, req_org, is_prefix=False)
+            ):
+                return False
+            return (
+                matches_elided_chat_prefix(
+                    row_pref,
+                    req_pref,
+                    full_edges=row_edges,
+                    max_cjk_diffs=max_cjk_diffs,
+                )
+                or matches_elided_chat_prefix(
+                    req_pref,
+                    row_pref,
+                    full_edges=row_edges,
+                    max_cjk_diffs=max_cjk_diffs,
+                )
+                or (
+                    row_org is not None
+                    and req_org is not None
+                    and _script_compact_fold(row_pref).startswith(
+                        _script_compact_fold(req_pref)
+                    )
+                )
+                or (
+                    row_org is not None
+                    and req_org is not None
+                    and _script_compact_fold(req_pref).startswith(
+                        _script_compact_fold(row_pref)
+                    )
+                )
+            )
+    elif req_elided and has_meaningful_elided_prefix(req_pref, wecom_org=req_org):
+        return matches_elided_chat_prefix(
+            norm_row,
+            req_pref,
+            full_edges=row_edges,
+            elided_org=req_org,
+            max_cjk_diffs=max_cjk_diffs,
+        )
+    elif not row_elided and not req_elided and matches_corrupted_elided_interior_emoji(
+        norm_row, norm_req, full_edges=row_edges
+    ):
+        return True
     return False
 
 
 def _same_elided_literal(title_a: str, title_b: str) -> bool:
-    """Return True when both titles carry trailing ellipsis with the same prefix."""
-    pref_a, el_a = split_elided_chat_prefix(_normalize_chat_title(title_a))
-    pref_b, el_b = split_elided_chat_prefix(_normalize_chat_title(title_b))
+    """Return True when both titles carry trailing ellipsis with the same prefix (and WeCom org)."""
+    pref_a, el_a, org_a = split_elided_chat_title(_normalize_chat_title(title_a))
+    pref_b, el_b, org_b = split_elided_chat_title(_normalize_chat_title(title_b))
     return (
         el_a
         and el_b
         and bool(pref_a)
-        and re.sub(r"\s+", "", pref_a).casefold()
-        == re.sub(r"\s+", "", pref_b).casefold()
+        and _script_compact_fold(pref_a) == _script_compact_fold(pref_b)
+        and _script_compact_fold(org_a or "") == _script_compact_fold(org_b or "")
     )
 
 
@@ -1602,30 +1964,30 @@ def find_chat_element_by_name(
     *,
     allow_elided: bool = True,
 ) -> ScreenTarget | None:
-    """Find a visible sidebar chat target matching chat_name (P1 exact/CI/alias, P2 compact/emoji, P3 unique emoji-OCR stem, P4 unique elided prefix)."""
+    """Find a visible sidebar chat target matching chat_name (P1 exact/CI/alias, P2 compact/emoji, P3 unique emoji-OCR/CJK-drift stem, P4 unique elided prefix)."""
     chat_elements = collect_chat_elements()
     cleaned = chat_name.strip()
-    if not cleaned:
+    if not cleaned or is_sidebar_aggregator_name(cleaned):
         return None
-    req_pref, req_elided = split_elided_chat_prefix(cleaned)
+    _, req_elided, _ = split_elided_chat_title(cleaned)
     if req_elided:
-        if not allow_elided and has_meaningful_elided_prefix(req_pref):
+        if not allow_elided and is_meaningful_elided_title(cleaned):
             return None
         elided_matches = [
             el
             for name, el in chat_elements.items()
             if _same_elided_literal(name, cleaned)
-            or _row_matches_elided_request(name, cleaned)
+            or _row_matches_elided_request(name, cleaned, row_edges=el.emoji_edges)
         ]
         return elided_matches[0] if len(elided_matches) == 1 else None
 
-    if chat_name in chat_elements and not split_elided_chat_prefix(chat_name)[1]:
+    if chat_name in chat_elements and not split_elided_chat_title(chat_name)[1]:
         return chat_elements[chat_name]
 
     lowered = {
         name.lower(): el
         for name, el in chat_elements.items()
-        if not split_elided_chat_prefix(name)[1]
+        if not split_elided_chat_title(name)[1]
     }
     target_low = cleaned.lower()
     if target_low in lowered:
@@ -1634,14 +1996,14 @@ def find_chat_element_by_name(
         for alias in FILE_TRANSFER_NAMES:
             if alias in lowered:
                 return lowered[alias]
-    target_compact = re.sub(r"\s+", "", target_low)
+    target_compact = _script_compact_fold(cleaned)
     if len(target_compact) >= 3:
         ws_hits = [
             el
             for name, el in chat_elements.items()
-            if not split_elided_chat_prefix(name)[1]
+            if not split_elided_chat_title(name)[1]
             and (
-                re.sub(r"\s+", "", name.strip().lower()) == target_compact
+                _script_compact_fold(name) == target_compact
                 or matches_emoji_ocr_chat_title(el.text or name, cleaned)
             )
         ]
@@ -1651,7 +2013,7 @@ def find_chat_element_by_name(
             p3_hits = [
                 el
                 for name, el in chat_elements.items()
-                if not split_elided_chat_prefix(name)[1]
+                if not split_elided_chat_title(name)[1]
                 and matches_emoji_ocr_noise_stem(
                     el.text or name, cleaned, cand_edges=el.emoji_edges
                 )
@@ -1663,7 +2025,9 @@ def find_chat_element_by_name(
             elided_hits = [
                 el
                 for name, el in chat_elements.items()
-                if _row_matches_elided_request(name, cleaned)
+                if _row_matches_elided_request(
+                    name, cleaned, row_edges=el.emoji_edges
+                )
             ]
             if len(elided_hits) == 1:
                 return elided_hits[0]
@@ -2159,6 +2523,11 @@ def focus_and_type_search(text: str) -> None:
     else:
         snap = capture_window(main_win)
         sb = detect_main_window_layout(snap.image_1x).sidebar_search_bar
+    if sb.width >= 110.0 and detect_sidebar_subview(snap, sb) is not None:
+        lay_cur = detect_main_window_layout(snap.image_1x)
+        snap, lay_cur = ensure_sidebar_root_view(pid, snap, lay_cur)
+        sb = lay_cur.sidebar_search_bar
+        main_win = find_main_wechat_window(pid)
     pill_x = (
         sb.center[0]
         if sb.width < 110.0
@@ -2539,62 +2908,75 @@ def _find_exact_match_in_entries_with_status(
     """
     target = contact_name.strip()
     target_lower = target.lower()
-    target_compact = re.sub(r"\s+", "", target_lower)
+    target_compact = _script_compact_fold(target)
     headers = _build_section_headers(entries)
 
     contact_exact = None
     contact_ci = None
-    contact_ws: list[ScreenTarget] = []
+    contact_ws_ev: list[ScreenTarget] = []
+    contact_ws_empty: list[ScreenTarget] = []
     contact_p3: list[ScreenTarget] = []
     contact_elided: list[ScreenTarget] = []
     most_used_exact = None
     most_used_ci = None
-    most_used_ws: list[ScreenTarget] = []
+    most_used_ws_ev: list[ScreenTarget] = []
+    most_used_ws_empty: list[ScreenTarget] = []
     most_used_p3: list[ScreenTarget] = []
     most_used_elided: list[ScreenTarget] = []
     group_exact = None
     group_ci = None
-    group_ws: list[ScreenTarget] = []
+    group_ws_ev: list[ScreenTarget] = []
+    group_ws_empty: list[ScreenTarget] = []
     group_p3: list[ScreenTarget] = []
     group_elided: list[ScreenTarget] = []
     feature_match = None
 
-    target_pref, target_is_elided = split_elided_chat_prefix(target)
-    target_meaningful_elided = target_is_elided and has_meaningful_elided_prefix(
-        target_pref
-    )
+    target_meaningful_elided = is_meaningful_elided_title(target)
 
     for entry in entries:
         if entry.is_header or entry.is_view_all:
             continue
         section = _classify_section(entry, headers, default_section=default_section)
         entry_clean = entry.text.strip()
-        if require_emoji_evidence:
-            _, l_n, t_n = split_emoji_ocr_noise(entry_clean)
-            if not (entry.emoji_edges.any_emoji or l_n or t_n):
-                continue
-        entry_pref, entry_is_elided = split_elided_chat_prefix(entry_clean)
-        either_elided = target_meaningful_elided or (
-            entry_is_elided and has_meaningful_elided_prefix(entry_pref)
+        _, l_n, t_n = split_emoji_ocr_noise(entry_clean)
+        either_elided = target_meaningful_elided or is_meaningful_elided_title(
+            entry_clean
         )
         is_exact = not either_elided and entry_clean == target
         is_ci = not either_elided and entry_clean.lower() == target_lower
-        is_ws = (
+        em_matched, em_nonempty = (
+            matches_emoji_ocr_chat_title_detail(entry_clean, target)
+            if (not either_elided and not is_ci)
+            else (False, False)
+        )
+        has_emoji_evidence = (
+            entry.emoji_edges.any_box_emoji or bool(l_n or t_n) or em_nonempty
+        )
+        if require_emoji_evidence and not has_emoji_evidence:
+            continue
+
+        is_compact_eq = (
             not either_elided
             and not is_ci
-            and (
-                (
-                    len(target_compact) >= 3
-                    and re.sub(r"\s+", "", entry_clean.lower()) == target_compact
-                )
-                or matches_emoji_ocr_chat_title(entry_clean, target)
-            )
+            and len(target_compact) >= 3
+            and _script_compact_fold(entry_clean) == target_compact
         )
+        is_ws_ev = not either_elided and not is_ci and (
+            is_compact_eq or (em_matched and has_emoji_evidence)
+        )
+        is_ws_empty = (
+            allow_fuzzy_stems
+            and not either_elided
+            and not is_ci
+            and not is_ws_ev
+            and em_matched
+        )
+        is_ws_any = is_ws_ev or (not either_elided and not is_ci and em_matched)
         is_p3 = (
             allow_fuzzy_stems
             and not either_elided
             and not is_ci
-            and not is_ws
+            and not is_ws_any
             and matches_emoji_ocr_noise_stem(
                 entry_clean, target, cand_edges=entry.emoji_edges
             )
@@ -2602,11 +2984,13 @@ def _find_exact_match_in_entries_with_status(
         is_elided = (
             allow_fuzzy_stems
             and not is_ci
-            and not is_ws
+            and not is_ws_any
             and not is_p3
             and (
                 _same_elided_literal(entry_clean, target)
-                or _row_matches_elided_request(entry_clean, target)
+                or _row_matches_elided_request(
+                    entry_clean, target, row_edges=entry.emoji_edges
+                )
             )
         )
         is_file_transfer_alias = (
@@ -2615,7 +2999,14 @@ def _find_exact_match_in_entries_with_status(
             and target_lower in FILE_TRANSFER_NAMES
             and entry_clean.lower() in FILE_TRANSFER_NAMES
         )
-        if not (is_ci or is_ws or is_p3 or is_elided or is_file_transfer_alias):
+        if not (
+            is_ci
+            or is_ws_ev
+            or is_ws_empty
+            or is_p3
+            or is_elided
+            or is_file_transfer_alias
+        ):
             continue
 
         if section == "Contacts":
@@ -2623,21 +3014,27 @@ def _find_exact_match_in_entries_with_status(
                 contact_exact = entry.element
             elif is_ci and contact_ci is None:
                 contact_ci = entry.element
-            elif is_ws:
-                contact_ws.append(entry.element)
+            elif is_ws_ev:
+                contact_ws_ev.append(entry.element)
+            elif is_ws_empty:
+                contact_ws_empty.append(entry.element)
             elif is_p3:
                 contact_p3.append(entry.element)
             elif is_elided:
                 contact_elided.append(entry.element)
             elif is_file_transfer_alias and feature_match is None:
                 feature_match = entry.element
-        elif section == "Most used" and (is_ci or is_ws or is_p3 or is_elided):
+        elif section == "Most used" and (
+            is_ci or is_ws_ev or is_ws_empty or is_p3 or is_elided
+        ):
             if is_exact and most_used_exact is None:
                 most_used_exact = entry.element
             elif is_ci and most_used_ci is None:
                 most_used_ci = entry.element
-            elif is_ws:
-                most_used_ws.append(entry.element)
+            elif is_ws_ev:
+                most_used_ws_ev.append(entry.element)
+            elif is_ws_empty:
+                most_used_ws_empty.append(entry.element)
             elif is_p3:
                 most_used_p3.append(entry.element)
             elif is_elided:
@@ -2647,8 +3044,10 @@ def _find_exact_match_in_entries_with_status(
                 group_exact = entry.element
             elif is_ci and group_ci is None:
                 group_ci = entry.element
-            elif is_ws:
-                group_ws.append(entry.element)
+            elif is_ws_ev:
+                group_ws_ev.append(entry.element)
+            elif is_ws_empty:
+                group_ws_empty.append(entry.element)
             elif is_p3:
                 group_p3.append(entry.element)
             elif is_elided:
@@ -2657,9 +3056,12 @@ def _find_exact_match_in_entries_with_status(
             if feature_match is None:
                 feature_match = entry.element
 
-    u_contact_ws = contact_ws[0] if len(contact_ws) == 1 else None
-    u_most_ws = most_used_ws[0] if len(most_used_ws) == 1 else None
-    u_group_ws = group_ws[0] if len(group_ws) == 1 else None
+    u_contact_ws_ev = contact_ws_ev[0] if len(contact_ws_ev) == 1 else None
+    u_most_ws_ev = most_used_ws_ev[0] if len(most_used_ws_ev) == 1 else None
+    u_group_ws_ev = group_ws_ev[0] if len(group_ws_ev) == 1 else None
+    u_contact_ws_empty = contact_ws_empty[0] if len(contact_ws_empty) == 1 else None
+    u_most_ws_empty = most_used_ws_empty[0] if len(most_used_ws_empty) == 1 else None
+    u_group_ws_empty = group_ws_empty[0] if len(group_ws_empty) == 1 else None
     u_contact_p3 = contact_p3[0] if len(contact_p3) == 1 else None
     u_most_p3 = most_used_p3[0] if len(most_used_p3) == 1 else None
     u_group_p3 = group_p3[0] if len(group_p3) == 1 else None
@@ -2671,130 +3073,171 @@ def _find_exact_match_in_entries_with_status(
         no_group_conflict = (
             group_exact is None
             and group_ci is None
-            and not group_ws
+            and not group_ws_ev
+            and not group_ws_empty
             and not group_p3
             and not group_elided
         )
-        p12 = (
-            contact_exact
-            or contact_ci
-            or u_contact_ws
-            or (
-                (most_used_exact or most_used_ci or u_most_ws)
-                if (allow_most_used_fallback and no_group_conflict)
-                else None
-            )
+        p1 = contact_exact or contact_ci or (
+            (most_used_exact or most_used_ci)
+            if (allow_most_used_fallback and no_group_conflict)
+            else None
         )
-        if p12 is not None:
-            return (p12, False)
-        if len(contact_ws) > 1 or len(contact_p3) > 1 or (
-            allow_most_used_fallback and no_group_conflict and len(most_used_p3) > 1
+        if p1 is not None:
+            return (p1, False)
+        if len(contact_ws_ev) > 1 or (
+            allow_most_used_fallback
+            and no_group_conflict
+            and len(most_used_ws_ev) > 1
         ):
             return (None, True)
-        p34 = (
-            u_contact_p3
-            or (
-                u_most_p3
-                if (
-                    allow_most_used_fallback
-                    and no_group_conflict
-                    and len(contact_p3) == 0
-                )
-                else None
-            )
-            or u_contact_elided
-            or (
-                u_most_elided
-                if (
-                    allow_most_used_fallback
-                    and no_group_conflict
-                    and len(contact_elided) == 0
-                )
-                else None
-            )
+        p2a = u_contact_ws_ev or (
+            u_most_ws_ev if (allow_most_used_fallback and no_group_conflict) else None
         )
-        return (p34, False)
+        if p2a is not None:
+            return (p2a, False)
+        if len(contact_ws_empty) > 1 or (
+            allow_most_used_fallback
+            and no_group_conflict
+            and len(most_used_ws_empty) > 1
+        ):
+            return (None, True)
+        p2b = u_contact_ws_empty or (
+            u_most_ws_empty
+            if (allow_most_used_fallback and no_group_conflict)
+            else None
+        )
+        if p2b is not None:
+            return (p2b, False)
+        if len(contact_p3) > 1 or (
+            allow_most_used_fallback
+            and no_group_conflict
+            and len(most_used_p3) > 1
+        ):
+            return (None, True)
+        p3_hit = u_contact_p3 or (
+            u_most_p3 if (allow_most_used_fallback and no_group_conflict) else None
+        )
+        if p3_hit is not None:
+            return (p3_hit, False)
+        if len(contact_elided) > 1 or (
+            allow_most_used_fallback
+            and no_group_conflict
+            and len(most_used_elided) > 1
+        ):
+            return (None, True)
+        el_hit = u_contact_elided or (
+            u_most_elided if (allow_most_used_fallback and no_group_conflict) else None
+        )
+        return (el_hit, False)
 
     if expected_kind == "group":
         no_contact_conflict = (
             contact_exact is None
             and contact_ci is None
-            and not contact_ws
+            and not contact_ws_ev
+            and not contact_ws_empty
             and not contact_p3
             and not contact_elided
         )
-        p12 = (
-            group_exact
-            or group_ci
-            or u_group_ws
-            or (
-                (most_used_exact or most_used_ci or u_most_ws)
-                if (allow_most_used_fallback and no_contact_conflict)
-                else None
-            )
+        p1 = group_exact or group_ci or (
+            (most_used_exact or most_used_ci)
+            if (allow_most_used_fallback and no_contact_conflict)
+            else None
         )
-        if p12 is not None:
-            return (p12, False)
-        if len(group_ws) > 1 or len(group_p3) > 1 or (
-            allow_most_used_fallback and no_contact_conflict and len(most_used_p3) > 1
+        if p1 is not None:
+            return (p1, False)
+        if len(group_ws_ev) > 1 or (
+            allow_most_used_fallback
+            and no_contact_conflict
+            and len(most_used_ws_ev) > 1
         ):
             return (None, True)
-        p34 = (
-            u_group_p3
-            or (
-                u_most_p3
-                if (
-                    allow_most_used_fallback
-                    and no_contact_conflict
-                    and len(group_p3) == 0
-                )
-                else None
-            )
-            or u_group_elided
-            or (
-                u_most_elided
-                if (
-                    allow_most_used_fallback
-                    and no_contact_conflict
-                    and len(group_elided) == 0
-                )
-                else None
-            )
+        p2a = u_group_ws_ev or (
+            u_most_ws_ev
+            if (allow_most_used_fallback and no_contact_conflict)
+            else None
         )
-        return (p34, False)
+        if p2a is not None:
+            return (p2a, False)
+        if len(group_ws_empty) > 1 or (
+            allow_most_used_fallback
+            and no_contact_conflict
+            and len(most_used_ws_empty) > 1
+        ):
+            return (None, True)
+        p2b = u_group_ws_empty or (
+            u_most_ws_empty
+            if (allow_most_used_fallback and no_contact_conflict)
+            else None
+        )
+        if p2b is not None:
+            return (p2b, False)
+        if len(group_p3) > 1 or (
+            allow_most_used_fallback
+            and no_contact_conflict
+            and len(most_used_p3) > 1
+        ):
+            return (None, True)
+        p3_hit = u_group_p3 or (
+            u_most_p3 if (allow_most_used_fallback and no_contact_conflict) else None
+        )
+        if p3_hit is not None:
+            return (p3_hit, False)
+        if len(group_elided) > 1 or (
+            allow_most_used_fallback
+            and no_contact_conflict
+            and len(most_used_elided) > 1
+        ):
+            return (None, True)
+        el_hit = u_group_elided or (
+            u_most_elided
+            if (allow_most_used_fallback and no_contact_conflict)
+            else None
+        )
+        return (el_hit, False)
 
-    p12_any = (
+    p1_any = (
         contact_exact
         or contact_ci
-        or u_contact_ws
         or most_used_exact
         or most_used_ci
-        or u_most_ws
         or group_exact
         or group_ci
-        or u_group_ws
         or feature_match
     )
-    if p12_any is not None:
-        return (p12_any, False)
+    if p1_any is not None:
+        return (p1_any, False)
+
+    ws_ev_ambig = (len(contact_ws_ev) + len(group_ws_ev)) > 1 or len(most_used_ws_ev) > 1
+    if ws_ev_ambig:
+        return (None, True)
+    p2a_any = u_contact_ws_ev or u_group_ws_ev or u_most_ws_ev
+    if p2a_any is not None:
+        return (p2a_any, False)
+
+    ws_empty_ambig = (len(contact_ws_empty) + len(group_ws_empty)) > 1 or len(
+        most_used_ws_empty
+    ) > 1
+    if ws_empty_ambig:
+        return (None, True)
+    p2b_any = u_contact_ws_empty or u_group_ws_empty or u_most_ws_empty
+    if p2b_any is not None:
+        return (p2b_any, False)
 
     p3_ambig = (len(contact_p3) + len(group_p3)) > 1 or len(most_used_p3) > 1
-    ws_ambig = (len(contact_ws) + len(group_ws)) > 1 or len(most_used_ws) > 1
-    if p3_ambig or ws_ambig:
+    if p3_ambig:
         return (None, True)
     p3_fallback = u_contact_p3 or u_group_p3 or u_most_p3
     if p3_fallback is not None:
         return (p3_fallback, False)
 
-    elided_fallback = (
-        None
-        if (
-            (len(contact_elided) + len(group_elided)) > 1
-            or len(most_used_elided) > 1
-        )
-        else (u_contact_elided or u_group_elided or u_most_elided)
-    )
-    return (elided_fallback, False)
+    elided_ambig = (len(contact_elided) + len(group_elided)) > 1 or len(
+        most_used_elided
+    ) > 1
+    if elided_ambig:
+        return (None, True)
+    return (u_contact_elided or u_group_elided or u_most_elided, False)
 
 
 def _find_exact_match_in_entries(
@@ -3107,8 +3550,8 @@ def _select_contact_from_search_results_ex(
     entries = _collect_search_entries(search_list)
     top_sec, bottom_sec = _resolve_frame_sections(entries, seen_sections, None)
     update_candidates(entries, top_sec)
-    # Try P1/P2 strict match immediately; defer P3/P4 if View All(...) can still reveal a 2nd sibling.
-    p12_el, _ = _find_exact_match_in_entries_with_status(
+    # Try P1/P2a strict match immediately; defer P2b/P3/P4 if View All(...) can still reveal a 2nd sibling.
+    p12_el, p12_amb = _find_exact_match_in_entries_with_status(
         entries,
         contact_name,
         default_section=top_sec,
@@ -3128,6 +3571,8 @@ def _select_contact_from_search_results_ex(
             },
             False,
         )
+    if p12_amb and not _has_unexpanded_view_all(entries, top_sec):
+        saw_ambiguous = True
 
     if not _has_unexpanded_view_all(entries, top_sec):
         p34_el, amb0 = _find_exact_match_in_entries_with_status(
@@ -3381,41 +3826,46 @@ def _match_scrollable_sidebar_target(
     or emoji-lookalike matches before falling back to a unique elided-prefix match.
     """
     cleaned = chat_name.strip()
-    if not cleaned:
+    if not cleaned or is_sidebar_aggregator_name(cleaned):
         return None
-    want_pref, want_ellipsis = split_elided_chat_prefix(cleaned)
+    _, want_ellipsis, _ = split_elided_chat_title(cleaned)
     if want_ellipsis:
-        if not allow_elided and has_meaningful_elided_prefix(want_pref):
+        if not allow_elided and is_meaningful_elided_title(cleaned):
             return None
         el_matches = [
             (title, el)
             for title, el in targets.items()
             if _same_elided_literal(title, cleaned)
-            or _row_matches_elided_request(title, cleaned)
+            or _row_matches_elided_request(title, cleaned, row_edges=el.emoji_edges)
         ]
         return el_matches[0] if len(el_matches) == 1 else None
 
-    if cleaned in targets and not split_elided_chat_prefix(cleaned)[1]:
+    if cleaned in targets and not split_elided_chat_title(cleaned)[1]:
         return cleaned, targets[cleaned]
 
     target_low = cleaned.casefold()
+    target_compact = _script_compact_fold(cleaned)
     emoji_hits: list[tuple[str, ScreenTarget]] = []
     p3_hits: list[tuple[str, ScreenTarget]] = []
     elided_hits: list[tuple[str, ScreenTarget]] = []
     for title, el in targets.items():
         t_low = title.strip().casefold()
-        if not split_elided_chat_prefix(title)[1]:
+        if not split_elided_chat_title(title)[1]:
             if t_low == target_low:
                 return title, el
             if target_low in FILE_TRANSFER_NAMES and t_low in FILE_TRANSFER_NAMES:
                 return title, el
-            if matches_emoji_ocr_chat_title(el.text or title, cleaned):
+            if len(target_compact) >= 3 and _script_compact_fold(title) == target_compact:
+                emoji_hits.append((title, el))
+            elif matches_emoji_ocr_chat_title(el.text or title, cleaned):
                 emoji_hits.append((title, el))
             elif allow_elided and matches_emoji_ocr_noise_stem(
                 el.text or title, cleaned, cand_edges=el.emoji_edges
             ):
                 p3_hits.append((title, el))
-        if allow_elided and _row_matches_elided_request(title, cleaned):
+        if allow_elided and _row_matches_elided_request(
+            title, cleaned, row_edges=el.emoji_edges
+        ):
             elided_hits.append((title, el))
     if len(emoji_hits) == 1:
         return emoji_hits[0]
@@ -3502,6 +3952,8 @@ def _click_and_verify_sidebar_target(
         last_chk_lay: MainWindowLayout | None = None
         saw_open_pane = False
 
+        _SUBVIEW_ABORT_SENTINEL = "__ABORT_SIDEBAR_SUBVIEW__"
+
         def _pane_ready() -> str | None:
             nonlocal retried_focus_click, last_seen_hdr, last_chk_snap, last_chk_lay, saw_open_pane
             _check_search_focus(target_ctx[0])
@@ -3512,6 +3964,10 @@ def _click_and_verify_sidebar_target(
                 return None
             last_chk_snap = s_chk
             last_chk_lay = lay_chk
+            if detect_sidebar_subview(s_chk, lay_chk.sidebar_search_bar) is not None:
+                with uninterruptible_cleanup():
+                    ensure_sidebar_root_view(target_ctx[0], s_chk, lay_chk)
+                return _SUBVIEW_ABORT_SENTINEL
             eff_hdr_rect = _effective_chat_header_rect(lay_chk)
             if eff_hdr_rect is not None:
                 canon_hdr, _, raw_hdr, hdr_edges = (
@@ -3576,9 +4032,12 @@ def _click_and_verify_sidebar_target(
                         invalidate_slps_focus(target_ctx[0], target_ctx[1])
                         with target_window_context(target_ctx[0], target_ctx[1]):
                             click_screen_point(retry_pt[0], retry_pt[1])
+                        time.sleep(0.16)
             return None
 
-        live_hdr = poll_until(_pane_ready, timeout=0.95, interval=0.14)
+        live_hdr = poll_until(_pane_ready, timeout=1.45, interval=0.14)
+        if live_hdr == _SUBVIEW_ABORT_SENTINEL:
+            return None
         if live_hdr:
             return {"chat_name": live_hdr}
         pane_changed = (
@@ -3617,22 +4076,73 @@ def _open_chat_via_background_sidebar_scroll(
     a recent conversation without invoking the `hidesOnDeactivate` `layer=3` global
     search popover, always rewinding the sidebar back to the top on exit.
     """
+    if is_sidebar_aggregator_name(chat_name):
+        return None
     pid, snapshot, layout = get_or_capture_main_window()
+    snapshot, layout = ensure_sidebar_root_view(pid, snapshot, layout)
     sb = layout.sidebar_list
     if sb.width < 110.0 or max_scrolls <= 0:
         return None
 
     from .list_recent_chats_utils import (
+        _detect_row_unread_badge,
         _is_sidebar_bottom_visible,
+        _measure_frame_avatars,
+        _pair_overlap_score,
         extract_sidebar_chat_rows,
     )
 
-    _, req_was_elided = split_elided_chat_prefix(chat_name.strip())
+    _, req_was_elided, _ = split_elided_chat_title(chat_name.strip())
+
+    def _is_fuzzy_sidebar_row(row: Any) -> bool:
+        raw_t = str(getattr(row, "raw_ocr_title", "") or row.chat_name)
+        if getattr(row, "is_non_chat_folder", False) or is_sidebar_aggregator_name(raw_t):
+            return False
+        edges = getattr(row, "emoji_edges", EmojiEdgeFlags())
+        return (
+            _same_elided_literal(raw_t, chat_name)
+            or _row_matches_elided_request(raw_t, chat_name, row_edges=edges)
+            or matches_emoji_ocr_noise_stem(raw_t, chat_name, cand_edges=edges)
+        )
+
+    def _row_is_unread_on_snapshot(
+        snap_f: WindowSnapshot, sb_f: Rect, rows_f: list[Any], cand_row: Any
+    ) -> bool:
+        if getattr(cand_row, "unread", False) or getattr(cand_row, "mentioned_me", False):
+            return True
+        if req_was_elided:
+            return False
+        try:
+            rgb = (
+                snap_f.image_1x
+                if snap_f.image_1x.mode == "RGB"
+                else snap_f.image_1x.convert("RGB")
+            )
+            px = rgb.load()
+            w_f, h_f = rgb.size
+            if px is None or w_f <= 0 or h_f <= 0:
+                return False
+            idx_r = rows_f.index(cand_row)
+            av_geoms = _measure_frame_avatars(px, w_f, h_f, sb_f, rows_f)
+            _detect_row_unread_badge(
+                snap_f,
+                px,
+                w_f,
+                h_f,
+                sb_f,
+                cand_row,
+                av_geoms[idx_r],
+                [],
+                ocr_region,
+                use_native_batch_ocr=True,
+            )
+            return bool(cand_row.unread)
+        except Exception:  # noqa: BLE001
+            return False
+
     rows0 = extract_sidebar_chat_rows(
         snapshot, sb, ocr_fn=ocr_region, detect_badges=True
     )
-    # This frame can differ from the caller's earlier visible-sidebar scan.
-    # Check it before calibration, bottom detection or stationary-frame skips.
     initial_hit = _match_scrollable_sidebar_target(
         _targets_from_sidebar_rows(rows0), chat_name, allow_elided=False
     )
@@ -3645,14 +4155,7 @@ def _open_chat_via_background_sidebar_scroll(
             pre_layout=layout,
             allow_elided=False,
         )
-    top_elided_rows = [
-        row
-        for row in rows0
-        if _row_matches_elided_request(row.raw_ocr_title or row.chat_name, chat_name)
-        or matches_emoji_ocr_noise_stem(
-            row.raw_ocr_title or row.chat_name, chat_name, cand_edges=row.emoji_edges
-        )
-    ]
+    top_elided_rows = [row for row in rows0 if _is_fuzzy_sidebar_row(row)]
     if _is_sidebar_bottom_visible(snapshot.image_1x, sb, rows0):
         if len(top_elided_rows) == 1 and (
             req_was_elided or not top_elided_rows[0].unread
@@ -3678,8 +4181,14 @@ def _open_chat_via_background_sidebar_scroll(
     }
     needs_rewind = False
     rewound_to_top = False
+    attempted_fuzzy_click = False
     saw_ambiguous_elided = len(top_elided_rows) > 1
-    tracked_elided_sy = (
+    matched_fuzzy: tuple[int, Any, bool] | None = (
+        (0, top_elided_rows[0], bool(top_elided_rows[0].unread))
+        if len(top_elided_rows) == 1
+        else None
+    )
+    tracked_elided_sy: float | None = (
         top_elided_rows[0].screen_target.screen_y
         if len(top_elided_rows) == 1
         else None
@@ -3750,29 +4259,105 @@ def _open_chat_via_background_sidebar_scroll(
                         allow_elided=False,
                     )
                 if not saw_ambiguous_elided:
-                    frame_elided = [
-                        row.screen_target
-                        for row in frame_rows
-                        if _row_matches_elided_request(
-                            row.raw_ocr_title or row.chat_name, chat_name
-                        )
-                        or matches_emoji_ocr_noise_stem(
-                            row.raw_ocr_title or row.chat_name,
-                            chat_name,
-                            cand_edges=row.emoji_edges,
-                        )
-                    ]
+                    frame_elided = [row for row in frame_rows if _is_fuzzy_sidebar_row(row)]
                     if len(frame_elided) > 1:
                         saw_ambiguous_elided = True
                     elif len(frame_elided) == 1:
-                        if tracked_elided_sy is None or (
-                            frame_elided[0].screen_y >= tracked_elided_sy - 8.0
+                        cur_row = frame_elided[0]
+                        cur_sy = cur_row.screen_target.screen_y
+                        if matched_fuzzy is None:
+                            is_unr = _row_is_unread_on_snapshot(
+                                snapshot, sb, frame_rows, cur_row
+                            )
+                            matched_fuzzy = (scrolled_steps, cur_row, is_unr)
+                            tracked_elided_sy = cur_sy
+                        elif (
+                            tracked_elided_sy is not None
+                            and 8.0 <= (tracked_elided_sy - cur_sy) <= step_px * 1.55
+                            and _pair_overlap_score(matched_fuzzy[1], cur_row) >= 1.5
                         ):
-                            saw_ambiguous_elided = True
+                            matched_fuzzy = (
+                                scrolled_steps,
+                                cur_row,
+                                matched_fuzzy[2],
+                            )
+                            tracked_elided_sy = cur_sy
                         else:
-                            tracked_elided_sy = frame_elided[0].screen_y
+                            saw_ambiguous_elided = True
                     else:
                         tracked_elided_sy = None
+                if _is_sidebar_bottom_visible(snapshot.image_1x, sb, frame_rows):
+                    break
+
+            if (
+                not saw_ambiguous_elided
+                and matched_fuzzy is not None
+                and matched_fuzzy[0] > 0
+                and (req_was_elided or not matched_fuzzy[2])
+                and sb.width >= 110.0
+            ):
+                attempted_fuzzy_click = True
+                found_step, found_row, _ = matched_fuzzy
+                if found_step == scrolled_steps:
+                    logger.info(
+                        "Using unique scrolled sidebar match %r for %r on step %d",
+                        found_row.chat_name,
+                        chat_name,
+                        found_step,
+                    )
+                    clicked = _click_and_verify_sidebar_target(
+                        found_row.screen_target,
+                        chat_name,
+                        (pid, snapshot.window_id),
+                        pre_snapshot=snapshot,
+                        pre_layout=layout,
+                        allow_elided=True,
+                    )
+                    if clicked is not None:
+                        return clicked
+                else:
+                    eff_up = upward_sign if upward_sign is not None else 1
+                    step_px_up = (
+                        max(60.0, sb.height * 0.45)
+                        if sb.height < 260.0
+                        else max(115.0, min(sb.height * 0.50, sb.height - 140.0))
+                    )
+                    up_lines = compute_scroll_lines(
+                        step_px_up, min_lines=3, max_lines=36
+                    )
+                    for _ in range(scrolled_steps - found_step + 2):
+                        post_scroll(
+                            snapshot.rect_to_screen_center(sb), eff_up * up_lines
+                        )
+                        time.sleep(0.16)
+                        main_win = find_main_wechat_window(pid)
+                        snapshot = capture_window(main_win)
+                        up_rows = extract_sidebar_chat_rows(
+                            snapshot, sb, ocr_fn=ocr_region, detect_badges=False
+                        )
+                        up_hits = [r for r in up_rows if _is_fuzzy_sidebar_row(r)]
+                        if len(up_hits) == 1:
+                            clicked = _click_and_verify_sidebar_target(
+                                up_hits[0].screen_target,
+                                chat_name,
+                                (pid, snapshot.window_id),
+                                pre_snapshot=snapshot,
+                                pre_layout=layout,
+                                allow_elided=True,
+                            )
+                            if clicked is not None:
+                                return clicked
+                            break
+                        if top_sig_0 and signatures_match(
+                            compute_region_signature(
+                                snapshot.image_1x,
+                                sb,
+                                grid_size=(48, 72),
+                                insets=(4, 4, 14, 4),
+                            ),
+                            top_sig_0,
+                        ):
+                            break
         finally:
             if needs_rewind and sb.width >= 110.0:
                 try:
@@ -3818,6 +4403,7 @@ def _open_chat_via_background_sidebar_scroll(
     if (
         len(top_elided_rows) == 1
         and not saw_ambiguous_elided
+        and not attempted_fuzzy_click
         and rewound_to_top
         and (req_was_elided or not top_elided_rows[0].unread)
     ):
@@ -3826,8 +4412,18 @@ def _open_chat_via_background_sidebar_scroll(
             top_elided_rows[0].chat_name,
             chat_name,
         )
+        fresh_top_target = top_elided_rows[0].screen_target
+        try:
+            top_rows_now = extract_sidebar_chat_rows(
+                snapshot, sb, ocr_fn=ocr_region, detect_badges=False
+            )
+            top_hits_now = [r for r in top_rows_now if _is_fuzzy_sidebar_row(r)]
+            if len(top_hits_now) == 1:
+                fresh_top_target = top_hits_now[0].screen_target
+        except Exception:  # noqa: BLE001
+            pass
         return _click_and_verify_sidebar_target(
-            top_elided_rows[0].screen_target,
+            fresh_top_target,
             chat_name,
             (pid, snapshot.window_id),
             pre_snapshot=snapshot,
@@ -3856,6 +4452,14 @@ def open_chat_for_contact(
         expected_kind,
         force_search,
     )
+    if is_sidebar_aggregator_name(chat_name):
+        err_code, err_msg = format_non_chat_folder_error(chat_name)
+        return {
+            "error": err_msg,
+            "error_code": err_code,
+            "chat_name": chat_name.strip(),
+            "candidates": {"contacts": [], "group_chats": []},
+        }
 
     can_scroll_sidebar = False
     if not force_search:
