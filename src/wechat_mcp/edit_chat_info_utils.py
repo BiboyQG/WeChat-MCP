@@ -1694,9 +1694,14 @@ def _open_target_chat_with_kind(
     chat_name: str, expected_kind: ChatKind
 ) -> tuple[int, str]:
     """Open `chat_name` (rejecting File Transfer upfront) and return `(pid, initial_title)`."""
+    from .chat_title_utils import format_non_chat_folder_error, is_sidebar_aggregator_name
+
     cleaned = chat_name.strip()
     if not cleaned:
         raise ChatInfoEditError("invalid_argument", "chat_name must be a non-empty string")
+    if is_sidebar_aggregator_name(cleaned):
+        err_code, err_msg = format_non_chat_folder_error(cleaned)
+        raise ChatInfoEditError(err_code, err_msg, {"chat_name": cleaned})
     if cleaned.casefold() in FILE_TRANSFER_NAMES:
         raise ChatInfoEditError(
             "unsupported_chat",
@@ -1717,7 +1722,7 @@ def _open_target_chat_with_kind(
         err_code = str(res.get("error_code") or "chat_not_found")
         err_msg = (
             str(res.get("error"))
-            if err_code == "ambiguous_chat_match"
+            if err_code != "chat_not_found"
             else (
                 f"No exact {expected_kind} match for {cleaned!r}. "
                 "Select an exact display name from `candidates` and retry."

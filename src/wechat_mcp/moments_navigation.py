@@ -1547,7 +1547,7 @@ def open_moments_session(
             err_code = str(open_res.get("error_code") or "chat_not_found")
             err_msg = (
                 str(open_res.get("error"))
-                if err_code == "ambiguous_chat_match"
+                if err_code != "chat_not_found"
                 else (
                     f"No exact contact match for {chat_name!r}. "
                     "Select an exact 1-on-1 contact name from `candidates` and retry."

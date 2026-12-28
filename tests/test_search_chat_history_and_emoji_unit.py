@@ -9,7 +9,7 @@ from unittest.mock import patch
 from PIL import Image, ImageDraw
 import pytest
 
-from conftest import make_dark_wechat_window, make_snapshot
+from conftest import make_dark_wechat_window, make_snapshot, paint_text_box
 from wechat_mcp import mcp_server
 import wechat_mcp.chat_history_dates as ch_dates
 import wechat_mcp.chat_title_utils as ct_utils
@@ -2780,6 +2780,568 @@ def test_issue47_coderev_round1_regressions() -> None:
         [_box("datex Search", Rect(60.0, 62.0, 104.0, 18.0))],
     ):
         assert sch_utils._detect_any_search_bar_chip(f1_snap, f_lay, sb_boxes=plain_q) is None
+
+
+def test_cjk_script_folding_and_one_char_drift_sibling_guards() -> None:
+    # 1:1 BMP length invariance — circled numbers, ellipses, trademarks, and katakana stay intact:
+    for sample in ("2026春招内推群①", "2026春招内推群②", "UC San Diego™", "饭团福…@饭団外卖", "グループ"):
+        norm = ct_utils.normalize_cjk_script(sample)
+        assert len(norm) == len(sample)
+    assert ct_utils.normalize_cjk_script("2026春招内推群①") != ct_utils.normalize_cjk_script(
+        "2026春招内推群1"
+    )
+    assert ct_utils.normalize_cjk_script("華夏香檳店客…") == "华夏香槟店客…"
+    assert ct_utils.normalize_cjk_script("饭团福…@饭団外卖") == "饭团福…@饭团外卖"
+    assert ct_utils.normalize_cjk_script("摺疊的群聊") == "折叠的群聊"
+    assert ct_utils.normalize_cjk_script("收納的群組") == "收纳的群组"
+
+    # Real cross-surface OCR drift (`華夏香檳店客…` vs `●華夏香横店客服四群＠` and `•華豆香檳店窖服四群®`):
+    assert ct_utils.matches_elided_chat_prefix("●華夏香横店客服四群＠", "華夏香檳店客")
+    assert wx_ax._row_matches_elided_request("●華夏香横店客服四群＠", "華夏香檳店客…")
+    assert wx_ax._matches_opened_chat_header(
+        "●華夏香横店客服四群＠", "华夏香横店客服四群", EmojiEdgeFlags(), "華夏香檳店客…"
+    )
+    assert wx_ax._matches_opened_chat_header(
+        "•華豆香檳店窖服四群®",
+        "華豆香檳店窖服四群",
+        EmojiEdgeFlags(lead_in_box=True, trail_in_box=True, trail_outside=True),
+        "華夏香檳店客…",
+    )
+    assert wx_ax._matches_opened_chat_header(
+        "DIY ILLINIX二",
+        "DIY ILLINIX二",
+        EmojiEdgeFlags(trail_in_box=True),
+        "DIY ILLINIA",
+    )
+    assert wx_ax._matches_opened_chat_header(
+        "灰猫钱庄6美金$RMB",
+        "灰猫钱庄6美金$RMB",
+        EmojiEdgeFlags(interior_emoji=True),
+        "灰猫钱庄百美金$.",
+    )
+
+    # Strict sibling protections — head/surname, tail, numerals, directions, seasons never cross-match:
+    assert not ct_utils.matches_cjk_ocr_drift("王老师科研交流群", "张老师科研交流群")
+    assert not ct_utils.matches_cjk_ocr_drift("计算机学院科研甲", "计算机学院科研乙")
+    assert not ct_utils.matches_cjk_ocr_drift("计算机学院交流一群", "计算机学院交流二群")
+    assert not ct_utils.matches_cjk_ocr_drift("计算机学院春季活动群", "计算机学院秋季活动群")
+    assert not ct_utils.matches_cjk_ocr_drift("Alice", "Alex")
+
+
+def test_wecom_elided_org_glued_ascii_inline_emoji_and_symbol_dot_matching() -> None:
+    # 1. WeCom `…@Org` splitting, query generation, and distinct-company separation:
+    assert ct_utils.split_elided_chat_title("饭团福…@饭団外卖") == ("饭团福", True, "饭団外卖")
+    assert ct_utils.split_elided_chat_title("FinNLP@ACL") == ("FinNLP@ACL", False, None)
+    assert ct_utils.is_meaningful_elided_title("饭团福…@饭団外卖")
+    assert wx_ax.search_query_for_chat_name("饭团福…@饭団外卖") == "饭团福"
+    assert wx_ax._elided_stem_key("饭团福…@饭団外卖") != wx_ax._elided_stem_key("饭团福…@美团外卖")
+    assert not wx_ax._same_elided_literal("饭团福…@饭団外卖", "饭团福…@美团外卖")
+    assert wx_ax._same_elided_literal("饭团福…@饭団外卖", "饭团福…@饭团外卖")
+    assert wx_ax._row_matches_elided_request("饭团福利五群@饭团外卖", "饭团福…@饭団外卖")
+    assert not wx_ax._row_matches_elided_request("饭团福利五群@美团外卖", "饭团福…@饭団外卖")
+    assert ("饭团福利官", False) in ct_utils.build_search_queries_for_chat_name(
+        "饭团福利官@饭团外卖"
+    )
+
+    # 2. Symmetric emoji-elided prefix (`♿FinNLP…` vs `BFinNLP@ACL` & `FinNLP@ACL`):
+    lead_edges = EmojiEdgeFlags(lead_in_box=True)
+    assert wx_ax._row_matches_elided_request("BFinNLP@ACL", "♿FinNLP…", row_edges=lead_edges)
+    assert wx_ax._row_matches_elided_request("FinNLP@ACL", "♿FinNLP…")
+
+    # 3. Glued ASCII lookalikes (`BFInNLP@ACL`, `DIY ILLINIA`) + mutual-strip & digit-stem guards:
+    trail_edges = EmojiEdgeFlags(trail_in_box=True)
+    assert ct_utils.matches_emoji_ocr_noise_stem(
+        "BFinNLP@ACL", "BFInNLP@ACL", cand_edges=lead_edges
+    )
+    assert ct_utils.matches_emoji_ocr_noise_stem(
+        "DIY ILLINI", "DIY ILLINIA", cand_edges=trail_edges
+    )
+    assert not ct_utils.matches_emoji_ocr_noise_stem(
+        "TEAM-USA", "TEAM-USB", cand_edges=trail_edges
+    )
+    assert not ct_utils._is_safe_glued_ascii_emoji_tail("项目讨论群1", "A")
+    assert not ct_utils._is_safe_glued_ascii_emoji_tail("Group", "A")
+    assert not ct_utils._is_safe_glued_ascii_emoji_lead("P", "roject Alpha")
+    assert not ct_utils._is_safe_glued_ascii_emoji_lead("2", "026春招群")
+
+    q_lead = ct_utils.build_search_queries_for_chat_name(
+        "BFInNLP@ACL", zero_candidates_on_first=True
+    )
+    assert ("FInNLP@ACL", True) in q_lead
+    q_tail = ct_utils.build_search_queries_for_chat_name(
+        "DIY ILLINIA", zero_candidates_on_first=True
+    )
+    assert ("DIY ILLINI", True) in q_tail
+
+    # 4. Symbol-dot cluster (`灰猫钱庄百美金$.`) and inline emoji bridge (`25回UIUCmaster...`):
+    q_sym = ct_utils.build_search_queries_for_chat_name("灰猫钱庄百美金$.")
+    assert ("灰猫钱庄百美金", True) in q_sym
+    assert ct_utils.matches_emoji_ocr_noise_stem(
+        "灰猫钱庄百美金", "灰猫钱庄百美金$.", cand_edges=EmojiEdgeFlags(trail_outside=True)
+    )
+
+    q_inline = ct_utils.build_search_queries_for_chat_name(
+        "25回UIUCmaster...", zero_candidates_on_first=True
+    )
+    assert q_inline[0] == ("25回UIUCmaster", False)
+    assert ("UIUCmaster", True) in q_inline
+    assert wx_ax._row_matches_elided_request(
+        "25 UIUCmaster新生群",
+        "25回UIUCmaster...",
+        row_edges=EmojiEdgeFlags(interior_emoji=True),
+    )
+
+    # 5. Dark-Mode `#07C160` anti-aliased search highlight pixels must NOT trigger `interior_emoji`:
+    dark_hl = Image.new("RGB", (260, 48), (38, 38, 40))
+    d_draw = ImageDraw.Draw(dark_hl)
+    d_draw.rectangle((100, 14, 130, 30), fill=(31, 74, 53))
+    hl_flags = ct_utils.detect_title_edge_emoji_pixels(
+        dark_hl, Rect(70.0, 12.0, 160.0, 20.0), col_min_x=60.0, col_max_x=245.0
+    )
+    assert not hl_flags.any_box_emoji
+
+    # Inline color emoji in the middle (`x + 31..37`, straddling `in_w=34`) sets `any_box_emoji=True`:
+    inline_im = Image.new("RGB", (260, 48), (38, 38, 40))
+    i_draw = ImageDraw.Draw(inline_im)
+    i_draw.rectangle((101, 14, 107, 30), fill=(238, 186, 38))
+    in_flags = ct_utils.detect_title_edge_emoji_pixels(
+        inline_im, Rect(70.0, 12.0, 160.0, 20.0), col_min_x=60.0, col_max_x=245.0
+    )
+    assert in_flags.any_box_emoji is True
+
+
+def test_search_selection_emoji_evidence_beats_plain_contact_and_flags_elided_ambiguity() -> None:
+    hdr_c = wx_ax.SearchEntry(
+        element=wx_ax.ScreenTarget(90.0, 90.0, Rect(80.0, 82.0, 90.0, 16.0), "Contacts"),
+        text="Contacts",
+        y=82.0,
+        is_header=True,
+    )
+    hdr_g = wx_ax.SearchEntry(
+        element=wx_ax.ScreenTarget(90.0, 170.0, Rect(80.0, 162.0, 90.0, 16.0), "Group Chats"),
+        text="Group Chats",
+        y=162.0,
+        is_header=True,
+    )
+    plain_contact_el = wx_ax.ScreenTarget(
+        150.0, 120.0, Rect(90.0, 110.0, 120.0, 20.0), "机器学习读书会"
+    )
+    emoji_group_edges = EmojiEdgeFlags(trail_outside=True)
+    emoji_group_el = wx_ax.ScreenTarget(
+        150.0,
+        200.0,
+        Rect(90.0, 190.0, 140.0, 20.0),
+        "机器学习读书会",
+        emoji_edges=emoji_group_edges,
+    )
+    entries = [
+        hdr_c,
+        wx_ax.SearchEntry(element=plain_contact_el, text="机器学习读书会", y=110.0),
+        hdr_g,
+        wx_ax.SearchEntry(
+            element=emoji_group_el,
+            text="机器学习读书会",
+            y=190.0,
+            emoji_edges=emoji_group_edges,
+        ),
+    ]
+
+    # Emoji-evidenced Group strictly wins over plain-text Contact (never picking Contact with 0 items!):
+    hit, amb = wx_ax._find_exact_match_in_entries_with_status(
+        entries, "机器学习读书会🎉🎊", allow_fuzzy_stems=True
+    )
+    assert hit is emoji_group_el and amb is False
+
+    # And when `allow_fuzzy_stems=False` (before expanding `Group Chats -> View All`), plain Contact is deferred:
+    only_plain_before_expand = [
+        hdr_c,
+        wx_ax.SearchEntry(element=plain_contact_el, text="机器学习读书会", y=110.0),
+        hdr_g,
+    ]
+    pre_hit, pre_amb = wx_ax._find_exact_match_in_entries_with_status(
+        only_plain_before_expand, "机器学习读书会🎉🎊", allow_fuzzy_stems=False
+    )
+    assert pre_hit is None and pre_amb is False
+
+    # Cross-section elided collision (`1 contact + 1 group` matching `机器学习读…`) returns `amb=True`:
+    elided_entries = [
+        hdr_c,
+        wx_ax.SearchEntry(
+            element=plain_contact_el, text="机器学习读书会张三", y=110.0
+        ),
+        hdr_g,
+        wx_ax.SearchEntry(
+            element=emoji_group_el, text="机器学习读书会2026群", y=190.0
+        ),
+    ]
+    el_hit, el_amb = wx_ax._find_exact_match_in_entries_with_status(
+        elided_entries, "机器学习读书…", allow_fuzzy_stems=True
+    )
+    assert el_hit is None and el_amb is True
+
+
+def test_background_sidebar_scroll_clicks_scrolled_elided_row_and_can_reuse_open_chat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bounds = Rect(100.0, 100.0, 900.0, 620.0)
+    img0 = make_dark_wechat_window(900, 620, composer_y=500)
+    img1 = make_dark_wechat_window(900, 620, composer_y=500)
+    paint_text_box(img0, Rect(116.0, 84.0, 90.0, 16.0), (232, 232, 236))
+    paint_text_box(img1, Rect(116.0, 220.0, 140.0, 16.0), (232, 232, 236))
+    snap0 = make_snapshot(img0, window_id=77, x=100.0, y=100.0)
+    snap1 = make_snapshot(img1, window_id=77, x=100.0, y=100.0)
+    lay = wx_ax.detect_main_window_layout(img0)
+
+    state = {"step": 0, "clicked": []}
+
+    def fake_capture(_w):
+        return snap0 if state["step"] == 0 else snap1
+
+    def fake_extract(snap_arg, _sb, **_kw):
+        if snap_arg is snap0:
+            r = Rect(116.0, 84.0, 90.0, 16.0)
+            return [
+                lrc_utils.SidebarChatRow(
+                    chat_name="File Transfer",
+                    title_rect=r,
+                    screen_target=wx_ax.ScreenTarget(261.0, 192.0, r, "File Transfer"),
+                    raw_ocr_title="File Transfer",
+                )
+            ]
+        r2 = Rect(116.0, 220.0, 150.0, 16.0)
+        return [
+            lrc_utils.SidebarChatRow(
+                chat_name="25回UIUCmaster...",
+                title_rect=r2,
+                screen_target=wx_ax.ScreenTarget(
+                    291.0,
+                    328.0,
+                    r2,
+                    "25回UIUCmaster...",
+                    emoji_edges=EmojiEdgeFlags(interior_emoji=True),
+                ),
+                raw_ocr_title="25回UIUCmaster...",
+                emoji_edges=EmojiEdgeFlags(interior_emoji=True),
+            )
+        ]
+
+    def fake_scroll(_pt, delta: int) -> None:
+        state["step"] = 1 if delta < 0 else 0
+
+    monkeypatch.setattr(wx_ax.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(wx_ax, "get_or_capture_main_window", lambda **_kw: (321, fake_capture(None), lay))
+    monkeypatch.setattr(wx_ax, "find_main_wechat_window", lambda _pid: {"window_id": 77, "title": "Weixin", "bounds": bounds})
+    monkeypatch.setattr(wx_ax, "capture_window", fake_capture)
+    monkeypatch.setattr(wx_ax, "get_upward_scroll_sign", lambda *_a: 1)
+    monkeypatch.setattr(wx_ax, "post_scroll", fake_scroll)
+    monkeypatch.setattr(lrc_utils, "extract_sidebar_chat_rows", fake_extract)
+    monkeypatch.setattr(lrc_utils, "_is_sidebar_bottom_visible", lambda _im, _sb, rows: rows[0].chat_name.startswith("25"))
+    monkeypatch.setattr(
+        wx_ax,
+        "_click_and_verify_sidebar_target",
+        lambda el, *_a, **_kw: (state["clicked"].append(el.text) or {"chat_name": "25 UIUCmaster新生群"}),
+    )
+
+    opened = wx_ax._open_chat_via_background_sidebar_scroll("25回UIUCmaster...")
+    assert opened == {"chat_name": "25 UIUCmaster新生群"}
+    assert state["clicked"] == ["25回UIUCmaster..."]
+    assert state["step"] == 0  # rewound back to top in finally
+
+    # Call-2 `offset=100` reuse: `can_reuse_open_chat` reuses open header despite CJK/emoji drift vs elided title:
+    monkeypatch.setattr(
+        wx_ax,
+        "extract_chat_title_count_and_edges_from_header",
+        lambda *_a: ("华夏香横店客服四群", 128, "●華夏香横店客服四群＠", EmojiEdgeFlags()),
+    )
+    ok_reuse, reused_title = wx_ax.can_reuse_open_chat("華夏香檳店客…")
+    assert ok_reuse is True and reused_title == "華夏香横店客服四群"
+
+
+def test_non_chat_sidebar_folder_rejected_zero_click_across_tools(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import wechat_mcp.edit_chat_info_utils as eci_utils
+    import wechat_mcp.moments_vision as mv_utils
+    import wechat_mcp.search_chat_messages_utils as scm_utils
+
+    monkeypatch.setattr(
+        wx_ax, "click_screen_point", lambda *_a: pytest.fail("must not click folder row")
+    )
+    monkeypatch.setattr(
+        wx_ax, "focus_and_type_search", lambda *_a: pytest.fail("must not run Cmd+F on folder row")
+    )
+
+    for folder_name in (
+        "Minimized Groups",
+        "Minimized G...",
+        "折叠的群聊",
+        "折叠的群…",
+        "摺疊的群聊",
+        "收納的群組",
+        "Official Accounts",
+        "Official Ac...",
+        "公众号",
+        "Service Accounts",
+        "Service Ac...",
+        "服务号",
+    ):
+        open_res = wx_ax.open_chat_for_contact(folder_name)
+        assert isinstance(open_res, dict) and open_res["error_code"] == "not_a_chat_session"
+
+        sch_res = mcp_server.search_chat_history(chat_name=folder_name, limit=5)
+        assert sch_res["ok"] is False and sch_res["error_code"] == "not_a_chat_session"
+
+        scm_res = mcp_server.search_chat_messages(query="hello", chat_name=folder_name)
+        assert scm_res["ok"] is False and scm_res["error_code"] == "not_a_chat_session"
+
+        fetch_res = mcp_server.fetch_messages_by_chat(chat_name=folder_name, limit=5)
+        assert fetch_res["ok"] is False and fetch_res["error_code"] == "not_a_chat_session"
+
+        with pytest.raises(eci_utils.ChatInfoEditError) as e_edit:
+            eci_utils._open_target_chat_with_kind(folder_name, "group")
+        assert e_edit.value.error_code == "not_a_chat_session"
+
+        with pytest.raises(fmbc_utils.ForwardMessageError) as e_fwd:
+            fmbc_utils.validate_forward_arguments(to_chat_name=folder_name, query="hi")
+        assert e_fwd.value.error_code == "not_a_chat_session"
+
+        with pytest.raises(mv_utils.MomentsError) as e_mom:
+            mv_utils.validate_read_moments_arguments(chat_name=folder_name)
+        assert e_mom.value.error_code == "not_a_chat_session"
+
+    # Active-pane `chat_name=None` guard when user has `Official Accounts` open:
+    monkeypatch.setattr(mcp_server, "get_current_chat_name", lambda: "Official Accounts")
+    active_fetch = mcp_server.fetch_messages_by_chat(chat_name=None, limit=5)
+    assert active_fetch["ok"] is False and active_fetch["error_code"] == "not_a_chat_session"
+    with pytest.raises(scm_utils.SearchChatMessagesError) as e_zero:
+        scm_utils.verify_chat_exists_zero_click("Minimized Groups")
+    assert e_zero.value.error_code == "not_a_chat_session"
+
+
+def test_cjk_glyph_similarity_sibling_isolation_and_wecom_peel_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import wechat_mcp.list_recent_chats_utils as lrc_utils
+    import wechat_mcp.search_chat_messages_utils as scm_utils
+
+    # 1. Visual glyph similarity gate: real stroke-dense confusions pass, 3-diff & semantic siblings fail:
+    assert ct_utils.matches_cjk_ocr_drift(
+        "•華豆香檳店窖服四群®", "華夏香檳店客", is_prefix=True, max_diffs=2
+    )
+    assert ct_utils.matches_cjk_ocr_drift(
+        "●華夏香横店客服四群＠", "華夏香檳店客", is_prefix=True, max_diffs=1
+    )
+    assert not ct_utils.matches_cjk_ocr_drift(
+        "華豆香横店窖服四群", "華夏香檳店客", is_prefix=True, max_diffs=2
+    )
+    assert ct_utils.matches_cjk_ocr_drift(
+        "华夏香横店客服四群", "华夏香槟店客服四群", is_prefix=False, max_diffs=2
+    )
+    for sib_a, sib_b in (
+        ("北京大学深圳校友交流群", "北京大学广州校友交流群"),
+        ("项目组客户端开发讨论群", "项目组服务端开发讨论群"),
+        ("清华大学医学院校友群", "清华大学法学院校友群"),
+        ("公司杭州区业务交流群", "公司苏州区业务交流群"),
+        ("字节跳动张伟技术交流", "字节跳动张强技术交流"),
+        ("清华大学王刚教授", "清华大学李明教授"),
+        ("杭州租房交流群", "杭州买房交流群"),
+        ("公司财务审批群", "公司法务审批群"),
+    ):
+        assert not ct_utils.matches_cjk_ocr_drift(sib_a, sib_b, max_diffs=2)
+        assert not ct_utils.matches_cjk_ocr_drift(sib_a, sib_b[:6], is_prefix=True, max_diffs=2)
+        assert not scm_utils.is_matching_search_chat_name(
+            sib_a, sib_b, allow_elided_prefix=True
+        )
+
+    # Non-elided open-chat & per-chat window reuse reject CJK drift AND narrow elided headers:
+    win_img = make_dark_wechat_window(520, 620, sidebar_x=136)
+    win_snap = make_snapshot(win_img, window_id=77, x=100.0, y=100.0)
+    win_lay = wx_vis.detect_main_window_layout(win_img)
+    monkeypatch.setattr(wx_ax, "get_or_capture_main_window", lambda **_kw: (321, win_snap, win_lay))
+    monkeypatch.setattr(
+        wx_ax,
+        "extract_chat_title_count_and_edges_from_header",
+        lambda *_a: ("清华大学李明教授", None, "清华大学李明教授", EmojiEdgeFlags()),
+    )
+    assert wx_ax.can_reuse_open_chat("清华大学王刚教授")[0] is False
+    monkeypatch.setattr(
+        wx_ax,
+        "extract_chat_title_count_and_edges_from_header",
+        lambda *_a: ("2026春招内推…", 99, "2026春招内推…", EmojiEdgeFlags()),
+    )
+    assert wx_ax.can_reuse_open_chat("2026春招内推群②")[0] is False
+
+    with patch.object(
+        wx_vis,
+        "list_wechat_windows",
+        return_value=[
+            {"window_id": 77, "title": "Weixin", "bounds": Rect(0, 0, 900, 620)},
+            {
+                "window_id": 510,
+                "title": 'Chat history with "清华大学李明教授"',
+                "bounds": Rect(80, 80, 560, 720),
+            },
+            {
+                "window_id": 511,
+                "title": 'Chat history of "2026春招内推…"(99)',
+                "bounds": Rect(100, 100, 560, 720),
+            },
+            {
+                "window_id": 512,
+                "title": 'Chat history of "2026春招内推群①"(99)',
+                "bounds": Rect(120, 120, 560, 720),
+            },
+        ],
+    ):
+        assert sch_utils._find_existing_per_chat_window(321, 77, "清华大学王刚教授") is None
+        assert sch_utils._find_existing_per_chat_window(321, 77, "2026春招内推群②") is None
+        assert (
+            sch_utils._probe_per_chat_history_window(
+                321,
+                77,
+                {77, 510, 511, 512},
+                "2026春招内推…",
+                "2026春招内推群②",
+            )
+            is None
+        )
+
+    # 2. `Most used` 2-sibling collision flags `amb=True` even when `Group Chats` shows 1 row:
+    r_box = Rect(80.0, 120.0, 140.0, 18.0)
+    mu_entries = [
+        wx_ax.SearchEntry(wx_ax.ScreenTarget(40, 80, Rect(20, 80, 80, 14), "Most used"), "Most used", 80.0, is_header=True),
+        wx_ax.SearchEntry(wx_ax.ScreenTarget(120, 115, r_box, "2026春招内推群①"), "2026春招内推群①", 115.0),
+        wx_ax.SearchEntry(wx_ax.ScreenTarget(120, 165, r_box, "2026春招内推群②"), "2026春招内推群②", 165.0),
+        wx_ax.SearchEntry(wx_ax.ScreenTarget(40, 220, Rect(20, 220, 90, 14), "Group Chats"), "Group Chats", 220.0, is_header=True),
+        wx_ax.SearchEntry(wx_ax.ScreenTarget(120, 255, r_box, "2026春招内推群①"), "2026春招内推群①", 255.0),
+    ]
+    hit_mu, amb_mu = wx_ax._find_exact_match_in_entries_with_status(
+        mu_entries, "2026春招内推…"
+    )
+    assert hit_mu is None and amb_mu is True
+
+    # 3. Symmetric `(lead_tag, trail_tag)` peel & interior-emoji digit/discriminator guards:
+    in_lead = EmojiEdgeFlags(lead_in_box=True)
+    in_trail = EmojiEdgeFlags(trail_in_box=True)
+    in_mid = EmojiEdgeFlags(interior_emoji=True)
+    for ca, cb, ed in (
+        ("1班交流群", "2班交流群", in_lead),
+        ("1期训练营群", "2期训练营群", in_lead),
+        ("A组项目讨论", "B组项目讨论", in_lead),
+        ("1-Project", "2-Project", in_lead),
+        ("CS225-Study", "DS225-Study", in_lead),
+        ("TEAM-USA黑", "TEAM-USB", in_trail),
+        ("TEAM-USA一", "TEAM-USB", in_trail),
+        ("北美地区华人买房黑", "北美地区华人买车", in_trail),
+        ("北美华人买房", "北美华人买车", in_trail),
+        ("计算机学院活动东", "计算机学院活动西", in_trail),
+    ):
+        assert not ct_utils.matches_emoji_ocr_noise_stem(ca, cb, cand_edges=ed)
+    assert wx_ax._matches_opened_chat_header(
+        "DIY ILLINIX二", "DIY ILLINIX二", in_trail, "DIY ILLINIA"
+    )
+    assert not ct_utils.matches_elided_chat_prefix(
+        "计算机学院2025秋招群", "计算机学院2026秋招", full_edges=in_mid
+    )
+    assert not ct_utils.matches_elided_chat_prefix(
+        "学院春季活动群", "学院秋季活动", full_edges=in_mid
+    )
+    assert not ct_utils.matches_elided_chat_prefix(
+        "研发1项目讨论群", "研发2项目讨论", full_edges=in_mid
+    )
+    assert ct_utils.matches_elided_chat_prefix(
+        "灰猫钱庄6美金$RMB", "灰猫钱庄百美金$", full_edges=in_mid
+    )
+    assert wx_ax.is_same_chat_name(
+        "灰猫钱庄 s美金→RMB", "灰猫钱庄百美金$.", current_edges=in_mid
+    )
+    assert wx_ax._row_matches_elided_request(
+        "灰猫钱庄s美金→RMB", "灰猫钱庄百美金$.", row_edges=in_mid
+    )
+    assert ("灰猫钱庄", True) in ct_utils.build_search_queries_for_chat_name(
+        "灰猫钱庄百美金$.", zero_candidates_on_first=True
+    )
+
+    # 4. Vision `••` / `⋯` / WeCom `⋯@Org` elisions never pass `matches_emoji_ocr_chat_title_detail`:
+    for el_ocr, em_req in (
+        ("FinNLP••", "FinNLP🎉"),
+        ("FinNLP⋯", "FinNLP🎉"),
+        ("ABC••", "ABC🎉"),
+        ("饭团福⋯@饭团外卖", "饭团福🎉@饭团外卖"),
+    ):
+        assert ct_utils.matches_emoji_ocr_chat_title_detail(el_ocr, em_req) == (False, False)
+
+    # 5. WeCom `@Org` cross-company rejection across trailing `®`, split spaces, and mixed/ASCII org suffixes:
+    for wrong_full, elided_wecom in (
+        ("●饭团福利五群@美团外卖®", "饭团福利…@饭団外卖"),
+        ("饭团福利五群@ 美团外卖", "饭团福利…@饭团外卖"),
+        ("饭团福利五群@美团 外卖", "饭团福利…@饭团外卖"),
+        ("饭团福利五群@JD外卖", "饭团福利…@饭团外卖"),
+        ("饭团福利五群@UberEats", "饭团福利…@饭团外卖"),
+        ("饭团福利五群@Uber Eats", "饭团福利…@饭团外卖"),
+        ("项目讨论群@AWS中国", "项目讨论…@阿里云"),
+        ("项目讨论群@AWS 中国", "项目讨论…@阿里云"),
+        ("项目讨论群@Google", "项目讨论…@Meta"),
+    ):
+        assert not wx_ax._row_matches_elided_request(wrong_full, elided_wecom)
+        assert not wx_ax.is_same_chat_name(wrong_full, elided_wecom)
+    assert wx_ax._row_matches_elided_request("●饭团福利五群@饭团外卖®", "饭团福利…@饭団外卖")
+    assert wx_ax._row_matches_elided_request("饭团福利五群@ 饭团外卖", "饭团福…@饭团外卖")
+    assert wx_ax._row_matches_elided_request("客户对接二群@360安全", "客户对…@360安全")
+
+    # 6. `is_same_chat_name` CJK/`@` split-box space folding without collapsing `(8)` or `'1 2'`:
+    assert wx_ax.is_same_chat_name("华夏 香槟店客服四群", "华夏香槟店客服四群")
+    assert wx_ax.is_same_chat_name("饭团福利官 @饭団外卖", "饭团福利官@饭团外卖")
+    assert wx_ax.is_same_chat_name("UIUC @饭团外卖", "UIUC@饭团外卖")
+    assert wx_ax.is_same_chat_name("饭团福利五群@ JD外卖", "饭团福利五群@JD外卖")
+    assert wx_ax.is_same_chat_name("FinNLP @ACL", "FinNLP@ACL")
+    assert wx_ax.is_same_chat_name("FinNLP ＠ACL", "FinNLP@ACL")
+    assert not wx_ax.is_same_chat_name("Core Research (8)", "Core Research")
+    assert not wx_ax.is_same_chat_name("1 2", "12")
+    assert not scm_utils.is_matching_search_chat_name("1 2", "12")
+
+    # 7. `_open_chat_via_background_sidebar_scroll` clicks a failed cross-frame fuzzy row at most once:
+    img_a = make_dark_wechat_window(900, 620)
+    img_b = make_dark_wechat_window(900, 620)
+    paint_text_box(img_a, Rect(116.0, 220.0, 140.0, 16.0), (232, 232, 236))
+    paint_text_box(img_b, Rect(116.0, 96.0, 140.0, 16.0), (232, 232, 236))
+    snap_a = make_snapshot(img_a, window_id=77, x=100.0, y=100.0)
+    snap_b = make_snapshot(img_b, window_id=77, x=100.0, y=100.0)
+    lay_a = wx_vis.detect_main_window_layout(img_a)
+    sc_state = {"pos": 0, "clicks": 0}
+
+    def fake_cap_scroll(_w):
+        return snap_a if sc_state["pos"] == 0 else snap_b
+
+    def fake_ext_scroll(s_arg, _sb, **_kw):
+        ry = 220.0 if s_arg is snap_a else 96.0
+        rr = Rect(116.0, ry, 140.0, 16.0)
+        return [
+            lrc_utils.SidebarChatRow(
+                chat_name="華夏香檳店客…",
+                title_rect=rr,
+                screen_target=wx_ax.ScreenTarget(286.0, 100.0 + ry + 8.0, rr, "華夏香檳店客…"),
+                raw_ocr_title="華夏香檳店客…",
+            )
+        ]
+
+    monkeypatch.setattr(wx_ax.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(wx_ax, "get_or_capture_main_window", lambda **_kw: (321, fake_cap_scroll(None), lay_a))
+    monkeypatch.setattr(wx_ax, "find_main_wechat_window", lambda _p: {"window_id": 77, "title": "Weixin", "bounds": snap_a.bounds})
+    monkeypatch.setattr(wx_ax, "capture_window", fake_cap_scroll)
+    monkeypatch.setattr(wx_ax, "get_upward_scroll_sign", lambda *_a: 1)
+    monkeypatch.setattr(wx_ax, "post_scroll", lambda _pt, d: sc_state.__setitem__("pos", 1 if d < 0 else 0))
+    monkeypatch.setattr(lrc_utils, "extract_sidebar_chat_rows", fake_ext_scroll)
+    monkeypatch.setattr(lrc_utils, "_is_sidebar_bottom_visible", lambda _im, _sb, rows: rows[0].title_rect.y < 150.0)
+    monkeypatch.setattr(
+        wx_ax,
+        "_click_and_verify_sidebar_target",
+        lambda *_a, **_kw: (sc_state.__setitem__("clicks", sc_state["clicks"] + 1) or None),
+    )
+    assert wx_ax._open_chat_via_background_sidebar_scroll("華夏香檳店客…") is None
+    assert sc_state["clicks"] == 1
+
+
 
 
 

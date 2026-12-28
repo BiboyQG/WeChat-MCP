@@ -24,10 +24,15 @@ from . import wechat_accessibility as _wx_ax
 from . import wechat_vision as _wx_vis
 from .chat_title_utils import (
     EmojiEdgeFlags,
+    _script_compact_fold,
     build_search_queries_for_chat_name,
     canonicalize_chat_title,
     detect_title_edge_emoji_pixels,
+    format_non_chat_folder_error,
+    is_sidebar_aggregator_name,
+    matches_cjk_ocr_drift,
     matches_emoji_ocr_noise_stem,
+    split_elided_chat_title,
 )
 from .fetch_messages_by_chat_utils import unwrap_bubble_lines
 from .forwarded_messages_utils import (
@@ -268,6 +273,13 @@ def validate_search_chat_messages_arguments(
                 {"chat_name": chat_name},
             )
         cleaned_chat = chat_name.strip()
+        if is_sidebar_aggregator_name(cleaned_chat):
+            err_code, err_msg = format_non_chat_folder_error(cleaned_chat)
+            raise SearchChatMessagesError(
+                err_code,
+                err_msg,
+                {"chat_name": cleaned_chat},
+            )
 
     if not isinstance(limit, int) or isinstance(limit, bool) or not (1 <= limit <= 100):
         raise SearchChatMessagesError(
@@ -318,11 +330,14 @@ def is_matching_search_chat_name(
     norm_tgt = _wx_ax._normalize_chat_title(target_name) or target_name.strip()
     if not norm_row or not norm_tgt:
         return False
-    _, row_elided = _wx_ax.split_elided_chat_prefix(norm_row)
-    _, tgt_elided = _wx_ax.split_elided_chat_prefix(norm_tgt)
+    _, row_elided, _ = split_elided_chat_title(norm_row)
+    _, tgt_elided, _ = split_elided_chat_title(norm_tgt)
     if not row_elided and not tgt_elided:
+        row_sc = _script_compact_fold(norm_row)
+        tgt_sc = _script_compact_fold(norm_tgt)
         if (
             norm_row.casefold() == norm_tgt.casefold()
+            or (len(tgt_sc) >= 3 and row_sc == tgt_sc)
             or _wx_ax.matches_emoji_ocr_chat_title(norm_row, norm_tgt)
             or _wx_ax.matches_emoji_ocr_chat_title(norm_tgt, norm_row)
             or (
@@ -340,7 +355,9 @@ def is_matching_search_chat_name(
         return False
     if row_elided and tgt_elided and _wx_ax._same_elided_literal(norm_row, norm_tgt):
         return True
-    return _wx_ax._row_matches_elided_request(norm_row, norm_tgt)
+    return _wx_ax._row_matches_elided_request(
+        norm_row, norm_tgt, row_edges=row_edges
+    )
 
 
 def has_wechat_green_pixels(image_1x: Image.Image, rect: Rect) -> bool:
@@ -930,13 +947,17 @@ def parse_search_msg_left_rows(
                 m_ft = _LEFT_TIME_TAIL_RE.match(norm_line_for_ts)
                 if m_ft is not None and m_ft.group("title").strip():
                     raw_t = m_ft.group("title").strip()
-                    t_pref, t_el = _wx_ax.split_elided_chat_prefix(raw_t)
-                    line_text = f"{t_pref}…" if t_el else raw_t
+                    t_pref, t_el, t_org = split_elided_chat_title(raw_t)
+                    line_text = (
+                        (f"{t_pref}…@{t_org}" if t_org else f"{t_pref}…")
+                        if t_el
+                        else raw_t
+                    )
                     ts_text = _normalize_search_timestamp(m_ft.group("time"))
         else:
-            t_pref, t_el = _wx_ax.split_elided_chat_prefix(line_text)
+            t_pref, t_el, t_org = split_elided_chat_title(line_text)
             if t_el and t_pref:
-                line_text = f"{t_pref}…"
+                line_text = f"{t_pref}…@{t_org}" if t_org else f"{t_pref}…"
 
         has_primary_or_green = any(
             is_primary_or_highlight_text_box(
@@ -1948,6 +1969,9 @@ def verify_chat_exists_zero_click(
     empty_candidates: dict[str, list[str]] = {"contacts": [], "group_chats": []}
     if not cleaned:
         return None, empty_candidates
+    if is_sidebar_aggregator_name(cleaned):
+        err_code, err_msg = format_non_chat_folder_error(cleaned)
+        raise SearchChatMessagesError(err_code, err_msg, {"chat_name": cleaned})
 
     ok_reuse, reused_chat = _wx_ax.can_reuse_open_chat(cleaned)
     if ok_reuse and reused_chat is not None:
@@ -2019,7 +2043,7 @@ def verify_chat_exists_zero_click(
             )
             _merge_candidates(entries, top_sec)
 
-            p12_el, _ = _wx_ax._find_exact_match_in_entries_with_status(
+            p12_el, p12_amb = _wx_ax._find_exact_match_in_entries_with_status(
                 entries,
                 cleaned,
                 default_section=top_sec,
@@ -2045,6 +2069,9 @@ def verify_chat_exists_zero_click(
                 last_sig = None
                 stable = 0
                 continue
+            if p12_amb:
+                saw_ambiguous = True
+                return None
 
             matched_el, amb_now = _wx_ax._find_exact_match_in_entries_with_status(
                 entries,
@@ -3143,8 +3170,9 @@ def _execute_single_chat_search(
             )
         if len(elided_cands) == 1:
             cand = elided_cands[0]
+            cand_norm = _wx_ax._normalize_chat_title(cand.chat_name) or cand.chat_name
             cand_sig = (
-                _wx_ax._normalize_chat_title(cand.chat_name) or cand.chat_name,
+                _script_compact_fold(cand_norm) or cand_norm.casefold(),
                 cand.match_count,
                 cand.time,
                 cand.preview,
@@ -3315,7 +3343,7 @@ def _execute_global_search(
         for r in rows:
             norm = (_wx_ax._normalize_chat_title(r.chat_name) or r.chat_name).strip()
             r.chat_name = norm
-            key = norm.casefold()
+            key = _script_compact_fold(norm) or norm.casefold()
             if key and key not in seen_keys:
                 seen_keys.add(key)
                 discovered_rows.append(r)
@@ -3411,7 +3439,10 @@ def _execute_global_search(
                     r
                     for r in cur_rows
                     if is_matching_search_chat_name(
-                        r.chat_name, target_summary.chat_name
+                        r.chat_name,
+                        target_summary.chat_name,
+                        allow_elided_prefix=True,
+                        row_edges=r.emoji_edges,
                     )
                     or _wx_ax._same_elided_literal(
                         r.chat_name, target_summary.chat_name
@@ -3420,6 +3451,12 @@ def _execute_global_search(
                 if cur_cands:
                     cur_cands.sort(
                         key=lambda r: (
+                            is_matching_search_chat_name(
+                                r.chat_name,
+                                target_summary.chat_name,
+                                allow_elided_prefix=False,
+                                row_edges=r.emoji_edges,
+                            ),
                             r.match_count == target_summary.match_count,
                             r.time == target_summary.time,
                         ),

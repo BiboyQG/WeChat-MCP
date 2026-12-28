@@ -1765,6 +1765,14 @@ def get_chat_info_for_open_chat(
             "Could not detect an open chat title in WeChat's chat header.",
         )
     effective_title = chat_title or ""
+    from .chat_title_utils import format_non_chat_folder_error, is_sidebar_aggregator_name
+
+    if is_sidebar_aggregator_name(effective_title) or is_sidebar_aggregator_name(
+        resolved_chat
+    ):
+        bad_name = (resolved_chat or effective_title).strip()
+        err_code, err_msg = format_non_chat_folder_error(bad_name)
+        raise ChatInfoEditError(err_code, err_msg, {"chat_name": bad_name})
 
     if effective_title and (
         effective_title.casefold() in BUILTIN_NO_DRAWER_CHAT_NAMES

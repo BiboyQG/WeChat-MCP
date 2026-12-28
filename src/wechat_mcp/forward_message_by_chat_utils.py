@@ -443,10 +443,19 @@ def validate_forward_arguments(
             "to_chat_name must contain 1..9 non-empty display name strings",
         )
 
+    from .chat_title_utils import format_non_chat_folder_error, is_sidebar_aggregator_name
+
     deduped: list[str] = []
     seen_keys: set[str] = set()
     for item in raw_targets:
         cleaned = item.strip()
+        if is_sidebar_aggregator_name(cleaned):
+            err_code, err_msg = format_non_chat_folder_error(cleaned)
+            raise ForwardMessageError(
+                err_code,
+                err_msg,
+                {"to_chat_name": cleaned, "which": "to_chat_name"},
+            )
         key = _recipient_dedup_key(cleaned)
         if key not in seen_keys:
             seen_keys.add(key)
@@ -467,6 +476,13 @@ def validate_forward_arguments(
                 "from_chat_name must be a non-empty string or None",
             )
         norm_from = from_chat_name.strip()
+        if is_sidebar_aggregator_name(norm_from):
+            err_code, err_msg = format_non_chat_folder_error(norm_from)
+            raise ForwardMessageError(
+                err_code,
+                err_msg,
+                {"from_chat_name": norm_from, "which": "from_chat_name"},
+            )
 
     norm_query: str | None = None
     if query is not None:

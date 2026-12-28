@@ -253,6 +253,8 @@ class AlbumFrameParse:
 def _resolve_scope_and_chat_name(
     chat_name: str | None, scope: str | None
 ) -> tuple[MomentsScope, str | None]:
+    from .chat_title_utils import format_non_chat_folder_error, is_sidebar_aggregator_name
+
     clean_chat: str | None = None
     if chat_name is not None:
         if not isinstance(chat_name, str) or not chat_name.strip():
@@ -262,6 +264,9 @@ def _resolve_scope_and_chat_name(
         clean_chat = chat_name.strip()
 
     if scope is None:
+        if clean_chat is not None and is_sidebar_aggregator_name(clean_chat):
+            err_code, err_msg = format_non_chat_folder_error(clean_chat)
+            raise MomentsError(err_code, err_msg, extra={"chat_name": clean_chat})
         return ("contact", clean_chat) if clean_chat is not None else ("timeline", None)
     if not isinstance(scope, str) or scope not in _VALID_SCOPES:
         raise MomentsError(
@@ -278,6 +283,9 @@ def _resolve_scope_and_chat_name(
             "invalid_argument",
             "chat_name is required when scope='contact'",
         )
+    if clean_chat is not None and is_sidebar_aggregator_name(clean_chat):
+        err_code, err_msg = format_non_chat_folder_error(clean_chat)
+        raise MomentsError(err_code, err_msg, extra={"chat_name": clean_chat})
     return scope, clean_chat  # type: ignore[return-value]
 
 

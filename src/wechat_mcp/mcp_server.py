@@ -14,6 +14,10 @@ from mcp.types import ToolAnnotations
 from .add_contact_by_wechat_id_utils import (
     add_contact_by_wechat_id as _add_contact_by_wechat_id,
 )
+from .chat_title_utils import (
+    format_non_chat_folder_error,
+    is_sidebar_aggregator_name,
+)
 from .download_chat_media_utils import (
     MediaDownloadError,
     download_chat_media_from_open_chat,
@@ -326,6 +330,14 @@ def _resolve_or_open_chat(target_name: str) -> tuple[str | None, dict[str, Any] 
             "chat_name must be a non-empty string",
             chat_name=target_name,
         )
+    if is_sidebar_aggregator_name(cleaned):
+        err_code, err_msg = format_non_chat_folder_error(cleaned)
+        return None, _error_payload(
+            err_code,
+            err_msg,
+            chat_name=cleaned,
+            candidates={"contacts": [], "group_chats": []},
+        )
 
     same_chat, current_chat = can_reuse_open_chat(
         cleaned, get_current_fn=get_current_chat_name
@@ -350,7 +362,7 @@ def _resolve_or_open_chat(target_name: str) -> tuple[str | None, dict[str, Any] 
         err_code = str(open_result.get("error_code") or "chat_not_found")
         err_msg = (
             str(open_result.get("error"))
-            if err_code == "ambiguous_chat_match"
+            if err_code != "chat_not_found"
             else (
                 f"No exact chat match for {cleaned!r}. "
                 "Select an exact display name from `candidates` (or ask the user to clarify) and retry."
@@ -533,6 +545,9 @@ def fetch_messages_by_chat(
                         ),
                         chat_name=None,
                     )
+                if is_sidebar_aggregator_name(resolved_chat):
+                    err_code, err_msg = format_non_chat_folder_error(resolved_chat)
+                    return _error_payload(err_code, err_msg, chat_name=resolved_chat)
             else:
                 resolved_chat, err_payload = _resolve_or_open_chat(chat_name)
                 if err_payload is not None or resolved_chat is None:
@@ -956,6 +971,9 @@ def download_chat_media(
                         ),
                         chat_name=None,
                     )
+                if is_sidebar_aggregator_name(resolved_chat):
+                    err_code, err_msg = format_non_chat_folder_error(resolved_chat)
+                    return _error_payload(err_code, err_msg, chat_name=resolved_chat)
             else:
                 resolved_chat, err_payload = _resolve_or_open_chat(chat_name)
                 if err_payload is not None or resolved_chat is None:
@@ -1108,6 +1126,9 @@ def read_chat_link(
                         ),
                         chat_name=None,
                     )
+                if is_sidebar_aggregator_name(resolved_chat):
+                    err_code, err_msg = format_non_chat_folder_error(resolved_chat)
+                    return _error_payload(err_code, err_msg, chat_name=resolved_chat)
             else:
                 resolved_chat, err_payload = _resolve_or_open_chat(chat_name)
                 if err_payload is not None or resolved_chat is None:
@@ -1472,6 +1493,14 @@ def forward_message_by_chat(
                             "call `list_recent_chats` to inspect available sessions."
                         ),
                         from_chat_name=None,
+                    )
+                if is_sidebar_aggregator_name(resolved_from):
+                    err_code, err_msg = format_non_chat_folder_error(resolved_from)
+                    return _error_payload(
+                        err_code,
+                        err_msg,
+                        which="from_chat_name",
+                        from_chat_name=resolved_from,
                     )
             else:
                 resolved_from, err_payload = _resolve_or_open_chat(req.from_chat_name)

@@ -35,7 +35,11 @@ from .chat_history_dates import (
     resolve_media_bucket_range,
     resolve_wechat_date_with_year_flag,
 )
-from .chat_title_utils import canonicalize_chat_title
+from .chat_title_utils import (
+    canonicalize_chat_title,
+    format_non_chat_folder_error,
+    is_sidebar_aggregator_name,
+)
 from .edit_chat_info_utils import (
     OpenedDrawer,
     _capture_open_drawer,
@@ -235,6 +239,13 @@ def validate_search_chat_history_arguments(
                 {"chat_name": chat_name},
             )
         cleaned_chat = chat_name.strip()
+        if is_sidebar_aggregator_name(cleaned_chat):
+            err_code, err_msg = format_non_chat_folder_error(cleaned_chat)
+            raise SearchChatHistoryError(
+                err_code,
+                err_msg,
+                {"chat_name": cleaned_chat},
+            )
 
     if not isinstance(category, str) or category.strip().lower() not in VALID_HISTORY_CATEGORIES:
         raise SearchChatHistoryError(
@@ -450,8 +461,13 @@ def _probe_per_chat_window_via_ax(
         if parsed is not None:
             true_t = parsed[0]
             if any(
-                _wx_ax.is_same_chat_name(true_t, tc)
-                or _wx_ax._row_matches_elided_request(true_t, tc)
+                _wx_ax.is_same_chat_name(
+                    true_t,
+                    tc,
+                    allow_cjk_drift=(pre_ax_wids is not None)
+                    or _wx_ax.split_elided_chat_prefix(tc)[1],
+                    allow_current_elided=False,
+                )
                 for tc in cleaned_targets
             ):
                 matched_title = true_t
@@ -690,6 +706,7 @@ def _find_existing_per_chat_window(
     if not target_chat or not target_chat.strip():
         return None
     cleaned_target = target_chat.strip()
+    _, req_is_elided = _wx_ax.split_elided_chat_prefix(cleaned_target)
     candidates: list[tuple[dict[str, Any], str]] = []
     for w in _wx_vis.list_wechat_windows(pid):
         wid = int(w["window_id"])
@@ -699,9 +716,11 @@ def _find_existing_per_chat_window(
         if parsed is None:
             continue
         true_title, _ = parsed
-        if (
-            _wx_ax.is_same_chat_name(true_title, cleaned_target)
-            or _wx_ax._row_matches_elided_request(true_title, cleaned_target)
+        if _wx_ax.is_same_chat_name(
+            true_title,
+            cleaned_target,
+            allow_cjk_drift=req_is_elided,
+            allow_current_elided=False,
         ):
             candidates.append((w, true_title))
     if len(candidates) == 1:
@@ -4137,6 +4156,18 @@ def _probe_per_chat_history_window(
 ) -> tuple[dict[str, Any], bool] | None:
     """Locate a newly opened or matching `UniqueChatSearchMsgWindow` for `resolved_chat`."""
     known_pre = pre_wids | (pre_ax_wids or set())
+    eff_hdr = (
+        None
+        if (
+            hdr_title
+            and _wx_ax.split_elided_chat_title(hdr_title)[1]
+            and not _wx_ax.split_elided_chat_title(resolved_chat)[1]
+        )
+        else hdr_title
+    )
+    match_targets = tuple(
+        t for t in dict.fromkeys((eff_hdr, resolved_chat)) if t
+    )
     for w in _wx_vis.list_wechat_windows(pid):
         wid = int(w["window_id"])
         if wid == main_wid:
@@ -4148,21 +4179,22 @@ def _probe_per_chat_history_window(
         ):
             return (w, True)
         parsed = parse_per_chat_search_window_title(wt)
-        if parsed is not None and (
-            _wx_ax.is_same_chat_name(parsed[0], hdr_title or resolved_chat)
-            or _wx_ax.is_same_chat_name(parsed[0], resolved_chat)
-            or _wx_ax._row_matches_elided_request(
-                parsed[0], hdr_title or resolved_chat
+        if parsed is not None and any(
+            _wx_ax.is_same_chat_name(
+                parsed[0],
+                tc,
+                allow_cjk_drift=True,
+                allow_current_elided=False,
             )
+            for tc in match_targets
         ):
             return (w, wid not in known_pre)
 
     if _should_use_ax_window_fallback(pid):
-        targets = tuple(t for t in (hdr_title, resolved_chat) if t)
         ax_hit = _probe_per_chat_window_via_ax(
             pid,
             main_wid,
-            target_chats=targets,
+            target_chats=match_targets,
             pre_ax_wids=pre_ax_wids,
         )
         if ax_hit is not None:
@@ -4588,6 +4620,13 @@ def search_chat_history_workflow(
 
     # 1. Check if the target chat's per-chat history window is already open (0 chat switch!).
     active_chat_for_reuse = cleaned_chat or _wx_ax.get_current_chat_name()
+    if cleaned_chat is None and is_sidebar_aggregator_name(active_chat_for_reuse):
+        err_code, err_msg = format_non_chat_folder_error(active_chat_for_reuse or "")
+        raise SearchChatHistoryError(
+            err_code,
+            err_msg,
+            {"chat_name": active_chat_for_reuse},
+        )
     pre_existing = (
         _find_existing_per_chat_window(pid, main_wid, active_chat_for_reuse)
         if active_chat_for_reuse
@@ -4656,6 +4695,13 @@ def search_chat_history_workflow(
                 "no_active_chat",
                 "No chat is currently open in WeChat. Pass `chat_name` or call `list_recent_chats` first.",
             )
+        if is_sidebar_aggregator_name(resolved_chat_opt):
+            err_code, err_msg = format_non_chat_folder_error(resolved_chat_opt)
+            raise SearchChatHistoryError(
+                err_code,
+                err_msg,
+                {"chat_name": resolved_chat_opt},
+            )
         resolved_chat = resolved_chat_opt
     else:
         _, nav_snap, _ = _wx_ax.get_or_capture_main_window()
@@ -4677,7 +4723,7 @@ def search_chat_history_workflow(
                 err_code = str(open_res.get("error_code") or "chat_not_found")
                 err_msg = (
                     str(open_res.get("error"))
-                    if err_code == "ambiguous_chat_match"
+                    if err_code != "chat_not_found"
                     else (
                         f"No exact chat match for {cleaned_chat!r}. "
                         "Select an exact display name from `candidates` and retry."
