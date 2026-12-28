@@ -9,7 +9,7 @@ Reference for the `wechat-mcp` server: setup, transports, configuration, the too
 - [Running the server](#running-the-server)
 - [Configuration](#configuration)
 - [Tools](#tools)
-  - Read: [`list_recent_chats`](#list_recent_chats), [`fetch_messages_by_chat`](#fetch_messages_by_chat), [`search_chat_messages`](#search_chat_messages), [`get_chat_info`](#get_chat_info), [`download_chat_media`](#download_chat_media), [`read_chat_link`](#read_chat_link), [`read_moments`](#read_moments)
+  - Read: [`list_recent_chats`](#list_recent_chats), [`fetch_messages_by_chat`](#fetch_messages_by_chat), [`search_chat_messages`](#search_chat_messages), [`search_chat_history`](#search_chat_history), [`get_chat_info`](#get_chat_info), [`download_chat_media`](#download_chat_media), [`read_chat_link`](#read_chat_link), [`read_moments`](#read_moments)
   - Write: [`reply_to_messages_by_chat`](#reply_to_messages_by_chat), [`forward_message_by_chat`](#forward_message_by_chat), [`edit_contact_info`](#edit_contact_info), [`edit_group_chat_info`](#edit_group_chat_info), [`add_contact_by_wechat_id`](#add_contact_by_wechat_id), [`interact_moment`](#interact_moment), [`publish_moment`](#publish_moment)
 - [Architecture](#architecture)
 - [Development](#development)
@@ -98,7 +98,7 @@ Without an install, prefix the command with `uvx --from git+https://github.com/B
 | `--port` | `8000` | Bind port for `streamable-http` and `sse` |
 | `--mcp-debug` | off | DEBUG-level logs, with function names and line numbers, for the server and the `mcp`, `anyio`, `httpx`, and `httpcore` loggers |
 
-Tool calls run one at a time. A single lock guards all WeChat window and clipboard interaction, so concurrent calls from a client queue up instead of interleaving. Multi-scroll scans emit request-scoped `notifications/progress` updates (when the client provides `_meta.progressToken`, resetting idle request timeouts in clients such as `pi`) and cooperatively honor `notifications/cancelled` / disconnects—rewinding viewports, closing owned auxiliary windows, preserving any committed pagination checkpoint prefix, and releasing the GUI lock immediately instead of leaving zombie background workers. On protocol revision `2026-07-28`, the server also advertises the official MCP Tasks extension (`io.modelcontextprotocol/tasks`, SEP-2663), automatically promoting long-running calls into durable task handles (`tasks/get`, `tasks/cancel`, `tasks/update`).
+Tool calls run one at a time. A single strict-FIFO reentrant lock (`_FairReentrantLock`) guards all WeChat window and clipboard interaction, so concurrent calls from a client execute in exact arrival order without interleaving or waiter starvation (because all calls share one physical WeChat GUI process, concurrent multi-chat queries gain no throughput over sequential calls and should generally be issued sequentially or via global `search_chat_messages`). Multi-scroll scans emit request-scoped `notifications/progress` updates (when the client provides `_meta.progressToken`, resetting idle request timeouts in clients such as `pi`) and cooperatively honor `notifications/cancelled` / disconnects—rewinding viewports, dismissing open search popups, closing owned auxiliary windows, preserving any committed pagination checkpoint prefix, and releasing the GUI lock immediately instead of leaving zombie background workers. On protocol revision `2026-07-28`, the server also advertises the official MCP Tasks extension (`io.modelcontextprotocol/tasks`, SEP-2663), automatically promoting long-running calls into durable task handles (`tasks/get`, `tasks/cancel`, `tasks/update`).
 
 ## Configuration
 
@@ -123,7 +123,7 @@ Logging goes to two places:
 
 ## Tools
 
-The server exposes fifteen tools: seven that read and eight that send, download, or edit.
+The server exposes fifteen tools: eight that read and seven that send, download, or edit.
 
 ### Conventions
 
@@ -133,6 +133,7 @@ The server exposes fifteen tools: seven that read and eight that send, download,
 | --- | --- |
 | `invalid_argument` | An argument has the wrong type or is out of range. |
 | `chat_not_found` | No exact match for the chat name. The payload carries `candidates`. |
+| `not_a_chat_session` | `chat_name` names a non-chat sidebar folder/aggregator row (`"Minimized Groups"` / `"折叠的群聊"`, `"Official Accounts"` / `"公众号"`, `"Service Accounts"` / `"服务号"`), or `chat_name` was omitted while WeChat is currently showing a folder sub-view instead of a chat session. |
 | `no_active_chat` | The chat name was omitted and no chat is open in WeChat. |
 | `wechat_not_running` | WeChat (`com.tencent.xinWeChat`) is not running. |
 | `screen_recording_denied` | macOS Screen & System Audio Recording permission has not been granted to the host app. |
@@ -167,7 +168,7 @@ with up to 15 candidates per category. Pick an exact display name from `candidat
 list_recent_chats(limit: int | null = null, unread_only: bool = false) -> dict
 ```
 
-Zero-click, read-only inbox triage on WeChat's main window. It never clicks into a session, so unread badges remain intact. With default arguments it captures a single frame and does not scroll. When `limit` or `unread_only=true` needs sessions below the visible fold, it scrolls the left sidebar downward and rewinds it to the top in `finally`.
+Zero-click, read-only inbox triage on WeChat's main window. It never clicks into a session, so unread badges remain intact (non-chat sidebar aggregator folders such as `"Minimized Groups"` / `"折叠的群聊"`, `"Official Accounts"` / `"公众号"`, and `"Service Accounts"` / `"服务号"` are filtered out automatically, and if WeChat's left pane was left inside a folder sub-view such as `< Minimized Groups`, it exits back to the top-level chat list first). With default arguments it captures a single frame and does not scroll. When `limit` or `unread_only=true` needs sessions below the visible fold, it scrolls the left sidebar downward and rewinds it to the top in `finally`.
 
 Parameters:
 
@@ -286,7 +287,7 @@ Behavior:
 - **100% unread-safe read-only operation**: never calls `open_chat_for_contact`, never clicks `Contacts` / `Group Chats` rows or the right-pane `Enter` / `进入聊天` button, and enforces monotonic single-click spacing on left-pane session switches so the main WeChat window's active chat and unread red badges stay completely untouched.
 - **Ordering (`"order": "newest_first"`)**: returns matches in reverse chronological order (`newest -> oldest`), the opposite of `fetch_messages_by_chat` (`oldest -> newest`).
 - **Global fair-share quota**: in global mode, scans up to `max(20, max_chats)` matching sessions into `matched_chats` and distributes `limit` fairly across up to `max_chats` sessions, rolling unused quota forward, so a single high-volume group does not starve other matches. Pass `max_chats=0` for a fast session-only index.
-- **Single-chat pagination**: with `chat_name` set, supports `offset >= 0` (`next_offset`) pagination and zero-click existence verification. A chat that exists with zero hits returns `ok=true, total_matches=0`; a chat that does not exist returns `error_code="chat_not_found"` with `candidates`.
+- **Single-chat pagination**: with `chat_name` set, supports `offset >= 0` (`next_offset`) pagination with dynamically `offset`-scaled scroll budgets (adding sparse `"scan_truncated": true` only if the scroll cap is reached before `offset + limit` or the end of matches) and zero-click existence verification. A chat that exists with zero hits returns `ok=true, total_matches=0`; a chat that does not exist returns `error_code="chat_not_found"` with `candidates`.
 
 Returns:
 
@@ -304,7 +305,7 @@ Returns:
   "offset": int,
   "limit": int,
   "has_more": bool,
-  "next_offset": int | null
+  "next_offset": int | null       # sparse "scan_truncated": true when scroll cap is reached (scope == "chat")
 }
 ```
 
@@ -352,7 +353,7 @@ Returns:
   "offset": int,
   "limit": int,
   "has_more": bool,
-  "next_offset": int | null
+  "next_offset": int | null       # sparse "scan_truncated": true + "oldest_scanned_date" / "newest_scanned_date" when scroll cap is reached
 }
 ```
 
@@ -671,8 +672,8 @@ The package lives in `src/wechat_mcp`. `mcp_server.py` defines the tools, `wecha
 The entry point, `wechat_mcp.mcp_server:main`, exposed as the `wechat-mcp` script. Together with `operation_monitor.py` and `tasks_extension.py`, it:
 
 - Creates the `MCPServer` instance (`mcp 2.x`) with server-level workflow `instructions`, the SEP-2663 `WeChatTasksExtension` (`io.modelcontextprotocol/tasks`), capability-checking subscription middleware, and a graceful shutdown lifespan
-- Registers the fourteen `@mcp.tool()` functions with their `ToolAnnotations`
-- Serializes WeChat window and clipboard interaction behind a cancellable worker-thread GUI lock (`_run_serialized`) that emits queued keepalive progress and drops cancelled waiters before they touch WeChat UI
+- Registers the fifteen `@mcp.tool()` functions with their `ToolAnnotations`
+- Serializes WeChat window and clipboard interaction behind a strict-FIFO cancellable worker-thread GUI lock (`_FairReentrantLock` / `_run_serialized`) that emits queued keepalive progress and drops cancelled waiters before they touch WeChat UI
 - Bridges synchronous Vision/GUI worker threads to async MCP request streams via `ContextVar`-bound `OperationMonitor` (`notifications/progress` coalescing, cooperative `OperationCancelledError(BaseException)` abort, and `uninterruptible_cleanup()` UI restoration shielding)
 - Serves `tasks/get`, `tasks/cancel`, and `tasks/update` on `2026-07-28` connections with grace-window automatic task promotion and Streamable HTTP `Mcp-Name` routing header validation
 - Handles the three transports (stdio, streamable-http, sse)

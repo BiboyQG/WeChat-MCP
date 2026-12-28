@@ -25,7 +25,7 @@ Drive WeChat for Mac (`4.2+`, English or Simplified Chinese UI, Dark or Light Mo
 
 - **Inspect before switching**: Call `list_recent_chats(limit=..., unread_only=...)` first when the user refers to "the current chat", "recent messages", "unread messages", "who `@`ed me", or gives an approximate contact/group name. Each entry in `recent_chats` returns `{"chat_name", "time", "preview", "unread"}` plus sparse `unread_badge` (`"number"` vs `"dot"`), `unread_count`, `unread_count_capped`, `mentioned_me`, and `has_draft` — all without clicking or clearing unread badges.
 - **Read the active chat directly**: Pass `chat_name=None` (or omit `chat_name`) in `fetch_messages_by_chat(limit=30, offset=0)` when the target chat is already `current_chat`.
-- **Disambiguate exact misses**: When `fetch_messages_by_chat` or `reply_to_messages_by_chat` returns `ok: false` with `error_code: "chat_not_found"`, inspect `candidates.contacts` and `candidates.group_chats`. Retry only when one candidate unambiguously matches the user's intent; otherwise present the candidates and ask the user to choose.
+- **Disambiguate exact misses & skip non-chat sidebar folders**: When `fetch_messages_by_chat` or `reply_to_messages_by_chat` returns `ok: false` with `error_code: "chat_not_found"`, inspect `candidates.contacts` and `candidates.group_chats`; retry only when one candidate unambiguously matches the user's intent, otherwise present the candidates and ask the user to choose. WeChat sidebar aggregator folders (`"Minimized Groups"` / `"折叠的群聊"`, `"Official Accounts"` / `"公众号"`, `"Service Accounts"` / `"服务号"`) are filtered out of `list_recent_chats` and rejected with `error_code: "not_a_chat_session"` — never pass folder labels as `chat_name`.
 
 ## 2. Non-Overlapping Pagination, Search & Summarization
 
@@ -44,7 +44,7 @@ Drive WeChat for Mac (`4.2+`, English or Simplified Chinese UI, Dark or Light Mo
 
 When asked to check multiple chats or catch up on unread updates:
 1. Call `list_recent_chats(unread_only=True)` (or `list_recent_chats(limit=25)`) to inspect unread badges (`unread_badge="number"` direct/unmuted chats vs `"dot"` muted chats), `unread_count`, `mentioned_me` (`[Someone@me]` / `[有人@我]`), `has_draft` (`[Draft]` / `[草稿]`), `time`, and `preview` without clearing unread state. Prioritize `mentioned_me=True` and `unread_badge="number"` threads first.
-2. Fetch `limit=20, offset=0` for each priority chat the user wants summarized (optionally with `expand_forwarded=False` for faster scanning when forwarded bundle details are not needed upfront; remember opening a chat marks it read in WeChat).
+2. Fetch `limit=20, offset=0` for each priority chat the user wants summarized (optionally with `expand_forwarded=False` for faster scanning when forwarded bundle details are not needed upfront; remember opening a chat marks it read in WeChat). Because all WeChat GUI operations share one strict-FIFO server lock on a single physical WeChat process, issue multi-chat `fetch_messages_by_chat` / `search_chat_history` calls sequentially (or use one global `search_chat_messages(query=..., chat_name=None)` call) instead of parallel bursts that only accumulate queue wait time against client request timeouts.
 3. Group results concisely for the user:
    - **Action / Reply Needed**: Direct questions, scheduling prompts, or pending requests where the latest turn is `"OTHER"`.
    - **Updates / FYI**: Informational messages or resolved threads.
