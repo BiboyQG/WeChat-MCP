@@ -21,7 +21,7 @@ type Tool = {
 const callLabel: L10n = { en: 'Call', zh: '调用' }
 const returnsLabel: L10n = { en: 'Returns', zh: '返回' }
 
-// Signatures, defaults and result shapes follow src/wechat_mcp/mcp_server.py at v2026.12.26.
+// Signatures, defaults and result shapes follow src/wechat_mcp/mcp_server.py at v2026.12.28.
 export const tools: Tool[] = [
   {
     name: 'list_recent_chats',
@@ -55,8 +55,8 @@ export const tools: Tool[] = [
       },
     ],
     note: {
-      en: '`sidebar_collapsed` is `true` when the window is narrow enough that the sidebar shows avatars only (sidebar narrower than 110pt). `recent_chats` is then empty, and chats are opened through global search instead.',
-      zh: '窗口窄到侧栏只剩头像（侧栏宽度小于 110pt）时，`sidebar_collapsed` 为 `true`，此时 `recent_chats` 为空，打开会话改走全局搜索。',
+      en: 'Non-chat sidebar aggregator folders (`"Minimized Groups"` / `"折叠的群聊"`, `"Official Accounts"` / `"公众号"`, `"Service Accounts"` / `"服务号"`) are filtered out automatically (and rejected with `error_code="not_a_chat_session"` on chat-targeted tools). `sidebar_collapsed` is `true` when the window is narrow enough that the sidebar shows avatars only (sidebar narrower than 110pt); `recent_chats` is then empty, and chats are opened through global search instead.',
+      zh: '非会话侧栏聚合折叠行（`"Minimized Groups"` / `"折叠的群聊"`、`"Official Accounts"` / `"公众号"`、`"Service Accounts"` / `"服务号"`）会自动过滤（在会话类工具中拒绝并返回 `error_code="not_a_chat_session"`）。窗口窄到侧栏只剩头像（侧栏宽度小于 110pt）时，`sidebar_collapsed` 为 `true`，此时 `recent_chats` 为空，打开会话改走全局搜索。',
     },
     examples: [
       { label: callLabel, code: 'list_recent_chats(unread_only=True)' },
@@ -1573,8 +1573,8 @@ export const server = {
     {
       term: { en: 'One call at a time', zh: '一次只执行一个调用' },
       body: {
-        en: 'A process-wide lock serializes tool calls, so concurrent requests cannot interleave clicks or clipboard writes.',
-        zh: '进程内用一把锁串行执行所有工具调用，并发请求不会交错点击，也不会抢剪贴板。',
+        en: 'A strict-FIFO process-wide lock serializes tool calls in arrival order and drops cancelled waiters cleanly, so concurrent requests never interleave clicks, starve behind bursts, or collide on the clipboard.',
+        zh: '进程内用一把严格 FIFO 公平锁按到达顺序串行执行工具调用，中途取消的排队请求会立即摘除，并发请求既不会交错点击、插队饥饿，也不会抢剪贴板。',
       },
     },
   ],

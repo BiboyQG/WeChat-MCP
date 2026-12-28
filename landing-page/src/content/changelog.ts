@@ -24,6 +24,53 @@ export const changelogCopy = {
 
 export const releases: Release[] = [
   {
+    version: '2026.12.28',
+    date: '2026-12-28',
+    title: {
+      en: 'Non-chat sidebar folder guards, CJK/WeCom/emoji title hardening, strict FIFO GUI queuing, and deep history pagination',
+      zh: '侧栏非会话折叠夹守卫、简繁/企微/Emoji 标题容错加固、严格 FIFO 公平锁排队与深层历史分页扩容',
+    },
+    summary: {
+      en: 'Resolves cross-call sidebar folder jumps, CJK/emoji chat-title mismatches, concurrent queue barging, and deep pagination truncation (#58, #59): filters WeChat sidebar aggregator folders (`"Minimized Groups"` / `"Official Accounts"` / `"Service Accounts"`, including narrow-column elided prefixes), auto-exits folder sub-views via `<` Back, and fails fast with `error_code="not_a_chat_session"`; folds Traditional/Simplified & `@1x` confusable CJK strokes alongside WeCom `@Organization` suffixes and `<non-alnum>.` interior-emoji elided titles; replaces polling `RLock` acquisition with a strict arrival-order `_FairReentrantLock` and navigation cancellation cleanup; and scales `search_chat_history` / `search_chat_messages` scroll budgets dynamically with `offset + limit`.',
+      zh: '修复跨调用误入侧栏折叠夹、简繁/企微/Emoji 群名匹配失稳、并发锁插队饥饿以及深层分页截断问题（#58, #59）：自动过滤微信侧栏非会话聚合入口（`"折叠的群聊"` / `"公众号"` / `"服务号"` 及其窄列省略前缀）、误处子视图时自动点击 `<` 退回并在全工具入口快速返回 `error_code="not_a_chat_session"`；新增简繁异体与 `@1x` 笔画近形字折叠、企业微信 `@组织` 尾标容错与内部 Emoji 省略前缀恢复；将轮询式 `RLock` 升级为严格按到达顺序唤醒的 `_FairReentrantLock` 并补齐导航循环取消清理；按 `offset + limit` 动态扩展 `search_chat_history` 与 `search_chat_messages` 滚屏预算。',
+    },
+    install: 'pip install -U wechat-mcp-server',
+    groups: [
+      {
+        heading: {
+          en: 'Non-chat sidebar folder guards, passive row routing, and CJK / WeCom / interior-emoji title matching (#58)',
+          zh: '侧栏非会话折叠夹守卫、被动行点击路由与简繁 / 企微 / 内部 Emoji 标题匹配加固（#58）',
+        },
+        items: [
+          {
+            en: 'Filters non-chat sidebar aggregator folders (`"Minimized Groups"` / `"折叠的群聊"`, `"Official Accounts"` / `"公众号"`, `"Service Accounts"` / `"服务号"`, including narrow-column elided prefixes like `"Official Ac..."` and `"Minimized G..."`) from `list_recent_chats` and sidebar click targets, recovers out of `< Minimized Groups` sub-views before reading or navigating, rejects folder targets across all chat tools with `error_code="not_a_chat_session"`, wraps sidebar clicks in `passive_click_context()`, and isolates `search_chat_history` against reusing a sibling chat’s open `UniqueChatSearchMsgWindow` on elided requests.',
+            zh: '从 `list_recent_chats` 与侧栏点击目标中剔除非会话聚合入口（`"折叠的群聊"` / `"Minimized Groups"`、`"公众号"` / `"Official Accounts"`、`"服务号"` / `"Service Accounts"` 及 `"Official Ac..."` 等窄列省略形式），侧栏停留在折叠子视图时先点击 `<` 退回顶层，所有会话工具统一以结构化 `error_code="not_a_chat_session"` 拒绝折叠夹名称，侧栏点选改用 `passive_click_context()` 被动后台点击，并禁止省略号请求在 `search_chat_history` 中误复用同前缀兄弟会话已打开的「查找聊天内容」窗口。',
+          },
+          {
+            en: 'Adds Traditional/Simplified and Vision `@1x` glyph-similarity folding (`華/华`, `檳/槟`, `横/槟`, `窖/客`, `豆/夏`, etc.), trailing WeCom `@Organization` badge tolerance (including split-space `@ Org` tokens), and `<non-alnum>.` interior-emoji elided recovery (`"灰猫钱庄百美金$."` -> `"灰猫钱庄 s美金→RMB"`) with 4-CJK-head `Cmd+F` fallback queries.',
+            zh: '支持简繁异体与 Vision `@1x` 低清笔画近形字等价折叠（如 `華/华`、`檳/槟`、`横/槟`、`窖/客`、`豆/夏` 等）、企业微信 `@组织` 蓝橙尾标容错（含 `@ 组织` 分词空格）以及 `<非字母数字>.` 内部 Emoji 截断恢复（如 `"灰猫钱庄百美金$."` 匹配 `"灰猫钱庄 s美金→RMB"`），并在截断串全局搜索无候选时自动回退至前 4 个汉字前缀重试。',
+          },
+        ],
+      },
+      {
+        heading: {
+          en: 'Strict FIFO GUI lock queuing, navigation cancellation cleanup, and `offset`-scaled pagination (#59)',
+          zh: '严格 FIFO GUI 锁排队、导航循环取消清理与随 `offset` 动态扩容的历史分页（#59）',
+        },
+        items: [
+          {
+            en: 'Replaces polling `RLock.acquire(blocking=False)` in `_WECHAT_GUI_LOCK` with a condition-queued `_FairReentrantLock` enforcing strict FIFO execution without waiter barging or starvation, immediately dropping cancelled waiters and dismissing any open `Cmd+F` `layer=3` search dropdown under `uninterruptible_cleanup()` when a request is cancelled mid-navigation.',
+            zh: '将 `_WECHAT_GUI_LOCK` 的非阻塞轮询抢锁替换为基于条件队列的 `_FairReentrantLock`，严格按请求到达顺序 FIFO 唤醒、彻底消除并发插队饥饿，中途超时的排队请求即刻出队交棒，并在侧栏滚屏与 `Cmd+F` 搜索循环中补齐 `check_cancelled()` 检查点与 `uninterruptible_cleanup()` 搜索浮层自动收起。',
+          },
+          {
+            en: 'Scales scroll budgets dynamically with `offset + limit` across `search_chat_history` and `search_chat_messages` so follow-up pages (`offset >= 100`) on active groups do not prematurely truncate, tracks `scan_truncated` (`oldest_scanned_date` / `newest_scanned_date`) across both `newest_first` and calendar `oldest_first` timelines, prevents `has_more=True` on empty pages, and deduplicates top sidebar sub-blocks after cold-start scroll calibration. Thanks to `@pennnnnnnnnn` for reporting #58 and #59.',
+            zh: '在 `search_chat_history` 与 `search_chat_messages` 中按 `offset + limit` 动态扩展滚屏预算，避免活跃群聊翻到深层分页（如 `offset >= 100`）时提前截断或返回空页，在倒序与日历正序时间线下准确上报 `scan_truncated`（及 `oldest_scanned_date` / `newest_scanned_date`）且空页绝不误报 `has_more=True`，同时消除 `list_recent_chats` 冷启动滚轮极性标定回顶少露一行导致的顶栏会话重复（感谢 `@pennnnnnnnnn` 反馈 #58 与 #59）。',
+          },
+        ],
+      },
+    ],
+  },
+  {
     version: '2026.12.27',
     date: '2026-12-27',
     title: {
