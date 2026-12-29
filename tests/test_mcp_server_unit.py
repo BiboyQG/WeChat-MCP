@@ -1351,6 +1351,119 @@ def test_mcp_server_cli_unified_mode_has_no_delivery_mode_flag(
         server_mod.main()
 
 
+def test_structured_runtime_errors_and_list_recent_chats_extended_args(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from wechat_mcp.wechat_errors import SearchPopupUnavailableError, WindowCaptureError
+
+    cap_payload = server_mod._exception_error_payload(
+        WindowCaptureError(
+            "screencapture -l fallback failed",
+            hint="Keep window on-screen.",
+            extra={"window_id": 42, "capture_failure_reason": "window_offscreen"},
+        ),
+        chat_name="Alice",
+    )
+    assert cap_payload["ok"] is False
+    assert cap_payload["error_code"] == "window_capture_failed"
+    assert cap_payload["capture_failure_reason"] == "window_offscreen"
+    assert cap_payload["chat_name"] == "Alice"
+
+    pop_payload = server_mod._exception_error_payload(
+        SearchPopupUnavailableError("popup missing", hint="Unlock screen.")
+    )
+    assert pop_payload["error_code"] == "search_window_unavailable"
+    assert pop_payload["hint"] == "Unlock screen."
+
+    empty_payload = server_mod._exception_error_payload(RuntimeError())
+    assert empty_payload["error_code"] == "unexpected_error"
+    assert empty_payload["error"] == "RuntimeError"
+
+    # list_recent_chats argument validation & extended parameter forwarding
+    assert server_mod.list_recent_chats(offset=-1)["error_code"] == "invalid_argument"
+    assert server_mod.list_recent_chats(offset=True)["error_code"] == "invalid_argument"  # type: ignore[arg-type]
+    assert (
+        server_mod.list_recent_chats(last_active_on="12/28/2026")["error_code"]
+        == "invalid_argument"
+    )
+
+    seen_kw: dict[str, object] = {}
+
+    def fake_inspect(
+        limit: int | None = None,
+        unread_only: bool = False,
+        **kw: object,
+    ) -> dict[str, object]:
+        seen_kw.update({"limit": limit, "unread_only": unread_only, **kw})
+        return {
+            "current_chat": "File Transfer",
+            "sidebar_collapsed": False,
+            "recent_chats": [],
+            "returned_count": 0,
+            "scanned_count": 5,
+            "offset": int(kw.get("offset", 0)),  # type: ignore[arg-type]
+            "next_offset": None,
+            "has_more": False,
+            "last_active_on": kw.get("last_active_on"),
+            "empty_time_count": 1,
+            "unparsed_time_count": 0,
+            "unknown_time_count": 1,
+        }
+
+    monkeypatch.setattr(server_mod, "inspect_recent_chats", fake_inspect)
+    ok_res = server_mod.list_recent_chats(
+        limit=10, unread_only=False, offset=5, last_active_on="2026-12-28"
+    )
+    assert ok_res["ok"] is True
+    assert seen_kw == {
+        "limit": 10,
+        "unread_only": False,
+        "offset": 5,
+        "last_active_on": "2026-12-28",
+    }
+
+    # verify_chat_exists_zero_click, publish_moment, and add_contact_by_wechat_id propagate WindowCaptureError
+    import wechat_mcp.add_contact_by_wechat_id_utils as add_mod
+    import wechat_mcp.publish_moment_utils as pub_mod
+    import wechat_mcp.search_chat_messages_utils as scm_mod
+
+    win_cap_err = WindowCaptureError("popup off-screen")
+    monkeypatch.setattr(scm_mod._wx_ax, "get_current_chat_name", lambda: "Other")
+    monkeypatch.setattr(
+        scm_mod._wx_ax,
+        "inspect_recent_chats",
+        lambda **_kw: {"recent_chats": []},
+    )
+    monkeypatch.setattr(scm_mod._wx_ax, "activate_wechat", lambda: 123)
+    monkeypatch.setattr(scm_mod._wx_ax, "is_live_wechat_pid", lambda _p: False)
+    monkeypatch.setattr(scm_mod._wx_ax, "focus_and_type_search", lambda _q: None)
+    monkeypatch.setattr(
+        scm_mod._wx_ax,
+        "get_search_list",
+        lambda **_kw: (_ for _ in ()).throw(win_cap_err),
+    )
+    monkeypatch.setattr(scm_mod._wx_ax, "dismiss_search_popup_if_open", lambda: None)
+    with pytest.raises(WindowCaptureError):
+        scm_mod.verify_chat_exists_zero_click("Alice")
+
+    monkeypatch.setattr(
+        pub_mod, "activate_wechat", lambda: (_ for _ in ()).throw(win_cap_err)
+    )
+    assert (
+        server_mod.publish_moment(content="hi", publish=False)["error_code"]
+        == "window_capture_failed"
+    )
+    monkeypatch.setattr(
+        add_mod, "activate_wechat", lambda: (_ for _ in ()).throw(win_cap_err)
+    )
+    assert (
+        server_mod.add_contact_by_wechat_id(wechat_id="wxid_test")["error_code"]
+        == "window_capture_failed"
+    )
+
+
+
+
 
 
 

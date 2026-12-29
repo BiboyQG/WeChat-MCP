@@ -7,7 +7,10 @@ from PIL import Image
 import Quartz
 
 from .logging_config import logger
-from .wechat_errors import find_wechat_operation_error
+from .wechat_errors import (
+    find_structured_runtime_error,
+    find_wechat_operation_error,
+)
 from .wechat_input import require_foreground_session, target_window_context
 from .wechat_accessibility import (
     KEY_W,
@@ -971,7 +974,7 @@ def add_contact_by_wechat_id(
                 _cleanup_friend_dialogs(pid)
             except Exception:  # noqa: BLE001
                 pass
-        op_err = find_wechat_operation_error(exc)
+        op_err = find_structured_runtime_error(exc)
         if op_err is not None:
             return {
                 "ok": False,
@@ -983,9 +986,10 @@ def add_contact_by_wechat_id(
         logger.exception(
             "Error while adding contact by WeChat ID %s: %s", wechat_id, exc
         )
+        detail = str(exc).strip()
         return {
             "ok": False,
             "error_code": "unexpected_error",
-            "error": str(exc),
+            "error": detail if detail else type(exc).__name__,
             "wechat_id": clean_id or wechat_id,
         }

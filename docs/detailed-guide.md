@@ -139,6 +139,7 @@ The server exposes fifteen tools: eight that read and seven that send, download,
 | `screen_recording_denied` | macOS Screen & System Audio Recording permission has not been granted to the host app. |
 | `window_sharing_disabled` | WeChat set `kCGWindowSharingState = 0` (`NSWindowSharingNone`), causing macOS to return all-black window captures (commonly triggered by WeChat's *"Hide current window when taking screenshot"* / `截图时隐藏当前窗口` setting). |
 | `app_hidden` / `window_minimized` / `window_on_other_space` | WeChat is hidden (`Cmd+H`), minimized to the Dock (`Cmd+M`), or located on another macOS Desktop Space where `WindowServer` cannot render its live backing buffer. |
+| `window_capture_failed` / `search_window_unavailable` | The target WeChat window or floating `Cmd+F` search popup closed transiently or sat off-screen when captured. |
 | `unexpected_error` | Any other exception. `error` holds its message. |
 
 **Chat names.** `fetch_messages_by_chat`, `get_chat_info`, `download_chat_media`, `read_chat_link`, `reply_to_messages_by_chat`, and `forward_message_by_chat` (for its source chat) resolve a chat name the same way. The open chat is reused when its title matches case-insensitively. Otherwise the tool looks in the sidebar, then in global search, where it prefers an **exact name match** in `"Contacts"`, then `"Group Chats"`, and ignores `"Chat History"`, `"Official Accounts"`, and `"More"`. On a miss it returns:
@@ -165,15 +166,20 @@ with up to 15 candidates per category. Pick an exact display name from `candidat
 ### `list_recent_chats`
 
 ```text
-list_recent_chats(limit: int | null = null, unread_only: bool = false) -> dict
+list_recent_chats(limit: int | null = null, unread_only: bool = false,
+                  offset: int = 0, last_active_on: str | null = null) -> dict
 ```
 
-Zero-click, read-only inbox triage on WeChat's main window. It never clicks into a session, so unread badges remain intact (non-chat sidebar aggregator folders such as `"Minimized Groups"` / `"折叠的群聊"`, `"Official Accounts"` / `"公众号"`, and `"Service Accounts"` / `"服务号"` are filtered out automatically, and if WeChat's left pane was left inside a folder sub-view such as `< Minimized Groups`, it exits back to the top-level chat list first). With default arguments it captures a single frame and does not scroll. When `limit` or `unread_only=true` needs sessions below the visible fold, it scrolls the left sidebar downward and rewinds it to the top in `finally`.
+Zero-click, read-only inbox triage on WeChat's main window. It never clicks into a session, so unread badges remain intact (non-chat sidebar aggregator folders such as `"Minimized Groups"` / `"折叠的群聊"`, `"Official Accounts"` / `"公众号"`, and `"Service Accounts"` / `"服务号"` are filtered out automatically, and if WeChat's left pane was left inside a folder sub-view such as `< Minimized Groups`, it exits back to the top-level chat list first). With default arguments (`limit=null, unread_only=false, offset=0, last_active_on=null`) it captures a single frame and does not scroll. When `limit`, `offset`, `unread_only=true`, or `last_active_on` needs sessions below the visible fold, it scrolls the left sidebar downward and rewinds it to the top in `finally`.
 
 Parameters:
 
-- `limit` (`1..100`, default `null`): maximum number of sessions to return. With `null` it returns every session visible on the first screen, or with `unread_only=true` every unread session found within the bounded top inbox scan.
+- `limit` (`1..100`, default `null`): maximum number of sessions to return. With `null` it returns every session visible on the first screen, with `unread_only=true` every unread session found within the bounded top inbox scan, or with `last_active_on` every matching session found before passing the date horizon.
 - `unread_only`: return only sessions with `unread=true` (numeric red badges, muted red dots, or `[Someone@me]` / `[有人@我]`), scanning past pinned read sessions at the top of the sidebar if needed.
+- `offset` (`>= 0`, default `0`): number of matching sidebar sessions to skip from the top (`offset=next_offset` paginates deeper without repeating earlier rows).
+- `last_active_on` (`"YYYY-MM-DD"`, default `null`): filter to sessions whose latest locally cached sidebar timestamp resolves to `last_active_on` (`time_status == "parsed"` and `last_message_date == last_active_on`), scanning past pinned top chats and stopping automatically once unpinned sessions are consistently older.
+
+> **Sidebar timestamp semantics:** Each sidebar row only reflects that conversation's **latest locally cached message summary** (a chat active today has `last_message_date == today` even if it also had messages yesterday). In addition, WeChat for Mac `4.2+` renders conversation stubs without a locally cached sidebar summary (e.g. sessions inactive since a recent Mac login) as single-line title-only cards (`time: null, preview: null, time_status: "empty_in_ui"`). Never treat `empty_in_ui` rows as proof that a chat had no messages on an older date — call `search_chat_history` on specific chats when complete historical date coverage is required.
 
 Returns:
 
@@ -185,13 +191,17 @@ Returns:
   "recent_chats": [...],          # ordered top to bottom
   "returned_count": int,
   "scanned_count": int,           # unique sessions inspected across frames
-  "has_more": bool                # more sessions exist below the returned range
+  "offset": int,
+  "next_offset": int | null,      # pass as offset on the next call when has_more is true
+  "has_more": bool                # more matching sessions exist below the returned range
 }
 ```
 
+When `last_active_on` is provided, the top-level payload also includes `"last_active_on"`, `"empty_time_count"`, `"unparsed_time_count"`, and `"unknown_time_count"` (plus sparse `"scan_truncated": true` if the scroll cap is reached before crossing the date horizon).
+
 Each entry in `recent_chats` contains:
 
-- Fixed keys: `{"chat_name": str, "time": str | null, "preview": str | null, "unread": bool}`. `preview` preserves the original `[Draft]` / `[Someone@me]` / `[N messages]` text.
+- Fixed keys: `{"chat_name": str, "time": str | null, "last_message_date": str | null, "last_message_at": str | null, "time_status": "parsed" | "unparsed" | "empty_in_ui", "preview": str | null, "unread": bool}`. `last_message_date` is `"YYYY-MM-DD"`, `last_message_at` is `"YYYY-MM-DDTHH:MM"` (24h) when a clock time is shown or `"YYYY-MM-DD"` otherwise, and `preview` preserves the original `[Draft]` / `[Someone@me]` / `[N messages]` text.
 - Sparse keys, present only when active: `"unread_badge": "number" | "dot"`, `"unread_count": int`, `"unread_count_capped": true`, `"mentioned_me": true`, `"has_draft": true`.
 
 ### `fetch_messages_by_chat`
@@ -336,6 +346,7 @@ Behavior:
 - **Zero-switch keyword fast path**: when `category == "all"` and `query` is non-empty, automatically uses WeChat's global `Search chat history` window without switching the main window's active chat or clearing unread badges (also supporting drawerless built-in sessions such as `"File Transfer"`).
 - **Per-chat category & date window**: when `category != "all"` or `query` is `null`, drives `<chat>`'s `Search Chat History` window (`UniqueChatSearchMsgWindow`) directly via the chat header's `[💬...]` history button (with automatic fallback to `Chat Info (...) -> Search Chat History`) in background window-routed mode without stealing foreground focus — supporting contacts, groups, and built-in sessions such as `"File Transfer"`, and automatically normalizing off-screen frames or macOS Stage Manager side-strip thumbnails before capture. Opening a chat that is not currently active marks it read in WeChat.
 - **Native calendar jump (`"order": "oldest_first"`)**: when `category == "all"`, `query == null`, and `date_from` is set, drives WeChat's `Date` (`Select send date`) `layer=3` calendar picker (borrowing a brief typing-pause-aware foreground lease to open the popup, releasing focus immediately after day selection when Stage Manager is off so timeline scrolling continues in the background, or holding the lease until cleanup when Stage Manager is active) to jump to the earliest active day in `[date_from, date_to]` (returning `items=[]` immediately when no day in range has messages) and scans forward chronologically (`oldest_first`) until passing `date_to`. All other modes scan in `"newest_first"` order.
+- **Built-in notification session fallback (`"source": "main_chat_pane"`)**: built-in notification sessions equipped with a message canvas (such as `"Weixin Team"` / `"WeChat Team"` / `"微信团队"`, which lack a header history button and `Chat Info` drawer) automatically fall back when `category == "all"` to read-only backward paging over the open main chat pane (`expand_forwarded=false, transcribe_voice=false`), resolving centered timestamp dividers against `[date_from, date_to]` and `query` (composer-less views without a message canvas, such as `"Weixin Pay"` or `"Service Notifications"`, return `error_code="history_window_unsupported"`).
 
 Returns:
 

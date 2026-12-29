@@ -88,7 +88,11 @@ from .wechat_accessibility import (
     open_chat_for_contact,
     wechat_turn_cache,
 )
-from .wechat_errors import find_wechat_operation_error
+from .chat_history_dates import parse_iso_date_arg
+from .wechat_errors import (
+    find_structured_runtime_error,
+    find_wechat_operation_error,
+)
 
 try:
     _PACKAGE_VERSION = version("wechat-mcp-server")
@@ -98,9 +102,13 @@ except PackageNotFoundError:
 _SERVER_INSTRUCTIONS = (
     "Automate WeChat for Mac via native Vision OCR and synthetic input. "
     "Recommended agent workflow: "
-    "(1) Call list_recent_chats(limit=..., unread_only=...) for inbox triage (unread red badges/counts, "
-    "`mentioned_me`, `has_draft`, timestamps, and message previews without clicking or clearing unread state) "
-    "or when you need the active chat title or visible recent sessions. "
+    "(1) Call list_recent_chats(limit=..., unread_only=..., offset=0, last_active_on=...) for inbox triage "
+    "(unread red badges/counts, `mentioned_me`, `has_draft`, raw `time`, normalized ISO `last_message_date` / "
+    "`last_message_at`, `time_status` in `'parsed' | 'unparsed' | 'empty_in_ui'`, and message previews "
+    "without clicking or clearing unread state), or pass `last_active_on='YYYY-MM-DD'` to filter sessions "
+    "whose latest cached sidebar activity matches that date (note: sidebar timestamps reflect ONLY each "
+    "chat's latest cached summary, and `'empty_in_ui'` sessions lack a cached sidebar timestamp — use "
+    "per-chat `search_chat_history` when checking whether a chat had earlier messages on a historical date). "
     "(2) Call search_chat_messages(query, chat_name=..., limit=..., offset=0, max_chats=...) to search "
     "WeChat's local full-text chat history across all chats or within one chat without switching the main "
     "chat pane or clearing unread badges (`newest_first`), and call search_chat_history(chat_name=..., "
@@ -396,11 +404,16 @@ def _error_payload(error_code: str, error: str, **extra: Any) -> dict[str, Any]:
 
 
 def _exception_error_payload(exc: BaseException, **default_extra: Any) -> dict[str, Any]:
-    op_err = find_wechat_operation_error(exc)
+    op_err = find_structured_runtime_error(exc)
     if op_err is not None:
         merged = {**default_extra, **op_err.to_error_fields()}
         return _error_payload(op_err.error_code, op_err.message, **merged)
-    return _error_payload("unexpected_error", str(exc), **default_extra)
+    detail = str(exc).strip()
+    return _error_payload(
+        "unexpected_error",
+        detail if detail else type(exc).__name__,
+        **default_extra,
+    )
 
 
 def _reply_failure(
@@ -531,45 +544,74 @@ def _resolve_or_open_chat(target_name: str) -> tuple[str | None, dict[str, Any] 
 def list_recent_chats(
     limit: int | None = None,
     unread_only: bool = False,
+    offset: int = 0,
+    last_active_on: str | None = None,
 ) -> dict[str, Any]:
     """
     Inspect WeChat's currently open chat and recent sessions in the left sidebar,
     including unread red badges/counts, `[Someone@me]` / `[Draft]` indicators,
-    timestamps, and message previews.
+    raw & ISO-normalized last-message timestamps, and message previews.
 
     Zero-click read-only inspection: never clicks into chats, so unread badges stay
-    untouched. With default arguments (`limit=None, unread_only=False`), captures a
-    single instant frame with zero scrolling; when `limit` or `unread_only=True` needs
-    deeper rows below the visible fold, scrolls the sidebar downward and rewinds it
-    back to the top automatically.
+    untouched. With default arguments (`limit=None, unread_only=False, offset=0,
+    last_active_on=None`), captures a single instant frame with zero scrolling; when
+    `limit`, `offset`, `unread_only=True`, or `last_active_on` needs deeper rows below
+    the visible fold, scrolls the sidebar downward and rewinds it back to the top
+    automatically.
+
+    Important sidebar timestamp semantics:
+    - Each sidebar row only displays that conversation's **latest locally cached message
+      time** (a chat active today has `last_message_date == today` even if it also had
+      messages yesterday).
+    - WeChat for Mac 4.2+ renders conversation stubs without a locally cached sidebar
+      summary as single-line cards with no timestamp or preview (`time=None, preview=None,
+      time_status="empty_in_ui"`). Do NOT treat `empty_in_ui` rows as proof that a chat
+      had zero messages on an older date — call `search_chat_history` on specific chats
+      when full historical date coverage is required.
 
     Args:
     - `limit`: Optional maximum number of chats to return (`1..100`). When `None` (default),
-      returns all sessions visible on the first screen (`unread_only=False`) or all unread
-      sessions found within the bounded top inbox scan (`unread_only=True`).
+      returns all sessions visible on the first screen (`unread_only=False, last_active_on=None`),
+      all unread sessions within the bounded top inbox scan (`unread_only=True`), or all
+      matching sessions found before passing the `last_active_on` date horizon.
     - `unread_only`: When `True`, filters `recent_chats` to sessions with `unread=True`
       (numeric red badges, muted red dots, or `[Someone@me]` / `[有人@我]`), scanning past
       pinned read sessions at the top of the sidebar if needed.
+    - `offset`: Number of matching sidebar sessions to skip from the top (`>= 0`, default `0`).
+      Pass `offset=next_offset` to paginate deeper into the sidebar without re-returning
+      earlier sessions.
+    - `last_active_on`: Optional strict `'YYYY-MM-DD'` date filter returning only sessions
+      with `time_status == "parsed"` and `last_message_date == last_active_on` (scanning past
+      pinned chats and stopping automatically once unpinned sessions are consistently older).
 
     Returns a dict with:
     - `ok`: bool
     - `current_chat`: active chat header title, or None if no chat pane is open
     - `sidebar_collapsed`: True when shrunk to avatar-only sidebar mode (<110pt)
     - `recent_chats`: list of session dicts ordered top-to-bottom:
-      `{"chat_name": str, "time": str | None, "preview": str | None, "unread": bool}`
+      `{"chat_name": str, "time": str | None, "last_message_date": str | None,
+      "last_message_at": str | None, "time_status": "parsed" | "unparsed" | "empty_in_ui",
+      "preview": str | None, "unread": bool}`
       plus sparse optional keys when active:
       `unread_badge` (`"number"` | `"dot"`), `unread_count` (`int`),
       `unread_count_capped` (`True`), `mentioned_me` (`True`), `has_draft` (`True`)
     - `returned_count`: number of session dicts in `recent_chats`
     - `scanned_count`: total unique sidebar sessions inspected across frames
-    - `has_more`: True when additional sessions exist below the inspected/returned range
+    - `offset`: requested 0-based skip offset
+    - `next_offset`: integer offset for the next page when `has_more` is True and `returned_count > 0`, else None
+    - `has_more`: True when additional matching sessions may exist below the returned slice
+    - When `last_active_on` is set, also includes `last_active_on`, `empty_time_count`,
+      `unparsed_time_count`, `unknown_time_count` (and sparse `scan_truncated: True` if the
+      scroll cap was reached before crossing the date horizon).
     """
     with _run_serialized():
         try:
             logger.info(
-                "Tool list_recent_chats called (limit=%r, unread_only=%r)",
+                "Tool list_recent_chats called (limit=%r, unread_only=%r, offset=%r, last_active_on=%r)",
                 limit,
                 unread_only,
+                offset,
+                last_active_on,
             )
             if limit is not None and (
                 not isinstance(limit, int)
@@ -585,7 +627,28 @@ def list_recent_chats(
                     "invalid_argument",
                     "unread_only must be a boolean",
                 )
-            info = inspect_recent_chats(limit=limit, unread_only=unread_only)
+            if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+                return _error_payload(
+                    "invalid_argument",
+                    "offset must be a non-negative integer",
+                )
+            try:
+                parsed_active_on = parse_iso_date_arg(
+                    last_active_on, "last_active_on"
+                )
+            except ValueError as ve:
+                return _error_payload("invalid_argument", str(ve))
+
+            extra_kwargs: dict[str, Any] = {}
+            if offset != 0:
+                extra_kwargs["offset"] = offset
+            if parsed_active_on is not None:
+                extra_kwargs["last_active_on"] = parsed_active_on.isoformat()
+            info = inspect_recent_chats(
+                limit=limit,
+                unread_only=unread_only,
+                **extra_kwargs,
+            )
             return {"ok": True, **info}
         except Exception as exc:
             logger.exception("Error in list_recent_chats: %s", exc)
@@ -1533,16 +1596,19 @@ def reply_to_messages_by_chat(
                 effective_chat,
                 exc,
             )
-            op_err = find_wechat_operation_error(exc)
+            op_err = find_structured_runtime_error(exc)
             extra_unexp: dict[str, Any] = (
                 {"quoted": quoted_info} if quoted_info is not None else {}
             )
             if op_err is not None:
                 extra_unexp.update(op_err.to_error_fields())
+            detail = str(exc).strip()
             return _reply_failure(
                 effective_chat,
                 op_err.error_code if op_err is not None else "unexpected_error",
-                op_err.message if op_err is not None else str(exc),
+                op_err.message
+                if op_err is not None
+                else (detail if detail else type(exc).__name__),
                 extra=extra_unexp or None,
                 sent_messages=sent_messages,
                 sent_files=sent_files,

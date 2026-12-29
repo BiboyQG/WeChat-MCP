@@ -3948,6 +3948,281 @@ def test_issue62_63_fast_path_bg_fallback_frame0_shortcut_and_date_bg_fallback(
     assert "unlock" in str(fp_future_locked.get("hint") or "").lower()
 
 
+def test_ultra_wide_header_cropping_and_builtin_notification_main_pane_fallback() -> None:
+    from datetime import date
+    import wechat_mcp.fetch_messages_by_chat_utils as fm_utils
+
+    # 1. Ultra-wide 1920x1039 header crops to <=620pt for normal titles and tiles for >600pt titles
+    wide_im = Image.new("RGB", (1920, 1039), (30, 30, 31))
+    wd = ImageDraw.Draw(wide_im)
+    wd.rectangle((0, 0, 1919, 3), fill=(74, 74, 77))  # top bevel
+    wd.rectangle((312, 16, 404, 34), fill=(230, 230, 234))
+    wide_sn = WindowSnapshot(
+        window_id=12,
+        title="Weixin",
+        bounds=Rect(0.0, 0.0, 1920.0, 1039.0),
+        cg_image=object(),
+        image_1x=wide_im,
+    )
+    wide_hdr = Rect(300.0, 0.0, 1620.0, 52.0)
+    seen_hdr_rects: list[Rect] = []
+
+    def fake_hdr_ocr(_s: WindowSnapshot, reg: Rect | None = None) -> list[OCRTextBox]:
+        assert reg is not None
+        seen_hdr_rects.append(reg)
+        return [OCRTextBox("Weixin Team", Rect(312.0, 16.0, 92.0, 18.0), 0.99)]
+
+    with patch.object(wx_ax, "ocr_region", side_effect=fake_hdr_ocr):
+        canon_t, cnt_t, _raw_t, _ed = wx_ax.extract_chat_title_count_and_edges_from_header(
+            wide_sn, wide_hdr
+        )
+    assert canon_t == "Weixin Team" and cnt_t is None
+    assert len(seen_hdr_rects) == 1
+    assert seen_hdr_rects[0].width <= 620.0
+
+    # 2. Built-in notification session ("Weixin Team") without history window falls back to
+    #    read-only main-pane paging when category=="all", forward-filling timestamps across page seams!
+    main_win = {"window_id": 100, "title": "Weixin", "bounds": Rect(0.0, 0.0, 1280.0, 820.0)}
+    main_im = Image.new("RGB", (1280, 820), (30, 30, 31))
+    main_sn = WindowSnapshot(100, "Weixin", main_win["bounds"], object(), main_im)
+    main_ly = wx_vis.MainWindowLayout(
+        window_size=(1280, 820),
+        nav_rail=Rect(0.0, 0.0, 60.0, 820.0),
+        sidebar_search_bar=Rect(60.0, 0.0, 240.0, 52.0),
+        sidebar_list=Rect(60.0, 52.0, 240.0, 768.0),
+        chat_pane=Rect(300.0, 0.0, 980.0, 820.0),
+        chat_header=Rect(300.0, 0.0, 980.0, 52.0),
+        message_area=Rect(300.0, 52.0, 980.0, 648.0),
+        composer_area=Rect(300.0, 700.0, 980.0, 120.0),
+    )
+
+    page_calls: list[tuple[int, int, bool, bool]] = []
+
+    def fake_fetch_page(
+        limit: int = 50,
+        offset: int = 0,
+        max_scrolls: int | None = None,
+        expand_forwarded: bool = True,
+        transcribe_voice: bool = True,
+    ) -> dict[str, Any]:
+        page_calls.append((limit, offset, expand_forwarded, transcribe_voice))
+        if offset == 0:
+            # Page 0: newest 2 messages, first one missing divider (divider sits on Page 1!)
+            return {
+                "messages": [
+                    {"sender": "UNKNOWN", "text": "Login security alert B"},
+                    {"sender": "UNKNOWN", "time": "12:15", "text": "Today login notice"},
+                ],
+                "returned_count": 2,
+                "offset": 0,
+                "limit": limit,
+                "has_more": True,
+                "next_offset": 2,
+            }
+        return {
+            "messages": [
+                {"sender": "UNKNOWN", "time": "10/10 09:00", "text": "Older October card"},
+                {"sender": "UNKNOWN", "time": "11/29 10:39", "text": "Login security alert A"},
+            ],
+            "returned_count": 2,
+            "offset": offset,
+            "limit": limit,
+            "has_more": False,
+            "next_offset": None,
+        }
+
+    class _FixedDate(date):
+        @classmethod
+        def today(cls) -> _FixedDate:
+            return cls(2026, 12, 29)
+
+    with (
+        patch.object(sch_utils, "date", _FixedDate),
+        patch.object(wx_ax, "activate_wechat", return_value=999),
+        patch.object(wx_vis, "find_main_wechat_window", return_value=main_win),
+        patch.object(wx_vis, "list_wechat_windows", return_value=[main_win]),
+        patch.object(
+            wx_ax, "get_or_capture_main_window", return_value=(999, main_sn, main_ly)
+        ),
+        patch.object(wx_ax, "can_reuse_open_chat", return_value=(True, "Weixin Team")),
+        patch.object(
+            sch_utils,
+            "_open_per_chat_history_window_from_open_chat",
+            side_effect=sch_utils.SearchChatHistoryError(
+                "history_window_unsupported",
+                "Session 'Weixin Team' has no per-chat history window.",
+                {"chat_name": "Weixin Team"},
+            ),
+        ),
+        patch.object(fm_utils, "fetch_messages_page", side_effect=fake_fetch_page),
+    ):
+        fb_res = mcp_server.search_chat_history(
+            chat_name="Weixin Team",
+            category="all",
+            query=None,
+            date_from="2026-11-29",
+            date_to="2026-11-29",
+            limit=20,
+        )
+        cat_files_err = mcp_server.search_chat_history(
+            chat_name="Weixin Team",
+            category="files",
+        )
+
+    assert fb_res["ok"] is True
+    assert fb_res["source"] == "main_chat_pane"
+    assert fb_res["order"] == "oldest_first"
+    # Both "Login security alert A" (on Page 1) AND "Login security alert B" (on Page 0 via seam forward-fill!)
+    assert [it["text"] for it in fb_res["items"]] == [
+        "Login security alert A",
+        "Login security alert B",
+    ]
+    assert all(it["sender"] == "Weixin Team" and it["date"] == "2026-11-29" for it in fb_res["items"])
+    assert all(ef is False and tv is False for _l, _o, ef, tv in page_calls)
+    assert cat_files_err["ok"] is False
+    assert cat_files_err["error_code"] == "history_window_unsupported"
+
+    # 3. >600pt ultra-long header tiling (both clean blank-column split and overlap dedup + member count)
+    long_im = Image.new("RGB", (1920, 1039), (30, 30, 31))
+    ld = ImageDraw.Draw(long_im)
+    ld.rectangle((0, 0, 1919, 3), fill=(74, 74, 77))
+    ld.rectangle((312, 16, 760, 34), fill=(232, 232, 235))
+    ld.rectangle((774, 16, 932, 34), fill=(232, 232, 235))
+    long_sn = WindowSnapshot(13, "Weixin", Rect(0.0, 0.0, 1920.0, 1039.0), object(), long_im)
+
+    def fake_long_hdr_ocr(_s: WindowSnapshot, reg: Rect | None = None) -> list[OCRTextBox]:
+        assert reg is not None
+        if reg.x < 400.0:
+            return [
+                OCRTextBox(
+                    "International Distributed Systems Research",
+                    Rect(312.0, 16.0, 448.0, 18.0),
+                    0.99,
+                )
+            ]
+        return [
+            OCRTextBox(
+                "Research Collaboration (42)",
+                Rect(690.0, 16.0, 242.0, 18.0),
+                0.99,
+            )
+        ]
+
+    with patch.object(wx_ax, "ocr_region", side_effect=fake_long_hdr_ocr):
+        c_long, cnt_long, _raw_l, _ = wx_ax.extract_chat_title_count_and_edges_from_header(
+            long_sn, wide_hdr
+        )
+    assert c_long == "International Distributed Systems Research Collaboration"
+    assert cnt_long == 42
+
+    # 4. Cmd+F popup right-edge title tail & WeCom `@Org` merge vs real timestamp filtering
+    pop_im = Image.new("RGB", (368, 296), (36, 36, 38))
+    for rx0, ry0, rw0 in ((68, 48, 204), (278, 48, 44), (68, 112, 202), (276, 112, 70)):
+        ImageDraw.Draw(pop_im).rectangle((rx0, ry0, rx0 + rw0, ry0 + 15), fill=(232, 232, 235))
+    ImageDraw.Draw(pop_im).rectangle((296, 176, 352, 189), fill=(122, 122, 126))
+    ImageDraw.Draw(pop_im).rectangle((68, 176, 168, 191), fill=(232, 232, 235))
+    pop_sn = WindowSnapshot(55, "", Rect(100.0, 80.0, 368.0, 296.0), object(), pop_im)
+    pop_entries = wx_ax.extract_search_entries_from_popup(
+        pop_sn,
+        ocr_boxes=[
+            OCRTextBox("25fall Duke Engineering", Rect(68.0, 48.0, 204.0, 15.0), 0.99),
+            OCRTextBox("Group", Rect(278.0, 48.0, 44.0, 15.0), 0.99),
+            OCRTextBox("Lightcourse课程顾…", Rect(68.0, 112.0, 202.0, 15.0), 0.99),
+            OCRTextBox("@联课科技", Rect(276.0, 112.0, 70.0, 15.0), 0.98),
+            OCRTextBox("Project Archive", Rect(68.0, 176.0, 100.0, 15.0), 0.99),
+            OCRTextBox("Yesterday", Rect(296.0, 176.0, 56.0, 13.0), 0.97),
+        ],
+    )
+    assert [e.text for e in pop_entries] == [
+        "25fall Duke Engineering Group",
+        "Lightcourse课程顾…@联课科技",
+        "Project Archive",
+    ]
+
+    # 5. Deep offset>250 & date_to-only truncation in main-pane fallback + composer-less Weixin Pay
+    def fake_deep_pages(
+        limit: int = 50,
+        offset: int = 0,
+        max_scrolls: int | None = None,
+        expand_forwarded: bool = True,
+        transcribe_voice: bool = True,
+    ) -> dict[str, Any]:
+        total = 300
+        rem = max(0, min(limit, total - offset))
+        # Chronological within slice: oldest -> newest; offset=0 is newest 50 (idx 250..299)
+        start_idx = total - offset - rem
+        msgs = [
+            {
+                "sender": "UNKNOWN",
+                "time": "12/20 10:00" if start_idx >= 50 else "11/15 09:00",
+                "text": f"card-{i}",
+            }
+            for i in range(start_idx, start_idx + rem)
+        ]
+        more = (offset + rem) < total
+        return {
+            "messages": msgs,
+            "returned_count": len(msgs),
+            "offset": offset,
+            "limit": limit,
+            "has_more": more,
+            "next_offset": (offset + rem) if more else None,
+        }
+
+    no_comp_ly = wx_vis.MainWindowLayout(
+        window_size=(1280, 820),
+        nav_rail=Rect(0.0, 0.0, 60.0, 820.0),
+        sidebar_search_bar=Rect(60.0, 0.0, 240.0, 52.0),
+        sidebar_list=Rect(60.0, 52.0, 240.0, 768.0),
+        chat_pane=Rect(300.0, 0.0, 980.0, 820.0),
+        chat_header=None,
+        message_area=None,
+        composer_area=None,
+    )
+
+    with (
+        patch.object(sch_utils, "date", _FixedDate),
+        patch.object(wx_ax, "activate_wechat", return_value=999),
+        patch.object(wx_vis, "find_main_wechat_window", return_value=main_win),
+        patch.object(wx_vis, "list_wechat_windows", return_value=[main_win]),
+        patch.object(
+            wx_ax, "get_or_capture_main_window", return_value=(999, main_sn, main_ly)
+        ),
+        patch.object(wx_ax, "can_reuse_open_chat", return_value=(True, "Weixin Team")),
+        patch.object(
+            sch_utils,
+            "_open_per_chat_history_window_from_open_chat",
+            side_effect=sch_utils.SearchChatHistoryError(
+                "history_window_unsupported",
+                "No history window.",
+                {"chat_name": "Weixin Team"},
+            ),
+        ),
+        patch.object(fm_utils, "fetch_messages_page", side_effect=fake_deep_pages),
+    ):
+        deep_p = mcp_server.search_chat_history(
+            chat_name="Weixin Team", category="all", limit=20, offset=250
+        )
+        dto_only = mcp_server.search_chat_history(
+            chat_name="Weixin Team", category="all", date_to="2026-11-30", limit=20
+        )
+    assert deep_p["ok"] is True and deep_p["returned_count"] == 20
+    assert dto_only["ok"] is True and dto_only.get("scan_truncated") is True
+
+    with (
+        patch.object(wx_ax, "get_or_capture_main_window", return_value=(999, main_sn, no_comp_ly)),
+        patch.object(wx_ax, "extract_chat_title_from_header", return_value="Weixin Pay"),
+        patch.object(sch_utils, "_find_existing_per_chat_window", return_value=None),
+    ):
+        with pytest.raises(sch_utils.SearchChatHistoryError) as wxpay_exc:
+            sch_utils._open_per_chat_history_window_from_open_chat(
+                999, 100, "Weixin Pay", main_bounds=main_win["bounds"]
+            )
+    assert wxpay_exc.value.error_code == "history_window_unsupported"
+
+
+
+
 
 
 

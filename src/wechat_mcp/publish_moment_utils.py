@@ -32,7 +32,10 @@ from PIL import Image
 import Quartz
 
 from .logging_config import logger
-from .wechat_errors import find_wechat_operation_error
+from .wechat_errors import (
+    find_structured_runtime_error,
+    find_wechat_operation_error,
+)
 from .wechat_input import (
     is_in_foreground_lease,
     is_live_wechat_pid,
@@ -1652,7 +1655,7 @@ def publish_moment(
             "posted": True,
         }
     except Exception as exc:  # noqa: BLE001
-        op_err = find_wechat_operation_error(exc)
+        op_err = find_structured_runtime_error(exc)
         if op_err is not None:
             return {
                 "ok": False,
@@ -1663,10 +1666,11 @@ def publish_moment(
                 **op_err.to_error_fields(),
             }
         logger.exception("Error while publishing moment: %s", exc)
+        detail = str(exc).strip()
         return {
             "ok": False,
             "error_code": "unexpected_error",
-            "error": str(exc),
+            "error": detail if detail else type(exc).__name__,
             "content": clean_content,
             "media_paths": media_str_list,
             "stage": "unexpected_error",

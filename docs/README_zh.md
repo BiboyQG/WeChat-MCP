@@ -70,7 +70,7 @@ mkdir -p ~/.gemini/config/skills/wechat && curl -fsSL https://raw.githubusercont
 
 | 工具 | 作用 |
 | --- | --- |
-| [`list_recent_chats`](detailed-guide.md#list_recent_chats) | 列出侧栏会话的未读数和消息预览，全程不点击。 |
+| [`list_recent_chats`](detailed-guide.md#list_recent_chats) | 列出侧栏会话的未读数、ISO 化最后消息时间、按最后活跃日期 `last_active_on` / `offset` 筛选和消息预览，全程不点击。 |
 | [`fetch_messages_by_chat`](detailed-guide.md#fetch_messages_by_chat) | 分页读取会话消息，带时间戳、群成员昵称和语音转写文字。 |
 | [`search_chat_messages`](detailed-guide.md#search_chat_messages) | 检索本地聊天记录，可只搜一个会话，不打开任何会话。 |
 | [`search_chat_history`](detailed-guide.md#search_chat_history) | 按日期范围或分类标签（文件、图片与视频、链接、音乐、小程序、视频号）浏览或检索会话记录。 |

@@ -70,7 +70,7 @@ Each name links to its signature and return payload. Shared error codes are unde
 
 | Tool | What it does |
 | --- | --- |
-| [`list_recent_chats`](docs/detailed-guide.md#list_recent_chats) | Lists sidebar chats with unread counts and previews. Never clicks. |
+| [`list_recent_chats`](docs/detailed-guide.md#list_recent_chats) | Lists sidebar chats with unread counts, ISO last-message timestamps, `last_active_on` / `offset` filtering, and previews. Never clicks. |
 | [`fetch_messages_by_chat`](docs/detailed-guide.md#fetch_messages_by_chat) | Reads a chat in pages, with timestamps, group sender names, and voice transcripts. |
 | [`search_chat_messages`](docs/detailed-guide.md#search_chat_messages) | Searches local history in one chat or all of them, without opening any. |
 | [`search_chat_history`](docs/detailed-guide.md#search_chat_history) | Filters a chat's history by date range or category (`files`, `media`, `links`, `music`, `mini_programs`, `channels`). |

@@ -39,6 +39,7 @@ from .chat_title_utils import (
     canonicalize_chat_title,
     format_non_chat_folder_error,
     is_sidebar_aggregator_name,
+    normalize_cjk_script,
 )
 from .edit_chat_info_utils import (
     OpenedDrawer,
@@ -82,7 +83,11 @@ from .search_chat_messages_utils import (
     parse_search_msg_left_rows,
     verify_chat_exists_zero_click,
 )
-from .wechat_errors import WeChatOperationError, find_wechat_operation_error
+from .wechat_errors import (
+    WeChatOperationError,
+    find_structured_runtime_error,
+    find_wechat_operation_error,
+)
 from .wechat_input import (
     ensure_foreground_active,
     focus_frontmost_window,
@@ -4204,6 +4209,15 @@ def _try_zero_switch_global_keyword_fast_path(
     except RuntimeError as rt_exc:
         if find_wechat_operation_error(rt_exc) is not None:
             raise
+        rt_struct = find_structured_runtime_error(rt_exc)
+        if rt_struct is not None and fallback_error_sink is not None:
+            fallback_error_sink.append(
+                SearchChatHistoryError(
+                    rt_struct.error_code,
+                    rt_struct.message,
+                    rt_struct.to_error_fields(),
+                )
+            )
         need_verify_zero_hits = False
         logger.warning(
             "Global search fast path hit popup capture RuntimeError (%s); falling back to background per-chat Search Chat History window",
@@ -4275,6 +4289,15 @@ def _try_zero_switch_global_keyword_fast_path(
         except RuntimeError as v_rt_exc:
             if find_wechat_operation_error(v_rt_exc) is not None:
                 raise
+            vrt_struct = find_structured_runtime_error(v_rt_exc)
+            if vrt_struct is not None and fallback_error_sink is not None:
+                fallback_error_sink.append(
+                    SearchChatHistoryError(
+                        vrt_struct.error_code,
+                        vrt_struct.message,
+                        vrt_struct.to_error_fields(),
+                    )
+                )
             logger.warning(
                 "Zero-hit global verification hit RuntimeError (%s); falling back to background per-chat Search Chat History window",
                 v_rt_exc,
@@ -4494,6 +4517,18 @@ def _open_per_chat_history_window_from_open_chat(
     if main_bounds is None:
         main_bounds = msnap.bounds
     if mlay.chat_header is None:
+        eff_hdr = _wx_ax._effective_chat_header_rect(mlay)
+        eff_title = (
+            _wx_ax.extract_chat_title_from_header(msnap, eff_hdr)
+            if eff_hdr is not None
+            else None
+        )
+        if eff_title:
+            raise SearchChatHistoryError(
+                "history_window_unsupported",
+                f"Session {eff_title!r} has neither a header Search Chat History button nor a message canvas.",
+                {"chat_name": resolved_chat or eff_title},
+            )
         raise SearchChatHistoryError(
             "no_active_chat",
             "No chat pane is open in WeChat.",
@@ -4864,6 +4899,234 @@ def _try_frame0_date_range_shortcut(
     return list(reversed(in_range_newest_first))
 
 
+def _search_open_main_pane_history_fallback(
+    *,
+    resolved_chat: str,
+    cleaned_query: str | None,
+    parsed_from: date | None,
+    parsed_to: date | None,
+    today: date,
+    norm_limit: int,
+    norm_offset: int,
+    use_date_jump: bool,
+    open_exc: SearchChatHistoryError,
+) -> dict[str, Any]:
+    """
+    Read-only main-chat-pane history fallback for drawerless / history-button-less
+    built-in notification sessions equipped with a message canvas (such as
+    `Weixin Team` / `WeChat Team` / `微信团队`) when `category == "all"`.
+
+    Pages backward through `fetch_messages_page(expand_forwarded=False,
+    transcribe_voice=False)` (zero voice-dot or forwarded-popup side effects,
+    automatically rewinding the main pane to bottom), forward-fills timestamp
+    dividers across page boundaries, and filters by `[parsed_from, parsed_to]`
+    and optional `cleaned_query`.
+    """
+    from . import fetch_messages_by_chat_utils as _fm_utils
+
+    needed = norm_offset + norm_limit + 1
+    page_size = 50
+    max_pages = max(5, min(20, math.ceil(needed / page_size) + 1))
+    chronological_msgs: list[dict[str, Any]] = []
+    filled_times: list[str | None] = []
+    resolved_dates: list[date | None] = []
+    has_more_pages = False
+    pages_fetched = 0
+    page_offset = 0
+
+    eff_to = min(parsed_to, today) if parsed_to is not None else today
+    q_fold = (
+        normalize_cjk_script(cleaned_query).casefold() if cleaned_query else None
+    )
+    is_builtin_session = any(
+        _wx_ax._is_same_builtin_chat_alias(resolved_chat, b)
+        for b in BUILTIN_NO_DRAWER_CHAT_NAMES
+    )
+
+    def _map_sender(msg_d: dict[str, Any]) -> str:
+        raw_s = str(msg_d.get("sender") or "")
+        if raw_s == "ME":
+            return "Me"
+        if raw_s == "OTHER":
+            return str(msg_d.get("sender_name") or "").strip() or resolved_chat
+        return (
+            resolved_chat
+            if is_builtin_session
+            else str(msg_d.get("sender_name") or "").strip()
+        )
+
+    for _ in range(max_pages):
+        check_cancelled()
+        try:
+            page = _fm_utils.fetch_messages_page(
+                limit=page_size,
+                offset=page_offset,
+                expand_forwarded=False,
+                transcribe_voice=False,
+            )
+        except Exception as fm_exc:  # noqa: BLE001
+            if find_structured_runtime_error(fm_exc) is not None:
+                raise
+            if pages_fetched == 0:
+                raise open_exc from None
+            has_more_pages = False
+            break
+
+        pages_fetched += 1
+        page_msgs = list(page.get("messages") or [])
+        has_more_pages = bool(page.get("has_more")) and bool(page_msgs)
+        nxt_off = page.get("next_offset")
+        page_offset = (
+            int(nxt_off)
+            if (isinstance(nxt_off, int) and nxt_off > page_offset)
+            else (page_offset + len(page_msgs))
+        )
+        if page_msgs:
+            chronological_msgs = [dict(m) for m in page_msgs] + chronological_msgs
+
+        # Forward-fill canvas timestamp dividers chronologically across page seams.
+        filled_times = []
+        active_t: str | None = None
+        for m in chronological_msgs:
+            raw_t = m.get("time")
+            if isinstance(raw_t, str) and raw_t.strip():
+                active_t = raw_t.strip()
+            filled_times.append(active_t)
+
+        # Resolve dates newest -> oldest with downward explicit-year ceiling.
+        resolved_dates = [None] * len(chronological_msgs)
+        year_ceiling: int | None = None
+        for idx in range(len(chronological_msgs) - 1, -1, -1):
+            dt_val, had_yr = resolve_wechat_date_with_year_flag(
+                filled_times[idx],
+                today=today,
+                explicit_year_ceiling=year_ceiling,
+            )
+            if dt_val is not None and had_yr:
+                year_ceiling = (
+                    dt_val.year
+                    if year_ceiling is None
+                    else min(year_ceiling, dt_val.year)
+                )
+            resolved_dates[idx] = dt_val
+
+        if not has_more_pages:
+            break
+
+        top_missing_time = bool(chronological_msgs) and (filled_times[0] is None)
+        oldest_known_dt = next((d for d in resolved_dates if d is not None), None)
+        if (
+            parsed_from is not None
+            and not top_missing_time
+            and oldest_known_dt is not None
+            and oldest_known_dt < parsed_from
+        ):
+            break
+
+        if parsed_from is None and not (parsed_to is not None and top_missing_time):
+            unbounded_hits = 0
+            for m, dt_m in zip(chronological_msgs, resolved_dates):
+                if parsed_to is not None and (dt_m is None or dt_m > eff_to):
+                    continue
+                if q_fold is not None:
+                    txt_m = str(m.get("text") or "").strip()
+                    snd_m = _map_sender(m)
+                    if (
+                        q_fold not in normalize_cjk_script(txt_m).casefold()
+                        and q_fold not in normalize_cjk_script(snd_m).casefold()
+                    ):
+                        continue
+                unbounded_hits += 1
+            if unbounded_hits >= needed:
+                break
+
+    chronological_items: list[dict[str, Any]] = []
+    for m, t_str, dt_val in zip(chronological_msgs, filled_times, resolved_dates):
+        if parsed_from is not None or parsed_to is not None:
+            if dt_val is None:
+                continue
+            if parsed_from is not None and dt_val < parsed_from:
+                continue
+            if dt_val > eff_to:
+                continue
+
+        mapped_sender = _map_sender(m)
+        txt = str(m.get("text") or "").strip()
+        if q_fold is not None:
+            if (
+                q_fold not in normalize_cjk_script(txt).casefold()
+                and q_fold not in normalize_cjk_script(mapped_sender).casefold()
+            ):
+                continue
+        chronological_items.append(
+            {
+                "chat_name": resolved_chat,
+                "sender": mapped_sender,
+                "time": t_str or "",
+                "date": dt_val.isoformat() if dt_val is not None else None,
+                "text": txt,
+            }
+        )
+
+    order_out = "oldest_first" if use_date_jump else "newest_first"
+    ordered_items = (
+        chronological_items
+        if use_date_jump
+        else list(reversed(chronological_items))
+    )
+    oldest_known_dt = next((d for d in resolved_dates if d is not None), None)
+    hit_page_cap = has_more_pages and pages_fetched >= max_pages
+    scan_truncated = bool(
+        hit_page_cap
+        and (
+            (
+                parsed_from is not None
+                and (oldest_known_dt is None or oldest_known_dt >= parsed_from)
+            )
+            or (parsed_from is None and len(ordered_items) < needed)
+        )
+    )
+    sliced = ordered_items[norm_offset : norm_offset + norm_limit]
+    has_buffered_more = len(ordered_items) > norm_offset + len(sliced)
+    can_fetch_deeper = (
+        parsed_from is None
+        and has_more_pages
+        and (norm_offset + len(sliced) < 20 * page_size)
+        and (len(sliced) > 0 or scan_truncated)
+    )
+    has_more_out = has_buffered_more or scan_truncated or can_fetch_deeper
+    next_offset_out = (
+        (norm_offset + len(sliced))
+        if (
+            (has_buffered_more or (can_fetch_deeper and not hit_page_cap))
+            and len(sliced) > 0
+        )
+        else None
+    )
+
+    payload: dict[str, Any] = {
+        "ok": True,
+        "chat_name": resolved_chat,
+        "category": "all",
+        "query": cleaned_query,
+        "date_from": parsed_from.isoformat() if parsed_from is not None else None,
+        "date_to": parsed_to.isoformat() if parsed_to is not None else None,
+        "order": order_out,
+        "items": sliced,
+        "returned_count": len(sliced),
+        "offset": norm_offset,
+        "limit": norm_limit,
+        "has_more": has_more_out,
+        "next_offset": next_offset_out,
+        "source": "main_chat_pane",
+    }
+    if scan_truncated:
+        payload["scan_truncated"] = True
+        if oldest_known_dt is not None:
+            payload["oldest_scanned_date"] = oldest_known_dt.isoformat()
+    return payload
+
+
 def search_chat_history_workflow(
     chat_name: str | None = None,
     category: HistoryCategory = "all",
@@ -4975,6 +5238,24 @@ def search_chat_history_workflow(
                     raise SearchChatHistoryError(
                         s_exc.error_code, s_exc.message, s_exc.extra
                     ) from s_exc
+            except RuntimeError as f_rt_exc:
+                if find_wechat_operation_error(f_rt_exc) is not None:
+                    raise
+                frt_struct = find_structured_runtime_error(f_rt_exc)
+                fast_path_errors.append(
+                    SearchChatHistoryError(
+                        frt_struct.error_code
+                        if frt_struct is not None
+                        else "search_window_unavailable",
+                        frt_struct.message
+                        if frt_struct is not None
+                        else str(f_rt_exc),
+                        frt_struct.to_error_fields()
+                        if frt_struct is not None
+                        else {},
+                    )
+                )
+                res_c, cands = None, {}
             if not fast_path_errors:
                 if res_c is None:
                     raise SearchChatHistoryError(
@@ -5081,6 +5362,7 @@ def search_chat_history_workflow(
     order: str = "oldest_first" if use_date_jump else "newest_first"
 
     if parsed_from is not None and parsed_from > today:
+        fallback_future_source: str | None = None
         if pre_existing is None:
             _, msnap_chk, mlay_chk = _wx_ax.get_or_capture_main_window(
                 post_activate_sleep=0.05
@@ -5090,12 +5372,14 @@ def search_chat_history_workflow(
             ):
                 if fast_path_errors:
                     raise fast_path_errors[0]
-                raise SearchChatHistoryError(
-                    "history_window_unsupported",
-                    f"Session {resolved_chat!r} has neither a header Search Chat History button nor a Chat Info drawer.",
-                    {"chat_name": resolved_chat},
-                )
-        return {
+                if norm_cat != "all" or mlay_chk.message_area is None:
+                    raise SearchChatHistoryError(
+                        "history_window_unsupported",
+                        f"Session {resolved_chat!r} has neither a header Search Chat History button nor a Chat Info drawer.",
+                        {"chat_name": resolved_chat},
+                    )
+                fallback_future_source = "main_chat_pane"
+        future_res: dict[str, Any] = {
             "ok": True,
             "chat_name": resolved_chat,
             "category": norm_cat,
@@ -5110,6 +5394,9 @@ def search_chat_history_workflow(
             "has_more": False,
             "next_offset": None,
         }
+        if fallback_future_source is not None:
+            future_res["source"] = fallback_future_source
+        return future_res
 
     pwid: int | None = None
     owned_by_us = False
@@ -5142,11 +5429,21 @@ def search_chat_history_workflow(
                 )
             )
         except SearchChatHistoryError as open_exc:
-            if (
-                open_exc.error_code == "history_window_unsupported"
-                and fast_path_errors
-            ):
-                raise fast_path_errors[0] from open_exc
+            if open_exc.error_code == "history_window_unsupported":
+                if fast_path_errors:
+                    raise fast_path_errors[0] from open_exc
+                if norm_cat == "all":
+                    return _search_open_main_pane_history_fallback(
+                        resolved_chat=resolved_chat,
+                        cleaned_query=cleaned_query,
+                        parsed_from=parsed_from,
+                        parsed_to=parsed_to,
+                        today=today,
+                        norm_limit=norm_limit,
+                        norm_offset=norm_offset,
+                        use_date_jump=use_date_jump,
+                        open_exc=open_exc,
+                    )
             raise
         pwid = int(pwin["window_id"])
         latest_pwin_box = [pwin]
