@@ -102,9 +102,94 @@ _EN_MONTH_MAP: dict[str, int] = {
 _EN_MONTH_DATE_RE = re.compile(
     r"^(?P<mon>Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+"
     r"(?P<d>\d{1,2})(?:,?\s*(?P<y>20\d{2}|19\d{2}))?"
-    r"(?:\s+\d{1,2}[:：]\d{2}(?:\s?[AP]M)?)?$",
+    r"(?:\s+(?:(?:上午|下午|凌晨|早上|清晨|中午|傍晚|晚上)\s*)?\d{1,2}[:：]\d{2}(?:[:：]\d{2})?(?:\s?[AP]M)?)?$",
     re.IGNORECASE,
 )
+_DAY_FIRST_EN_MONTH_DATE_RE = re.compile(
+    r"^(?P<d>\d{1,2})\s+"
+    r"(?P<mon>Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?"
+    r"(?:,?\s*(?P<y>20\d{2}|19\d{2}))?"
+    r"(?:\s+(?:(?:上午|下午|凌晨|早上|清晨|中午|傍晚|晚上)\s*)?\d{1,2}[:：]\d{2}(?:[:：]\d{2})?(?:\s?[AP]M)?)?$",
+    re.IGNORECASE,
+)
+_CLOCK_EXTRACT_RE = re.compile(
+    r"(?:(?P<cn_period>上午|下午|凌晨|早上|清晨|中午|傍晚|晚上)\s*)?"
+    r"(?P<hh>\d{1,2}):(?P<mm>\d{2})(?::\d{2})?"
+    r"(?:\s?(?P<ampm>[AP]M))?\s*$",
+    re.IGNORECASE,
+)
+_TRAILING_TIME_SCROLLBAR_NOISE_RE = re.compile(r"(?:[\s/\\|｜丨¦]+|(?<!\.)\.)+$")
+_SPACED_NUMERIC_SEP_RE = re.compile(
+    r"(?<![A-HJ-NP-Za-km-np-z][OoIl])(?<![A-HJ-NP-Za-km-np-z])"
+    r"(?<=[0-9OoIl|])\s*([:/\-.])\s*(?=[0-9OoIl|])"
+)
+_NUMERIC_DATE_TIME_TOKEN_RE = re.compile(
+    r"^(?P<core>[0-9OoIl|:/\-.年月日]+)(?P<ampm>[AP]M)?$",
+    re.IGNORECASE,
+)
+_NUMERIC_OCR_DIGIT_MAP = str.maketrans({"O": "0", "o": "0", "I": "1", "l": "1", "|": "1"})
+
+WECHAT_TIME_LIKE_RE = re.compile(
+    r"^(?:"
+    r"(?:上午|下午|凌晨|早上|清晨|中午|傍晚|晚上)?\s*\d{1,2}[:：]\d{2}(?:[:：]\d{2})?(?:\s?[AP]M)?"
+    r"|(?:Just\s+now|刚刚|剛剛)"
+    r"|(?:Today|Yesterday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday"
+    r"|Mon|Tues?|Wed|Thur?s?|Fri|Sat|Sun"
+    r"|今天|昨天|前天|(?:星期|周|週)[一二三四五六日天])"
+    r"(?:\s*(?:(?:上午|下午|凌晨|早上|清晨|中午|傍晚|晚上)\s*)?\d{1,2}[:：]\d{2}(?:[:：]\d{2})?(?:\s?[AP]M)?)?"
+    r"|\d{1,2}\s*[./-]\s*\d{1,2}(?:\s*[./-]\s*\d{2,4})?"
+    r"(?:\s+(?:(?:上午|下午|凌晨|早上|清晨|中午|傍晚|晚上)\s*)?\d{1,2}[:：]\d{2}(?:[:：]\d{2})?(?:\s?[AP]M)?)?"
+    r"|\d{2,4}\s*[./-]\s*\d{1,2}\s*[./-]\s*\d{1,2}"
+    r"(?:\s+(?:(?:上午|下午|凌晨|早上|清晨|中午|傍晚|晚上)\s*)?\d{1,2}[:：]\d{2}(?:[:：]\d{2})?(?:\s?[AP]M)?)?"
+    r"|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2}(?:,?\s*\d{4})?"
+    r"(?:\s+\d{1,2}[:：]\d{2}(?:\s?[AP]M)?)?"
+    r"|\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?(?:,?\s*\d{4})?"
+    r"(?:\s+\d{1,2}[:：]\d{2}(?:\s?[AP]M)?)?"
+    r"|(?:\d{2,4}\s*年\s*)?\d{1,2}\s*月\s*\d{1,2}\s*日?"
+    r"(?:\s*(?:(?:上午|下午|凌晨|早上|清晨|中午|傍晚|晚上)\s*)?\d{1,2}[:：]\d{2}(?:[:：]\d{2})?(?:\s?[AP]M)?)?"
+    r")$",
+    re.IGNORECASE,
+)
+
+
+def clean_time_ocr_noise(raw: str | None) -> str:
+    """
+    Normalize a raw Vision OCR timestamp candidate by stripping right-edge scrollbar
+    hairline noise (`'/'`, `'|'`, `'丨'`, trailing single `'.'`) while preserving
+    narrow-sidebar elisions (`'...'`, `'…'`), and repairing `O/0` & `I/l/1` digit
+    confusions strictly inside numeric date/time tokens.
+    """
+    if not raw:
+        return ""
+    s = " ".join(raw.replace("：", ":").strip().split())
+    if not s:
+        return ""
+    if s.endswith(("...", "…", "..", "⋯")):
+        return s
+    s = _TRAILING_TIME_SCROLLBAR_NOISE_RE.sub("", s).strip()
+    if not s:
+        return ""
+    s = _SPACED_NUMERIC_SEP_RE.sub(r"\1", s)
+    tokens: list[str] = []
+    for tok in s.split(" "):
+        m_num = _NUMERIC_DATE_TIME_TOKEN_RE.match(tok)
+        if m_num is not None:
+            core = m_num.group("core")
+            ampm = m_num.group("ampm") or ""
+            has_sep = any(ch in core for ch in ":/-.年月日")
+            digit_cnt = sum(1 for ch in core if ch.isascii() and ch.isdigit())
+            if has_sep and digit_cnt >= 2:
+                core = core.translate(_NUMERIC_OCR_DIGIT_MAP)
+            tokens.append(f"{core}{ampm}")
+        else:
+            tokens.append(tok)
+    return " ".join(tokens)
+
+
+def is_wechat_timestamp_like(raw: str | None) -> bool:
+    """Return True if `raw` (after right-edge OCR noise cleanup) matches a WeChat timestamp."""
+    cleaned = clean_time_ocr_noise(raw)
+    return bool(cleaned and WECHAT_TIME_LIKE_RE.match(cleaned))
 _BUCKET_YM_RE = re.compile(
     r"^(?:(?P<y>20\d{2}|19\d{2})\s*[-/.年]\s*(?P<m>\d{1,2})\s*月?"
     r"|(?P<mon>Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+(?P<y2>20\d{2}|19\d{2}))$",
@@ -185,7 +270,7 @@ def resolve_wechat_date_with_year_flag(
         return (banner_date, True)
     if not raw_time:
         return (None, False)
-    cleaned = " ".join(raw_time.replace("：", ":").strip().split())
+    cleaned = clean_time_ocr_noise(raw_time)
     if not cleaned:
         return (None, False)
 
@@ -210,7 +295,7 @@ def resolve_wechat_date_with_year_flag(
                 return (cand_mdy, True)
         return (None, False)
 
-    m_en = _EN_MONTH_DATE_RE.match(cleaned)
+    m_en = _EN_MONTH_DATE_RE.match(cleaned) or _DAY_FIRST_EN_MONTH_DATE_RE.match(cleaned)
     if m_en is not None:
         mon = _EN_MONTH_MAP.get(m_en.group("mon")[:3].lower())
         d_val = int(m_en.group("d"))
@@ -254,6 +339,54 @@ def resolve_wechat_date_with_year_flag(
         return (dt, False)
 
     return (None, False)
+
+
+def _extract_24h_clock(cleaned: str) -> tuple[int, int] | None:
+    m = _CLOCK_EXTRACT_RE.search(cleaned)
+    if m is None:
+        return None
+    hh = int(m.group("hh"))
+    mm = int(m.group("mm"))
+    if not (0 <= mm <= 59):
+        return None
+    ampm = (m.group("ampm") or "").upper()
+    cn = m.group("cn_period") or ""
+    if ampm == "PM" or cn in ("下午", "傍晚", "晚上"):
+        if 1 <= hh <= 11:
+            hh += 12
+    elif ampm == "AM" or cn == "凌晨":
+        if hh == 12:
+            hh = 0
+    if not (0 <= hh <= 23):
+        return None
+    return (hh, mm)
+
+
+def resolve_wechat_sidebar_timestamp(
+    raw_time: str | None,
+    *,
+    today: date,
+) -> tuple[str | None, str | None]:
+    """
+    Resolve a WeChat left-sidebar row timestamp into `(last_message_date, last_message_at)`.
+
+    Never propagates a downward `explicit_year_ceiling` because WeChat 4.2+ always
+    prints explicit `YYYY/MM/DD` for prior-year rows and `MM/DD` for current-year rows,
+    even when pinned or synced/draft rows appear out of chronological order.
+    """
+    cleaned = clean_time_ocr_noise(raw_time)
+    if not cleaned:
+        return (None, None)
+    dt, _ = resolve_wechat_date_with_year_flag(
+        cleaned, today=today, explicit_year_ceiling=None
+    )
+    if dt is None:
+        return (None, None)
+    iso_d = dt.isoformat()
+    clock = _extract_24h_clock(cleaned)
+    if clock is None:
+        return (iso_d, iso_d)
+    return (iso_d, f"{iso_d}T{clock[0]:02d}:{clock[1]:02d}")
 
 
 def resolve_wechat_date(

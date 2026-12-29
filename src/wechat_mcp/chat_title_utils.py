@@ -31,19 +31,48 @@ _EMOJI_SUFFIX_SUB_RE = re.compile(
 _TRAILING_OCR_ELLIPSIS_RE = re.compile(
     r"(?:[…⋯]+|(?:[.…•·・∙‧･⋯]\s*){2,})\s*$"
 )
+_WECOM_ORG_CHAR_CLASS = r"[A-Za-z0-9·•・∙‧･\-_\u2e80-\u9fff\uf900-\ufaff]"
+_WECOM_ORG_PATTERN = (
+    rf"{_WECOM_ORG_CHAR_CLASS}(?:{_WECOM_ORG_CHAR_CLASS}|\s(?!\s)){{0,30}}{_WECOM_ORG_CHAR_CLASS}"
+)
+_EMAIL_LIKE_AT_SUFFIX_RE = re.compile(
+    r"^[A-Za-z0-9._+-]+(?:\.[A-Za-z0-9_-]+)*\.(?:com|cn|net|org|edu|gov|io|ai|co|me|hk|tw|jp|uk|de|fr)(?:\.[a-z]{2})?$",
+    re.IGNORECASE,
+)
+_SINGLE_ASCII_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _INTERNAL_WECOM_ELLIPSIS_RE = re.compile(
-    r"(?:"
-    r"(?:[…⋯]+[.…•·・∙‧･⋯]*|(?:[.…•·・∙‧･⋯]\s*){2,})\s*[@＠]\s*([^\s@＠]{1,24})"
-    r"|(?<=[^\x00-\x7f\s.…•·・∙‧･⋯])[.·•・∙‧･]\s*[@＠]\s*([^\s@＠]{1,24})"
-    r"|(?<=[A-Za-z0-9]{5})(?<![Ii][Nn][Cc])(?<![Ll][Tt][Dd])(?<![Ll][Ll][Cc])(?<![Cc][Oo][Rr][Pp])[.·•・∙‧･]\s*[@＠]\s*(?=[^\s@＠]*[\u2e80-\u9fff\uf900-\ufaff])([^\s@＠]{2,24})"
-    r")\s*$"
+    rf"(?:"
+    rf"(?:[…⋯]+[.…•·・∙‧･⋯]*|(?:[.…•·・∙‧･⋯]\s*){{2,}})\s*[@＠]\s*({_WECOM_ORG_PATTERN})"
+    rf"|(?<=[^\x00-\x7f\s.…•·・∙‧･⋯])[.·•・∙‧･]\s*[@＠]\s*({_WECOM_ORG_PATTERN})"
+    rf"|(?<=[A-Za-z0-9]{{5}})(?<![Ii][Nn][Cc])(?<![Ll][Tt][Dd])(?<![Ll][Ll][Cc])(?<![Cc][Oo][Rr][Pp])[.·•・∙‧･]\s*[@＠]\s*({_WECOM_ORG_PATTERN})"
+    rf")\s*$"
 )
 _NON_ELIDED_WECOM_ORG_RE = re.compile(
-    r"^(.+?)\s*[@＠]\s*((?=[A-Za-z0-9·•・∙‧･\-_]*[\u2e80-\u9fff\uf900-\ufaff])[A-Za-z0-9·•・∙‧･\-_\u2e80-\u9fff\uf900-\ufaff]{2,24})\s*$"
+    rf"^(.+?)(\s*)([@＠])(\s*)({_WECOM_ORG_PATTERN})\s*$"
 )
 _ANY_TRAILING_AT_ORG_RE = re.compile(
-    r"^(.+?)\s*[@＠]\s*([^\s@＠](?:[^@＠]{0,22}[^\s@＠])?)\s*$"
+    r"^(.+?)\s*[@＠]\s*([^\s@＠](?:[^@＠]{0,30}[^\s@＠])?)\s*$"
 )
+_CJK_OPEN_WRAPPER_CHARS = frozenset("《〈【「『（〔〖［([<")
+_INTERIOR_EMOJI_OCR_SYM_RE = re.compile(
+    r"^(.+?)(?:\s+[®©℗℠※°\u25a0-\u25ff∙]{1,2}\s+"
+    r"|(?<=[\u4e00-\u9fff])[®©℗℠※°\u25a0-\u25ff∙]{1,2}(?=[\u4e00-\u9fffA-Za-z0-9]))(.+)$"
+)
+_BRACKET_COLON_HALFWIDTH_MAP = str.maketrans(
+    {"（": "(", "）": ")", "【": "[", "】": "]", "：": ":"}
+)
+_BRACKET_COLON_FULLWIDTH_MAP = str.maketrans(
+    {"(": "（", ")": "）", "[": "【", "]": "】", ":": "："}
+)
+_OPEN_TO_CLOSE_BRACKETS: dict[str, str] = {
+    "（": "）",
+    "(": ")",
+    "【": "】",
+    "[": "]",
+    "「": "」",
+    "『": "』",
+    "《": "》",
+}
 _INLINE_OCR_EMOJI_BRIDGE_RE = re.compile(
     r"^([A-Za-z0-9]{1,4})([^\x00-\x7f])([A-Za-z0-9]{5,}.*)$"
 )
@@ -114,6 +143,8 @@ _CJK_CHAR_TRANSLATION_MAP = str.maketrans(
     {
         **{chr(0xFF01 + i): chr(0x0021 + i) for i in range(94)},
         "\u3000": " ",
+        "【": "[",
+        "】": "]",
         **{k: v for k, v in _SHINJITAI_TO_SIMPLIFIED.items() if k != v},
     }
 )
@@ -299,6 +330,35 @@ def normalize_chat_title(name: str) -> str:
     return _TRAILING_GROUP_COUNT_RE.sub("", cleaned).strip()
 
 
+def _has_valid_wecom_stem_length(stem: str) -> bool:
+    folded = _script_compact_fold(stem)
+    if len(folded) >= 3:
+        return True
+    return sum(1 for ch in folded if "\u4e00" <= ch <= "\u9fff") >= 2
+
+
+def _is_valid_non_elided_wecom_org(
+    stem: str,
+    left_ws: str,
+    at_char: str,
+    right_ws: str,
+    cand_org: str,
+) -> bool:
+    if not cand_org or not _has_valid_wecom_stem_length(stem):
+        return False
+    if _EMAIL_LIKE_AT_SUFFIX_RE.match(cand_org):
+        return False
+    # Preserve unspaced single-token pure-ASCII group names like "FinNLP@ACL".
+    if (
+        at_char == "@"
+        and not left_ws
+        and not right_ws
+        and _SINGLE_ASCII_TOKEN_RE.match(cand_org)
+    ):
+        return False
+    return True
+
+
 def split_elided_chat_title(title: str) -> tuple[str, bool, str | None]:
     """
     Split a WeChat sidebar / search row title into `(prefix_without_ellipsis, was_elided, wecom_org)`,
@@ -312,8 +372,8 @@ def split_elided_chat_title(title: str) -> tuple[str, bool, str | None]:
     if m_wecom is not None and m_wecom.start() > 0:
         pref = cleaned[: m_wecom.start()].rstrip()
         raw_org = m_wecom.group(1) or m_wecom.group(2) or m_wecom.group(3) or ""
-        org = raw_org.strip() or None
-        if pref:
+        org = " ".join(raw_org.strip().split()) or None
+        if pref and org and not _EMAIL_LIKE_AT_SUFFIX_RE.match(org):
             return (pref, True, org)
     m = _TRAILING_OCR_ELLIPSIS_RE.search(cleaned)
     if m is None or m.start() == 0:
@@ -334,7 +394,8 @@ def split_elided_chat_prefix(title: str) -> tuple[str, bool]:
 def split_wecom_org_suffix(title: str) -> tuple[str, str | None, bool]:
     """
     Extract an optional WeCom `@OrgName` suffix from `title`, returning
-    `(base_title, org_name_or_none, was_elided_before_at)` while preserving ASCII `@ACL` titles.
+    `(base_title, org_name_or_none, was_elided_before_at)` while preserving
+    unspaced single-token ASCII `@ACL` titles and email addresses.
     """
     cleaned = title.strip()
     if not cleaned:
@@ -347,8 +408,11 @@ def split_wecom_org_suffix(title: str) -> tuple[str, str | None, bool]:
         m = _NON_ELIDED_WECOM_ORG_RE.match(probe)
         if m is not None:
             stem = m.group(1).rstrip()
-            cand_org = m.group(2).strip()
-            if len(_script_compact_fold(stem)) >= 3 and cand_org:
+            left_ws, at_char, right_ws = m.group(2), m.group(3), m.group(4)
+            cand_org = " ".join(m.group(5).strip().split())
+            if _is_valid_non_elided_wecom_org(
+                stem, left_ws, at_char, right_ws, cand_org
+            ):
                 return (stem, cand_org, False)
     return (cleaned, None, False)
 
@@ -356,12 +420,18 @@ def split_wecom_org_suffix(title: str) -> tuple[str, str | None, bool]:
 def has_meaningful_elided_prefix(
     prefix: str, *, wecom_org: str | None = None
 ) -> bool:
-    """Require >=4 non-ASCII/CJK characters or >=6 non-space characters for safe prefix/stem matching."""
+    """Require >=4 non-ASCII/CJK characters, >=6 non-space chars, or leading CJK bracket + >=3 CJK chars."""
     compact = re.sub(r"\s+", "", prefix.strip())
     if len(compact) >= 6:
         return True
     non_ascii_alnum = sum(1 for ch in compact if ord(ch) > 127 and ch.isalnum())
     if non_ascii_alnum >= 4:
+        return True
+    if (
+        non_ascii_alnum >= 3
+        and len(compact) >= 4
+        and compact[0] in _CJK_OPEN_WRAPPER_CHARS
+    ):
         return True
     if wecom_org and wecom_org.strip():
         org_compact = re.sub(r"\s+", "", wecom_org.strip())
@@ -518,6 +588,151 @@ _WECOM_ORG_INSERT_DELETE_GUARD = _CJK_SIBLING_DISCRIMINATOR_CHARS | frozenset(
 )
 
 
+_IL_ISOLATED_BOUNDARY_CHARS = frozenset(" \t-_/(（【[《〈「『)）】]》〉」』:：·•.")
+
+
+def _compact_with_token_isolation(raw: str) -> tuple[str, list[bool], list[str]]:
+    """
+    Fold `raw` to compact script-normalized characters while tracking each compacted
+    character's original pre-lowered character and whether it was an isolated 1-char token.
+    """
+    script_norm = normalize_cjk_script(raw)
+    chars: list[str] = []
+    raw_chars: list[str] = []
+    isolated_flags: list[bool] = []
+    n = len(script_norm)
+    for i, ch in enumerate(script_norm):
+        if ch.isspace():
+            continue
+        prev_b = i == 0 or script_norm[i - 1] in _IL_ISOLATED_BOUNDARY_CHARS
+        next_b = i == n - 1 or script_norm[i + 1] in _IL_ISOLATED_BOUNDARY_CHARS
+        chars.append(ch.casefold())
+        raw_chars.append(ch)
+        isolated_flags.append(prev_b and next_b)
+    return ("".join(chars), isolated_flags, raw_chars)
+
+
+def matches_latin_il_ocr_drift(
+    a: str,
+    b: str,
+    *,
+    is_prefix: bool = False,
+    max_diffs: int = 2,
+) -> bool:
+    """
+    Match two titles (`>= 5` compact chars, `>= 4` exact matches) that differ strictly
+    by sans-serif Latin `'I'` <-> `'l'` OCR confusions (e.g. `'手写AI-...'` vs `'手写Al-...'`,
+    `'AIGC'` vs `'AlGC'`, `'CIaude'` vs `'Claude'`), while rejecting isolated single-letter
+    designators (`'Team I'` vs `'Team L'`, `'Group-I'` vs `'Group-l'`).
+    """
+    norm_a = normalize_chat_title(a) or a.strip()
+    norm_b = normalize_chat_title(b) or b.strip()
+    if not norm_a or not norm_b or max_diffs < 1:
+        return False
+    clean_a = split_emoji_ocr_noise(norm_a)[0] or norm_a
+    clean_b = split_emoji_ocr_noise(norm_b)[0] or norm_b
+    fa, iso_a, raw_a = _compact_with_token_isolation(clean_a)
+    fb, iso_b, raw_b = _compact_with_token_isolation(clean_b)
+    if is_prefix:
+        if len(fa) < len(fb):
+            return False
+        ca = fa[: len(fb)]
+        iso_a = iso_a[: len(fb)]
+        raw_a = raw_a[: len(fb)]
+        cb = fb
+    else:
+        if len(fa) != len(fb):
+            return False
+        ca, cb = fa, fb
+
+    if len(cb) < 5 or ca == cb:
+        return False
+    diffs = [idx for idx, (xa, xb) in enumerate(zip(ca, cb)) if xa != xb]
+    if not (1 <= len(diffs) <= max_diffs):
+        return False
+    if len(cb) - len(diffs) < 4:
+        return False
+
+    for idx in diffs:
+        if iso_a[idx] or iso_b[idx]:
+            return False
+        ra, rb = raw_a[idx], raw_b[idx]
+        # Require uppercase 'I' vs lowercase 'l' (never uppercase 'L' or digit '1').
+        if {ra, rb} != {"I", "l"}:
+            return False
+    return True
+
+
+def matches_interior_symbol_emoji_ocr(
+    candidate: str,
+    requested: str,
+    *,
+    candidate_edges: EmojiEdgeFlags | None = None,
+    is_prefix: bool = False,
+) -> bool:
+    """
+    Match when `requested` contains an interior Vision emoji-substitute symbol
+    (`®`, `©`, `℗`, `℠`, `※`, `°`, geometric block) separating `left` and `right`
+    stems (`'<name> ® <suffix>'`), and `candidate` has identical `left` and `right`
+    stems around either a real Unicode emoji / `<=2` non-alphanumeric symbol span or
+    (when pixel evidence confirms an in-box emoji) an omitted inline glyph.
+    """
+    norm_req = normalize_chat_title(requested) or requested.strip()
+    norm_cand = normalize_chat_title(candidate) or candidate.strip()
+    if not norm_req or not norm_cand:
+        return False
+    m = _INTERIOR_EMOJI_OCR_SYM_RE.match(norm_req)
+    if m is None:
+        return False
+    left_raw = m.group(1).strip()
+    right_raw = m.group(2).strip()
+    left_fold = _script_compact_fold(left_raw)
+    right_fold = _script_compact_fold(right_raw)
+    if not left_fold or not right_fold or (len(left_fold) + len(right_fold)) < 4:
+        return False
+
+    cand_fold_raw = normalize_cjk_script(norm_cand.strip())
+    cand_compact = _script_compact_fold(cand_fold_raw)
+    if len(cand_compact) < len(left_fold) + len(right_fold):
+        return False
+    if not cand_compact.startswith(left_fold):
+        return False
+
+    has_pixel_or_unicode_emoji = bool(
+        (candidate_edges is not None and candidate_edges.any_box_emoji)
+        or EMOJI_CLUSTER_RE.search(norm_cand)
+    )
+
+    if not is_prefix:
+        if not cand_compact.endswith(right_fold):
+            return False
+        mid_compact = cand_compact[len(left_fold) : len(cand_compact) - len(right_fold)]
+        if not mid_compact:
+            return has_pixel_or_unicode_emoji
+        mid_no_emoji = EMOJI_GROUP_RE.sub("", mid_compact)
+        if any(ch.isalnum() or _is_cjk_ideograph(ch) for ch in mid_no_emoji):
+            return False
+        return len(mid_no_emoji) <= 2
+
+    rest = cand_compact[len(left_fold) :]
+    rest_no_lead_emoji = EMOJI_GROUP_RE.sub("", rest, count=1) if re.match(
+        rf"^{EMOJI_ATOM_PATTERN}", rest
+    ) else rest
+    had_lead_emoji = len(rest_no_lead_emoji) < len(rest)
+    max_sym = min(2, len(rest_no_lead_emoji))
+    for sym_len in range(0, max_sym + 1):
+        mid_sym = rest_no_lead_emoji[:sym_len]
+        if any(ch.isalnum() or _is_cjk_ideograph(ch) for ch in mid_sym):
+            break
+        if rest_no_lead_emoji[sym_len:].startswith(right_fold):
+            if sym_len == 0 and not had_lead_emoji:
+                if has_pixel_or_unicode_emoji:
+                    return True
+                continue
+            return True
+    return False
+
+
 def _extract_wecom_parts_for_header(title: str) -> tuple[str, str | None, bool]:
     norm = normalize_chat_title(title) or title.strip()
     if not norm:
@@ -528,19 +743,23 @@ def _extract_wecom_parts_for_header(title: str) -> tuple[str, str | None, bool]:
         m_any = _ANY_TRAILING_AT_ORG_RE.match(clean)
         if m_any is not None:
             cand_base = m_any.group(1).rstrip()
-            cand_org = m_any.group(2).strip()
+            cand_org = " ".join(m_any.group(2).strip().split())
             pref_b, el_b, _ = split_elided_chat_title(cand_base)
             if el_b and pref_b:
                 cand_base, is_el = pref_b, True
             if (
-                len(_script_compact_fold(cand_base)) >= 3
+                _has_valid_wecom_stem_length(cand_base)
                 and cand_org
-                and sum(
-                    1
-                    for ch in normalize_cjk_script(cand_org)
-                    if _is_cjk_ideograph(ch)
+                and not _EMAIL_LIKE_AT_SUFFIX_RE.match(cand_org)
+                and (
+                    sum(
+                        1
+                        for ch in normalize_cjk_script(cand_org)
+                        if _is_cjk_ideograph(ch)
+                    )
+                    >= 2
+                    or not _SINGLE_ASCII_TOKEN_RE.match(cand_org)
                 )
-                >= 2
             ):
                 base, org = cand_base, cand_org
     return (base, org, is_el)
@@ -606,14 +825,19 @@ def matches_wecom_header_org_blur(header_title: str, expected_title: str) -> boo
     clean_exp_base = split_emoji_ocr_noise(exp_base)[0] or exp_base
     fh = _script_compact_fold(clean_hdr_base)
     fe = _script_compact_fold(clean_exp_base)
-    if len(fe) < 3 or len(fh) < len(fe):
+    if not _has_valid_wecom_stem_length(clean_exp_base) or len(fh) < len(fe):
         return False
     if exp_elided:
-        if not fh.startswith(fe):
+        if not (
+            fh.startswith(fe)
+            or matches_latin_il_ocr_drift(clean_hdr_base, clean_exp_base, is_prefix=True)
+        ):
             return False
         if not has_meaningful_elided_prefix(clean_exp_base, wecom_org=exp_org):
             return False
-    elif fh != fe:
+    elif fh != fe and not matches_latin_il_ocr_drift(
+        clean_hdr_base, clean_exp_base, is_prefix=False
+    ):
         return False
 
     ho = _script_compact_fold(hdr_org)
@@ -1102,10 +1326,16 @@ def matches_elided_chat_prefix(
             f_cand, clean_pref, is_prefix=True, max_diffs=max_cjk_diffs
         ):
             return True
+        if matches_latin_il_ocr_drift(f_cand, clean_pref, is_prefix=True):
+            return True
         if _matches_inline_ocr_emoji_prefix(
             f_cand, clean_pref, full_edges=full_edges
         ) or _matches_inline_ocr_emoji_prefix(
             clean_pref, f_cand, full_edges=full_edges
+        ):
+            return True
+        if matches_interior_symbol_emoji_ocr(
+            f_cand, clean_pref, candidate_edges=full_edges, is_prefix=True
         ):
             return True
         if _matches_interior_pixel_emoji_prefix(
@@ -1537,6 +1767,13 @@ def matches_emoji_ocr_noise_stem(
     if split_elided_chat_prefix(cand_norm)[1] or split_elided_chat_prefix(req_norm)[1]:
         return False
 
+    if matches_interior_symbol_emoji_ocr(
+        cand_norm, req_norm, candidate_edges=cand_edges
+    ) or matches_interior_symbol_emoji_ocr(
+        req_norm, cand_norm, candidate_edges=cand_edges
+    ):
+        return True
+
     c_stem, c_lead, c_trail = split_emoji_ocr_noise(cand_norm)
     r_stem, r_lead, r_trail = split_emoji_ocr_noise(req_norm)
     if (
@@ -1659,6 +1896,76 @@ def canonicalize_chat_title(
     return cleaned or norm_raw
 
 
+def _unclosed_open_bracket_stem(text: str) -> str | None:
+    """
+    If `text` contains an unclosed opening bracket (`'（'`, `'('`, `'【'`, `'['`, `'「'`, `'『'`, `'《'`),
+    return the stripped prefix before the first unclosed opening bracket.
+    """
+    stack: list[tuple[str, int]] = []
+    close_to_open = {v: k for k, v in _OPEN_TO_CLOSE_BRACKETS.items()}
+    for idx, ch in enumerate(text):
+        if ch in _OPEN_TO_CLOSE_BRACKETS:
+            stack.append((ch, idx))
+        elif ch in close_to_open:
+            if stack:
+                stack.pop()
+    if not stack:
+        return None
+    first_idx = stack[0][1]
+    stem = text[:first_idx].rstrip()
+    return stem or None
+
+
+def _latin_il_query_variants(query: str, *, include_short_stem: bool) -> list[str]:
+    """
+    Generate `I` <-> `l` swapped search query variants for suspicious sans-serif
+    Vision OCR sites (`Al` -> `AI`, `VlP` -> `VIP`, `lOS` -> `IOS`, `CIaude` -> `Claude`).
+    """
+    chars = list(query)
+    changed = False
+    n = len(chars)
+    for i, ch in enumerate(chars):
+        prev_ch = chars[i - 1] if i > 0 else ""
+        next_ch = chars[i + 1] if i + 1 < n else ""
+        if ch == "l":
+            prev_hi = bool(
+                prev_ch
+                and (
+                    (prev_ch.isascii() and (prev_ch.isupper() or prev_ch.isdigit()))
+                    or _is_cjk_ideograph(prev_ch)
+                )
+            )
+            next_hi = bool(
+                next_ch and next_ch.isascii() and (next_ch.isupper() or next_ch.isdigit())
+            )
+            next_lo = bool(next_ch and next_ch.isascii() and next_ch.islower())
+            prev_alpha = bool(prev_ch and prev_ch.isascii() and prev_ch.isalpha())
+            if (prev_hi and not next_lo) or (not prev_alpha and next_hi):
+                chars[i] = "I"
+                changed = True
+        elif ch == "I":
+            prev_alpha = bool(prev_ch and prev_ch.isascii() and prev_ch.isalpha())
+            next_lo = bool(next_ch and next_ch.isascii() and next_ch.islower())
+            if prev_alpha and next_lo:
+                chars[i] = "l"
+                changed = True
+    if not changed:
+        return []
+    swapped = "".join(chars)
+    out = [swapped]
+    if include_short_stem:
+        m_delim = re.match(r"^([^\s\-—_（(【\[/|]{3,})[\s\-—_（(【\[/|]", swapped)
+        if m_delim is not None:
+            short_stem = m_delim.group(1).strip()
+            if short_stem and short_stem != swapped:
+                cjk_n = sum(1 for c in short_stem if _is_cjk_ideograph(c))
+                if len(_compact_fold(short_stem)) >= 4 or (
+                    cjk_n >= 2 and len(_compact_fold(short_stem)) >= 3
+                ):
+                    out.append(short_stem)
+    return out
+
+
 def build_search_queries_for_chat_name(
     chat_name: str,
     *,
@@ -1667,35 +1974,92 @@ def build_search_queries_for_chat_name(
     """
     Build ordered `(query_text, require_emoji_evidence)` candidates for `Cmd+F` search.
 
-    Entry 0 is always the standard ellipsis-stripped query (`require_emoji_evidence=False`).
-    Subsequent fallback queries strip Tier-1 noise, real Unicode emoji runs, circled
-    lookalikes, or (only when Attempt 1 yielded 0 candidates) a single guarded
-    trailing/leading/inline Vision hallucination token while requiring `require_emoji_evidence=True`.
+    Entry 0 is always the ellipsis-stripped query (`require_emoji_evidence=False`).
+    Subsequent fallback queries handle WeCom `@Org` suffixes, Latin `I`/`l` OCR drift,
+    leading CJK brackets, fullwidth/halfwidth bracket mismatches, unclosed elided
+    brackets, interior emoji-OCR symbols (`®`), and guarded Vision edge noise.
     """
     cleaned = chat_name.strip()
     if not cleaned:
         return []
-    pref, is_el, el_org = split_elided_chat_title(cleaned)
-    q1 = (
-        pref
-        if (is_el and has_meaningful_elided_prefix(pref, wecom_org=el_org))
-        else cleaned
-    )
+    pref, is_el, _el_org = split_elided_chat_title(cleaned)
+    pref_compact = re.sub(r"\s+", "", pref)
+    q1 = pref if (is_el and len(pref_compact) >= 2) else cleaned
+
+    def _dedup_key(s: str) -> str:
+        return " ".join(s.split()).casefold()
 
     results: list[tuple[str, bool]] = [(q1, False)]
-    seen: set[str] = {_compact_fold(q1)}
+    seen: set[str] = {_dedup_key(q1)}
 
-    def _add(cand_q: str, req_ev: bool) -> None:
+    def _add(cand_q: str, req_ev: bool, *, allow_2cjk: bool = False) -> None:
+        if len(results) >= 7:
+            return
         cq = cand_q.strip()
-        key = _compact_fold(cq)
-        if cq and key not in seen and (has_meaningful_elided_prefix(cq) or len(key) >= 3):
-            seen.add(key)
+        if not cq:
+            return
+        d_key = _dedup_key(cq)
+        if d_key in seen:
+            return
+        fold_len = len(_compact_fold(cq))
+        cjk_n = sum(1 for c in cq if _is_cjk_ideograph(c))
+        if (
+            has_meaningful_elided_prefix(cq)
+            or fold_len >= 3
+            or (allow_2cjk and cjk_n >= 2)
+        ):
+            seen.add(d_key)
             results.append((cq, req_ev))
 
     norm = normalize_chat_title(q1) or q1
     wecom_stem, wecom_org, _ = split_wecom_org_suffix(norm)
     if wecom_org is not None and wecom_stem:
-        _add(wecom_stem, False)
+        _add(wecom_stem, False, allow_2cjk=True)
+
+    # Fullwidth <-> halfwidth bracket/colon variants (`（` vs `(`, `【` vs `[`, `：` vs `:`)
+    if any(ch in norm for ch in "（）()【】[]：:"):
+        _add(norm.translate(_BRACKET_COLON_HALFWIDTH_MAP), False)
+        _add(norm.translate(_BRACKET_COLON_FULLWIDTH_MAP), False)
+
+    # Unclosed opening bracket before elision (e.g. `<name>客服经理（此号…` -> `<name>客服经理`)
+    if is_el or zero_candidates_on_first:
+        unclosed_stem = _unclosed_open_bracket_stem(norm)
+        if unclosed_stem and (
+            has_meaningful_elided_prefix(unclosed_stem)
+            or sum(1 for c in unclosed_stem if _is_cjk_ideograph(c)) >= 3
+        ):
+            _add(unclosed_stem, False)
+
+    # Leading CJK angle-bracket / wrapper fallback (`《某某某…` -> `某某某`)
+    m_lead_wrap = re.match(r"^[《〈【「『（〔〖［(\[<]+\s*(.+)$", norm)
+    if m_lead_wrap is not None:
+        inner_stem = re.sub(r"\s*[》〉】」』）〕〗］)\]>]+$", "", m_lead_wrap.group(1)).strip()
+        if inner_stem and (
+            has_meaningful_elided_prefix(inner_stem)
+            or sum(1 for c in inner_stem if _is_cjk_ideograph(c)) >= 3
+        ):
+            _add(inner_stem, False)
+
+    # Sans-serif Latin `I` <-> `l` OCR confusion variants (`手写Al-海内外...` -> `手写AI-...`, `手写AI`)
+    for il_q in _latin_il_query_variants(
+        norm, include_short_stem=(is_el or zero_candidates_on_first)
+    ):
+        _add(il_q, False)
+
+    # Interior emoji-OCR symbol split (`<name> ® <suffix>`)
+    m_int_sym = _INTERIOR_EMOJI_OCR_SYM_RE.match(norm)
+    if m_int_sym is not None:
+        l_part = m_int_sym.group(1).strip()
+        r_part = m_int_sym.group(2).strip()
+        parts = sorted(
+            [l_part, r_part],
+            key=lambda s: len(_compact_fold(s)),
+            reverse=True,
+        )
+        for pt in parts:
+            if pt:
+                _add(pt, True, allow_2cjk=True)
+
     if EMOJI_CLUSTER_RE.search(norm):
         no_em = " ".join(EMOJI_GROUP_RE.sub(" ", norm).split()).strip()
         if no_em:
