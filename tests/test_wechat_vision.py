@@ -1749,6 +1749,98 @@ def test_detect_main_window_layout_supports_4pane_docked_split_view(
     assert lay_mom.chat_header is None and lay_mom.composer_area is None
 
 
+def test_horizontal_ink_bounds_bevel_inset_and_banded_seam_wider_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import wechat_mcp.wechat_vision as vis_mod
+    from wechat_mcp.wechat_errors import (
+        WindowCaptureError,
+        find_structured_runtime_error,
+        find_wechat_operation_error,
+    )
+
+    for is_light in (False, True):
+        bg = (250, 250, 250) if is_light else (30, 30, 31)
+        bevel = (224, 224, 226) if is_light else (74, 74, 77)
+        fg = (25, 25, 25) if is_light else (228, 228, 232)
+        im = Image.new("RGB", (1920, 1039), bg)
+        dr = ImageDraw.Draw(im)
+        # macOS top-edge window highlight bevel at y=0..3 across entire width
+        dr.rectangle((0, 0, 1919, 3), fill=bevel)
+        # Short header title ink at x=312..398
+        dr.rectangle((312, 16, 398, 32), fill=fg)
+        # Far-right action icon >96pt away at x=1740..1762
+        dr.rectangle((1740, 18, 1762, 32), fill=fg)
+
+        title_reg = Rect(306.0, 2.0, 1479.0, 48.0)
+        cropped, raw_right = vis_mod.find_horizontal_ink_bounds(
+            im, title_reg, max_width=620.0
+        )
+        assert cropped.x == 306.0 and cropped.y == 2.0 and cropped.height == 48.0
+        assert 398.0 <= raw_right <= 402.0
+        assert cropped.width == 160.0
+
+    # Banded OCR custom min_height=620 + seam wider-box replacement
+    tall_im = Image.new("RGB", (300, 960), (47, 47, 48))
+    td = ImageDraw.Draw(tall_im)
+    for ry in range(80, 920, 64):
+        td.rectangle((116, ry, 230, ry + 14), fill=(225, 225, 228))
+    tall_snap = WindowSnapshot(
+        window_id=9,
+        title="Weixin",
+        bounds=Rect(0.0, 0.0, 300.0, 960.0),
+        cg_image=object(),
+        image_1x=tall_im,
+    )
+    band_calls: list[Rect] = []
+
+    def fake_band_ocr(_s: WindowSnapshot, reg: Rect | None = None) -> list[OCRTextBox]:
+        assert reg is not None
+        band_calls.append(reg)
+        if len(band_calls) == 1:
+            # Upper band ends at 52 + 360 = 412; seam with band 2 is [328..412] (mid=370)
+            return [OCRTextBox("WeixinClawBot", Rect(116.0, 356.0, 96.0, 16.0), 0.92)]
+        if len(band_calls) == 2:
+            return [
+                OCRTextBox("WeixinClawBot AI", Rect(116.0, 356.0, 122.0, 16.0), 0.98)
+            ]
+        return []
+
+    banded_out = vis_mod.ocr_region_banded(
+        tall_snap,
+        Rect(114.0, 52.0, 182.0, 908.0),
+        band_height=360.0,
+        overlap=84.0,
+        min_height=620.0,
+        ocr_fn=fake_band_ocr,
+    )
+    assert len(band_calls) >= 3
+    assert [b.text for b in banded_out] == ["WeixinClawBot AI"]
+
+    # Structured WindowCaptureError diagnostics when window sits off-screen
+    monkeypatch.setattr(vis_mod, "_configured_capture_backend", lambda: "screencapture")
+    monkeypatch.setattr(
+        vis_mod, "_capture_cgimage_via_screencapture", lambda _wid, _b: None
+    )
+    monkeypatch.setattr(
+        vis_mod,
+        "_query_window_info_entry",
+        lambda _wid: {"kCGWindowNumber": 77, "kCGWindowSharingState": 1},
+    )
+    monkeypatch.setattr(
+        vis_mod,
+        "get_active_display_bounds",
+        lambda: [Rect(0.0, 0.0, 1920.0, 1080.0)],
+    )
+    with pytest.raises(WindowCaptureError) as cap_exc:
+        vis_mod._capture_window_cgimage(77, Rect(1967.0, 1083.0, 368.0, 296.0))
+    assert cap_exc.value.error_code == "window_capture_failed"
+    assert cap_exc.value.extra["capture_failure_reason"] == "window_offscreen"
+    assert find_wechat_operation_error(cap_exc.value) is None
+    assert find_structured_runtime_error(cap_exc.value) is cap_exc.value
+
+
+
 
 
 

@@ -17,7 +17,7 @@ import Vision
 from PIL import Image, ImageChops
 
 from .logging_config import logger
-from .wechat_errors import WeChatOperationError
+from .wechat_errors import WeChatOperationError, WindowCaptureError
 
 MAIN_WINDOW_TITLES = frozenset({"Weixin", "微信", "WeChat"})
 SEARCH_MSG_WINDOW_TITLES = frozenset(
@@ -1649,6 +1649,45 @@ def _call_cgwindow_create_image_with_timeout(
     return (box[0], False)
 
 
+def _raise_window_capture_failed(
+    window_id: int,
+    bounds: Rect,
+    *,
+    backend: str,
+    detail: str,
+    win_entry: dict[str, Any] | None = None,
+    queried_entry: bool = False,
+) -> Never:
+    entry = win_entry if queried_entry else _query_window_info_entry(window_id)
+    if entry is not None:
+        raw_sh = entry.get("kCGWindowSharingState")
+        if raw_sh is not None and int(raw_sh) == 0:
+            _raise_window_sharing_disabled(window_id, bounds)
+    if entry is None:
+        reason = "transient_window_closed"
+    else:
+        displays = get_active_display_bounds()
+        if displays and all(bounds.intersection_area(d) <= 0.0 for d in displays):
+            reason = "window_offscreen"
+        else:
+            reason = "capture_returned_nil"
+    raise WindowCaptureError(
+        detail,
+        hint="Ensure the target WeChat window is on-screen and unlocked, then retry.",
+        extra={
+            "window_id": window_id,
+            "window_bounds": {
+                "x": bounds.x,
+                "y": bounds.y,
+                "width": bounds.width,
+                "height": bounds.height,
+            },
+            "capture_backend": backend,
+            "capture_failure_reason": reason,
+        },
+    )
+
+
 def _capture_window_cgimage(window_id: int, bounds: Rect) -> Any:
     """
     Capture `window_id` as a `CGImage`, probing `CGWindowListCreateImage` with a fast
@@ -1661,10 +1700,11 @@ def _capture_window_cgimage(window_id: int, bounds: Rect) -> Any:
         cg_sc = _capture_cgimage_via_screencapture(window_id, bounds)
         if cg_sc is not None:
             return cg_sc
-        if _query_window_sharing_state(window_id) == 0:
-            _raise_window_sharing_disabled(window_id, bounds)
-        raise RuntimeError(
-            f"screencapture -l failed for window_id={window_id} ({bounds})"
+        _raise_window_capture_failed(
+            window_id,
+            bounds,
+            backend="screencapture",
+            detail=f"screencapture -l failed for window_id={window_id} ({bounds})",
         )
 
     create_fn = Quartz.CGWindowListCreateImage
@@ -1676,10 +1716,11 @@ def _capture_window_cgimage(window_id: int, bounds: Rect) -> Any:
             Quartz.kCGWindowImageBoundsIgnoreFraming,
         )
         if cg_only is None:
-            if _query_window_sharing_state(window_id) == 0:
-                _raise_window_sharing_disabled(window_id, bounds)
-            raise RuntimeError(
-                f"CGWindowListCreateImage failed for window_id={window_id} ({bounds})"
+            _raise_window_capture_failed(
+                window_id,
+                bounds,
+                backend="cgwindow",
+                detail=f"CGWindowListCreateImage failed for window_id={window_id} ({bounds})",
             )
         return cg_only
 
@@ -1693,10 +1734,11 @@ def _capture_window_cgimage(window_id: int, bounds: Rect) -> Any:
         cg_fb = _capture_cgimage_via_screencapture(window_id, bounds)
         if cg_fb is not None:
             return cg_fb
-        if _query_window_sharing_state(window_id) == 0:
-            _raise_window_sharing_disabled(window_id, bounds)
-        raise RuntimeError(
-            f"screencapture -l fallback failed for window_id={window_id} ({bounds})"
+        _raise_window_capture_failed(
+            window_id,
+            bounds,
+            backend="fallback_screencapture",
+            detail=f"screencapture -l fallback failed for window_id={window_id} ({bounds})",
         )
 
     timed_out = False
@@ -1738,8 +1780,13 @@ def _capture_window_cgimage(window_id: int, bounds: Rect) -> Any:
             )
             return cg_sc
 
-    raise RuntimeError(
-        f"CGWindowListCreateImage failed for window_id={window_id} ({bounds})"
+    _raise_window_capture_failed(
+        window_id,
+        bounds,
+        backend="auto",
+        detail=f"CGWindowListCreateImage failed for window_id={window_id} ({bounds})",
+        win_entry=win_entry,
+        queried_entry=True,
     )
 
 
@@ -2535,19 +2582,108 @@ def ocr_region(
     return boxes
 
 
+def find_horizontal_ink_bounds(
+    image_1x: Image.Image,
+    region: Rect,
+    *,
+    contrast_threshold: int = 18,
+    min_active_rows: int = 2,
+    max_gap: float = 96.0,
+    margin_x: float = 24.0,
+    min_width: float = 160.0,
+    max_width: float = 620.0,
+) -> tuple[Rect, float]:
+    """
+    Locate the first contiguous left-aligned horizontal foreground ink cluster inside
+    `region` (inset vertically away from macOS top-window highlight bevels and bottom
+    dividers), returning `(cropped_rect_capped_to_max_width, raw_ink_right_x)`.
+    """
+    w, h = image_1x.size
+    if w <= 8 or h <= 8 or region.width <= 4.0 or region.height <= 4.0:
+        fallback_w = min(region.width, max_width)
+        return (Rect(region.x, region.y, fallback_w, region.height), region.x)
+
+    clamped = region.clamp(float(w), float(h))
+    x0 = max(0, int(clamped.x))
+    x1 = min(w, int(math.ceil(clamped.right)))
+    y0 = max(0, int(clamped.y))
+    y1 = min(h, int(math.ceil(clamped.bottom)))
+    span_h = y1 - y0
+    if x1 - x0 < 8 or span_h < 6:
+        fallback_w = min(region.width, max_width)
+        return (Rect(region.x, region.y, fallback_w, region.height), region.x)
+
+    pad_top = min(7, max(0, (span_h - 6) // 4)) if span_h >= 16 else 0
+    pad_bot = min(5, max(0, (span_h - 6) // 5)) if span_h >= 16 else 0
+    sy0 = y0 + pad_top
+    sy1 = max(sy0 + 4, y1 - pad_bot)
+
+    rgb = image_1x if image_1x.mode == "RGB" else image_1x.convert("RGB")
+    px = rgb.load()
+    if px is None:
+        fallback_w = min(region.width, max_width)
+        return (Rect(region.x, region.y, fallback_w, region.height), region.x)
+
+    sample_ys = sorted({sy0, min(sy1 - 1, sy0 + 1), max(sy0, sy1 - 2), sy1 - 1})
+    step_x = max(1, (x1 - x0) // 32)
+    rs: list[int] = []
+    gs: list[int] = []
+    bs: list[int] = []
+    for sx in range(x0, x1, step_x):
+        for sy in sample_ys:
+            r, g, b = px[sx, sy]
+            rs.append(r)
+            gs.append(g)
+            bs.append(b)
+    if not rs:
+        fallback_w = min(region.width, max_width)
+        return (Rect(region.x, region.y, fallback_w, region.height), region.x)
+    rs.sort()
+    gs.sort()
+    bs.sort()
+    mid = len(rs) // 2
+    bg_r, bg_g, bg_b = rs[mid], gs[mid], bs[mid]
+
+    eff_min_rows = min(min_active_rows, max(1, (sy1 - sy0) // 3))
+    ink_right_x: int | None = None
+    for x in range(x0, x1):
+        if ink_right_x is not None and float(x - ink_right_x) >= max_gap:
+            break
+        active = 0
+        for y in range(sy0, sy1):
+            r, g, b = px[x, y]
+            if (
+                max(abs(r - bg_r), abs(g - bg_g), abs(b - bg_b))
+                >= contrast_threshold
+            ):
+                active += 1
+                if active >= eff_min_rows:
+                    ink_right_x = x + 1
+                    break
+
+    if ink_right_x is None:
+        fallback_w = min(region.width, max_width)
+        return (Rect(region.x, region.y, fallback_w, region.height), region.x)
+
+    raw_right = float(ink_right_x)
+    desired_w = (raw_right - region.x) + margin_x
+    cropped_w = min(region.width, max(min_width, min(max_width, desired_w)))
+    return (Rect(region.x, region.y, cropped_w, region.height), raw_right)
+
+
 def ocr_region_banded(
     snapshot: WindowSnapshot,
     region: Rect | None = None,
     *,
     band_height: float = 600.0,
     overlap: float = 72.0,
+    min_height: float = 700.0,
     ocr_fn: Callable[[WindowSnapshot, Rect | None], list[OCRTextBox]] | None = None,
 ) -> list[OCRTextBox]:
     """
-    Run Apple Vision OCR across tall windows (`height > 700pt`, e.g. portrait
-    `1080x1879` `'WeChat (Window)'` Moments views where full-frame Vision downscales
-    small text below detection threshold) by slicing into overlapping horizontal
-    bands, skipping uniform solid-background bands, and deduplicating seam overlaps.
+    Run Apple Vision OCR across tall regions (`height > min_height`, default `700pt`)
+    by slicing into overlapping horizontal bands, skipping uniform solid-background
+    bands, and deduplicating seam overlaps.
     """
     eff_ocr = ocr_fn or ocr_region
     win_w = snapshot.bounds.width
@@ -2559,7 +2695,7 @@ def ocr_region_banded(
     )
     if target.width < 4.0 or target.height < 4.0:
         return []
-    if target.height <= 700.0:
+    if target.height <= min_height:
         return eff_ocr(snapshot, region)
 
     bh = max(280.0, float(band_height))
@@ -2600,21 +2736,30 @@ def ocr_region_banded(
                 if not (seam_top - 4.0 <= pb.rect.center[1] <= seam_bot + 4.0):
                     kept_prev.append(pb)
                     continue
-                # Drop previous-band fragments whose center falls below seam_mid when
-                # covered by a cleaner box in the current band.
+                # Drop previous-band fragments whose center falls below seam_mid (or
+                # truncated prefixes strictly subsumed by a wider box in the current band).
                 suppressed = False
-                if pb.rect.center[1] > seam_mid or (seam_bot - pb.rect.bottom) < 5.0:
-                    for cb in cur_boxes:
-                        h_inter = min(pb.rect.right, cb.rect.right) - max(pb.rect.x, cb.rect.x)
-                        v_inter = min(pb.rect.bottom, cb.rect.bottom) - max(pb.rect.y, cb.rect.y)
-                        min_w = max(1.0, min(pb.rect.width, cb.rect.width))
-                        min_h = max(1.0, min(pb.rect.height, cb.rect.height))
-                        if h_inter / min_w >= 0.50 and (
-                            v_inter / min_h >= 0.35
-                            or abs(pb.rect.center[1] - cb.rect.center[1]) <= 0.60 * min_h
-                        ):
-                            suppressed = True
-                            break
+                for cb in cur_boxes:
+                    h_inter = min(pb.rect.right, cb.rect.right) - max(pb.rect.x, cb.rect.x)
+                    v_inter = min(pb.rect.bottom, cb.rect.bottom) - max(pb.rect.y, cb.rect.y)
+                    min_w = max(1.0, min(pb.rect.width, cb.rect.width))
+                    min_h = max(1.0, min(pb.rect.height, cb.rect.height))
+                    same_seam_row = h_inter / min_w >= 0.50 and (
+                        v_inter / min_h >= 0.35
+                        or abs(pb.rect.center[1] - cb.rect.center[1]) <= 0.60 * min_h
+                    )
+                    if not same_seam_row:
+                        continue
+                    if (
+                        pb.rect.center[1] > seam_mid
+                        or (seam_bot - pb.rect.bottom) < 5.0
+                        or (
+                            cb.rect.width > pb.rect.width * 1.15
+                            and cb.rect.x <= pb.rect.x + 6.0
+                        )
+                    ):
+                        suppressed = True
+                        break
                 if not suppressed:
                     kept_prev.append(pb)
             merged = kept_prev
