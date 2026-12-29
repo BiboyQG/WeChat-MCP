@@ -452,6 +452,8 @@ def test_narrow_and_wide_sidebar_row_metadata_and_collapsed_zero_scroll(
         "recent_chats": [],
         "returned_count": 0,
         "scanned_count": 0,
+        "offset": 0,
+        "next_offset": None,
         "has_more": False,
     }
     assert len(ocr_regions) == 1  # header only, zero sidebar OCR
@@ -2048,6 +2050,308 @@ def test_issue61_live_bottom_scrolled_sidebar_rewinds_to_top_before_paged_scan(
         "人工智能课程二群", Rect(116, 68, 120, 16), dummy_t, time="12:00", preview="hi", _frame_idx=1
     )
     assert lrc_mod._pair_overlap_score(r_el_ok, r_full_ok) >= 2.0
+
+
+def test_timestamp_noise_selected_weekday_time_status_and_casefold_dedup() -> None:
+    from datetime import date
+    from wechat_mcp.chat_history_dates import (
+        clean_time_ocr_noise,
+        resolve_wechat_sidebar_timestamp,
+    )
+
+    ref_today = date(2026, 12, 29)  # Tuesday
+    assert clean_time_ocr_noise("Yesterday 21:18/") == "Yesterday 21:18"
+    assert clean_time_ocr_noise("Yesterday 21:1O|") == "Yesterday 21:10"
+    assert clean_time_ocr_noise("2O25 / 11 / 3O") == "2025/11/30"
+    assert clean_time_ocr_noise("Ye...") == "Ye..."
+    assert clean_time_ocr_noise("Jul. 10") == "Jul. 10"
+    assert resolve_wechat_sidebar_timestamp("Jul. 10", today=ref_today) == (
+        "2026-07-10",
+        "2026-07-10",
+    )
+    assert resolve_wechat_sidebar_timestamp("April. 5 2025", today=ref_today) == (
+        "2025-04-05",
+        "2025-04-05",
+    )
+
+    assert resolve_wechat_sidebar_timestamp("Yesterday 21:18/", today=ref_today) == (
+        "2026-12-28",
+        "2026-12-28T21:18",
+    )
+    assert resolve_wechat_sidebar_timestamp("28 Dec", today=ref_today) == (
+        "2026-12-28",
+        "2026-12-28",
+    )
+    assert resolve_wechat_sidebar_timestamp("28 Dec 2025", today=ref_today) == (
+        "2025-12-28",
+        "2025-12-28",
+    )
+    assert resolve_wechat_sidebar_timestamp("下午 2:05", today=ref_today) == (
+        "2026-12-29",
+        "2026-12-29T14:05",
+    )
+    # Sidebar yearless MM/DD must resolve to current year (2026) independently
+    assert resolve_wechat_sidebar_timestamp("12/11", today=ref_today) == (
+        "2026-12-11",
+        "2026-12-11",
+    )
+
+    # Selected green row keeps "Sunday" (wide gap) while "Alice Sun" (narrow gap) stays a name,
+    # glued "25 duke 交. Yesterday 21:18/" peels cleanly, and summaryless row next to scrollbar
+    # thumb stays time_status == "empty_in_ui":
+    img = make_dark_wechat_window(860, 420, nav_x=60, sidebar_x=300, header_y=52, composer_y=320)
+    sb = Rect(60.0, 52.0, 240.0, 368.0)
+    # Row 0: selected green highlight
+    _paint_rect(img, Rect(61.0, 56.0, 238.0, 62.0), (13, 167, 105))
+    r0_t = Rect(116.0, 68.0, 86.0, 15.0)
+    r0_tm = Rect(250.0, 70.0, 40.0, 12.0)
+    paint_text_box(img, r0_t, (245, 250, 248))
+    paint_text_box(img, r0_tm, (238, 248, 244))
+
+    # Row 1: "Alice" + "Sun" separated by 6pt -> must NOT peel "Sun"
+    r1_a = Rect(116.0, 134.0, 42.0, 15.0)
+    r1_b = Rect(164.0, 134.0, 28.0, 15.0)
+    paint_text_box(img, r1_a, (228, 228, 232))
+    paint_text_box(img, r1_b, (228, 228, 232))
+
+    # Row 2: glued "25 duke 交. Yesterday 21:18/" (bright left span + dim right span)
+    r2_glued = Rect(116.0, 200.0, 174.0, 15.0)
+    paint_text_box(img, Rect(116.0, 200.0, 78.0, 15.0), (228, 228, 232))
+    paint_text_box(img, Rect(212.0, 202.0, 76.0, 12.0), (118, 118, 122))
+
+    # Row 3: summaryless single-line card "WeixinClawBot AI" with scrollbar thumb at x=290..297
+    r3_empty = Rect(116.0, 266.0, 112.0, 15.0)
+    paint_text_box(img, r3_empty, (228, 228, 232))
+    _paint_rect(img, Rect(290.0, 250.0, 8.0, 52.0), (110, 110, 112))
+
+    rows = lrc_mod.extract_sidebar_chat_rows(
+        make_snapshot(img),
+        sb,
+        ocr_fn=lambda _s, _r: [
+            OCRTextBox("File Transfer", r0_t, 0.99),
+            OCRTextBox("Sunday", r0_tm, 0.98),
+            OCRTextBox("Alice", r1_a, 0.99),
+            OCRTextBox("Sun", r1_b, 0.99),
+            OCRTextBox("25 duke 交. Yesterday 21:18/", r2_glued, 0.95),
+            OCRTextBox("WeixinClawBot AI", r3_empty, 0.99),
+        ],
+        detect_badges=False,
+        today=ref_today,
+    )
+    by_name = {r.chat_name: r for r in rows}
+    assert by_name["File Transfer"].time == "Sunday"
+    assert by_name["File Transfer"].last_message_date == "2026-12-27"
+    assert by_name["File Transfer"].time_status == "parsed"
+    assert by_name["Alice Sun"].time is None
+    assert by_name["25 duke 交."].time == "Yesterday 21:18"
+    assert by_name["25 duke 交."].last_message_at == "2026-12-28T21:18"
+    assert by_name["WeixinClawBot AI"].time is None
+    assert by_name["WeixinClawBot AI"].time_status == "empty_in_ui"
+
+    # Case-insensitive timestamp cross-frame dedup ("saturday" vs "Saturday")
+    dummy_t = wx_ax.ScreenTarget(150.0, 100.0, Rect(116, 68, 80, 16), "蓝苹果")
+    dup_a = lrc_mod.SidebarChatRow(
+        "蓝苹果", Rect(116, 68, 80, 16), dummy_t, time="saturday", preview="hello", _frame_idx=0
+    )
+    dup_b = lrc_mod.SidebarChatRow(
+        "蓝苹果", Rect(116, 68, 80, 16), dummy_t, time="Saturday", preview="hello", _frame_idx=1
+    )
+    deduped = lrc_mod._dedup_cross_frame_sidebar_rows([dup_a, dup_b])
+    assert len(deduped) == 1
+
+
+def test_last_active_on_pinned_zone_horizon_and_offset_pagination(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import date
+
+    ref_today = date(2026, 12, 29)
+    monkeypatch.setattr(wx_ax.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(lrc_mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(wx_ax, "dismiss_search_popup_if_open", lambda: None)
+    monkeypatch.setattr(lrc_mod, "ensure_main_window_frontmost", lambda *_a, **_kw: False)
+    monkeypatch.setattr(wx_ax, "_CACHED_UPWARD_SCROLL_SIGN", 1)
+
+    def _build_pinned_unpinned_frame(
+        specs: list[tuple[str, str | None, bool]],
+    ) -> tuple[WindowSnapshot, MainWindowLayout, list[OCRTextBox]]:
+        win_h = 340
+        im = make_dark_wechat_window(860, win_h, nav_x=60, sidebar_x=300, header_y=52, composer_y=240)
+        sb_r = Rect(60.0, 52.0, 240.0, float(win_h - 52))
+        hdr = Rect(320.0, 18.0, 96.0, 16.0)
+        paint_text_box(im, hdr, (228, 228, 232))
+        bxs: list[OCRTextBox] = [OCRTextBox("File Transfer", hdr, 0.99)]
+        for idx_s, (nm, tm, is_pinned) in enumerate(specs):
+            y = 66.0 + idx_s * 64.0
+            row_bg = (59, 59, 61) if is_pinned else (47, 47, 48)
+            _paint_rect(im, Rect(61.0, y - 8.0, 238.0, 58.0), row_bg)
+            h_val = sum((i + 1) * ord(c) for i, c in enumerate(nm))
+            av_c = (60 + (h_val % 150), 70 + ((h_val * 3) % 140), 80 + ((h_val * 7) % 130))
+            _paint_rounded_avatar(im, 72, max(53, int(y) - 4), 36, av_c)
+            tr = Rect(118.0, y, 92.0, 14.0)
+            paint_text_box(im, tr, (228, 228, 232))
+            bxs.append(OCRTextBox(nm, tr, 0.99))
+            if tm is not None:
+                tmr = Rect(244.0, y + 2.0, 44.0, 11.0)
+                paint_text_box(im, tmr, (120, 120, 124))
+                bxs.append(OCRTextBox(tm, tmr, 0.97))
+            pr = Rect(118.0, y + 20.0, 90.0, 11.0)
+            paint_text_box(im, pr, (120, 120, 124))
+            bxs.append(OCRTextBox("msg", pr, 0.95))
+        lay = MainWindowLayout(
+            window_size=(860, win_h),
+            nav_rail=Rect(0.0, 0.0, 60.0, float(win_h)),
+            sidebar_search_bar=Rect(60.0, 0.0, 240.0, 52.0),
+            sidebar_list=sb_r,
+            chat_pane=Rect(300.0, 0.0, 560.0, float(win_h)),
+            chat_header=Rect(300.0, 0.0, 560.0, 52.0),
+            message_area=Rect(300.0, 52.0, 560.0, float(win_h - 152)),
+            composer_area=Rect(300.0, float(win_h - 100), 560.0, 100.0),
+        )
+        return make_snapshot(im), lay, bxs
+
+    # Frame 0: 4 pinned rows with non-monotonic forward jump ("12/13" -> "12/21") + old dates
+    f0 = _build_pinned_unpinned_frame(
+        [
+            ("Pin1", "12/10", True),
+            ("Pin2", "12/13", True),
+            ("Pin3", "12/21", True),
+            ("Pin4", "04/24", True),
+        ]
+    )
+    # Frame 1: overlap Pin4 + unpinned today + 2 target-day (Yesterday = 2026-12-28)
+    f1 = _build_pinned_unpinned_frame(
+        [
+            ("Pin4", "04/24", True),
+            ("TodayChat", "09:30", False),
+            ("TargetA", "Yesterday 16:40", False),
+            ("TargetB", "Yesterday 08:15", False),
+        ]
+    )
+    # Frame 2: overlap TargetB + summaryless empty row + 2 older rows
+    f2 = _build_pinned_unpinned_frame(
+        [
+            ("TargetB", "Yesterday 08:15", False),
+            ("StubChat", None, False),
+            ("Old1", "12/25", False),
+            ("Old2", "12/24", False),
+        ]
+    )
+    # Frame 3: overlap Old2 + 4 more older rows -> older_streak hits 6 -> must stop BEFORE Frame 4!
+    f3 = _build_pinned_unpinned_frame(
+        [
+            ("Old2", "12/24", False),
+            ("Old3", "12/23", False),
+            ("Old4", "12/22", False),
+            ("Old5", "12/21", False),
+        ]
+    )
+    f3b = _build_pinned_unpinned_frame(
+        [
+            ("Old5", "12/21", False),
+            ("Old6", "12/20", False),
+            ("Old7", "12/19", False),
+            ("Tail", "12/18", False),
+        ]
+    )
+    f4_unreachable = _build_pinned_unpinned_frame(
+        [
+            ("Tail", "12/18", False),
+            ("NeverReached", "Yesterday 11:00", False),
+        ]
+    )
+
+    frames = [f0, f1, f2, f3, f3b, f4_unreachable]
+    pos = {"idx": 0}
+    scrolls: list[int] = []
+
+    monkeypatch.setattr(
+        wx_ax, "get_or_capture_main_window", lambda **_kw: (111, frames[0][0], frames[0][1])
+    )
+    monkeypatch.setattr(
+        wx_ax,
+        "find_main_wechat_window",
+        lambda _pid: {"window_id": 1, "title": "Weixin", "bounds": frames[0][0].bounds},
+    )
+    monkeypatch.setattr(wx_ax, "capture_window", lambda _w: frames[pos["idx"]][0])
+
+    def on_scroll(_c: tuple[float, float], delta: int) -> None:
+        scrolls.append(delta)
+        if delta < 0:
+            pos["idx"] = min(len(frames) - 1, pos["idx"] + 1)
+        else:
+            pos["idx"] = 0
+
+    def on_ocr(snap: WindowSnapshot, reg: Rect | None = None) -> list[OCRTextBox]:
+        for s_i, _l_i, b_i in frames:
+            if snap is s_i:
+                return [
+                    b
+                    for b in b_i
+                    if reg is None or (b.rect.y >= reg.y - 2 and b.rect.x >= reg.x - 2)
+                ]
+        return []
+
+    monkeypatch.setattr(wx_ax, "post_scroll", on_scroll)
+    monkeypatch.setattr(wx_ax, "ocr_region", on_ocr)
+
+    # Page 1: limit=1, offset=0 -> stops as soon as >=2 matches found (offset+limit+1=2), returns TargetA + next_offset=1
+    p1 = wx_ax.inspect_recent_chats(
+        limit=1, offset=0, last_active_on="2026-12-28", today=ref_today
+    )
+    assert [r["chat_name"] for r in p1["recent_chats"]] == ["TargetA"]
+    assert p1["has_more"] is True
+    assert p1["next_offset"] == 1
+    assert pos["idx"] == 0  # rewound to top!
+
+    # Full day scan (limit=None): scans past pinned zone, hits older_streak>=6 on f3b, stops before f4_unreachable
+    scrolls.clear()
+    pos["idx"] = 0
+    all_day = wx_ax.inspect_recent_chats(
+        last_active_on="2026-12-28", today=ref_today
+    )
+    assert [r["chat_name"] for r in all_day["recent_chats"]] == ["TargetA", "TargetB"]
+    assert all_day["has_more"] is False
+    assert all_day["next_offset"] is None
+    assert all_day["empty_time_count"] >= 1
+    assert sum(1 for d in scrolls if d < 0) == 4  # never scrolled to frame index 5!
+
+    # 10 uniform-background pinned rows on Frame 0 starting at today must NOT false-trigger early stop
+    dummy_t = wx_ax.ScreenTarget(150.0, 100.0, Rect(116, 68, 80, 16), "Pin")
+    ten_pinned = [
+        lrc_mod.SidebarChatRow(
+            f"Pin{i}",
+            Rect(116, 68 + i * 50, 80, 16),
+            dummy_t,
+            time="09:00" if i == 0 else f"12/{25 - i:02d}",
+            last_message_date="2026-12-29" if i == 0 else f"2026-12-{25 - i:02d}",
+            time_status="parsed",
+            _row_bg_rgb=(59, 59, 61),
+        )
+        for i in range(10)
+    ]
+    assert not lrc_mod._has_passed_sidebar_date_horizon(
+        ten_pinned, "2026-12-28", "2026-12-29"
+    )
+
+    # Light-mode gray selected Row 0 (212,212,215) + 8 unselected Light pinned rows (230,230,232)
+    # must NOT mistake Row 1..2 for the pinned->unpinned luminance transition!
+    light_sel_pinned = [
+        lrc_mod.SidebarChatRow(
+            f"LPin{i}",
+            Rect(116, 68 + i * 50, 80, 16),
+            dummy_t,
+            time="09:00" if i == 0 else "04/10",
+            last_message_date="2026-12-29" if i == 0 else "2026-04-10",
+            time_status="parsed",
+            _row_bg_rgb=(212, 212, 215) if i == 0 else (230, 230, 232),
+        )
+        for i in range(9)
+    ]
+    assert not lrc_mod._has_passed_sidebar_date_horizon(
+        light_sel_pinned, "2026-12-28", "2026-12-29"
+    )
+
 
 
 

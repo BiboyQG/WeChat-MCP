@@ -47,12 +47,14 @@ from Quartz import (
     kCGScrollEventUnitPixel,
 )
 
+from .chat_history_dates import WECHAT_TIME_LIKE_RE, is_wechat_timestamp_like
 from .chat_title_utils import (
     EMOJI_ATOM_PATTERN as _EMOJI_ATOM_PATTERN,
     EMOJI_CLUSTER_RE as _EMOJI_CLUSTER_RE,
     EMOJI_GROUP_RE as _EMOJI_GROUP_RE,
     EmojiEdgeFlags,
     SIDEBAR_SUBVIEW_FOLDER_NAMES,
+    _INTERIOR_EMOJI_OCR_SYM_RE,
     _script_compact_fold,
     build_search_queries_for_chat_name,
     canonicalize_chat_title,
@@ -70,6 +72,7 @@ from .chat_title_utils import (
     matches_emoji_ocr_chat_title,
     matches_emoji_ocr_chat_title_detail,
     matches_emoji_ocr_noise_stem,
+    matches_latin_il_ocr_drift,
     matches_wecom_header_org_blur,
     normalize_chat_title as _normalize_chat_title,
     normalize_cjk_script,
@@ -84,7 +87,12 @@ from .operation_monitor import (
     check_cancelled,
     uninterruptible_cleanup,
 )
-from .wechat_errors import WeChatOperationError, find_wechat_operation_error
+from .wechat_errors import (
+    SearchPopupUnavailableError,
+    WeChatOperationError,
+    WindowCaptureError,
+    find_wechat_operation_error,
+)
 from .wechat_input import (
     _get_live_frontmost_pid,
     cleanup_turn_input_state,
@@ -299,21 +307,7 @@ _VIEW_ALL_RE = re.compile(
     r"^(?:(?:View|Show)\s+A[lI1]{2}(?:\b|\s*[（(])|(?:查看全部|展开全部|顯示全部|展開全部)(?:$|\s*[（(\d]))",
     re.IGNORECASE,
 )
-_TIME_LIKE_RE = re.compile(
-    r"^(?:"
-    r"(?:上午|下午|凌晨|早上|清晨|中午|傍晚|晚上)?\s*\d{1,2}[:：]\d{2}(?:\s?[AP]M)?"
-    r"|(?:Just\s+now|刚刚|剛剛)"
-    r"|(?:Today|Yesterday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday"
-    r"|Mon|Tue|Wed|Thu|Fri|Sat|Sun"
-    r"|今天|昨天|前天|(?:星期|周|週)[一二三四五六日天])"
-    r"(?:\s*(?:(?:上午|下午|凌晨|早上|清晨|中午|傍晚|晚上)\s*)?\d{1,2}[:：]\d{2}(?:\s?[AP]M)?)?"
-    r"|\d{1,2}[./-]\d{1,2}(?:[./-]\d{2,4})?"
-    r"|\d{2,4}[./-]\d{1,2}[./-]\d{1,2}"
-    r"|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2}(?:,?\s*\d{4})?"
-    r"|(?:\d{2,4}年)?\d{1,2}月\d{1,2}日(?:\s*(?:(?:上午|下午|凌晨|早上|清晨|中午|傍晚|晚上)\s*)?\d{1,2}[:：]\d{2})?"
-    r")$",
-    re.IGNORECASE,
-)
+_TIME_LIKE_RE = WECHAT_TIME_LIKE_RE
 
 
 @dataclass(frozen=True)
@@ -530,6 +524,10 @@ def is_same_chat_name(
         allow_cross_lookalike_peel=allow_cross_lookalike_peel,
     ):
         return True
+    if not cur_elided and not tgt_elided and matches_latin_il_ocr_drift(
+        cur_clean, tgt_clean, is_prefix=False
+    ):
+        return True
     if allow_cjk_drift and not cur_elided and not tgt_elided and matches_cjk_ocr_drift(
         cur_clean, tgt_clean, is_prefix=False, max_diffs=2
     ):
@@ -554,10 +552,8 @@ def is_same_chat_name(
         max_cjk_diffs=eff_cjk_diffs,
     ):
         return True
-    return (
-        allow_file_transfer_alias
-        and cur_fold in FILE_TRANSFER_NAMES
-        and tgt_fold in FILE_TRANSFER_NAMES
+    return allow_file_transfer_alias and _is_same_builtin_chat_alias(
+        cur_clean, tgt_clean
     )
 
 
@@ -990,6 +986,152 @@ _HEADER_TRAILING_COUNT_RE = re.compile(r"\s*[（(]\s*(\d+)\s*[)）]$")
 _STANDALONE_HEADER_COUNT_RE = re.compile(r"^[（(]\s*(\d+)\s*[)）]$")
 
 
+def _find_header_blank_split_x(
+    image_1x: Image.Image,
+    region: Rect,
+    min_rel_x: float,
+    max_rel_x: float,
+) -> float | None:
+    """Find the midpoint of the widest vertical blank column run inside `[x + min_rel_x, x + max_rel_x]`."""
+    w, h = image_1x.size
+    clamped = region.clamp(float(w), float(h))
+    x0 = max(0, int(clamped.x + min_rel_x))
+    x1 = min(w, int(clamped.x + max_rel_x))
+    y0 = max(0, int(clamped.y))
+    y1 = min(h, int(clamped.bottom))
+    span_h = y1 - y0
+    if x1 - x0 < 12 or span_h < 8:
+        return None
+    pad_top = min(7, max(0, (span_h - 6) // 4)) if span_h >= 16 else 0
+    pad_bot = min(5, max(0, (span_h - 6) // 5)) if span_h >= 16 else 0
+    sy0 = y0 + pad_top
+    sy1 = max(sy0 + 4, y1 - pad_bot)
+    rgb = image_1x if image_1x.mode == "RGB" else image_1x.convert("RGB")
+    px = rgb.load()
+    if px is None:
+        return None
+    rs = sorted(px[sx, sy0][0] for sx in range(x0, x1, max(1, (x1 - x0) // 16)))
+    gs = sorted(px[sx, sy0][1] for sx in range(x0, x1, max(1, (x1 - x0) // 16)))
+    bs = sorted(px[sx, sy0][2] for sx in range(x0, x1, max(1, (x1 - x0) // 16)))
+    if not rs:
+        return None
+    mid = len(rs) // 2
+    bg_r, bg_g, bg_b = rs[mid], gs[mid], bs[mid]
+
+    best_run: tuple[int, int] | None = None
+    run_start: int | None = None
+    for x in range(x0, x1):
+        has_ink = any(
+            max(abs(px[x, y][0] - bg_r), abs(px[x, y][1] - bg_g), abs(px[x, y][2] - bg_b)) >= 18
+            for y in range(sy0, sy1)
+        )
+        if not has_ink:
+            if run_start is None:
+                run_start = x
+        else:
+            if run_start is not None and (x - run_start) >= 3:
+                if best_run is None or (x - run_start) > (best_run[1] - best_run[0]):
+                    best_run = (run_start, x)
+            run_start = None
+    if run_start is not None and (x1 - run_start) >= 3:
+        if best_run is None or (x1 - run_start) > (best_run[1] - best_run[0]):
+            best_run = (run_start, x1)
+    if best_run is None:
+        return None
+    return (best_run[0] + best_run[1]) * 0.5
+
+
+def _join_overlapping_or_adjacent_header_text(
+    left_text: str, right_text: str, gap_pt: float
+) -> str:
+    if not left_text:
+        return right_text
+    if not right_text:
+        return left_text
+    if gap_pt >= -2.0:
+        return _join_adjacent_text(left_text, right_text, gap_pt)
+
+    lt = left_text.rstrip()
+    rt = right_text.lstrip()
+    max_ov = min(len(lt), len(rt))
+    for k in range(max_ov, 1, -1):
+        if lt[-k:].casefold() == rt[:k].casefold():
+            return f"{lt}{rt[k:]}"
+    l_words = lt.split(" ")
+    r_words = rt.split(" ")
+    max_w = min(len(l_words), len(r_words))
+    for kw in range(max_w, 0, -1):
+        if [w.casefold() for w in l_words[-kw:]] == [w.casefold() for w in r_words[:kw]]:
+            tail_rest = " ".join(r_words[kw:])
+            return f"{lt} {tail_rest}".rstrip() if tail_rest else lt
+    return _join_adjacent_text(left_text, right_text, 0.0)
+
+
+def _ocr_header_title_region(
+    snapshot: WindowSnapshot, title_region: Rect, right_cutoff: float
+) -> list[OCRTextBox]:
+    if title_region.width <= 620.0:
+        return ocr_region(snapshot, title_region)
+    cropped_rect, raw_ink_right = _wx_vis.find_horizontal_ink_bounds(
+        snapshot.image_1x, title_region, max_width=620.0
+    )
+    if raw_ink_right <= title_region.x + 600.0:
+        return ocr_region(snapshot, cropped_rect)
+
+    span_right = min(right_cutoff, raw_ink_right + 28.0)
+    tile_w = 560.0
+    overlap = 64.0
+    merged: list[OCRTextBox] = []
+    cur_x = title_region.x
+    for _ in range(3):
+        if cur_x >= span_right - 8.0:
+            break
+        rem_w = span_right - cur_x
+        if rem_w <= tile_w:
+            tile_rect = Rect(cur_x, title_region.y, rem_w, title_region.height)
+            next_x = span_right
+        else:
+            split_x = _find_header_blank_split_x(
+                snapshot.image_1x,
+                Rect(cur_x, title_region.y, rem_w, title_region.height),
+                360.0,
+                tile_w,
+            )
+            if split_x is not None and split_x > cur_x + 120.0:
+                tile_rect = Rect(
+                    cur_x, title_region.y, split_x - cur_x, title_region.height
+                )
+                next_x = split_x
+            else:
+                tile_rect = Rect(cur_x, title_region.y, tile_w, title_region.height)
+                next_x = cur_x + (tile_w - overlap)
+        t_boxes = ocr_region(snapshot, tile_rect)
+        for tb in t_boxes:
+            dup = False
+            for idx_p, pb in enumerate(merged):
+                h_inter = min(pb.rect.right, tb.rect.right) - max(pb.rect.x, tb.rect.x)
+                v_inter = min(pb.rect.bottom, tb.rect.bottom) - max(
+                    pb.rect.y, tb.rect.y
+                )
+                min_w = max(1.0, min(pb.rect.width, tb.rect.width))
+                min_h = max(1.0, min(pb.rect.height, tb.rect.height))
+                if h_inter / min_w >= 0.45 and v_inter / min_h >= 0.35:
+                    # Only treat `tb` as a duplicate when it does not extend meaningfully
+                    # further right with new trailing words or member count `(N)`.
+                    if tb.rect.x >= pb.rect.x - 4.0 and tb.rect.right <= pb.rect.right + 8.0:
+                        dup = True
+                        break
+                    if pb.rect.x >= tb.rect.x - 4.0 and pb.rect.right <= tb.rect.right + 8.0:
+                        merged[idx_p] = tb
+                        dup = True
+                        break
+            if not dup:
+                merged.append(tb)
+        cur_x = next_x
+    merged.sort(key=lambda b: (b.rect.y, b.rect.x))
+    return merged
+
+
 def extract_chat_title_count_and_edges_from_header(
     snapshot: WindowSnapshot, chat_header: Rect
 ) -> tuple[str | None, int | None, str | None, EmojiEdgeFlags]:
@@ -1005,7 +1147,7 @@ def extract_chat_title_count_and_edges_from_header(
         width=right_cutoff - (chat_header.x + 6.0),
         height=max(10.0, chat_header.height - 4.0),
     )
-    boxes = ocr_region(snapshot, title_region)
+    boxes = _ocr_header_title_region(snapshot, title_region, right_cutoff)
     bright_boxes = [
         b
         for b in boxes
@@ -1031,7 +1173,9 @@ def extract_chat_title_count_and_edges_from_header(
         gap = box.rect.x - prev_right
         if abs(cy - base_cy) > 12.0 or gap > 36.0:
             break
-        combined_text = _join_adjacent_text(combined_text, box.text, gap)
+        combined_text = _join_overlapping_or_adjacent_header_text(
+            combined_text, box.text, gap
+        )
         x0 = min(x0, box.rect.x)
         y0 = min(y0, box.rect.y)
         prev_right = max(prev_right, box.rect.right)
@@ -1443,8 +1587,7 @@ def can_reuse_open_chat(
             _fold_cjk_or_at_spaces(eff_raw) == _fold_cjk_or_at_spaces(norm_req)
             or (
                 allow_file_transfer_alias
-                and eff_raw.casefold() in FILE_TRANSFER_NAMES
-                and norm_req.casefold() in FILE_TRANSFER_NAMES
+                and _is_same_builtin_chat_alias(eff_raw, norm_req)
             )
         )
     )
@@ -1565,8 +1708,8 @@ def _elided_stem_key(title: str) -> str | None:
 def search_query_for_chat_name(chat_name: str) -> str:
     """Strip trailing narrow-column ellipsis before pasting `chat_name` into WeChat `Cmd+F`."""
     cleaned = chat_name.strip()
-    pref, is_el, org = split_elided_chat_title(cleaned)
-    if is_el and has_meaningful_elided_prefix(pref, wecom_org=org):
+    pref, is_el, _org = split_elided_chat_title(cleaned)
+    if is_el and len(re.sub(r"\s+", "", pref)) >= 2:
         return pref
     return cleaned
 
@@ -1868,7 +2011,10 @@ def inspect_recent_chats(
     limit: int | None = None,
     unread_only: bool = False,
     *,
+    offset: int = 0,
+    last_active_on: str | None = None,
     max_scrolls: int | None = None,
+    today: Any = None,
 ) -> dict[str, Any]:
     """
     Inspect WeChat's currently active chat title and left-sidebar session rows
@@ -1882,7 +2028,10 @@ def inspect_recent_chats(
     return _inspect_recent_chats_impl(
         limit=limit,
         unread_only=unread_only,
+        offset=offset,
+        last_active_on=last_active_on,
         max_scrolls=max_scrolls,
+        today=today,
     )
 
 
@@ -1976,7 +2125,10 @@ def _same_elided_literal(title_a: str, title_b: str) -> bool:
         el_a
         and el_b
         and bool(pref_a)
-        and _script_compact_fold(pref_a) == _script_compact_fold(pref_b)
+        and (
+            _script_compact_fold(pref_a) == _script_compact_fold(pref_b)
+            or matches_latin_il_ocr_drift(pref_a, pref_b, is_prefix=False)
+        )
         and _script_compact_fold(org_a or "") == _script_compact_fold(org_b or "")
     )
 
@@ -2014,10 +2166,9 @@ def find_chat_element_by_name(
     target_low = cleaned.lower()
     if target_low in lowered:
         return lowered[target_low]
-    if target_low in FILE_TRANSFER_NAMES:
-        for alias in FILE_TRANSFER_NAMES:
-            if alias in lowered:
-                return lowered[alias]
+    for cand_low, cand_el in lowered.items():
+        if _is_same_builtin_chat_alias(cand_low, cleaned):
+            return cand_el
     target_compact = _script_compact_fold(cleaned)
     if len(target_compact) >= 3:
         ws_hits = [
@@ -2036,8 +2187,13 @@ def find_chat_element_by_name(
                 el
                 for name, el in chat_elements.items()
                 if not split_elided_chat_title(name)[1]
-                and matches_emoji_ocr_noise_stem(
-                    el.text or name, cleaned, cand_edges=el.emoji_edges
+                and (
+                    matches_emoji_ocr_noise_stem(
+                        el.text or name, cleaned, cand_edges=el.emoji_edges
+                    )
+                    or matches_latin_il_ocr_drift(
+                        el.text or name, cleaned, is_prefix=False
+                    )
                 )
             ]
             if len(p3_hits) == 1:
@@ -2657,7 +2813,26 @@ def extract_search_entries_from_popup(
 
     def can_merge_popup_boxes(prev: OCRTextBox, box: OCRTextBox, gap: float) -> bool:
         if prev.rect.x >= 65.0 and box.rect.x >= 65.0:
-            return True
+            raw_b = box.text.strip()
+            if box.rect.x > popup_w - 95.0 and box.rect.width < 85.0:
+                if is_wechat_timestamp_like(raw_b) or bool(
+                    _ELIDED_NARROW_TIME_RE.match(raw_b)
+                ):
+                    return False
+                if (
+                    gap > 16.0
+                    and not raw_b.startswith(("@", "＠"))
+                    and not is_primary_text_box(
+                        popup_snap.image_1x,
+                        box.rect,
+                        dark_min_bright=175,
+                        light_max_dark=120,
+                    )
+                ):
+                    return False
+            return gap <= 32.0
+        if gap > 16.0:
+            return False
         if prev.rect.x < 65.0 and box.rect.x < 65.0:
             return True
         if prev.rect.x < 65.0 <= box.rect.x:
@@ -2668,7 +2843,7 @@ def extract_search_entries_from_popup(
     merged = _cluster_and_merge_lines(
         boxes,
         cy_tolerance=7.0,
-        max_gap=16.0,
+        max_gap=32.0,
         can_merge=can_merge_popup_boxes,
     )
 
@@ -2816,7 +2991,10 @@ def get_search_list(timeout: float = 2.5) -> dict[str, Any]:
         if short_popup is not None and _is_no_results_search_popup(short_popup):
             return {**short_popup, "no_results": True}
 
-    raise RuntimeError("Could not find WeChat global search results popup window")
+    raise SearchPopupUnavailableError(
+        "Could not find WeChat global search results popup window",
+        hint="Ensure WeChat's main window is visible and unlocked, then retry.",
+    )
 
 
 def _live_search_popup(pid: int, main_bounds: Rect) -> dict[str, Any]:
@@ -2988,7 +3166,11 @@ def _find_exact_match_in_entries_with_status(
             else (False, False)
         )
         has_emoji_evidence = (
-            entry.emoji_edges.any_box_emoji or bool(l_n or t_n) or em_nonempty
+            entry.emoji_edges.any_box_emoji
+            or bool(l_n or t_n)
+            or em_nonempty
+            or bool(_EMOJI_CLUSTER_RE.search(entry_clean))
+            or bool(_INTERIOR_EMOJI_OCR_SYM_RE.search(entry_clean))
         )
         if require_emoji_evidence and not has_emoji_evidence:
             continue
@@ -3015,8 +3197,11 @@ def _find_exact_match_in_entries_with_status(
             and not either_elided
             and not is_ci
             and not is_ws_any
-            and matches_emoji_ocr_noise_stem(
-                entry_clean, target, cand_edges=entry.emoji_edges
+            and (
+                matches_emoji_ocr_noise_stem(
+                    entry_clean, target, cand_edges=entry.emoji_edges
+                )
+                or matches_latin_il_ocr_drift(entry_clean, target, is_prefix=False)
             )
         )
         is_elided = (
@@ -3033,9 +3218,15 @@ def _find_exact_match_in_entries_with_status(
         )
         is_file_transfer_alias = (
             expected_kind is None
-            and section in ("Contacts", "Features", "Most used")
-            and target_lower in FILE_TRANSFER_NAMES
-            and entry_clean.lower() in FILE_TRANSFER_NAMES
+            and section
+            in (
+                "Contacts",
+                "Features",
+                "Most used",
+                "Official Accounts",
+                "Service Accounts",
+            )
+            and _is_same_builtin_chat_alias(entry_clean, target)
         )
         if not (
             is_ci
@@ -3924,14 +4115,19 @@ def _match_scrollable_sidebar_target(
         if not split_elided_chat_title(title)[1]:
             if t_low == target_low:
                 return title, el
-            if target_low in FILE_TRANSFER_NAMES and t_low in FILE_TRANSFER_NAMES:
+            if _is_same_builtin_chat_alias(title, cleaned):
                 return title, el
             if len(target_compact) >= 3 and _script_compact_fold(title) == target_compact:
                 emoji_hits.append((title, el))
             elif matches_emoji_ocr_chat_title(el.text or title, cleaned):
                 emoji_hits.append((title, el))
-            elif allow_elided and matches_emoji_ocr_noise_stem(
-                el.text or title, cleaned, cand_edges=el.emoji_edges
+            elif allow_elided and (
+                matches_emoji_ocr_noise_stem(
+                    el.text or title, cleaned, cand_edges=el.emoji_edges
+                )
+                or matches_latin_il_ocr_drift(
+                    el.text or title, cleaned, is_prefix=False
+                )
             ):
                 p3_hits.append((title, el))
         if allow_elided and _row_matches_elided_request(
@@ -4175,6 +4371,10 @@ def _open_chat_via_background_sidebar_scroll(
             _same_elided_literal(raw_t, chat_name)
             or _row_matches_elided_request(raw_t, chat_name, row_edges=edges)
             or matches_emoji_ocr_noise_stem(raw_t, chat_name, cand_edges=edges)
+            or (
+                not split_elided_chat_title(raw_t)[1]
+                and matches_latin_il_ocr_drift(raw_t, chat_name, is_prefix=False)
+            )
         )
 
     def _row_is_unread_on_snapshot(
@@ -5672,9 +5872,10 @@ def ensure_window_capturable(
         (w for w in _wx_vis.list_wechat_windows(pid) if int(w["window_id"]) == wid),
         window_info,
     )
-    raise RuntimeError(
+    raise WindowCaptureError(
         f"WeChat window {wid} remained collapsed or off-screen ({latest_win['bounds']}) "
-        "after Stage 1/2 normalization."
+        "after Stage 1/2 normalization.",
+        extra={"window_id": wid},
     )
 
 

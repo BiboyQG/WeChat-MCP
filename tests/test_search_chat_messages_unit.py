@@ -492,6 +492,7 @@ def test_workflow_zero_hit_distinguishes_existing_chat_vs_chat_not_found(
         lambda limit=None, unread_only=False: {"recent_chats": []},
     )
     monkeypatch.setattr(wx_ax, "get_search_list", lambda timeout=2.0: no_res_popup)
+    monkeypatch.setattr(wx_ax, "scroll_popup_down", lambda *_a, **_kw: None)
     monkeypatch.setattr(
         wx_ax,
         "_collect_search_entries",

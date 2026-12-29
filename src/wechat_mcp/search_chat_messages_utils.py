@@ -59,7 +59,10 @@ from .operation_monitor import (
     report_progress,
     uninterruptible_cleanup,
 )
-from .wechat_errors import find_wechat_operation_error
+from .wechat_errors import (
+    find_structured_runtime_error,
+    find_wechat_operation_error,
+)
 from .wechat_input import require_foreground_session, target_window_context
 from .wechat_vision import (
     MAIN_WINDOW_TITLES,
@@ -351,14 +354,16 @@ def is_matching_search_chat_name(
             or (len(tgt_sc) >= 3 and row_sc == tgt_sc)
             or _wx_ax.matches_emoji_ocr_chat_title(norm_row, norm_tgt)
             or _wx_ax.matches_emoji_ocr_chat_title(norm_tgt, norm_row)
-            or (
-                norm_row.casefold() in _wx_ax.FILE_TRANSFER_NAMES
-                and norm_tgt.casefold() in _wx_ax.FILE_TRANSFER_NAMES
-            )
+            or _wx_ax._is_same_builtin_chat_alias(norm_row, norm_tgt)
         ):
             return True
-        if allow_elided_prefix and matches_emoji_ocr_noise_stem(
-            norm_row, norm_tgt, cand_edges=row_edges
+        if allow_elided_prefix and (
+            matches_emoji_ocr_noise_stem(
+                norm_row, norm_tgt, cand_edges=row_edges
+            )
+            or _wx_ax.matches_latin_il_ocr_drift(
+                norm_row, norm_tgt, is_prefix=False
+            )
         ):
             return True
         return False
@@ -2161,7 +2166,7 @@ def verify_chat_exists_zero_click(
                     if saw_ambiguous:
                         break
         except Exception as exc:
-            if find_wechat_operation_error(exc) is not None:
+            if find_structured_runtime_error(exc) is not None:
                 raise
             logger.debug("Zero-click Cmd+F verification encountered error: %s", exc)
         finally:

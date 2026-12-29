@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+from datetime import date
 from difflib import SequenceMatcher
+import math
 import re
 import time
 from typing import Any, Callable, Literal
@@ -11,6 +13,11 @@ from PIL import Image, ImageDraw
 import Quartz
 import Vision
 
+from .chat_history_dates import (
+    clean_time_ocr_noise,
+    parse_iso_date_arg,
+    resolve_wechat_sidebar_timestamp,
+)
 from .chat_title_utils import (
     EmojiEdgeFlags,
     _HARD_SIBLING_DISCRIMINATOR_CHARS,
@@ -21,6 +28,7 @@ from .chat_title_utils import (
     canonicalize_chat_title,
     detect_title_edge_emoji_pixels,
     is_sidebar_aggregator_name,
+    matches_cjk_ocr_drift,
     split_elided_chat_title,
     split_wecom_org_suffix,
 )
@@ -32,6 +40,7 @@ from .operation_monitor import (
     uninterruptible_cleanup,
 )
 from . import wechat_accessibility as _wx_ax
+from . import wechat_vision as _wx_vis
 from .wechat_input import target_window_context
 from .wechat_vision import (
     OCRTextBox,
@@ -47,6 +56,12 @@ from .wechat_vision import (
 )
 
 BadgeKind = Literal["number", "dot"]
+TimeStatus = Literal["parsed", "unparsed", "empty_in_ui"]
+_TIME_STATUS_RANK: dict[str, int] = {
+    "empty_in_ui": 0,
+    "unparsed": 1,
+    "parsed": 2,
+}
 
 _OPEN_BR = (
     r"(?:[\[［【(「]"
@@ -114,15 +129,25 @@ class SidebarChatRow:
     raw_ocr_title: str = ""
     emoji_edges: EmojiEdgeFlags = EmojiEdgeFlags()
     is_non_chat_folder: bool = False
+    last_message_date: str | None = None
+    last_message_at: str | None = None
+    time_status: TimeStatus = "empty_in_ui"
+    _had_time_ink: bool = False
+    _row_bg_rgb: tuple[int, int, int] | None = None
+    _saw_pinned_banner_before: bool = False
     _frame_idx: int = 0
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, include_time_metadata: bool = False) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "chat_name": self.chat_name,
             "time": self.time,
             "preview": self.preview,
             "unread": self.unread,
         }
+        if include_time_metadata:
+            payload["last_message_date"] = self.last_message_date
+            payload["last_message_at"] = self.last_message_at
+            payload["time_status"] = self.time_status
         if self.unread_badge is not None:
             payload["unread_badge"] = self.unread_badge
         if self.unread_count is not None:
@@ -206,7 +231,13 @@ def _cluster_horizontal_rows(
 
 
 def _normalize_time_text(raw: str) -> str:
-    return " ".join(raw.replace("：", ":").split())
+    return clean_time_ocr_noise(raw)
+
+
+def _norm_time_for_compare(raw: str | None) -> str:
+    if not raw:
+        return ""
+    return clean_time_ocr_noise(raw).replace(".", ":").casefold()
 
 
 def _join_time_boxes(boxes: list[OCRTextBox]) -> str:
@@ -682,7 +713,7 @@ def _parse_title_line_candidate(
     snapshot: WindowSnapshot,
     sb: Rect,
     cluster: list[OCRTextBox],
-) -> tuple[OCRTextBox, str | None] | None:
+) -> tuple[OCRTextBox, str | None, bool] | None:
     """
     Evaluate a horizontal cluster as a potential Line-1 row title, peeling any
     trailing right-aligned timestamp boxes before merging title tokens.
@@ -715,8 +746,12 @@ def _parse_title_line_candidate(
         )
 
         # Protect primary-brightness ASCII name suffixes like "Sun" in "Alice Sun"
-        # even if the box extends into the right half of a narrow sidebar.
-        time_safe = is_time and (is_secondary_dim or not _ASCII_WORD_RE.match(raw))
+        # (gap <= 18pt) while peeling right-aligned white weekday labels on selected
+        # green rows ("File Transfer" ... "Sunday", gap > 18pt).
+        gap_from_prev = tail.rect.x - rem[-2].rect.right
+        time_safe = is_time and (
+            is_secondary_dim or not _ASCII_WORD_RE.match(raw) or gap_from_prev > 18.0
+        )
 
         can_peel = False
         if not peeled_rev:
@@ -724,7 +759,12 @@ def _parse_title_line_candidate(
                 time_safe or is_elided
             ):
                 can_peel = True
-            elif tail.rect.x >= time_min_start_x and in_right_edge and is_secondary_dim:
+            elif (
+                tail.rect.x >= time_min_start_x
+                and in_right_edge
+                and is_secondary_dim
+                and not raw.startswith(("@", "＠"))
+            ):
                 can_peel = True
         else:
             prev_peeled = peeled_rev[-1]
@@ -782,13 +822,19 @@ def _parse_title_line_candidate(
         return None
 
     parsed_time: str | None = glued_time
+    had_unparsed_time_box = bool(elided_time)
     if peeled_rev and not elided_time:
         peeled_boxes = list(reversed(peeled_rev))
         joined_time = _join_time_boxes(peeled_boxes)
         if _wx_ax._TIME_LIKE_RE.match(joined_time):
             parsed_time = joined_time
+        elif any(ch.isalnum() for ch in joined_time) and not joined_time.startswith(
+            ("@", "＠")
+        ):
+            parsed_time = joined_time
+            had_unparsed_time_box = True
 
-    return title_box, parsed_time
+    return title_box, parsed_time, had_unparsed_time_box
 
 
 def _median_rgb(samples: list[tuple[int, int, int]]) -> tuple[int, int, int]:
@@ -913,7 +959,7 @@ def _is_pinned_banner_cluster(
     sb: Rect,
     clusters: list[list[OCRTextBox]],
     idx: int,
-    parsed_candidates: list[tuple[OCRTextBox, str | None] | None],
+    parsed_candidates: list[tuple[OCRTextBox, str | None, bool] | None],
 ) -> bool:
     """
     Return True when `clusters[idx]` is WeChat 4.x's thin (`~32-38pt`) sticky
@@ -924,7 +970,7 @@ def _is_pinned_banner_cluster(
     cand = parsed_candidates[idx]
     if cand is None:
         return False
-    title_box, parsed_time = cand
+    title_box, parsed_time, _ = cand
     if parsed_time is not None:
         return False
     if not _PINNED_CHATS_BANNER_RE.match(title_box.text.strip()):
@@ -951,7 +997,7 @@ def _is_top_orphan_preview_cluster(
     clusters: list[list[OCRTextBox]],
     cand_idx: int,
     cand_box: OCRTextBox,
-    parsed_candidates: list[tuple[OCRTextBox, str | None] | None],
+    parsed_candidates: list[tuple[OCRTextBox, str | None, bool] | None],
     banner_indices: set[int],
 ) -> bool:
     """
@@ -1844,20 +1890,160 @@ def _populate_preview_metadata(
                         row.unread_count_capped = True
 
 
+def _has_sidebar_timestamp_slot_ink(
+    px: Any,
+    img_w: int,
+    img_h: int,
+    sb: Rect,
+    row: SidebarChatRow,
+) -> bool:
+    """
+    Detect whether WeChat rendered any right-aligned timestamp glyph pixels in
+    `row`'s top-right timestamp slot while excluding the transient right-edge
+    scrollbar thumb (`sb.right - 10 .. sb.right - 2`), trailing title emojis,
+    and Line-2 preview / mute-bell glyphs.
+    """
+    if sb.width < 150.0:
+        return False
+    pad_left = 20.0 if row.title_rect.right <= sb.right - 96.0 else 8.0
+    fx0 = max(row.title_rect.right + pad_left, sb.right - 56.0)
+    fx1 = sb.right - 12.0
+    fy0 = max(sb.y, row.title_rect.y - 2.0)
+    fy1 = min(sb.bottom, row.title_rect.y + 17.0)
+    x0 = max(0, int(fx0))
+    x1 = min(img_w, int(math.ceil(fx1)))
+    y0 = max(0, int(fy0))
+    y1 = min(img_h, int(math.ceil(fy1)))
+    if x1 - x0 < 8 or y1 - y0 < 6:
+        return False
+
+    bg_r, bg_g, bg_b = row._row_bg_rgb or _estimate_row_bg_rgb(
+        px, img_w, img_h, sb, row.title_rect.y, row.title_rect.height
+    )
+    is_neutral_bg = (max(bg_r, bg_g, bg_b) - min(bg_r, bg_g, bg_b)) <= 18
+
+    active_cols = 0
+    active_px = 0
+    for x in range(x0, x1):
+        col_hits = 0
+        for y in range(y0, y1):
+            r, g, b = px[x, y]
+            if max(abs(r - bg_r), abs(g - bg_g), abs(b - bg_b)) < 18:
+                continue
+            if is_neutral_bg and (max(r, g, b) - min(r, g, b)) > 38:
+                continue
+            col_hits += 1
+        if col_hits >= 1:
+            active_cols += 1
+            active_px += col_hits
+            if active_cols >= 3 and active_px >= 6:
+                return True
+    return False
+
+
+def _rescue_row_timestamp_via_micro_crop(
+    snapshot: WindowSnapshot,
+    sb: Rect,
+    row: SidebarChatRow,
+    eff_today: date,
+) -> None:
+    """
+    Run a targeted `2x`-upscaled Vision OCR pass on `row`'s top-right timestamp
+    slot when pixel contrast confirmed timestamp ink that main-pass OCR missed.
+    """
+    fx0 = max(row.title_rect.right + 6.0, sb.right - 84.0)
+    fx1 = sb.right - 8.0
+    fy0 = max(sb.y, row.title_rect.y - 4.0)
+    fy1 = min(sb.bottom, row.title_rect.y + 20.0)
+    if fx1 - fx0 < 16.0 or fy1 - fy0 < 8.0:
+        return
+    crop_rect = Rect(fx0, fy0, fx1 - fx0, fy1 - fy0)
+    try:
+        t_boxes = _orig_ocr_region(snapshot, crop_rect)
+    except Exception:  # noqa: BLE001
+        return
+    if not t_boxes:
+        return
+    t_boxes.sort(key=lambda b: b.rect.x)
+    # Scan suffix combinations right-to-left so any left-edge title tail
+    # (e.g. ['课科技', '12/19']) is discarded cleanly.
+    max_k = min(3, len(t_boxes))
+    for k in range(max_k, 0, -1):
+        cand_txt = _join_time_boxes(t_boxes[-k:])
+        if not cand_txt:
+            continue
+        iso_d, iso_at = resolve_wechat_sidebar_timestamp(cand_txt, today=eff_today)
+        if iso_d is not None:
+            row.time = cand_txt
+            row.last_message_date = iso_d
+            row.last_message_at = iso_at
+            row.time_status = "parsed"
+            return
+    if row.time is None:
+        raw_last = clean_time_ocr_noise(t_boxes[-1].text)
+        if (
+            raw_last
+            and any(ch.isalnum() for ch in raw_last)
+            and not raw_last.startswith(("@", "＠"))
+        ):
+            row.time = raw_last
+
+
+def _populate_row_time_metadata(
+    snapshot: WindowSnapshot,
+    px: Any,
+    img_w: int,
+    img_h: int,
+    sb: Rect,
+    row: SidebarChatRow,
+    *,
+    eff_today: date,
+    allow_rescue_ocr: bool,
+) -> None:
+    if row.time is not None:
+        iso_d, iso_at = resolve_wechat_sidebar_timestamp(row.time, today=eff_today)
+        if iso_d is not None:
+            row.last_message_date = iso_d
+            row.last_message_at = iso_at
+            row.time_status = "parsed"
+            return
+        row.time_status = "unparsed"
+
+    if (
+        not row.top_clipped
+        and not row.bottom_clipped
+        and px is not None
+        and img_w > 0
+        and img_h > 0
+        and _has_sidebar_timestamp_slot_ink(px, img_w, img_h, sb, row)
+    ):
+        row._had_time_ink = True
+        row.time_status = "unparsed"
+        if allow_rescue_ocr:
+            _rescue_row_timestamp_via_micro_crop(snapshot, sb, row, eff_today)
+        return
+
+    row.time_status = (
+        "unparsed" if (row._had_time_ink or row.time is not None) else "empty_in_ui"
+    )
+
+
 def extract_sidebar_chat_rows(
     snapshot: WindowSnapshot,
     sidebar_list: Rect,
     *,
     ocr_fn: Callable[..., list[OCRTextBox]] | None = None,
     detect_badges: bool = True,
+    today: date | None = None,
 ) -> list[SidebarChatRow]:
     """
     Extract visible chat session rows from WeChat's left sidebar in top-to-bottom order.
 
     When running against a real `CGImage` via `ocr_region`, crops out the left `[0..54pt]`
     avatar+badge column during main text OCR so Apple Vision never merges a `99+` badge or
-    avatar monogram onto an adjacent row title, and batch-recognizes numeric red badges
-    in a single normalized `en-US` pass.
+    avatar monogram onto an adjacent row title, slices tall sidebars (`> 620pt`) into
+    overlapping `360pt` bands (`2x`-upscaled automatically on `@1x` displays), and
+    batch-recognizes numeric red badges in a single normalized `en-US` pass.
     """
     if sidebar_list.width < 110.0:
         logger.info(
@@ -1869,15 +2055,27 @@ def extract_sidebar_chat_rows(
     eff_ocr = ocr_fn if ocr_fn is not None else _wx_ax.ocr_region
     is_real_cg = _is_real_cg_image(snapshot.cg_image)
     use_cropped_text_ocr = eff_ocr is _orig_ocr_region and is_real_cg
+    eff_today = today if today is not None else date.today()
 
     if use_cropped_text_ocr:
+        right_trim = 4.0 if sidebar_list.width >= 160.0 else 0.0
         text_scan_rect = Rect(
             sidebar_list.x + 54.0,
             sidebar_list.y,
-            max(20.0, sidebar_list.width - 54.0),
+            max(20.0, sidebar_list.width - 54.0 - right_trim),
             sidebar_list.height,
         )
-        boxes = eff_ocr(snapshot, text_scan_rect)
+        if text_scan_rect.height > 620.0:
+            boxes = _wx_vis.ocr_region_banded(
+                snapshot,
+                text_scan_rect,
+                band_height=540.0,
+                overlap=84.0,
+                min_height=620.0,
+                ocr_fn=eff_ocr,
+            )
+        else:
+            boxes = eff_ocr(snapshot, text_scan_rect)
     else:
         boxes = eff_ocr(snapshot, sidebar_list)
 
@@ -1942,7 +2140,7 @@ def extract_sidebar_chat_rows(
         cand = parsed_candidates[idx]
         if cand is None:
             continue
-        title_box, parsed_time = cand
+        title_box, parsed_time, had_unparsed_time_box = cand
         if not rows and _is_top_orphan_preview_cluster(
             snapshot,
             sidebar_list,
@@ -1983,6 +2181,7 @@ def extract_sidebar_chat_rows(
             emoji_edges=edges,
         )
         top_clipped = title_box.rect.y < sidebar_list.y + 12.0
+        saw_banner_above = any(b_i < idx for b_i in banner_indices)
         rows.append(
             SidebarChatRow(
                 chat_name=chat_name,
@@ -1993,6 +2192,8 @@ def extract_sidebar_chat_rows(
                 raw_ocr_title=chat_name,
                 emoji_edges=edges,
                 is_non_chat_folder=is_sidebar_aggregator_name(chat_name),
+                _had_time_ink=had_unparsed_time_box,
+                _saw_pinned_banner_before=saw_banner_above,
             )
         )
         row_preview_boxes.append([])
@@ -2002,7 +2203,7 @@ def extract_sidebar_chat_rows(
             row.title_rect.y > sidebar_list.bottom - 38.0 and row.preview is None
         )
 
-    if not detect_badges or not rows:
+    if not rows:
         return rows
 
     rgb = (
@@ -2012,6 +2213,30 @@ def extract_sidebar_chat_rows(
     )
     px = rgb.load()
     img_w, img_h = rgb.size
+
+    for row in rows:
+        if px is not None and img_w > 0 and img_h > 0:
+            row._row_bg_rgb = _estimate_row_bg_rgb(
+                px,
+                img_w,
+                img_h,
+                sidebar_list,
+                row.title_rect.y,
+                row.title_rect.height,
+            )
+        _populate_row_time_metadata(
+            snapshot,
+            px,
+            img_w,
+            img_h,
+            sidebar_list,
+            row,
+            eff_today=eff_today,
+            allow_rescue_ocr=(use_cropped_text_ocr and detect_badges),
+        )
+
+    if not detect_badges:
+        return rows
 
     if px is not None and img_w > 0 and img_h > 0:
         av_geoms = _measure_frame_avatars(
@@ -2159,11 +2384,11 @@ def _peel_matching_glued_time(raw_title: str, other_time: str | None) -> str | N
     """If `raw_title` still has an unsplit trailing timestamp matching `other_time`, return peeled title."""
     if not raw_title or not other_time:
         return None
-    norm_other = other_time.strip().replace(".", ":")
+    norm_other = _norm_time_for_compare(other_time)
     if not norm_other:
         return None
     for cand_title, _norm_tail, full_cand in _iter_glued_time_candidates(raw_title):
-        if full_cand.strip().replace(".", ":") == norm_other:
+        if _norm_time_for_compare(full_cand) == norm_other:
             return cand_title
     return None
 
@@ -2255,8 +2480,8 @@ def _short_cjk_1diff_similarity(lhs: str, rhs: str) -> float:
 
 
 def _pair_overlap_score(old: SidebarChatRow, new: SidebarChatRow) -> float:
-    old_t_norm = old.time.replace(".", ":") if old.time else None
-    new_t_norm = new.time.replace(".", ":") if new.time else None
+    old_t_norm = _norm_time_for_compare(old.time) or None
+    new_t_norm = _norm_time_for_compare(new.time) or None
     same_time = bool(old_t_norm and new_t_norm and old_t_norm == new_t_norm)
     same_preview = False
     if old.preview and new.preview:
@@ -2343,15 +2568,26 @@ def _merge_overlapping_row_in_place(
 ) -> bool:
     """Fill in clipped fields on `target` from `incoming` without losing unclipped badges."""
     changed = False
-    if target.time is None and incoming.time is not None:
-        peeled_t = _peel_matching_glued_time(target.chat_name, incoming.time)
-        if peeled_t and _stitch_title_fold(peeled_t) == _stitch_title_fold(
-            incoming.chat_name
-        ):
-            target.chat_name = incoming.chat_name
-            target.raw_ocr_title = incoming.raw_ocr_title or incoming.chat_name
-        target.time = incoming.time
+    inc_rank = _TIME_STATUS_RANK.get(incoming.time_status, 0)
+    tgt_rank = _TIME_STATUS_RANK.get(target.time_status, 0)
+    if (target.time is None and incoming.time is not None) or inc_rank > tgt_rank:
+        if incoming.time is not None:
+            peeled_t = _peel_matching_glued_time(target.chat_name, incoming.time)
+            if peeled_t and _stitch_title_fold(peeled_t) == _stitch_title_fold(
+                incoming.chat_name
+            ):
+                target.chat_name = incoming.chat_name
+                target.raw_ocr_title = incoming.raw_ocr_title or incoming.chat_name
+            target.time = incoming.time
+        target.last_message_date = incoming.last_message_date
+        target.last_message_at = incoming.last_message_at
+        target.time_status = incoming.time_status
+        target._had_time_ink = target._had_time_ink or incoming._had_time_ink
         changed = True
+    if target._row_bg_rgb is None and incoming._row_bg_rgb is not None:
+        target._row_bg_rgb = incoming._row_bg_rgb
+    if incoming._saw_pinned_banner_before and not target._saw_pinned_banner_before:
+        target._saw_pinned_banner_before = True
     if (target.preview is None or target.bottom_clipped) and incoming.preview is not None:
         if target.preview != incoming.preview:
             target.preview = incoming.preview
@@ -2723,9 +2959,10 @@ def _dedup_cross_frame_sidebar_rows(
             df = abs(int(cand._frame_idx) - int(prev._frame_idx))
             if not (1 <= df <= 2):
                 continue
-            if prev.time and cand.time:
-                if prev.time.replace(".", ":") != cand.time.replace(".", ":"):
-                    continue
+            prev_t = _norm_time_for_compare(prev.time)
+            cand_t = _norm_time_for_compare(cand.time)
+            if prev_t and cand_t and prev_t != cand_t:
+                continue
             same_prev = False
             if prev.preview and cand.preview:
                 p1 = " ".join(prev.preview.split()).casefold()
@@ -2746,20 +2983,16 @@ def _dedup_cross_frame_sidebar_rows(
             eff_cand = _peel_matching_glued_time(cand_canon, prev.time) or cand_canon
             prev_key = _stitch_title_fold(eff_prev)
             cand_key = _stitch_title_fold(eff_cand)
-            same_meta = bool(
-                (
-                    prev.time
-                    and cand.time
-                    and prev.time.replace(".", ":") == cand.time.replace(".", ":")
-                )
-                or same_prev
-            )
+            same_meta = bool((prev_t and cand_t and prev_t == cand_t) or same_prev)
             title_ok = (
                 bool(prev_key and prev_key == cand_key)
                 or _is_clipped_wecom_at_stitch_variant(prev_key, cand_key)
                 or (
                     same_meta
-                    and _short_cjk_1diff_similarity(prev_key, cand_key) >= 0.72
+                    and (
+                        _short_cjk_1diff_similarity(prev_key, cand_key) >= 0.72
+                        or matches_cjk_ocr_drift(eff_prev, eff_cand, is_prefix=False)
+                    )
                 )
             )
             if not title_ok:
@@ -2772,20 +3005,130 @@ def _dedup_cross_frame_sidebar_rows(
     return out
 
 
+_DATE_HORIZON_OLDER_STREAK_STOP = 6
+
+
+def _has_passed_sidebar_date_horizon(
+    rows: list[SidebarChatRow],
+    target_iso: str,
+    today_iso: str,
+) -> bool:
+    """
+    Two-phase pinned-zone-safe horizon check for `last_active_on`:
+    1. Confirm we have exited WeChat's top pinned-chats block (via pinned-banner
+       detection, `>= 2` consecutive unselected neutral rows stepping in WeChat's
+       pinned->unpinned background luminance direction, or uniform-background
+       monotonic descent for accounts without pinned chats).
+    2. Once outside the pinned block, return True only after `>= 6` consecutive
+       `"parsed"` rows strictly older than `target_iso` (tolerating 3-row synced/draft
+       out-of-order clusters without early cutoff).
+    """
+    top_neutral_lum: float | None = None
+    unpinned_bg_streak = 0
+    saw_bg_step = False
+    confirmed_left_pinned = False
+    older_streak = 0
+    parsed_dates: list[str] = []
+    non_folder_seen = 0
+
+    for row in rows:
+        if row.is_non_chat_folder or row.bottom_clipped:
+            continue
+        non_folder_seen += 1
+        if row._saw_pinned_banner_before:
+            confirmed_left_pinned = True
+
+        bg = row._row_bg_rgb
+        if bg is not None and (max(bg) - min(bg)) <= 16:
+            lum = (bg[0] + bg[1] + bg[2]) / 3.0
+            # Exclude unfocused gray selected / hover highlights (Dark ~72..82, Light ~200..223)
+            # while keeping unselected Dark (~37..65) and unselected Light (~228..250) rows.
+            if not (68.0 <= lum < 225.0):
+                if top_neutral_lum is None:
+                    top_neutral_lum = lum
+                elif not confirmed_left_pinned:
+                    is_unpinned_bg = (
+                        (lum <= top_neutral_lum - 5.5)
+                        if top_neutral_lum < 128.0
+                        else (lum >= top_neutral_lum + 4.5)
+                    )
+                    if is_unpinned_bg:
+                        unpinned_bg_streak += 1
+                        if unpinned_bg_streak >= 2:
+                            confirmed_left_pinned = True
+                            saw_bg_step = True
+                    else:
+                        unpinned_bg_streak = 0
+
+        if row.time_status == "parsed" and row.last_message_date is not None:
+            parsed_dates.append(row.last_message_date)
+
+        heuristic_unpinned = (
+            not confirmed_left_pinned
+            and not saw_bg_step
+            and non_folder_seen >= 12
+            and len(parsed_dates) >= 6
+            and all(
+                parsed_dates[i] >= parsed_dates[i + 1]
+                for i in range(len(parsed_dates) - 1)
+            )
+        )
+        eff_left_pinned = confirmed_left_pinned or heuristic_unpinned
+
+        if not eff_left_pinned:
+            older_streak = 0
+        elif row.time_status == "parsed" and row.last_message_date:
+            if row.last_message_date < target_iso:
+                older_streak += 1
+            else:
+                older_streak = 0
+
+    return older_streak >= _DATE_HORIZON_OLDER_STREAK_STOP
+
+
 def inspect_recent_chats(
     limit: int | None = None,
     unread_only: bool = False,
     *,
+    offset: int = 0,
+    last_active_on: str | None = None,
     max_scrolls: int | None = None,
+    today: date | None = None,
 ) -> dict[str, Any]:
     """
     Inspect WeChat's currently open chat and left-sidebar sessions with unread badges,
-    `[Someone@me]` / `[Draft]` flags, timestamps, and message previews.
+    `[Someone@me]` / `[Draft]` flags, timestamps, normalized ISO dates, and previews.
 
     Zero-click invariant: never synthesizes mouse clicks so unread badges remain intact.
-    When `limit` or `unread_only` requires inspecting below the first visible screen,
-    scrolls the sidebar downward and reliably rewinds it back to the top in `finally`.
+    When `limit`, `offset`, `unread_only`, or `last_active_on` requires inspecting below
+    the first visible screen, scrolls the sidebar downward and reliably rewinds it back
+    to the top in `finally`.
     """
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise ValueError("offset must be a non-negative integer")
+    target_date = parse_iso_date_arg(last_active_on, "last_active_on")
+    eff_today = today if today is not None else date.today()
+    target_iso = target_date.isoformat() if target_date is not None else None
+    today_iso = eff_today.isoformat()
+
+    def _collapsed_payload(curr_chat: str | None) -> dict[str, Any]:
+        base: dict[str, Any] = {
+            "current_chat": curr_chat,
+            "sidebar_collapsed": True,
+            "recent_chats": [],
+            "returned_count": 0,
+            "scanned_count": 0,
+            "offset": offset,
+            "next_offset": None,
+            "has_more": False,
+        }
+        if target_iso is not None:
+            base["last_active_on"] = target_iso
+            base["empty_time_count"] = 0
+            base["unparsed_time_count"] = 0
+            base["unknown_time_count"] = 0
+        return base
+
     pid, snapshot, layout = _wx_ax.get_or_capture_main_window(post_activate_sleep=0.08)
     sb = layout.sidebar_list
     if sb.width >= 110.0 and hasattr(_wx_ax, "ensure_sidebar_root_view"):
@@ -2798,51 +3141,81 @@ def inspect_recent_chats(
                 if layout.chat_header is not None
                 else None
             )
-            return {
-                "current_chat": current_chat,
-                "sidebar_collapsed": True,
-                "recent_chats": [],
-                "returned_count": 0,
-                "scanned_count": 0,
-                "has_more": False,
-            }
+            return _collapsed_payload(current_chat)
     current_chat = (
         _wx_ax.extract_chat_title_from_header(snapshot, layout.chat_header)
         if layout.chat_header is not None
         else None
     )
     if sb.width < 110.0:
-        return {
-            "current_chat": current_chat,
-            "sidebar_collapsed": True,
-            "recent_chats": [],
-            "returned_count": 0,
-            "scanned_count": 0,
-            "has_more": False,
-        }
+        return _collapsed_payload(current_chat)
 
-    rows0 = extract_sidebar_chat_rows(snapshot, sb, detect_badges=True)
+    rows0 = extract_sidebar_chat_rows(
+        snapshot, sb, detect_badges=True, today=eff_today
+    )
     exhausted = _is_sidebar_bottom_visible(snapshot.image_1x, sb, rows0)
     if exhausted and rows0:
         rows0[-1].bottom_clipped = False
 
-    default_single_frame = limit is None and not unread_only
     complete0 = [
         r for r in rows0 if not r.bottom_clipped and not r.is_non_chat_folder
     ]
+    if target_date is not None and target_date > eff_today:
+        empty0 = sum(1 for r in complete0 if r.time_status == "empty_in_ui")
+        unparsed0 = sum(1 for r in complete0 if r.time_status == "unparsed")
+        return {
+            "current_chat": current_chat,
+            "sidebar_collapsed": False,
+            "recent_chats": [],
+            "returned_count": 0,
+            "scanned_count": len(complete0),
+            "offset": offset,
+            "next_offset": None,
+            "has_more": False,
+            "last_active_on": target_iso,
+            "empty_time_count": empty0,
+            "unparsed_time_count": unparsed0,
+            "unknown_time_count": empty0 + unparsed0,
+        }
+
+    default_single_frame = (
+        limit is None and not unread_only and offset == 0 and target_iso is None
+    )
     complete_unread0 = [r for r in complete0 if r.unread]
+    date_horizon_passed = (
+        _has_passed_sidebar_date_horizon(rows0, target_iso, today_iso)
+        if target_iso is not None
+        else False
+    )
+    matching0 = [
+        r
+        for r in complete0
+        if (not unread_only or r.unread)
+        and (
+            target_iso is None
+            or (r.time_status == "parsed" and r.last_message_date == target_iso)
+        )
+    ]
     is_live_pid = hasattr(_wx_ax, "is_live_wechat_pid") and bool(
         _wx_ax.is_live_wechat_pid(pid)
     )
-    wanted_more_than_frame0 = (
-        (not unread_only and limit is not None and len(complete0) < limit)
-        or (unread_only and limit is not None and len(complete_unread0) < limit)
-        or (
-            unread_only
-            and limit is None
-            and len(complete0) < _DEFAULT_UNREAD_SCAN_WINDOW
+    needed_rows: int | None = (offset + limit) if limit is not None else None
+    if target_iso is not None:
+        wanted_more_than_frame0 = not date_horizon_passed and (
+            needed_rows is None or len(matching0) < needed_rows + 1
         )
-    )
+    elif not unread_only:
+        eff_needed = (offset + limit) if limit is not None else (offset + len(complete0) + 1)
+        wanted_more_than_frame0 = (limit is not None or offset > 0) and (
+            len(complete0) < eff_needed
+        )
+    elif limit is not None:
+        wanted_more_than_frame0 = len(complete_unread0) < (offset + limit)
+    else:
+        wanted_more_than_frame0 = (
+            len(complete0) < _DEFAULT_UNREAD_SCAN_WINDOW
+            or (offset > 0 and len(complete_unread0) <= offset)
+        )
 
     need_scroll = True
     if default_single_frame or max_scrolls == 0:
@@ -2856,28 +3229,47 @@ def inspect_recent_chats(
     frame_seq = 0
     scrolled_steps = 0
     if need_scroll:
-        if not unread_only and limit is not None:
-            target_complete: int | None = limit
+        if target_iso is not None:
+            target_complete: int | None = None
             target_unread: int | None = None
+            target_date_matches: int | None = (
+                (offset + limit + 1) if limit is not None else None
+            )
             max_scan_complete: int | None = None
             eff_max_scrolls = (
                 max_scrolls
                 if max_scrolls is not None
-                else min(30, max(15, limit // 2 + 4))
+                else min(60, max(35, (offset + (limit or 25)) // 2 + 15))
+            )
+        elif not unread_only and (limit is not None or offset > 0):
+            target_complete = offset + (limit if limit is not None else 20)
+            target_unread = None
+            target_date_matches = None
+            max_scan_complete = None
+            eff_max_scrolls = (
+                max_scrolls
+                if max_scrolls is not None
+                else min(60, max(15, target_complete // 2 + 4))
             )
         elif limit is None:
             target_complete = None
             target_unread = None
-            max_scan_complete = _DEFAULT_UNREAD_SCAN_WINDOW
+            target_date_matches = None
+            max_scan_complete = max(_DEFAULT_UNREAD_SCAN_WINDOW, offset * 3 + 20)
             eff_max_scrolls = (
-                max_scrolls if max_scrolls is not None else _DEFAULT_UNREAD_MAX_SCROLLS
+                max_scrolls
+                if max_scrolls is not None
+                else max(_DEFAULT_UNREAD_MAX_SCROLLS, min(60, offset + 10))
             )
         else:
             target_complete = None
-            target_unread = limit
-            max_scan_complete = min(160, max(50, limit * 4))
+            target_unread = offset + limit
+            target_date_matches = None
+            max_scan_complete = min(220, max(50, target_unread * 4))
             eff_max_scrolls = (
-                max_scrolls if max_scrolls is not None else min(30, max(15, limit))
+                max_scrolls
+                if max_scrolls is not None
+                else min(60, max(15, target_unread))
             )
 
         _wx_ax.dismiss_search_popup_if_open()
@@ -2918,7 +3310,7 @@ def inspect_recent_chats(
                     last_sig = _sidebar_signature(snapshot.image_1x, sb)
                     if top_sig_0 is None or not signatures_match(last_sig, top_sig_0):
                         cal_rows = extract_sidebar_chat_rows(
-                            snapshot, sb, detect_badges=True
+                            snapshot, sb, detect_badges=True, today=eff_today
                         )
                         frame_seq += 1
                         for cr in cal_rows:
@@ -2972,7 +3364,7 @@ def inspect_recent_chats(
                         top_sig_0 = probe_sig
                         last_sig = probe_sig
                         rows0 = extract_sidebar_chat_rows(
-                            snapshot, sb, detect_badges=True
+                            snapshot, sb, detect_badges=True, today=eff_today
                         )
                         exhausted = _is_sidebar_bottom_visible(
                             snapshot.image_1x, sb, rows0
@@ -3001,6 +3393,22 @@ def inspect_recent_chats(
                     and sum(1 for r in comp if r.unread) >= target_unread
                 ):
                     break
+                if target_iso is not None:
+                    if _has_passed_sidebar_date_horizon(
+                        accumulated, target_iso, today_iso
+                    ):
+                        date_horizon_passed = True
+                        break
+                    if target_date_matches is not None:
+                        cur_matches = sum(
+                            1
+                            for r in comp
+                            if (not unread_only or r.unread)
+                            and r.time_status == "parsed"
+                            and r.last_message_date == target_iso
+                        )
+                        if cur_matches >= target_date_matches:
+                            break
                 if max_scan_complete is not None and len(comp) >= max_scan_complete:
                     break
                 if exhausted:
@@ -3045,13 +3453,20 @@ def inspect_recent_chats(
 
                 stationary_count = 0
                 last_sig = cur_sig
-                cur_rows = extract_sidebar_chat_rows(snapshot, sb, detect_badges=True)
+                cur_rows = extract_sidebar_chat_rows(
+                    snapshot, sb, detect_badges=True, today=eff_today
+                )
                 frame_seq += 1
                 for cr in cur_rows:
                     cr._frame_idx = frame_seq
                 added, updated = _merge_sidebar_rows(accumulated, cur_rows)
                 if frame_seq > 0:
                     accumulated[:] = _dedup_cross_frame_sidebar_rows(accumulated)
+                if target_iso is not None and _has_passed_sidebar_date_horizon(
+                    accumulated, target_iso, today_iso
+                ):
+                    date_horizon_passed = True
+                    break
                 if _is_sidebar_bottom_visible(snapshot.image_1x, sb, cur_rows):
                     if accumulated:
                         accumulated[-1].bottom_clipped = False
@@ -3144,15 +3559,48 @@ def inspect_recent_chats(
             r.chat_name = nt
 
     scanned_count = len(usable)
-    filtered = [r for r in usable if r.unread] if unread_only else usable
-    returned = filtered[:limit] if limit is not None else filtered
-    has_more = (len(filtered) > len(returned)) or (not exhausted)
+    filtered = [
+        r
+        for r in usable
+        if (not unread_only or r.unread)
+        and (
+            target_iso is None
+            or (r.time_status == "parsed" and r.last_message_date == target_iso)
+        )
+    ]
+    returned = (
+        filtered[offset : offset + limit]
+        if limit is not None
+        else filtered[offset:]
+    )
+    has_more = (len(filtered) > offset + len(returned)) or (
+        not exhausted and not date_horizon_passed
+    )
+    next_offset = (
+        (offset + len(returned)) if (has_more and len(returned) > 0) else None
+    )
 
-    return {
+    result: dict[str, Any] = {
         "current_chat": current_chat,
         "sidebar_collapsed": False,
-        "recent_chats": [r.to_dict() for r in returned],
+        "recent_chats": [r.to_dict(include_time_metadata=True) for r in returned],
         "returned_count": len(returned),
         "scanned_count": scanned_count,
+        "offset": offset,
+        "next_offset": next_offset,
         "has_more": has_more,
     }
+    if target_iso is not None:
+        empty_cnt = sum(1 for r in usable if r.time_status == "empty_in_ui")
+        unparsed_cnt = sum(1 for r in usable if r.time_status == "unparsed")
+        result["last_active_on"] = target_iso
+        result["empty_time_count"] = empty_cnt
+        result["unparsed_time_count"] = unparsed_cnt
+        result["unknown_time_count"] = empty_cnt + unparsed_cnt
+        if (
+            not exhausted
+            and not date_horizon_passed
+            and len(filtered) <= offset + len(returned)
+        ):
+            result["scan_truncated"] = True
+    return result
