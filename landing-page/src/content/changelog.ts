@@ -24,6 +24,53 @@ export const changelogCopy = {
 
 export const releases: Release[] = [
   {
+    version: '2026.12.29',
+    date: '2026-12-29',
+    title: {
+      en: 'Sidebar ISO last-message timestamps & `last_active_on` / `offset` filtering, ultra-wide `chat_header` OCR fix, Latin `I`/`l` & WeCom title resolution, and notification-session history fallback',
+      zh: '侧栏 ISO 最后消息时间与按日/偏移筛选、超宽顶栏 OCR 裁剪修复、Latin `I`/`l` 与多词企微标题消歧及内置通知会话历史回退',
+    },
+    summary: {
+      en: 'Adds ISO-normalized `last_message_date`, `last_message_at`, and 3-state `time_status` (`"parsed" | "unparsed" | "empty_in_ui"`), `offset` pagination, and pinned-zone-safe `last_active_on="YYYY-MM-DD"` filtering to `list_recent_chats` alongside tall-sidebar banded OCR and right-edge scrollbar noise stripping (#65, #68, #61); fixes `31:1` ultra-wide `chat_header` Vision OCR squashing and structured `window_capture_failed` / `search_window_unavailable` diagnostics (#66); closes Latin `I`/`l` OCR drift, leading CJK brackets, multi-word WeCom `@Org` (`@BC•Family x5`), interior `®` emoji lookalikes, and elided bracket candidate retries (#67); and adds automatic read-only `main_chat_pane` history fallback for built-in notification sessions like `"Weixin Team"` (#41).',
+      zh: '为 `list_recent_chats` 新增 ISO 标准化 `last_message_date`、`last_message_at`、像素三态 `time_status`（`"parsed" | "unparsed" | "empty_in_ui"`）、`offset` 分页与防置顶区误早停的 `last_active_on="YYYY-MM-DD"` 按日筛选，并补齐高侧栏分段 OCR 与右缘滚动条噪点剥离（#65, #68, #61）；修复超宽窗口 `31:1` `chat_header` 横向压缩零文本框问题与结构化 `window_capture_failed` / `search_window_unavailable` 异常诊断（#66）；补齐无衬线 Latin `I`/`l` OCR 混淆、前导书名号/括号省略、含空格与中点的企微 `@Org`（`@BC•Family x5`）、内部 `®` 符号及未闭合括号省略候选重试（#67）；并为 `"Weixin Team"` 等无独立历史窗的内置通知会话新增主聊天面板只读分页回退（#41）。',
+    },
+    install: 'pip install -U wechat-mcp-server',
+    groups: [
+      {
+        heading: {
+          en: 'Sidebar ISO timestamps, 3-state `time_status`, `last_active_on` / `offset` pagination, and tall-sidebar OCR recovery (#65, #68, #61)',
+          zh: '侧栏 ISO 最后消息时间、像素三态 `time_status`、`last_active_on` / `offset` 分页与高侧栏 OCR 修复（#65, #68, #61）',
+        },
+        items: [
+          {
+            en: 'Exposes `last_message_date` (`"YYYY-MM-DD" | null`), `last_message_at` (`"YYYY-MM-DD" | "YYYY-MM-DDTHH:MM" | null`), and `time_status` (`"parsed" | "unparsed" | "empty_in_ui"`) on every `list_recent_chats` row—using pixel contrast in the top-right timestamp slot to distinguish WeChat 4.2.2 summaryless single-line stubs (`"empty_in_ui"`, zero extra OCR) from missed timestamp ink (`"unparsed"` / `2x` micro-crop rescue OCR)—and adds `offset` / `next_offset` pagination plus two-phase pinned-zone-safe `last_active_on="YYYY-MM-DD"` filtering (`empty_time_count`, `unparsed_time_count`, `unknown_time_count`).',
+            zh: '在 `list_recent_chats` 每行输出 `last_message_date`、`last_message_at` 与 `time_status`（通过右上角时间槽像素对比度门控区分微信 4.2.2 无本地缓存摘要的单行会话存根 `"empty_in_ui"` 与存在时间墨迹的 `"parsed"` / `"unparsed"` 局部 `2x` 补救 OCR），并新增 `offset` / `next_offset` 分页以及两阶段防置顶区误早停的 `last_active_on="YYYY-MM-DD"` 筛选（附 `empty_time_count`、`unparsed_time_count`、`unknown_time_count`）。',
+          },
+          {
+            en: 'Slices tall sidebars (`> 620pt`) into overlapping `540pt` bands (triggering `2x` upscaling on `@1x` displays and preventing dropped rows on maximized windows), strips right-edge scrollbar hairline noise (`"Yesterday 21:18/"` -> `"Yesterday 21:18"`), supports day-first English dates (`"28 Dec"`), spaced separators, guarded numeric `O->0` / `I,l->1` repairs, white weekday labels on green selected rows, and case-insensitive cross-frame deduplication (`"saturday"` vs `"Saturday"`).',
+            zh: '对高度 `> 620pt` 的高侧栏启用 `540pt` 重叠分段 OCR（在 `@1x` 显示器自动联动 `2x` 放大并消除最大化窗口漏行），剥离右侧滚动条细线尾噪（如 `"Yesterday 21:18/"` → `"Yesterday 21:18"`），支持日先月后英文日期（`"28 Dec"`）、分隔符空格、受限数值位 `O->0` / `I,l->1` 纠偏、绿底选中行亮白字星期剥离以及大小写无关跨帧去重（`"saturday"` vs `"Saturday"`）。',
+          },
+        ],
+      },
+      {
+        heading: {
+          en: 'Ultra-wide `chat_header` ink cropping, structured capture diagnostics, chat-title edge cases, and notification-session history fallback (#66, #67, #41)',
+          zh: '超宽顶栏墨迹裁剪、结构化捕获异常、4 类标题消歧边界与内置通知会话主面板历史回退（#66, #67, #41）',
+        },
+        items: [
+          {
+            en: 'Crops ultra-wide `chat_header` regions (`1920pt+` windows) horizontally around foreground title ink (`<= 620pt`, inset clear of macOS top-window bevel highlights, with blank-column splitting and suffix-prefix overlap deduplication for `> 600pt` titles + `(N)` member counts) so header verification never squashes to `0` boxes, and replaces plain `RuntimeError` leaks from off-screen/transient window captures and missing `Cmd+F` popups with structured `window_capture_failed` and `search_window_unavailable` errors.',
+            zh: '在 `1920pt+` 超宽窗口下按顶栏前景墨迹自动裁剪 `chat_header`（`<= 620pt` 且纵向内缩避开 macOS 窗口顶边高光条，超 `600pt` 长群名按空白列无损切分并去重合并、保留尾随 `(N)` 人数），消除 `31:1` 长宽比压缩导致的 `0` 框失配；并将离屏/瞬态窗口捕获失败与 `Cmd+F` 浮层缺失收敛为结构化 `window_capture_failed` 与 `search_window_unavailable`。',
+          },
+          {
+            en: 'Adds context-guarded sans-serif Latin `I` <-> `l` OCR matching and `Cmd+F` fallback queries (`"手写Al-..."` <-> `"手写AI-..."`, preserving standalone `Team I` vs `Team L`), leading CJK wrapper elisions (`"《某某某…"`), multi-word/middle-dot WeCom `@Org` parsing (`"@BC•Family x5"`, `" ＠ "`, preserving `"FinNLP@ACL"`), interior `®` emoji-substitute matching, fullwidth/halfwidth bracket (`（`/`(`, `【`/`[`) & pre-unclosed-bracket fallback queries (`"<name>客服经理（此号…"`), and automatic read-only `main_chat_pane` backward paging in `search_chat_history(..., category="all")` for built-in notification sessions like `"Weixin Team"`. Thanks to `@pennnnnnnnnn` for reporting #65, #66, #67, #68, and follow-ups on #41 and #61.',
+            zh: '新增受限无衬线 Latin `I` <-> `l` 混淆匹配与 `Cmd+F` 回退查询（修复 `"手写Al-..."` 匹配 `"手写AI-..."`，严格保护 `Team I` vs `Team L`）、前导书名号/括号 3 字省略、支持空格与中点的企微 `@Org` 拆分（`"@BC•Family x5"`、`" ＠ "`，保留 `"FinNLP@ACL"`）、内部 `®` 符号匹配、全半角括号互换及未闭合左括号前主干回退查询（`"<name>客服经理（此号…"`），并为 `"Weixin Team"` 等无独立历史窗但具备主消息画布的内置通知会话新增 `search_chat_history(..., category="all")` 主面板只读跨页回退（感谢 `@pennnnnnnnnn` 反馈 #65、#66、#67、#68 及 #41、#61 跟进验证）。',
+          },
+        ],
+      },
+    ],
+  },
+  {
     version: '2026.12.28.1',
     date: '2026-12-28',
     title: {

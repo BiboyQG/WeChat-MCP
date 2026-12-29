@@ -21,7 +21,7 @@ type Tool = {
 const callLabel: L10n = { en: 'Call', zh: '调用' }
 const returnsLabel: L10n = { en: 'Returns', zh: '返回' }
 
-// Signatures, defaults and result shapes follow src/wechat_mcp/mcp_server.py at v2026.12.28.1.
+// Signatures, defaults and result shapes follow src/wechat_mcp/mcp_server.py at v2026.12.29.
 export const tools: Tool[] = [
   {
     name: 'list_recent_chats',
@@ -29,10 +29,12 @@ export const tools: Tool[] = [
     signature: `list_recent_chats(
     limit: int | None = None,
     unread_only: bool = False,
+    offset: int = 0,
+    last_active_on: str | None = None,
 ) -> dict`,
     summary: {
-      en: 'Reads the title of the open chat and the session rows in the sidebar: numeric unread badges, the red dot on a muted chat, `[Someone@me]` and `[Draft]` markers, timestamps and previews. It never clicks into a chat, so unread state stays as it was. With default arguments it captures one frame and does not scroll; when `limit` or `unread_only=True` needs rows below the visible ones, it scrolls the sidebar down and then back to the top.',
-      zh: '读取当前打开的会话标题和侧栏里的会话行：数字未读角标、免打扰会话的红点、`[有人@我]` 和 `[草稿]` 标记、时间和消息预览。全程不点进任何会话，未读状态保持原样。默认参数只截一帧、不滚动；`limit` 或 `unread_only=True` 需要可见范围以下的会话时，向下滚动侧栏，结束后滚回顶部。',
+      en: 'Reads the title of the open chat and the session rows in the sidebar: numeric unread badges, the red dot on a muted chat, `[Someone@me]` and `[Draft]` markers, raw & ISO-normalized last-message timestamps (`last_message_date`, `last_message_at`, `time_status`), and previews. It never clicks into a chat, so unread state stays as it was. With default arguments it captures one frame and does not scroll; when `limit`, `offset`, `unread_only=True`, or `last_active_on` needs rows below the visible ones, it scrolls the sidebar down and then back to the top.',
+      zh: '读取当前打开的会话标题和侧栏里的会话行：数字未读角标、免打扰会话的红点、`[有人@我]` 和 `[草稿]` 标记、原始及 ISO 化最后消息时间（`last_message_date`、`last_message_at`、`time_status`）和消息预览。全程不点进任何会话，未读状态保持原样。默认参数只截一帧、不滚动；`limit`、`offset`、`unread_only=True` 或 `last_active_on` 需要可见范围以下的会话时，向下滚动侧栏，结束后滚回顶部。',
     },
     params: [
       {
@@ -40,8 +42,8 @@ export const tools: Tool[] = [
         type: 'int | None',
         fallback: 'None',
         note: {
-          en: 'Maximum sessions to return (`1..100`). `None` returns all visible rows on the first screen (`unread_only=False`) or all unread sessions within the bounded top inbox scan (`unread_only=True`).',
-          zh: '最多返回的会话数（`1..100`）。传 `None` 时返回首屏可见会话（`unread_only=False`），或顶部有界扫描内的全部未读会话（`unread_only=True`）。',
+          en: 'Maximum sessions to return (`1..100`). `None` returns all visible rows on the first screen (`unread_only=False, last_active_on=None`), all unread sessions within the bounded top inbox scan (`unread_only=True`), or all matching sessions found before passing the `last_active_on` date horizon.',
+          zh: '最多返回的会话数（`1..100`）。传 `None` 时返回首屏可见会话（`unread_only=False, last_active_on=None`）、顶部有界扫描内的全部未读会话（`unread_only=True`），或越过 `last_active_on` 日期边界前命中的全部会话。',
         },
       },
       {
@@ -53,10 +55,28 @@ export const tools: Tool[] = [
           zh: '只保留 `unread=True` 的会话（数字红标、免打扰红点或 `[有人@我]`），需要时越过顶部已读的置顶会话。',
         },
       },
+      {
+        name: 'offset',
+        type: 'int',
+        fallback: '0',
+        note: {
+          en: 'Number of matching sidebar sessions to skip from the top (`>= 0`). Pass `offset=next_offset` to paginate deeper without repeating earlier sessions.',
+          zh: '从顶部起跳过的匹配会话条数（`>= 0`）。翻页时传上一次返回的 `next_offset`，避免重复返回前序会话。',
+        },
+      },
+      {
+        name: 'last_active_on',
+        type: 'str | None',
+        fallback: 'None',
+        note: {
+          en: 'Optional `"YYYY-MM-DD"` date filter returning sessions whose latest cached sidebar timestamp matches that date (`time_status == "parsed"` and `last_message_date == last_active_on`), scanning past pinned top chats and stopping once unpinned sessions are consistently older.',
+          zh: '可选 `"YYYY-MM-DD"` 日期过滤，仅返回侧栏最新本地缓存时间落在该日期的会话（`time_status == "parsed"` 且 `last_message_date == last_active_on`），自动越过顶部置顶区并在未置顶会话稳定早于目标日时停止滚屏。',
+        },
+      },
     ],
     note: {
-      en: 'Non-chat sidebar aggregator folders (`"Minimized Groups"` / `"折叠的群聊"`, `"Official Accounts"` / `"公众号"`, `"Service Accounts"` / `"服务号"`) are filtered out automatically (and rejected with `error_code="not_a_chat_session"` on chat-targeted tools). `sidebar_collapsed` is `true` when the window is narrow enough that the sidebar shows avatars only (sidebar narrower than 110pt); `recent_chats` is then empty, and chats are opened through global search instead.',
-      zh: '非会话侧栏聚合折叠行（`"Minimized Groups"` / `"折叠的群聊"`、`"Official Accounts"` / `"公众号"`、`"Service Accounts"` / `"服务号"`）会自动过滤（在会话类工具中拒绝并返回 `error_code="not_a_chat_session"`）。窗口窄到侧栏只剩头像（侧栏宽度小于 110pt）时，`sidebar_collapsed` 为 `true`，此时 `recent_chats` 为空，打开会话改走全局搜索。',
+      en: 'Each sidebar row reflects only that conversation’s latest locally cached summary (`time_status` is `"parsed"`, `"unparsed"`, or `"empty_in_ui"` for WeChat 4.2+ single-line session stubs without a cached sidebar summary — never treat `"empty_in_ui"` as proof of zero older history; check specific chats via `search_chat_history`). Non-chat sidebar aggregator folders (`"Minimized Groups"`, `"Official Accounts"`, `"Service Accounts"`) are filtered out automatically.',
+      zh: '侧栏每行仅反映该会话本地缓存的最后一条摘要时间（`time_status` 为 `"parsed"`、`"unparsed"` 或微信 4.2+ 无本地摘要单行卡片的 `"empty_in_ui"`——切勿将 `"empty_in_ui"` 视为历史日期无消息，核查完整历史请调用 `search_chat_history`）。非会话侧栏聚合折叠行会自动过滤。',
     },
     examples: [
       { label: callLabel, code: 'list_recent_chats(unread_only=True)' },
@@ -70,6 +90,9 @@ export const tools: Tool[] = [
     {
       "chat_name": "产品周会",
       "time": "19:42",
+      "last_message_date": "2026-12-29",
+      "last_message_at": "2026-12-29T19:42",
+      "time_status": "parsed",
       "preview": "[Someone@me] Lin Wei: 记得核对 Q4 预算表",
       "unread": true,
       "unread_badge": "number",
@@ -79,6 +102,9 @@ export const tools: Tool[] = [
     {
       "chat_name": "设计评审群",
       "time": "18:15",
+      "last_message_date": "2026-12-29",
+      "last_message_at": "2026-12-29T18:15",
+      "time_status": "parsed",
       "preview": "[5 messages] 新版归档已上传",
       "unread": true,
       "unread_badge": "dot",
@@ -87,6 +113,8 @@ export const tools: Tool[] = [
   ],
   "returned_count": 2,
   "scanned_count": 9,
+  "offset": 0,
+  "next_offset": 2,
   "has_more": true
 }`,
       },
@@ -385,8 +413,8 @@ export const tools: Tool[] = [
       },
     ],
     note: {
-      en: 'Empty-query date browsing (`category="all"`, `query=None`, `date_from != None`) jumps directly via WeChat’s `Select send date` calendar picker and returns chronological `"order": "oldest_first"`; all other modes return `"order": "newest_first"`.',
-      zh: '无关键词按日期浏览（`category="all"`、`query=None`、`date_from != None`）直接通过微信「按日期查找」日历跳到区间内最早活跃日，按时间正序 `"order": "oldest_first"` 返回；其余模式均按 `"order": "newest_first"` 返回。',
+      en: 'Empty-query date browsing (`category="all"`, `query=None`, `date_from != None`) jumps directly via WeChat’s `Select send date` calendar picker and returns chronological `"order": "oldest_first"`; all other modes return `"order": "newest_first"`. Built-in notification sessions equipped with a message canvas (such as `"Weixin Team"` / `"WeChat Team"` / `"微信团队"`) automatically fall back when `category="all"` to read-only main-pane paging (`"source": "main_chat_pane"`).',
+      zh: '无关键词按日期浏览（`category="all"`、`query=None`、`date_from != None`）直接通过微信「按日期查找」日历跳到区间内最早活跃日，按时间正序 `"order": "oldest_first"` 返回；其余模式均按 `"order": "newest_first"` 返回。无独立历史窗口但具备主消息画布的内置通知会话（如 `"Weixin Team"` / `"微信团队"`）在 `category="all"` 时自动回退至主面板只读分页扫描（`"source": "main_chat_pane"`）。',
     },
     examples: [
       {
